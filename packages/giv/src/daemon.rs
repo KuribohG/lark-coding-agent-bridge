@@ -10,7 +10,7 @@ use crate::meta::{now_unix, Change, ChangeRevision, ChangeStatus, MetaStore, Obs
 use crate::oid::{make_id, Oid};
 use crate::setbase::{self, SyncMode, SyncOutcome};
 use crate::store::{CommitObj, EntryKind, ObjectStore, TreePatch};
-use crate::workspace::{make_dir, materialize_tree, Paths, StatusKind, Workspace};
+use crate::workspace::{generate_token, make_dir, materialize_tree, Paths, StatusKind, Workspace};
 use fuser::{Config, MountOption, Session};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -151,6 +151,7 @@ pub fn run_daemon(
     repo_dir: PathBuf,
     state_dir: PathBuf,
     control: PathBuf,
+    worker_control: Option<PathBuf>,
     mountpoint: PathBuf,
     threads: usize,
     daemon_readonly: bool,
@@ -193,6 +194,7 @@ pub fn run_daemon(
         state: state_dir,
         mount: mountpoint.clone(),
         control: control.clone(),
+        worker_control: worker_control.clone(),
         uid: unsafe { libc::geteuid() },
         gid: unsafe { libc::getegid() },
         threads: threads.clamp(4, 128),
@@ -208,13 +210,28 @@ pub fn run_daemon(
         daemon_readonly,
     });
 
-    // Bind socket BEFORE opening workspaces so callers immediately see the daemon and block on `wait_loaded`.
+    // Bind socket(s) BEFORE opening workspaces so callers immediately see the daemon and block on `wait_loaded`.
     let _ = fs::remove_file(&control);
     let listener = UnixListener::bind(&control)?;
     unsafe {
         let c = std::ffi::CString::new(control.as_os_str().as_bytes()).unwrap();
         libc::chmod(c.as_ptr(), 0o600);
     }
+
+    let worker_listener = if let Some(ref wsock) = worker_control {
+        if let Some(parent) = wsock.parent() {
+            make_dir(parent, true)?;
+        }
+        let _ = fs::remove_file(wsock);
+        let wl = UnixListener::bind(wsock)?;
+        unsafe {
+            let c = std::ffi::CString::new(wsock.as_os_str().as_bytes()).unwrap();
+            libc::chmod(c.as_ptr(), 0o600);
+        }
+        Some(wl)
+    } else {
+        None
+    };
 
     let mut cfg_fuse = Config::default();
     cfg_fuse.mount_options = vec![
@@ -231,11 +248,15 @@ pub fn run_daemon(
 
     let stop_shared = shared.clone();
     let stop_control = control.clone();
+    let stop_worker_control = worker_control.clone();
     let stop_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         if !stop_shared.daemon_readonly {
             let _ = stop_shared.store.seal_on_shutdown();
         }
         let _ = fs::remove_file(&stop_control);
+        if let Some(ref wsock) = stop_worker_control {
+            let _ = fs::remove_file(wsock);
+        }
     });
 
     let stopper = Arc::new(Mutex::new(Some(Box::new(move || {
@@ -252,10 +273,27 @@ pub fn run_daemon(
             let st = ctrl_stopper.clone();
             let sf = ctrl_stop_fn.clone();
             std::thread::spawn(move || {
-                let _ = serve_conn(stream, &sh, &st, &sf);
+                let _ = serve_conn(stream, &sh, &st, &sf, false);
             });
         }
     });
+
+    if let Some(wl) = worker_listener {
+        let w_shared = shared.clone();
+        let w_stopper = stopper.clone();
+        let w_stop_fn = stop_fn.clone();
+        std::thread::spawn(move || {
+            for stream in wl.incoming() {
+                let Ok(stream) = stream else { break };
+                let sh = w_shared.clone();
+                let st = w_stopper.clone();
+                let sf = w_stop_fn.clone();
+                std::thread::spawn(move || {
+                    let _ = serve_conn(stream, &sh, &st, &sf, true);
+                });
+            }
+        });
+    }
 
     // Reopen persisted workspaces in parallel, finishing any interrupted syncs (primary daemon only).
     if !shared.daemon_readonly {
@@ -301,11 +339,17 @@ fn open_all_workspaces(shared: &Arc<Shared>) -> io::Result<()> {
                     tbl.slots += 1;
                     tbl.slots
                 };
-                match Workspace::open(dir.clone(), slot, |n, ro| shared.marker_json(n, ro), shared.paths.clone()) {
+                match Workspace::open(
+                    dir.clone(),
+                    slot,
+                    |n, ro, tok| shared.marker_json(n, ro, tok),
+                    shared.paths.clone(),
+                ) {
                     Ok((ws, pend)) => {
                         let ws = Arc::new(ws);
                         let mut tbl = shared.table.write().unwrap();
                         tbl.by_name.insert(ws.name.clone(), slot);
+                        tbl.by_token.insert(ws.token.clone(), slot);
                         tbl.by_slot.insert(slot, ws.clone());
                         if let Some(p) = pend {
                             pending.lock().unwrap().push((ws, p));
@@ -328,11 +372,77 @@ fn open_all_workspaces(shared: &Arc<Shared>) -> io::Result<()> {
     Ok(())
 }
 
+/// Enforces strict least-privilege authorization on the worker control socket:
+/// - Only workspace-scoped / read-only / obs ops are permitted (never admin/daemon ops).
+/// - Requests must present a valid per-workspace capability `token` from `.giv-ws`.
+/// - Any `name` or `workspace` parameter MUST match the workspace bound to that token.
+fn authorize_worker(shared: &Shared, op: &str, req: &Value) -> io::Result<()> {
+    let allowed = matches!(
+        op,
+        "ws_status"
+            | "ws_snap"
+            | "ws_commit"
+            | "ls_files"
+            | "diff"
+            | "log"
+            | "show_path"
+            | "cat_file"
+            | "ls_tree"
+            | "merge_base"
+            | "rev_list"
+            | "check_ignore"
+            | "resolve_rev"
+            | "refs"
+            | "stat"
+            | "snap_get"
+            | "change_show"
+            | "obs_record"
+            | "obs_query"
+    );
+    if !allowed {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("op `{op}` is restricted to admin control socket"),
+        ));
+    }
+    let tok = opt_str(req, "token").filter(|s| !s.is_empty()).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "worker control socket requires a valid workspace capability token",
+        )
+    })?;
+    let authed_ws = {
+        let tbl = shared.table.read().unwrap();
+        tbl.by_token
+            .get(tok)
+            .and_then(|slot| tbl.by_slot.get(slot))
+            .map(|w| w.name.clone())
+    }
+    .ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "invalid or expired workspace capability token",
+        )
+    })?;
+    for key in ["name", "workspace"] {
+        if let Some(target_ws) = opt_str(req, key) {
+            if target_ws != authed_ws {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("capability token for workspace `{authed_ws}` cannot access workspace `{target_ws}`"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn serve_conn(
     mut stream: UnixStream,
     shared: &Arc<Shared>,
     stopper: &Arc<Mutex<Option<Box<dyn FnMut() + Send>>>>,
     stop_fn: &Arc<dyn Fn() + Send + Sync>,
+    is_worker: bool,
 ) -> io::Result<()> {
     let mut line = String::new();
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -349,25 +459,35 @@ fn serve_conn(
             Ok(req) => {
                 let op = req.get("op").and_then(Value::as_str).unwrap_or("");
                 if op == "shutdown" {
-                    let resp = json!({"ok": true}).to_string();
-                    let _ = stream.write_all(resp.as_bytes());
-                    let _ = stream.write_all(b"\n");
-                    let _ = stream.flush();
-                    stop_fn();
-                    if let Some(mut s) = stopper.lock().unwrap().take() {
-                        s();
-                    }
-                    return Ok(());
-                }
-                shared.wait_loaded();
-                match handle_op(shared, op, &req) {
-                    Ok(mut v) => {
-                        if let Some(obj) = v.as_object_mut() {
-                            obj.insert("ok".into(), Value::Bool(true));
+                    if is_worker {
+                        json!({ "ok": false, "error": "op `shutdown` is restricted to admin control socket" })
+                    } else {
+                        let resp = json!({"ok": true}).to_string();
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(b"\n");
+                        let _ = stream.flush();
+                        stop_fn();
+                        if let Some(mut s) = stopper.lock().unwrap().take() {
+                            s();
                         }
-                        v
+                        return Ok(());
                     }
-                    Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                } else {
+                    shared.wait_loaded();
+                    let auth = if is_worker {
+                        authorize_worker(shared, op, &req)
+                    } else {
+                        Ok(())
+                    };
+                    match auth.and_then(|()| handle_op(shared, op, &req)) {
+                        Ok(mut v) => {
+                            if let Some(obj) = v.as_object_mut() {
+                                obj.insert("ok".into(), Value::Bool(true));
+                            }
+                            v
+                        }
+                        Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                    }
                 }
             }
             Err(e) => json!({ "ok": false, "error": format!("invalid json: {e}") }),
@@ -663,7 +783,8 @@ fn op_ws_create(shared: &Arc<Shared>, req: &Value) -> io::Result<Value> {
     };
 
     let dir = shared.state.join("ws").join(name);
-    let marker = shared.marker_json(name, readonly);
+    let token = generate_token(name, slot);
+    let marker = shared.marker_json(name, readonly, &token);
     let made = Workspace::create(
         name.to_string(),
         slot,
@@ -674,6 +795,7 @@ fn op_ws_create(shared: &Arc<Shared>, req: &Value) -> io::Result<Value> {
         change_id,
         snapshot_id.clone(),
         target_ref,
+        token.clone(),
         marker,
         shared.paths.clone(),
     );
@@ -681,6 +803,7 @@ fn op_ws_create(shared: &Arc<Shared>, req: &Value) -> io::Result<Value> {
     tbl.pending.remove(name);
     let ws = Arc::new(made?);
     tbl.by_name.insert(name.to_string(), slot);
+    tbl.by_token.insert(token, slot);
     tbl.by_slot.insert(slot, ws);
     drop(tbl);
     shared.changed_list();
@@ -704,7 +827,9 @@ fn op_ws_remove(shared: &Arc<Shared>, req: &Value) -> io::Result<Value> {
             .by_name
             .remove(name)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no workspace `{name}`")))?;
-        tbl.by_slot.remove(&slot).unwrap()
+        let ws = tbl.by_slot.remove(&slot).unwrap();
+        tbl.by_token.remove(&ws.token);
+        ws
     };
     ws.gone.store(true, Ordering::Relaxed);
     shared.files.close_slot(ws.slot);
@@ -829,6 +954,12 @@ fn op_ws_commit(shared: &Arc<Shared>, req: &Value) -> io::Result<Value> {
     let new_change = flag(req, "new_change");
     let advance_ws = req.get("advance").and_then(Value::as_bool).unwrap_or(true);
     let ws = find_ws(shared, name)?;
+    if ws.readonly {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("cannot commit from read-only workspace `{name}`"),
+        ));
+    }
 
     // Take an immutable snapshot with exact Git tree_oid.
     let snap = ws.snapshot(&shared.store, &shared.meta, Some("commit".into()), true)?;
@@ -1272,7 +1403,7 @@ fn op_obs_record(shared: &Shared, req: &Value) -> io::Result<Value> {
     } else if let Some(sid) = &snapshot_id {
         resolve_snapshot_tree_for_obs(shared, sid)?
     } else if let Some(rev) = opt_str(req, "rev") {
-        let oid = resolve_rev_spec(shared, None, rev)?;
+        let oid = resolve_rev_spec(shared, opt_str(req, "workspace"), rev)?;
         shared.store.commit_tree(&oid)?
     } else {
         return Err(bad("tree, snapshot, or rev is required"));
@@ -1767,8 +1898,9 @@ fn op_rev_list(shared: &Shared, req: &Value) -> io::Result<Value> {
 fn op_check_ignore(shared: &Shared, req: &Value) -> io::Result<Value> {
     let ws_name = req_str(req, "workspace")?;
     let ws = find_ws(shared, ws_name)?;
-    let root = ws.view.read().unwrap().root;
-    let ig = IgnoreRules::load(&shared.store, &root, Some(&ws.upper_dir))?;
+    let view = ws.view.read().unwrap();
+    let ig = IgnoreRules::load_view(&shared.store, &view, Some(&ws.upper_dir))?;
+    drop(view);
     let paths: Vec<String> = req
         .get("paths")
         .and_then(Value::as_array)
@@ -1835,13 +1967,24 @@ fn op_sync_remote(shared: &Shared, req: &Value) -> io::Result<Value> {
 
 fn op_compact(shared: &Shared, req: &Value) -> io::Result<Value> {
     let gc = flag(req, "gc");
+    let grace_secs = req.get("grace_secs").and_then(Value::as_u64).unwrap_or(0);
+    let prune_age = req.get("prune_snapshots_older_than").and_then(Value::as_u64);
+    let keep_snaps = req.get("keep_snapshots").and_then(Value::as_u64).map(|n| n as usize);
+    let do_meta = flag(req, "compact_meta") || prune_age.is_some() || keep_snaps.is_some();
+
+    let meta_rep = if do_meta {
+        Some(shared.meta.compact_meta(prune_age, keep_snaps)?)
+    } else {
+        None
+    };
+
     let rep = if gc {
         let reachable = shared.meta.reachable_slab_oids(&shared.store)?;
-        shared.store.compact(Some(&reachable))?
+        shared.store.compact(Some(&reachable), grace_secs)?
     } else {
-        shared.store.compact(None)?
+        shared.store.compact(None, grace_secs)?
     };
-    Ok(json!({ "compact": rep }))
+    Ok(json!({ "compact": rep, "meta_compact": meta_rep }))
 }
 
 fn op_stat(shared: &Shared) -> io::Result<Value> {
@@ -1860,6 +2003,8 @@ fn op_stat(shared: &Shared) -> io::Result<Value> {
     Ok(json!({
         "repo": shared.repo_dir,
         "mount": shared.mount,
+        "control": shared.control,
+        "worker_control": shared.worker_control,
         "main_oid": shared.meta.main_oid(),
         "main_rev": shared.meta.main_rev(),
         "workspaces": ws_count,

@@ -256,6 +256,17 @@ impl View {
         }
     }
 
+    /// Returns directory prefixes (`""` for root, `"a/b"` for `a/b/.gitignore`) that have a `.gitignore` file in `upper`.
+    pub fn upper_gitignore_dirs(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (dir, names) in &self.upper {
+            if names.get(b".gitignore".as_slice()) == Some(&false) {
+                out.push(String::from_utf8_lossy(dir).into_owned());
+            }
+        }
+        out
+    }
+
     pub fn list(&self, store: &ObjectStore, path: &[u8], found: &Found) -> io::Result<Option<Listing>> {
         let deleted = self.white.get(path);
         match found {
@@ -669,6 +680,37 @@ pub struct WorkspaceMeta {
     pub change_id: Option<String>,
     pub snapshot_id: Option<String>,
     pub target_ref: Option<String>,
+    #[serde(default)]
+    pub token: Option<String>,
+}
+
+/// Generates a 128-bit random per-workspace capability token (`ws_<32-hex>`).
+pub fn generate_token(name: &str, slot: u64) -> String {
+    let mut bytes = [0u8; 16];
+    let filled = File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok();
+    if filled {
+        let mut s = String::with_capacity(35);
+        s.push_str("ws_");
+        for b in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        return s;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    crate::oid::make_id(
+        "ws",
+        &[
+            name.as_bytes(),
+            &slot.to_le_bytes(),
+            &nanos.to_le_bytes(),
+            &std::process::id().to_le_bytes(),
+        ],
+    )
 }
 
 pub struct Workspace {
@@ -677,6 +719,7 @@ pub struct Workspace {
     pub dir: PathBuf,
     pub upper_dir: PathBuf,
     pub readonly: bool,
+    pub token: String,
     pub marker_bytes: Vec<u8>,
     pub view: RwLock<View>,
     pub nodes: Mutex<Nodes>,
@@ -716,6 +759,7 @@ impl Workspace {
         change_id: Option<String>,
         snapshot_id: Option<String>,
         target_ref: Option<String>,
+        token: String,
         marker_bytes: Vec<u8>,
         paths: Arc<Paths>,
     ) -> io::Result<Workspace> {
@@ -729,6 +773,7 @@ impl Workspace {
             dir,
             upper_dir,
             readonly,
+            token,
             marker_bytes,
             view: RwLock::new(View::new(base, root, 1)),
             nodes: Mutex::new(Nodes::new(slot, paths)),
@@ -749,7 +794,7 @@ impl Workspace {
     pub fn open(
         dir: PathBuf,
         slot: u64,
-        marker_fn: impl Fn(&str, bool) -> Vec<u8>,
+        marker_fn: impl Fn(&str, bool, &str) -> Vec<u8>,
         paths: Arc<Paths>,
     ) -> io::Result<(Workspace, Option<serde_json::Value>)> {
         let meta: WorkspaceMeta = serde_json::from_slice(&fs::read(dir.join("meta.json"))?).map_err(io::Error::other)?;
@@ -816,13 +861,22 @@ impl Workspace {
             .flatten()
             .and_then(|b| serde_json::from_slice(&b).ok());
 
-        let marker_bytes = marker_fn(&meta.name, meta.readonly);
+        let mut generated_token = false;
+        let token = match meta.token.filter(|t| !t.is_empty()) {
+            Some(t) => t,
+            None => {
+                generated_token = true;
+                generate_token(&meta.name, slot)
+            }
+        };
+        let marker_bytes = marker_fn(&meta.name, meta.readonly, &token);
         let ws = Workspace {
             name: meta.name,
             slot,
             dir,
             upper_dir,
             readonly: meta.readonly,
+            token,
             marker_bytes,
             view: RwLock::new(view),
             nodes: Mutex::new(Nodes::new(slot, paths)),
@@ -834,6 +888,9 @@ impl Workspace {
             copy: Mutex::new(()),
             gone: AtomicBool::new(false),
         };
+        if generated_token && !ws.readonly {
+            let _ = ws.save(&ws.view.read().unwrap());
+        }
         Ok((ws, pending))
     }
 
@@ -897,6 +954,7 @@ impl Workspace {
             change_id: self.change_id.read().unwrap().clone(),
             snapshot_id: self.snapshot_id.read().unwrap().clone(),
             target_ref: self.target_ref.read().unwrap().clone(),
+            token: Some(self.token.clone()),
         };
         let bytes = serde_json::to_vec(&meta).map_err(io::Error::other)?;
         write_whole(&self.dir.join("meta.json"), &bytes)
@@ -1018,7 +1076,7 @@ impl Workspace {
         if self.readonly {
             return Ok(Vec::new());
         }
-        let ig = IgnoreRules::load(store, &view.root, Some(&self.upper_dir))?;
+        let ig = IgnoreRules::load_view(store, &view, Some(&self.upper_dir))?;
         let mut entries: BTreeMap<String, StatusEntry> = BTreeMap::new();
 
         // 1. Deleted paths from whiteouts (if they existed in base tree).
@@ -1069,9 +1127,6 @@ impl Workspace {
                 continue;
             }
             if meta.file_type().is_symlink() {
-                if !tracked && ig.is_ignored(&rel, false) {
-                    continue;
-                }
                 entries.insert(
                     rel.clone(),
                     StatusEntry {
@@ -1146,7 +1201,7 @@ impl Workspace {
             });
         }
 
-        let ig = IgnoreRules::load(store, &base_tree, Some(&self.upper_dir))?;
+        let ig = IgnoreRules::load_view(store, &view, Some(&self.upper_dir))?;
         let mut delta_map: BTreeMap<String, SnapshotDelta> = BTreeMap::new();
         let mut patches: Vec<TreePatch> = Vec::new();
 

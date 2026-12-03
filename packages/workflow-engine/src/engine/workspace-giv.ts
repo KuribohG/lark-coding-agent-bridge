@@ -14,7 +14,7 @@ import { workspaceCommand } from './workspace-process';
 type GivOwner = { workflowId: string; id: string; commonDir: string };
 type Mounted = Pick<GivOwner, 'workflowId' | 'commonDir'>;
 /** Where one mount is, where its pack-slab repo & workspace state live, and where its daemon listens. */
-interface Place { mount: string; repo: string; state: string; control: string; log: string; record: string; of: Mounted }
+interface Place { mount: string; repo: string; state: string; control: string; workerControl: string; log: string; record: string; of: Mounted }
 type Answer = {
   ok?: boolean;
   error?: string;
@@ -143,7 +143,12 @@ export class GivMounts {
   private live?: () => ReadonlySet<string>;
   private closed = false;
 
-  constructor(private readonly directory: string, private readonly processes: WorkflowProcesses, private readonly stateRoot: () => string | undefined = () => undefined) {}
+  constructor(
+    private readonly directory: string,
+    private readonly processes: WorkflowProcesses,
+    private readonly stateRoot: () => string | undefined = () => undefined,
+    private readonly repoRoot: () => string | undefined = () => undefined,
+  ) {}
 
   private key(ws: Pick<GivOwner, 'commonDir'>): string { return workflowDigest(ws.commonDir).slice(0, 16); }
   private mount(ws: Mounted, directory = resolve(this.directory)): string {
@@ -155,7 +160,7 @@ export class GivMounts {
     return root ? join(resolve(root), ws.workflowId, `giv-${this.key(ws)}`, 'state') : `${this.mount(ws)}.state`;
   }
   private repo(ws: Mounted): string {
-    const root = this.stateRoot();
+    const root = this.repoRoot() ?? this.stateRoot();
     return root ? join(resolve(root), ws.workflowId, `giv-${this.key(ws)}`, 'repo') : `${this.mount(ws)}.giv`;
   }
 
@@ -211,18 +216,34 @@ export class GivMounts {
     if (known) return known;
     const found = (async (): Promise<Place> => {
       const record = `${mount}.json`;
-      let kept: { repo?: unknown; state?: unknown; control?: unknown } = {};
+      let kept: { repo?: unknown; state?: unknown; control?: unknown; workerControl?: unknown } = {};
       try { kept = JSON.parse(await readFile(record, 'utf8')) as typeof kept; } catch { /* first use */ }
-      let { repo, state, control } = kept;
-      if (typeof repo !== 'string' || typeof state !== 'string' || typeof control !== 'string') {
-        repo = this.repo(ws);
-        state = this.state(ws);
-        control = join(tmpdir(), `bridge-giv-${userInfo().uid}`, `${createHash('sha256').update(mount).digest('hex').slice(0, 32)}.sock`);
+      let { repo, state, control, workerControl } = kept;
+      if (typeof repo !== 'string' || typeof state !== 'string' || typeof control !== 'string' || typeof workerControl !== 'string') {
+        const sockHash = createHash('sha256').update(mount).digest('hex').slice(0, 32);
+        const sockDir = join(tmpdir(), `bridge-giv-${userInfo().uid}`);
+        repo = typeof repo === 'string' ? repo : this.repo(ws);
+        state = typeof state === 'string' ? state : this.state(ws);
+        control = typeof control === 'string' ? control : join(sockDir, `${sockHash}.sock`);
+        workerControl = typeof workerControl === 'string'
+          ? workerControl
+          : (control as string).endsWith('.sock')
+            ? `${(control as string).slice(0, -5)}.worker.sock`
+            : `${control as string}.worker`;
         await mkdir(dirname(record), { recursive: true, mode: 0o700 });
-        await writeFile(`${record}.${process.pid}`, JSON.stringify({ repo, state, control }) + '\n', { mode: 0o600 });
+        await writeFile(`${record}.${process.pid}`, JSON.stringify({ repo, state, control, workerControl }) + '\n', { mode: 0o600 });
         await rename(`${record}.${process.pid}`, record);
       }
-      return { mount, repo: repo as string, state: state as string, control: control as string, log: `${mount}.log`, record, of: { workflowId: ws.workflowId, commonDir: ws.commonDir } };
+      return {
+        mount,
+        repo: repo as string,
+        state: state as string,
+        control: control as string,
+        workerControl: workerControl as string,
+        log: `${mount}.log`,
+        record,
+        of: { workflowId: ws.workflowId, commonDir: ws.commonDir },
+      };
     })().catch(error => { this.places.delete(mount); throw error; });
     this.places.set(mount, found);
     if (!this.closed) (this.watch ??= setInterval(() => { void this.look(); }, WATCH_MS)).unref();
@@ -268,7 +289,9 @@ export class GivMounts {
 
   private async start(place: Place, commonDir: string, seedCommit?: string): Promise<void> {
     await this.available();
-    for (const dir of [dirname(place.mount), dirname(place.repo), dirname(place.state), dirname(place.control)]) await mkdir(dir, { recursive: true, mode: 0o700 });
+    for (const dir of [dirname(place.mount), dirname(place.repo), dirname(place.state), dirname(place.control), dirname(place.workerControl)]) {
+      await mkdir(dir, { recursive: true, mode: 0o700 });
+    }
     const holds = await stat(dirname(place.control));
     if (holds.uid !== userInfo().uid || holds.mode & 0o022) throw new Error(`${dirname(place.control)} is not a directory only this user can write to`);
     if (!await exists(join(place.repo, 'config.json'))) {
@@ -280,8 +303,11 @@ export class GivMounts {
     const log = openSync(place.log, 'a', 0o600);
     let child: ChildProcess;
     try {
-      child = this.processes.spawn(command(), ['daemon', '--repo', place.repo, '--state', place.state, '--control', place.control, place.mount],
-        { cwd: '/', env: daemonEnv(), detached: true, shell: false, windowsHide: true, stdio: ['ignore', log, log] });
+      child = this.processes.spawn(
+        command(),
+        ['daemon', '--repo', place.repo, '--state', place.state, '--control', place.control, '--worker-control', place.workerControl, place.mount],
+        { cwd: '/', env: daemonEnv(), detached: true, shell: false, windowsHide: true, stdio: ['ignore', log, log] },
+      );
       child.unref();
     } finally { closeSync(log); }
     await waitForDaemon(child, place.control, place.log, place.mount);
@@ -411,6 +437,8 @@ export class GivMounts {
       if (place.repo === this.repo(place.of)) await rm(place.repo, { recursive: true, force: true, maxRetries: 3 }).catch(() => undefined);
       const stateParent = dirname(place.state);
       if (stateParent !== dirname(place.mount)) await rmdir(stateParent).catch(() => undefined);
+      const repoParent = dirname(place.repo);
+      if (repoParent !== stateParent && repoParent !== dirname(place.mount)) await rmdir(repoParent).catch(() => undefined);
       for (const file of [place.record, place.log]) await rm(file, { force: true }).catch(() => undefined);
     })().finally(() => { if (this.stopping.get(place.mount) === stop) this.stopping.delete(place.mount); });
     this.stopping.set(place.mount, stop);

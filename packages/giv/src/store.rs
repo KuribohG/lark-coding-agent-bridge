@@ -30,7 +30,9 @@ const FLAG_ZLIB: u8 = 1;
 const COMPRESS_MIN_BYTES: usize = 64;
 const SEGMENT_ROTATE_BYTES: u64 = 64 << 20;
 const BLOB_CACHE_BYTES: usize = 64 << 20;
-const SIZES_CAP: usize = 4 << 20;
+const SIZES_CAP: usize = 500_000;
+const TREES_CAP: usize = 250_000;
+const GITIGNORE_CACHE_CAP: usize = 4_096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EntryKind {
@@ -236,6 +238,7 @@ pub struct ObjectStore {
     objects_dir: PathBuf,
     readonly: bool,
     base_git: Option<gix::ThreadSafeRepository>,
+    base_git_exclude: Option<PathBuf>,
     /// Bounded pool of reusable `gix::Repository` handles so ephemeral RPC threads don't bloat RSS.
     base_git_pool: Mutex<Vec<gix::Repository>>,
     index: RwLock<HashMap<Oid, ObjLoc>>,
@@ -244,6 +247,7 @@ pub struct ObjectStore {
     writer: Mutex<Option<ActiveWriter>>,
     commits: RwLock<HashMap<Oid, Arc<CommitObj>>>,
     trees: RwLock<HashMap<Oid, Arc<Tree>>>,
+    gitignores: RwLock<HashMap<Oid, Arc<Vec<(String, Oid)>>>>,
     sizes: RwLock<HashMap<Oid, u64>>,
     blobs: Mutex<(BlobCache, usize)>,
     large_blob: Mutex<Option<(Oid, Arc<Vec<u8>>)>>,
@@ -257,6 +261,47 @@ fn seg_path(dir: &Path, seg_id: u32) -> PathBuf {
 
 fn idx_path(dir: &Path, seg_id: u32) -> PathBuf {
     dir.join(format!("seg-{seg_id:06}.gidx"))
+}
+
+fn retired_path(dir: &Path) -> PathBuf {
+    dir.join("retired.json")
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct RetiredSegment {
+    seg_id: u32,
+    retire_after: i64,
+}
+
+fn read_retired(dir: &Path) -> Vec<RetiredSegment> {
+    let p = retired_path(dir);
+    let Ok(bytes) = fs::read(&p) else {
+        return Vec::new();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn write_retired(dir: &Path, entries: &[RetiredSegment]) -> io::Result<()> {
+    let p = retired_path(dir);
+    if entries.is_empty() {
+        let _ = fs::remove_file(&p);
+        return Ok(());
+    }
+    let data = serde_json::to_vec_pretty(entries).map_err(io::Error::other)?;
+    let tmp = dir.join(format!(".retired.json.tmp.{}", std::process::id()));
+    {
+        let mut f = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp)?;
+        f.write_all(&data)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, &p)?;
+    Ok(())
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 fn other(e: impl std::fmt::Display) -> io::Error {
@@ -427,13 +472,34 @@ impl ObjectStore {
         if !readonly {
             fs::create_dir_all(objects_dir)?;
         }
-        let base_git = match base_git_dir {
+        let (base_git, base_git_exclude) = match base_git_dir {
             Some(p) => {
                 let opts = gix::open::Options::default().config_overrides(["core.deltaBaseCacheLimit=0"]);
-                Some(gix::open_opts(p, opts).map_err(other)?.into_sync())
+                let repo = gix::open_opts(p, opts).map_err(other)?;
+                let excl = repo.git_dir().join("info/exclude");
+                (Some(repo.into_sync()), Some(excl))
             }
-            None => None,
+            None => (None, None),
         };
+
+        // Sweep expired retired segments on writable open; always skip retired segments when loading.
+        let mut retired = read_retired(objects_dir);
+        if !readonly && !retired.is_empty() {
+            let now = unix_now();
+            let mut keep_ret = Vec::new();
+            for r in retired {
+                if r.retire_after <= now {
+                    let _ = fs::remove_file(seg_path(objects_dir, r.seg_id));
+                    let _ = fs::remove_file(idx_path(objects_dir, r.seg_id));
+                } else {
+                    keep_ret.push(r);
+                }
+            }
+            let _ = write_retired(objects_dir, &keep_ret);
+            retired = keep_ret;
+        }
+        let retired_ids: HashSet<u32> = retired.iter().map(|r| r.seg_id).collect();
+        let max_retired_id = retired_ids.iter().copied().max().unwrap_or(0);
 
         let mut seg_ids = Vec::new();
         if objects_dir.exists() {
@@ -443,7 +509,9 @@ impl ObjectStore {
                 let s = name.to_string_lossy();
                 if let Some(rest) = s.strip_prefix("seg-").and_then(|x| x.strip_suffix(".gseg")) {
                     if let Ok(id) = rest.parse::<u32>() {
-                        seg_ids.push(id);
+                        if !retired_ids.contains(&id) {
+                            seg_ids.push(id);
+                        }
                     }
                 }
             }
@@ -453,7 +521,7 @@ impl ObjectStore {
         let mut index = HashMap::new();
         let mut segments = HashMap::new();
         let mut seg_scanned = HashMap::new();
-        let mut active_id = 1u32;
+        let mut active_id = max_retired_id + 1;
         let mut active_offset = 0u64;
         let mut active_records = Vec::new();
 
@@ -518,6 +586,7 @@ impl ObjectStore {
             objects_dir: objects_dir.to_path_buf(),
             readonly,
             base_git,
+            base_git_exclude,
             base_git_pool: Mutex::new(Vec::new()),
             index: RwLock::new(index),
             segments: RwLock::new(segments),
@@ -525,6 +594,7 @@ impl ObjectStore {
             writer: Mutex::new(writer),
             commits: RwLock::new(HashMap::new()),
             trees: RwLock::new(HashMap::new()),
+            gitignores: RwLock::new(HashMap::new()),
             sizes: RwLock::new(HashMap::new()),
             blobs: Mutex::new((HashMap::new(), 0)),
             large_blob: Mutex::new(None),
@@ -539,6 +609,7 @@ impl ObjectStore {
         if !self.objects_dir.exists() {
             return Ok(0);
         }
+        let retired_ids: HashSet<u32> = read_retired(&self.objects_dir).into_iter().map(|r| r.seg_id).collect();
         let mut seg_ids = Vec::new();
         for entry in fs::read_dir(&self.objects_dir)? {
             let entry = entry?;
@@ -546,7 +617,9 @@ impl ObjectStore {
             let s = name.to_string_lossy();
             if let Some(rest) = s.strip_prefix("seg-").and_then(|x| x.strip_suffix(".gseg")) {
                 if let Ok(id) = rest.parse::<u32>() {
-                    seg_ids.push(id);
+                    if !retired_ids.contains(&id) {
+                        seg_ids.push(id);
+                    }
                 }
             }
         }
@@ -724,12 +797,40 @@ impl ObjectStore {
         Ok(())
     }
 
-    /// Rewrites live slab objects into one fresh sealed segment and removes superseded segments safely.
+    /// Unlinks any previously retired segments whose grace period has elapsed.
+    pub fn sweep_retired(&self) -> io::Result<usize> {
+        if self.readonly {
+            return Ok(0);
+        }
+        let retired = read_retired(&self.objects_dir);
+        if retired.is_empty() {
+            return Ok(0);
+        }
+        let now = unix_now();
+        let mut remaining = Vec::new();
+        let mut unlinked = 0usize;
+        for r in retired {
+            if r.retire_after <= now {
+                let _ = fs::remove_file(seg_path(&self.objects_dir, r.seg_id));
+                let _ = fs::remove_file(idx_path(&self.objects_dir, r.seg_id));
+                unlinked += 1;
+            } else {
+                remaining.push(r);
+            }
+        }
+        write_retired(&self.objects_dir, &remaining)?;
+        Ok(unlinked)
+    }
+
+    /// Rewrites live slab objects into one fresh sealed segment and removes (or defers) superseded segments safely.
     /// Zero mmap corruption because all reads go through `pread` on `Arc<File>`.
-    pub fn compact(&self, keep_only: Option<&HashSet<Oid>>) -> io::Result<CompactReport> {
+    /// When `grace_secs > 0`, old segments are recorded in `retired.json` and kept on disk until
+    /// `now + grace_secs` so remote read-only peers on shared 3FS/Weka never hit ESTALE/ENOENT.
+    pub fn compact(&self, keep_only: Option<&HashSet<Oid>>, grace_secs: u64) -> io::Result<CompactReport> {
         if self.readonly {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "cannot compact read-only store"));
         }
+        let unlinked_retired_segments = self.sweep_retired()?;
         let mut writer_guard = self.writer.lock().unwrap();
         let writer = writer_guard
             .as_mut()
@@ -749,7 +850,9 @@ impl ObjectStore {
         let before_objects = old_index.len();
         let before_segments = old_seg_ids.len();
 
-        let compact_id = old_seg_ids.last().copied().unwrap_or(0) + 1;
+        let existing_retired = read_retired(&self.objects_dir);
+        let max_retired = existing_retired.iter().map(|r| r.seg_id).max().unwrap_or(0);
+        let compact_id = old_seg_ids.last().copied().unwrap_or(0).max(max_retired) + 1;
         let compact_path = seg_path(&self.objects_dir, compact_id);
         let mut compact_file = OpenOptions::new()
             .create(true)
@@ -827,9 +930,25 @@ impl ObjectStore {
         writer.offset = 0;
         writer.records.clear();
 
-        for &old_id in &old_seg_ids {
-            let _ = fs::remove_file(seg_path(&self.objects_dir, old_id));
-            let _ = fs::remove_file(idx_path(&self.objects_dir, old_id));
+        let mut deferred_segments = 0usize;
+        if grace_secs > 0 {
+            let retire_after = unix_now().saturating_add(grace_secs as i64);
+            let mut retired = existing_retired;
+            for &old_id in &old_seg_ids {
+                if !retired.iter().any(|r| r.seg_id == old_id) {
+                    retired.push(RetiredSegment {
+                        seg_id: old_id,
+                        retire_after,
+                    });
+                    deferred_segments += 1;
+                }
+            }
+            write_retired(&self.objects_dir, &retired)?;
+        } else {
+            for &old_id in &old_seg_ids {
+                let _ = fs::remove_file(seg_path(&self.objects_dir, old_id));
+                let _ = fs::remove_file(idx_path(&self.objects_dir, old_id));
+            }
         }
 
         Ok(CompactReport {
@@ -840,6 +959,8 @@ impl ObjectStore {
             reclaimed_objects: reclaimed,
             before_bytes,
             after_bytes: offset,
+            deferred_segments,
+            unlinked_retired_segments,
         })
     }
 
@@ -928,7 +1049,11 @@ impl ObjectStore {
     pub fn write_commit(&self, commit: &CommitObj) -> io::Result<Oid> {
         let raw = commit.encode_git();
         let oid = self.put_object(ObjKind::Commit, &raw)?;
-        self.commits.write().unwrap().insert(oid, Arc::new(commit.clone()));
+        let mut cache = self.commits.write().unwrap();
+        if cache.len() >= 65_536 {
+            cache.clear();
+        }
+        cache.insert(oid, Arc::new(commit.clone()));
         Ok(oid)
     }
 
@@ -939,7 +1064,11 @@ impl ObjectStore {
     pub fn write_tree(&self, tree: Tree) -> io::Result<Oid> {
         let raw = tree.encode_git();
         let oid = self.put_object(ObjKind::Tree, &raw)?;
-        self.trees.write().unwrap().entry(oid).or_insert_with(|| Arc::new(tree));
+        let mut trees = self.trees.write().unwrap();
+        if trees.len() >= TREES_CAP {
+            trees.clear();
+        }
+        trees.entry(oid).or_insert_with(|| Arc::new(tree));
         Ok(oid)
     }
 
@@ -982,7 +1111,62 @@ impl ObjectStore {
             return Ok(t.clone());
         }
         let decoded = Arc::new(self.decode_tree(oid)?);
-        Ok(self.trees.write().unwrap().entry(*oid).or_insert(decoded).clone())
+        let mut trees = self.trees.write().unwrap();
+        if trees.len() >= TREES_CAP {
+            trees.clear();
+        }
+        Ok(trees.entry(*oid).or_insert(decoded).clone())
+    }
+
+    /// Path to `<base_git>/info/exclude` if this store layers over a Git repository.
+    pub fn git_exclude_path(&self) -> Option<&Path> {
+        self.base_git_exclude.as_deref()
+    }
+
+    /// Returns all committed `.gitignore` files under `root_tree` as `(base_dir, blob_oid)` pairs,
+    /// sorted parent-before-child so deeper rules override shallower ones. Cached per `root_tree`.
+    pub fn gitignore_files(&self, root_tree: &Oid) -> io::Result<Arc<Vec<(String, Oid)>>> {
+        if let Some(cached) = self.gitignores.read().unwrap().get(root_tree) {
+            return Ok(cached.clone());
+        }
+        fn collect(
+            store: &ObjectStore,
+            tree_oid: &Oid,
+            prefix: &str,
+            out: &mut Vec<(String, Oid)>,
+        ) -> io::Result<()> {
+            let t = store.tree(tree_oid)?;
+            if let Some(e) = t.get(b".gitignore") {
+                if matches!(e.kind, EntryKind::File | EntryKind::Exec) {
+                    out.push((prefix.to_string(), e.oid));
+                }
+            }
+            for e in &t.entries {
+                if e.kind == EntryKind::Dir {
+                    let name = String::from_utf8_lossy(&e.name);
+                    let child = if prefix.is_empty() {
+                        name.into_owned()
+                    } else {
+                        format!("{prefix}/{name}")
+                    };
+                    collect(store, &e.oid, &child, out)?;
+                }
+            }
+            Ok(())
+        }
+        let mut found = Vec::new();
+        collect(self, root_tree, "", &mut found)?;
+        found.sort_by(|(a, _), (b, _)| {
+            let da = if a.is_empty() { 0 } else { a.matches('/').count() + 1 };
+            let db = if b.is_empty() { 0 } else { b.matches('/').count() + 1 };
+            da.cmp(&db).then_with(|| a.cmp(b))
+        });
+        let arc = Arc::new(found);
+        let mut cache = self.gitignores.write().unwrap();
+        if cache.len() >= GITIGNORE_CACHE_CAP {
+            cache.clear();
+        }
+        Ok(cache.entry(*root_tree).or_insert(arc).clone())
     }
 
     fn decode_tree(&self, oid: &Oid) -> io::Result<Tree> {
@@ -1321,6 +1505,8 @@ impl ObjectStore {
             }
         }
         self.trees.write().unwrap().retain(|oid, _| keep.contains(oid));
+        let root_set: HashSet<Oid> = roots.iter().copied().collect();
+        self.gitignores.write().unwrap().retain(|oid, _| root_set.contains(oid));
     }
 
     /// Helper for converting gix entry kind.
@@ -1344,6 +1530,8 @@ pub struct CompactReport {
     pub reclaimed_objects: usize,
     pub before_bytes: u64,
     pub after_bytes: u64,
+    pub deferred_segments: usize,
+    pub unlinked_retired_segments: usize,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -1464,10 +1652,11 @@ mod tests {
         // Compact with GC keeping only `keep_oid`.
         let mut keep = HashSet::new();
         keep.insert(keep_oid);
-        let report = writer.compact(Some(&keep)).unwrap();
+        let report = writer.compact(Some(&keep), 0).unwrap();
         assert_eq!(report.kept_objects, 1);
         assert_eq!(report.reclaimed_objects, 1);
         assert_eq!(report.after_segments, 2);
+        assert_eq!(report.deferred_segments, 0);
         assert!(report.after_bytes < report.before_bytes);
         assert!(writer.has_in_slab(&keep_oid));
         assert!(!writer.has_in_slab(&dead_oid));
@@ -1480,6 +1669,56 @@ mod tests {
         assert_eq!(reopened.stats().slab_objects, 1);
         assert_eq!(&*reopened.blob(&keep_oid).unwrap(), b"reachable payload\n");
         assert!(!reopened.has_in_slab(&dead_oid));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn compact_grace_period_defers_unlink_and_sweeps_on_expiry() {
+        let tmp = std::env::temp_dir().join(format!("giv-grace-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let writer = ObjectStore::open(&tmp, None).unwrap();
+        let reader = ObjectStore::open_readonly(&tmp, None).unwrap();
+        let keep_oid = writer.write_blob(b"keep during grace\n").unwrap();
+        let dead_oid = writer.write_blob(b"drop during grace\n").unwrap();
+        writer.sync_slab().unwrap();
+        assert_eq!(reader.refresh().unwrap(), 2);
+
+        // Compact with a 3600s grace window: seg-000001.gseg remains on disk for active readers.
+        let mut keep = HashSet::new();
+        keep.insert(keep_oid);
+        let rep = writer.compact(Some(&keep), 3600).unwrap();
+        assert_eq!(rep.deferred_segments, 1);
+        assert!(seg_path(&tmp, 1).exists());
+        assert!(retired_path(&tmp).exists());
+
+        // Existing readonly reader can still read before refresh, and sees compacted segment after refresh.
+        assert_eq!(&*reader.blob(&keep_oid).unwrap(), b"keep during grace\n");
+        reader.refresh().unwrap();
+        assert_eq!(&*reader.blob(&keep_oid).unwrap(), b"keep during grace\n");
+
+        // Fresh open during grace period skips retired seg-1, so dead_oid does NOT resurrect!
+        drop(writer);
+        let reopened = ObjectStore::open(&tmp, None).unwrap();
+        assert_eq!(reopened.stats().slab_objects, 1);
+        assert!(!reopened.has_in_slab(&dead_oid));
+        assert!(seg_path(&tmp, 1).exists()); // not yet expired
+
+        // Simulate grace expiry by setting retire_after to 0, then sweep!
+        write_retired(
+            &tmp,
+            &[RetiredSegment {
+                seg_id: 1,
+                retire_after: 0,
+            }],
+        )
+        .unwrap();
+        let unlinked = reopened.sweep_retired().unwrap();
+        assert_eq!(unlinked, 1);
+        assert!(!seg_path(&tmp, 1).exists());
+        assert!(!retired_path(&tmp).exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }

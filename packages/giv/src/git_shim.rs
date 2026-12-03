@@ -27,29 +27,51 @@ pub struct WorkspaceMarker {
     pub repo: String,
     pub mount: String,
     pub readonly: bool,
+    #[serde(default)]
+    pub token: Option<String>,
 }
 
-/// Locates the real `/usr/bin/git` binary (skipping ourselves to prevent infinite recursion).
+/// Locates the real `/usr/bin/git` binary (skipping ourselves and any `PATH` wrapper preceding us
+/// to prevent infinite exec loops when tests prepend a fake `git` wrapper that delegates to us).
 pub fn find_real_git() -> PathBuf {
+    let self_exe = env::current_exe().ok().and_then(|p| fs::canonicalize(p).ok());
+    let is_self = |p: &Path| -> bool {
+        match (&self_exe, fs::canonicalize(p)) {
+            (Some(me), Ok(c_real)) => me == &c_real,
+            _ => false,
+        }
+    };
     if let Ok(explicit) = env::var("GIV_REAL_GIT") {
-        let p = PathBuf::from(explicit);
-        if p.exists() {
-            return p;
+        if !explicit.is_empty() {
+            let p = PathBuf::from(explicit);
+            if p.is_file() && !is_self(&p) {
+                return p;
+            }
         }
     }
-    let self_exe = env::current_exe().ok().and_then(|p| fs::canonicalize(p).ok());
     if let Ok(path_var) = env::var("PATH") {
+        let mut first_non_self: Option<PathBuf> = None;
+        let mut saw_self = false;
         for dir in env::split_paths(&path_var) {
             let cand = dir.join("git");
             if !cand.is_file() {
                 continue;
             }
-            if let (Some(me), Ok(c_real)) = (&self_exe, fs::canonicalize(&cand)) {
-                if me == &c_real {
-                    continue;
-                }
+            if is_self(&cand) {
+                saw_self = true;
+                continue;
             }
-            return cand;
+            if saw_self {
+                return cand;
+            }
+            if first_non_self.is_none() {
+                first_non_self = Some(cand);
+            }
+        }
+        if !saw_self {
+            if let Some(cand) = first_non_self {
+                return cand;
+            }
         }
     }
     PathBuf::from("/usr/bin/git")
@@ -225,7 +247,12 @@ fn block_write(sub: &str, hint: &str) -> ! {
     exit(2);
 }
 
-fn call(marker: &WorkspaceMarker, req: Value) -> Result<Value, String> {
+fn call(marker: &WorkspaceMarker, mut req: Value) -> Result<Value, String> {
+    if let Some(ref tok) = marker.token {
+        if let Some(obj) = req.as_object_mut() {
+            obj.insert("token".into(), Value::String(tok.clone()));
+        }
+    }
     rpc_call(Path::new(&marker.socket), &req).map_err(|e| e.to_string())
 }
 

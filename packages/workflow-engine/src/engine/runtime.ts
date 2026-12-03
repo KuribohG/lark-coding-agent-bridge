@@ -64,8 +64,10 @@ export interface WorkflowRuntimeDeps extends WorkerExecutionPolicy {
    * trains beside the members' worktrees.
    */
   trainRoot?: () => string | undefined;
-  /** Where wsfs workspaces keep what they change; undefined leaves it beside their mount. */
+  /** Where wsfs/giv workspaces keep local upper overlays; undefined leaves it beside their mount. */
   wsfsStateRoot?: () => string | undefined;
+  /** Where giv pack-slab repositories live (e.g. shared 3FS for cross-node snap_id); falls back to wsfsStateRoot when absent. */
+  givRepoRoot?: () => string | undefined;
   runner: WorkerRunner;
   getTimeoutMinutes?(root: WorkflowRoot): number;
   /** Silence after which a running worker with no tool in flight is presumed hung; 0 disables the watchdog. */
@@ -684,7 +686,7 @@ export class WorkflowRuntime {
     if (!this.workspaces) {
       this.workspaces = new WorkflowWorkspaces(this.deps.path === ':memory:' ? ':memory:' : this.deps.path + '.workspaces.sqlite',
         this.deps.workspaceRoot ?? join(dirname(this.deps.path), 'worktrees'), this.deps.processes, {},
-        { trainRoot: () => this.deps.trainRoot?.(), wsfsStateRoot: () => this.deps.wsfsStateRoot?.() });
+        { trainRoot: () => this.deps.trainRoot?.(), wsfsStateRoot: () => this.deps.wsfsStateRoot?.(), givRepoRoot: () => this.deps.givRepoRoot?.() });
       // A member that was held back for its worktree is scheduled as soon as the worktree is ready, or stopped for its failure.
       this.workspaces.watch(() => this.requestAdmission());
     }

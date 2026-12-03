@@ -211,10 +211,12 @@ describe.skipIf(!mounts)('giv workspaces', () => {
     expect(await a.shimGit('status', '--porcelain')).toBe('?? draft.txt');
   }, 60_000);
 
-  it('runs precheck with git shim, enforces protect rules, and honors custom stateRoot', async () => {
+  it('runs precheck with git shim, enforces protect rules, separates stateRoot/givRepoRoot, and isolates worker.sock', async () => {
     let states = '';
-    const h = await fixture({ wsfsStateRoot: () => states });
+    let repos = '';
+    const h = await fixture({ wsfsStateRoot: () => states, givRepoRoot: () => repos });
     states = join(h.dir, 'states');
+    repos = join(h.dir, 'giv-repos');
     const seen = join(h.dir, 'precheck.log');
     await h.op<WorkspaceLanding>('landing', 'landing-' + randomUUID(), {
       checks: [{ argv: [process.execPath, '-e', 'process.exit(0)'] }],
@@ -223,10 +225,20 @@ describe.skipIf(!mounts)('giv workspaces', () => {
     });
     const a = await h.member('a');
     const mount = a.ws.path.slice(0, a.ws.path.lastIndexOf('/'));
-    const customState = join(states, h.state.workflowId, mount.slice(mount.lastIndexOf('/') + 1), 'state');
+    const mountLeaf = mount.slice(mount.lastIndexOf('/') + 1);
+    const customState = join(states, h.state.workflowId, mountLeaf, 'state');
+    const customRepo = join(repos, h.state.workflowId, mountLeaf, 'repo');
     await writeFile(join(a.ws.path, 'note.txt'), 'kept\n');
     expect(await readFile(join(customState, 'ws', a.ws.id, 'upper', 'note.txt'), 'utf8')).toBe('kept\n');
+    expect(await exists(join(customRepo, 'config.json'))).toBe(true);
+    expect(await exists(join(states, h.state.workflowId, mountLeaf, 'repo'))).toBe(false);
     expect(await exists(`${mount}.state`)).toBe(false);
+    // Verify .giv-ws exposes scoped worker.sock + capability token (not admin.sock) and rejects admin/cross-ws RPCs.
+    const marker = JSON.parse(await readFile(join(a.ws.path, '.giv-ws'), 'utf8')) as { socket: string; token: string; workspace: string };
+    expect(marker.socket).toMatch(/\.worker\.sock$/);
+    expect(marker.token).toMatch(/^ws_/);
+    const deniedShutdown = await run(binary, ['ctl', '--control', marker.socket, 'shutdown', `token=${marker.token}`]);
+    expect(deniedShutdown.code).not.toBe(0);
     await rm(join(a.ws.path, 'note.txt'));
 
     // Protected path is rejected before precheck.
@@ -236,6 +248,8 @@ describe.skipIf(!mounts)('giv workspaces', () => {
 
     // Precheck runs with Tier-2 git shim on PATH and rejects bad.txt.
     const b = await h.member('b');
+    const deniedCross = await run(binary, ['ctl', '--control', marker.socket, 'ws_status', `name=${b.ws.id}`, `token=${marker.token}`]);
+    expect(deniedCross.code).not.toBe(0);
     await b.commit('bad.txt', 'x\n');
     expect(await b.land()).toMatchObject({ status: 'check_failed' });
     expect((await readFile(seen, 'utf8')).trim().length).toBeGreaterThanOrEqual(40);

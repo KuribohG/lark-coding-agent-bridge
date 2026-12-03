@@ -35,8 +35,8 @@ usage:
   giv sync-remote --repo <giv-repo> --remote <url> [--ref <giv-ref>] [--remote-ref <git-ref>]
   giv materialize --repo <giv-repo> (--snapshot <sid> | --rev <rev>) [--threads <n>] <dest>
   giv exec [--repo <giv-repo>|--control <sock>] (--snapshot <sid>|--rev <rev>) [--mode auto|fuse|materialize] [--daemon-socket <sock>] [--writable] [--cache-target <name>] [--skip-if-cached] [--record-obs] [--json] -- <cmd...>
-  giv compact --repo <giv-repo> [--gc]
-  giv daemon --repo <giv-repo> --state <dir> --control <socket> [--threads <n>] [--readonly] <mountpoint>
+  giv compact --repo <giv-repo> [--gc] [--grace-secs <secs>] [--compact-meta] [--prune-snapshots-older-than <secs>] [--keep-snapshots <n>]
+  giv daemon --repo <giv-repo> --state <dir> --control <socket> [--worker-control <socket>] [--threads <n>] [--readonly] <mountpoint>
   giv ctl --control <socket> <op> [key=value ...]
   giv git-shim [git args...]
 
@@ -127,21 +127,49 @@ fn positional(args: &[String], value_flags: &[&str]) -> Vec<String> {
     out
 }
 
-fn discover_ctx(args: &[String]) -> (PathBuf, Option<String>) {
+struct Ctx {
+    sock: PathBuf,
+    ws: Option<String>,
+    token: Option<String>,
+}
+
+fn discover_ctx(args: &[String]) -> Ctx {
     let opt_sock = get_opt(args, "--control").map(PathBuf::from);
     let opt_ws = get_opt(args, "--ws").map(str::to_string);
+    let opt_token = get_opt(args, "--token").map(str::to_string);
     if let Some(s) = opt_sock {
-        return (s, opt_ws);
+        return Ctx {
+            sock: s,
+            ws: opt_ws,
+            token: opt_token.or_else(|| env::var("GIV_TOKEN").ok()),
+        };
     }
     if let Ok(cwd) = env::current_dir() {
         if let Some((_, m)) = git_shim::discover_giv_workspace(&cwd) {
-            return (PathBuf::from(m.socket), opt_ws.or(Some(m.workspace)));
+            return Ctx {
+                sock: PathBuf::from(m.socket),
+                ws: opt_ws.or(Some(m.workspace)),
+                token: opt_token.or(m.token),
+            };
         }
     }
     if let Ok(s) = env::var("GIV_CONTROL") {
-        return (PathBuf::from(s), opt_ws.or_else(|| env::var("GIV_WORKSPACE").ok()));
+        return Ctx {
+            sock: PathBuf::from(s),
+            ws: opt_ws.or_else(|| env::var("GIV_WORKSPACE").ok()),
+            token: opt_token.or_else(|| env::var("GIV_TOKEN").ok()),
+        };
     }
     die("not inside a giv workspace and --control / $GIV_CONTROL not set");
+}
+
+fn rpc_call_ctx(ctx: &Ctx, mut req: Value) -> std::io::Result<Value> {
+    if let Some(ref tok) = ctx.token {
+        if let Some(obj) = req.as_object_mut() {
+            obj.entry("token".to_string()).or_insert_with(|| Value::String(tok.clone()));
+        }
+    }
+    rpc_call(&ctx.sock, &req)
 }
 
 fn main() {
@@ -350,23 +378,48 @@ fn cmd_materialize(args: &[String]) {
 
 fn cmd_compact(args: &[String]) {
     let gc = has_flag(args, "--gc");
+    let grace_secs: u64 = get_opt(args, "--grace-secs")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let prune_age: Option<u64> = get_opt(args, "--prune-snapshots-older-than").and_then(|s| s.parse().ok());
+    let keep_snaps: Option<usize> = get_opt(args, "--keep-snapshots").and_then(|s| s.parse().ok());
+    let do_meta = has_flag(args, "--compact-meta") || prune_age.is_some() || keep_snaps.is_some();
     if let Some(repo) = get_opt(args, "--repo") {
         let repo_dir = PathBuf::from(repo);
         let meta = MetaStore::open(&repo_dir).unwrap_or_else(|e| die(e));
+        let meta_rep = if do_meta {
+            Some(meta.compact_meta(prune_age, keep_snaps).unwrap_or_else(|e| die(e)))
+        } else {
+            None
+        };
         let base_git = meta.config().base_git_dir;
         let store = ObjectStore::open(&repo_dir.join("objects"), base_git.as_deref().map(Path::new))
             .unwrap_or_else(|e| die(e));
         let rep = if gc {
             let keep = meta.reachable_slab_oids(&store).unwrap_or_else(|e| die(e));
-            store.compact(Some(&keep)).unwrap_or_else(|e| die(e))
+            store.compact(Some(&keep), grace_secs).unwrap_or_else(|e| die(e))
         } else {
-            store.compact(None).unwrap_or_else(|e| die(e))
+            store.compact(None, grace_secs).unwrap_or_else(|e| die(e))
         };
-        println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "compact": rep, "meta_compact": meta_rep })).unwrap()
+        );
         return;
     }
-    let (sock, _) = discover_ctx(args);
-    let resp = rpc_call(&sock, &json!({ "op": "compact", "gc": gc })).unwrap_or_else(|e| die(e));
+    let ctx = discover_ctx(args);
+    let resp = rpc_call_ctx(
+        &ctx,
+        json!({
+            "op": "compact",
+            "gc": gc,
+            "grace_secs": grace_secs,
+            "compact_meta": do_meta,
+            "prune_snapshots_older_than": prune_age,
+            "keep_snapshots": keep_snaps,
+        }),
+    )
+    .unwrap_or_else(|e| die(e));
     println!("{}", serde_json::to_string_pretty(&resp).unwrap());
 }
 
@@ -376,13 +429,14 @@ fn cmd_daemon(args: &[String]) {
     let repo = PathBuf::from(get_opt(args, "--repo").unwrap_or_else(|| die("--repo required")));
     let state = PathBuf::from(get_opt(args, "--state").unwrap_or_else(|| die("--state required")));
     let control = PathBuf::from(get_opt(args, "--control").unwrap_or_else(|| die("--control required")));
+    let worker_control = get_opt(args, "--worker-control").map(PathBuf::from);
     let threads: usize = get_opt(args, "--threads")
         .and_then(|s| s.parse().ok())
         .unwrap_or(64);
     let readonly = has_flag(args, "--readonly");
-    let pos = positional(args, &["--repo", "--state", "--control", "--threads"]);
+    let pos = positional(args, &["--repo", "--state", "--control", "--worker-control", "--threads"]);
     let mount = PathBuf::from(pos.first().unwrap_or_else(|| die("daemon requires <mountpoint>")));
-    if let Err(e) = daemon::run_daemon(repo, state, control, mount, threads, readonly) {
+    if let Err(e) = daemon::run_daemon(repo, state, control, worker_control, mount, threads, readonly) {
         die(e);
     }
 }
@@ -420,11 +474,11 @@ fn cmd_ctl(args: &[String]) {
 }
 
 fn cmd_status(args: &[String]) {
-    let (sock, ws) = discover_ctx(args);
-    let ws = ws.unwrap_or_else(|| die("workspace not detected"));
-    let resp = rpc_call(
-        &sock,
-        &json!({ "op": "ws_status", "name": ws, "include_ignored": has_flag(args, "--ignored") }),
+    let ctx = discover_ctx(args);
+    let ws = ctx.ws.clone().unwrap_or_else(|| die("workspace not detected"));
+    let resp = rpc_call_ctx(
+        &ctx,
+        json!({ "op": "ws_status", "name": ws, "include_ignored": has_flag(args, "--ignored") }),
     )
     .unwrap_or_else(|e| die(e));
     if has_flag(args, "--json") {
@@ -449,7 +503,7 @@ fn cmd_status(args: &[String]) {
 }
 
 fn cmd_diff(args: &[String]) {
-    let (sock, ws) = discover_ctx(args);
+    let ctx = discover_ctx(args);
     let mode = if has_flag(args, "--name-only") {
         "name_only"
     } else if has_flag(args, "--name-status") {
@@ -459,15 +513,15 @@ fn cmd_diff(args: &[String]) {
     } else {
         "patch"
     };
-    let pos = positional(args, &["--control", "--ws"]);
-    let mut req = json!({ "op": "diff", "workspace": ws, "mode": mode });
+    let pos = positional(args, &["--control", "--ws", "--token"]);
+    let mut req = json!({ "op": "diff", "workspace": ctx.ws, "mode": mode });
     if let Some(a) = pos.first() {
         req["rev_a"] = json!(a);
     }
     if let Some(b) = pos.get(1) {
         req["rev_b"] = json!(b);
     }
-    let resp = rpc_call(&sock, &req).unwrap_or_else(|e| die(e));
+    let resp = rpc_call_ctx(&ctx, req).unwrap_or_else(|e| die(e));
     print!("{}", resp["text"].as_str().unwrap_or(""));
 }
 
@@ -475,7 +529,7 @@ fn cmd_snap(args: &[String]) {
     if let Some(sub) = args.first().map(String::as_str) {
         if sub == "show" {
             let rest = &args[1..];
-            let pos = positional(rest, &["--repo", "--control", "--ws"]);
+            let pos = positional(rest, &["--repo", "--control", "--ws", "--token"]);
             let sid = pos.first().unwrap_or_else(|| die("snap show requires <snap_id>"));
             if let Some(repo) = get_opt(rest, "--repo") {
                 let meta = MetaStore::open(Path::new(repo)).unwrap_or_else(|e| die(e));
@@ -492,8 +546,8 @@ fn cmd_snap(args: &[String]) {
                 );
                 return;
             }
-            let (sock, _) = discover_ctx(rest);
-            let resp = rpc_call(&sock, &json!({ "op": "snap_get", "snapshot": sid })).unwrap_or_else(|e| die(e));
+            let ctx = discover_ctx(rest);
+            let resp = rpc_call_ctx(&ctx, json!({ "op": "snap_get", "snapshot": sid })).unwrap_or_else(|e| die(e));
             println!("{}", serde_json::to_string_pretty(&resp).unwrap());
             return;
         }
@@ -507,17 +561,17 @@ fn cmd_snap(args: &[String]) {
                 );
                 return;
             }
-            let (sock, _) = discover_ctx(rest);
-            let resp = rpc_call(&sock, &json!({ "op": "snap_list" })).unwrap_or_else(|e| die(e));
+            let ctx = discover_ctx(rest);
+            let resp = rpc_call_ctx(&ctx, json!({ "op": "snap_list" })).unwrap_or_else(|e| die(e));
             println!("{}", serde_json::to_string_pretty(&resp).unwrap());
             return;
         }
     }
-    let (sock, ws) = discover_ctx(args);
-    let ws = ws.unwrap_or_else(|| die("workspace not detected"));
-    let resp = rpc_call(
-        &sock,
-        &json!({
+    let ctx = discover_ctx(args);
+    let ws = ctx.ws.clone().unwrap_or_else(|| die("workspace not detected"));
+    let resp = rpc_call_ctx(
+        &ctx,
+        json!({
             "op": "ws_snap",
             "name": ws,
             "label": get_opt(args, "--label"),
@@ -541,8 +595,8 @@ fn cmd_exec(args: &[String]) {
     let repo_dir = if let Some(r) = get_opt(opt_args, "--repo") {
         PathBuf::from(r)
     } else {
-        let (sock, _) = discover_ctx(opt_args);
-        let st = rpc_call(&sock, &json!({ "op": "stat" })).unwrap_or_else(|e| die(e));
+        let ctx = discover_ctx(opt_args);
+        let st = rpc_call_ctx(&ctx, json!({ "op": "stat" })).unwrap_or_else(|e| die(e));
         st["repo"]
             .as_str()
             .map(PathBuf::from)
@@ -576,14 +630,14 @@ fn cmd_exec(args: &[String]) {
 }
 
 fn cmd_commit(args: &[String]) {
-    let (sock, ws) = discover_ctx(args);
-    let ws = ws.unwrap_or_else(|| die("workspace not detected"));
+    let ctx = discover_ctx(args);
+    let ws = ctx.ws.clone().unwrap_or_else(|| die("workspace not detected"));
     let msg = get_opt(args, "-m")
         .or_else(|| get_opt(args, "--message"))
         .unwrap_or_else(|| die("commit requires -m <message>"));
-    let resp = rpc_call(
-        &sock,
-        &json!({
+    let resp = rpc_call_ctx(
+        &ctx,
+        json!({
             "op": "ws_commit",
             "name": ws,
             "message": msg,
@@ -596,28 +650,28 @@ fn cmd_commit(args: &[String]) {
 }
 
 fn cmd_sync(args: &[String]) {
-    let (sock, ws) = discover_ctx(args);
-    let ws = ws.unwrap_or_else(|| die("workspace not detected"));
-    let pos = positional(args, &["--control", "--ws", "--mode"]);
+    let ctx = discover_ctx(args);
+    let ws = ctx.ws.clone().unwrap_or_else(|| die("workspace not detected"));
+    let pos = positional(args, &["--control", "--ws", "--token", "--mode"]);
     let target = pos.first().map(String::as_str).unwrap_or("main");
     let mode = get_opt(args, "--mode").unwrap_or("keep");
-    let resp = rpc_call(
-        &sock,
-        &json!({ "op": "ws_sync", "name": ws, "target": target, "mode": mode }),
+    let resp = rpc_call_ctx(
+        &ctx,
+        json!({ "op": "ws_sync", "name": ws, "target": target, "mode": mode }),
     )
     .unwrap_or_else(|e| die(e));
     println!("{}", serde_json::to_string_pretty(&resp).unwrap());
 }
 
 fn cmd_land(args: &[String]) {
-    let (sock, _) = discover_ctx(args);
-    let pos = positional(args, &["--control", "--ws", "--target"]);
+    let ctx = discover_ctx(args);
+    let pos = positional(args, &["--control", "--ws", "--token", "--target"]);
     if pos.is_empty() {
         die("land requires one or more change IDs or commit OIDs");
     }
-    let resp = rpc_call(
-        &sock,
-        &json!({
+    let resp = rpc_call_ctx(
+        &ctx,
+        json!({
             "op": "land",
             "changes": pos,
             "target": get_opt(args, "--target"),
@@ -629,32 +683,32 @@ fn cmd_land(args: &[String]) {
 }
 
 fn cmd_revert(args: &[String]) {
-    let (sock, _) = discover_ctx(args);
-    let pos = positional(args, &["--control", "--ws", "--target"]);
+    let ctx = discover_ctx(args);
+    let pos = positional(args, &["--control", "--ws", "--token", "--target"]);
     let rev = pos.first().unwrap_or_else(|| die("revert requires <rev>"));
-    let resp = rpc_call(
-        &sock,
-        &json!({ "op": "revert", "rev": rev, "target": get_opt(args, "--target") }),
+    let resp = rpc_call_ctx(
+        &ctx,
+        json!({ "op": "revert", "rev": rev, "target": get_opt(args, "--target") }),
     )
     .unwrap_or_else(|e| die(e));
     println!("{}", serde_json::to_string_pretty(&resp).unwrap());
 }
 
 fn cmd_changes(args: &[String]) {
-    let (sock, _) = discover_ctx(args);
-    let resp = rpc_call(&sock, &json!({ "op": "change_list", "status": get_opt(args, "--status") }))
+    let ctx = discover_ctx(args);
+    let resp = rpc_call_ctx(&ctx, json!({ "op": "change_list", "status": get_opt(args, "--status") }))
         .unwrap_or_else(|e| die(e));
     println!("{}", serde_json::to_string_pretty(&resp).unwrap());
 }
 
 fn cmd_log(args: &[String]) {
-    let (sock, ws) = discover_ctx(args);
+    let ctx = discover_ctx(args);
     let limit: u64 = get_opt(args, "-n").and_then(|s| s.parse().ok()).unwrap_or(20);
-    let pos = positional(args, &["--control", "--ws", "-n"]);
+    let pos = positional(args, &["--control", "--ws", "--token", "-n"]);
     let rev = pos.first().map(String::as_str).unwrap_or("HEAD");
-    let resp = rpc_call(
-        &sock,
-        &json!({ "op": "log", "workspace": ws, "rev": rev, "limit": limit }),
+    let resp = rpc_call_ctx(
+        &ctx,
+        json!({ "op": "log", "workspace": ctx.ws, "rev": rev, "limit": limit }),
     )
     .unwrap_or_else(|e| die(e));
     if has_flag(args, "--json") {
@@ -744,7 +798,7 @@ fn cmd_obs(args: &[String]) {
         return;
     }
 
-    let (sock, ws) = discover_ctx(rest);
+    let ctx = discover_ctx(rest);
     match sub {
         "record" => {
             let target = get_opt(rest, "--target").unwrap_or_else(|| die("--target required"));
@@ -752,10 +806,11 @@ fn cmd_obs(args: &[String]) {
             let duration_ms: u64 = get_opt(rest, "--duration-ms")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0);
-            let resp = rpc_call(
-                &sock,
-                &json!({
+            let resp = rpc_call_ctx(
+                &ctx,
+                json!({
                     "op": "obs_record",
+                    "workspace": ctx.ws,
                     "target": target,
                     "status": status,
                     "duration_ms": duration_ms,
@@ -769,11 +824,11 @@ fn cmd_obs(args: &[String]) {
             println!("{}", serde_json::to_string_pretty(&resp).unwrap());
         }
         "query" => {
-            let resp = rpc_call(
-                &sock,
-                &json!({
+            let resp = rpc_call_ctx(
+                &ctx,
+                json!({
                     "op": "obs_query",
-                    "workspace": ws,
+                    "workspace": ctx.ws,
                     "snapshot": get_opt(rest, "--snapshot"),
                     "rev": get_opt(rest, "--rev").unwrap_or("HEAD"),
                     "tree": get_opt(rest, "--tree"),
@@ -788,22 +843,22 @@ fn cmd_obs(args: &[String]) {
 }
 
 fn cmd_op_log(args: &[String]) {
-    let (sock, _) = discover_ctx(args);
+    let ctx = discover_ctx(args);
     let limit: u64 = get_opt(args, "-n").and_then(|s| s.parse().ok()).unwrap_or(20);
-    let resp = rpc_call(&sock, &json!({ "op": "op_log", "limit": limit })).unwrap_or_else(|e| die(e));
+    let resp = rpc_call_ctx(&ctx, json!({ "op": "op_log", "limit": limit })).unwrap_or_else(|e| die(e));
     println!("{}", serde_json::to_string_pretty(&resp).unwrap());
 }
 
 fn cmd_undo(args: &[String]) {
-    let (sock, _) = discover_ctx(args);
-    let pos = positional(args, &["--control", "--ws"]);
+    let ctx = discover_ctx(args);
+    let pos = positional(args, &["--control", "--ws", "--token"]);
     let op_id = pos.first().and_then(|s| s.parse::<u64>().ok());
-    let resp = rpc_call(&sock, &json!({ "op": "undo", "op_id": op_id })).unwrap_or_else(|e| die(e));
+    let resp = rpc_call_ctx(&ctx, json!({ "op": "undo", "op_id": op_id })).unwrap_or_else(|e| die(e));
     println!("{}", serde_json::to_string_pretty(&resp).unwrap());
 }
 
 fn cmd_stat(args: &[String]) {
-    let (sock, _) = discover_ctx(args);
-    let resp = rpc_call(&sock, &json!({ "op": "stat" })).unwrap_or_else(|e| die(e));
+    let ctx = discover_ctx(args);
+    let resp = rpc_call_ctx(&ctx, json!({ "op": "stat" })).unwrap_or_else(|e| die(e));
     println!("{}", serde_json::to_string_pretty(&resp).unwrap());
 }

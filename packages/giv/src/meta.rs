@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -145,6 +146,15 @@ enum MetaEvent {
     SetExported { oid: Oid },
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MetaCompactReport {
+    pub before_bytes: u64,
+    pub after_bytes: u64,
+    pub before_snapshots: usize,
+    pub after_snapshots: usize,
+    pub pruned_snapshots: usize,
+}
+
 #[derive(Default)]
 struct State {
     config: RepoConfig,
@@ -157,6 +167,7 @@ struct State {
     /// Keyed by `(tree_oid, target)` -> latest observations.
     obs_by_tree: HashMap<Oid, Vec<Observation>>,
     events_offset: u64,
+    events_ino: u64,
     ops_offset: u64,
 }
 
@@ -216,6 +227,7 @@ impl MetaStore {
         let events_path = meta_dir.join("events.jsonl");
         if events_path.exists() {
             let file = fs::File::open(&events_path)?;
+            st.events_ino = file.metadata().map_or(0, |m| m.ino());
             let mut reader = BufReader::new(file);
             let mut pos = 0u64;
             let mut line = String::new();
@@ -273,6 +285,7 @@ impl MetaStore {
     }
 
     /// Incrementally loads newly appended events/ops written by the primary givd on shared storage.
+    /// Automatically detects checkpoint-compacted `events.jsonl` (inode change or file shrink) and reloads cleanly.
     pub fn refresh(&self) -> io::Result<usize> {
         use std::io::Seek;
         let mut st = self.state.write().unwrap();
@@ -280,7 +293,22 @@ impl MetaStore {
         let events_path = self.meta_dir.join("events.jsonl");
         if events_path.exists() {
             let mut file = fs::File::open(&events_path)?;
-            let len = file.metadata()?.len();
+            let md = file.metadata()?;
+            let cur_ino = md.ino();
+            let len = md.len();
+            let replaced = (st.events_ino != 0 && cur_ino != st.events_ino) || len < st.events_offset;
+            if replaced {
+                st.refs.clear();
+                st.main_rev = 0;
+                st.rev_to_oid.clear();
+                st.snapshots.clear();
+                st.changes.clear();
+                st.obs_by_tree.clear();
+                st.events_offset = 0;
+                st.events_ino = cur_ino;
+            } else if st.events_ino == 0 {
+                st.events_ino = cur_ino;
+            }
             if len > st.events_offset {
                 file.seek(io::SeekFrom::Start(st.events_offset))?;
                 let mut reader = BufReader::new(file);
@@ -701,6 +729,139 @@ impl MetaStore {
         Ok(target)
     }
 
+    /// Prunes expired snapshots (while pinning snapshots referenced by open changes and the newest
+    /// `keep_recent_snapshots`) and atomically rewrites `meta/events.jsonl` as a deduplicated checkpoint.
+    pub fn compact_meta(
+        &self,
+        max_snapshot_age_secs: Option<u64>,
+        keep_recent_snapshots: Option<usize>,
+    ) -> io::Result<MetaCompactReport> {
+        use std::collections::HashSet;
+        let mut st = self.state.write().unwrap();
+        let events_path = self.meta_dir.join("events.jsonl");
+        let before_bytes = fs::metadata(&events_path).map_or(0, |m| m.len());
+        let before_snapshots = st.snapshots.len();
+
+        let mut pruned_snapshots = 0usize;
+        if max_snapshot_age_secs.is_some() || keep_recent_snapshots.is_some() {
+            let mut pinned: HashSet<String> = HashSet::new();
+            for ch in st.changes.values() {
+                if ch.status == ChangeStatus::Open {
+                    for r in &ch.revisions {
+                        if let Some(ref sid) = r.snapshot_id {
+                            pinned.insert(sid.clone());
+                        }
+                    }
+                }
+            }
+            let mut ranked: Vec<(String, i64)> = st
+                .snapshots
+                .values()
+                .map(|s| (s.id.clone(), s.created_at))
+                .collect();
+            ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+            let keep_top = keep_recent_snapshots.unwrap_or(0);
+            for (sid, _) in ranked.iter().take(keep_top) {
+                pinned.insert(sid.clone());
+            }
+
+            let now = now_unix();
+            let to_remove: Vec<String> = ranked
+                .into_iter()
+                .filter_map(|(sid, created_at)| {
+                    if pinned.contains(&sid) {
+                        return None;
+                    }
+                    match max_snapshot_age_secs {
+                        Some(max_age) => {
+                            if now.saturating_sub(created_at) >= max_age as i64 {
+                                Some(sid)
+                            } else {
+                                None
+                            }
+                        }
+                        None => Some(sid), // keep_recent_snapshots only: prune everything past keep_top
+                    }
+                })
+                .collect();
+
+            for sid in to_remove {
+                if st.snapshots.remove(&sid).is_some() {
+                    pruned_snapshots += 1;
+                }
+            }
+        }
+
+        // Build canonical checkpoint events representing full live state.
+        let mut out = String::new();
+        let mut push_ev = |ev: &MetaEvent| -> io::Result<()> {
+            let line = serde_json::to_string(ev).map_err(io::Error::other)?;
+            out.push_str(&line);
+            out.push('\n');
+            Ok(())
+        };
+
+        let default_ref = st.config.default_ref.clone();
+        let mut last_default_oid: Option<Oid> = None;
+        for (&rev, &oid) in &st.rev_to_oid {
+            push_ev(&MetaEvent::SetRef {
+                name: default_ref.clone(),
+                oid,
+                main_rev: Some(rev),
+            })?;
+            last_default_oid = Some(oid);
+        }
+        for (name, &oid) in &st.refs {
+            if name == &default_ref && last_default_oid == Some(oid) {
+                continue;
+            }
+            push_ev(&MetaEvent::SetRef {
+                name: name.clone(),
+                oid,
+                main_rev: None,
+            })?;
+        }
+        for ch in st.changes.values() {
+            push_ev(&MetaEvent::UpsertChange { change: ch.clone() })?;
+        }
+        let mut snaps: Vec<&Snapshot> = st.snapshots.values().collect();
+        snaps.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        for snap in snaps {
+            push_ev(&MetaEvent::PutSnapshot { snapshot: snap.clone() })?;
+        }
+        for list in st.obs_by_tree.values() {
+            for obs in list {
+                let file_path = self.obs_dir_for_tree(&obs.tree_oid).join(format!("{}.json", obs.id));
+                if !file_path.exists() {
+                    push_ev(&MetaEvent::RecordObs { obs: obs.clone() })?;
+                }
+            }
+        }
+        if let Some(oid) = st.config.last_exported_oid {
+            push_ev(&MetaEvent::SetExported { oid })?;
+        }
+
+        let tmp = self.meta_dir.join(format!("events.jsonl.tmp.{}", std::process::id()));
+        {
+            let mut f = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp)?;
+            f.write_all(out.as_bytes())?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp, &events_path)?;
+        let md = fs::metadata(&events_path)?;
+        st.events_offset = md.len();
+        st.events_ino = md.ino();
+
+        let after_snapshots = st.snapshots.len();
+        Ok(MetaCompactReport {
+            before_bytes,
+            after_bytes: md.len(),
+            before_snapshots,
+            after_snapshots,
+            pruned_snapshots,
+        })
+    }
+
     pub fn counts(&self) -> (usize, usize, usize, usize) {
         let st = self.state.read().unwrap();
         (st.refs.len(), st.changes.len(), st.snapshots.len(), st.ops.len())
@@ -798,6 +959,94 @@ mod tests {
         assert_eq!(found[0].id, obs.id);
         assert_eq!(found[0].status, "pass");
         assert!(primary.query_observations(&tree, Some("other")).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn meta_checkpoint_prunes_snapshots_and_readonly_peer_refreshes() {
+        let dir = std::env::temp_dir().join(format!("giv-meta-ckpt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let primary = MetaStore::init(&dir, RepoConfig::default()).unwrap();
+        let ro = MetaStore::open(&dir).unwrap();
+
+        let oid1 = Oid::from_hex("1111111111111111111111111111111111111111").unwrap();
+        let oid2 = Oid::from_hex("2222222222222222222222222222222222222222").unwrap();
+        primary
+            .set_ref_cas("refs/heads/main", None, oid1, "t", "init", serde_json::json!({}))
+            .unwrap();
+        primary
+            .set_ref_cas("refs/heads/main", Some(oid1), oid2, "t", "land", serde_json::json!({}))
+            .unwrap();
+
+        let now = now_unix();
+        let mk_snap = |id: &str, created_at: i64| Snapshot {
+            id: id.into(),
+            base_commit: oid2,
+            base_tree: oid2,
+            tree_oid: Some(oid2),
+            changes: vec![],
+            workspace: "w1".into(),
+            label: None,
+            created_at,
+        };
+        primary.put_snapshot(mk_snap("snap_old_unpinned", now - 7200)).unwrap();
+        primary.put_snapshot(mk_snap("snap_old_pinned", now - 7200)).unwrap();
+        primary.put_snapshot(mk_snap("snap_recent", now - 10)).unwrap();
+        // Pin `snap_old_pinned` via an Open change, and also update it twice to create redundant JSONL lines.
+        let mut ch = Change {
+            id: "chg_open1".into(),
+            status: ChangeStatus::Open,
+            workspace: Some("w1".into()),
+            landed_oid: None,
+            landed_rev: None,
+            revisions: vec![ChangeRevision {
+                rev: 1,
+                base_commit: oid2,
+                commit_oid: oid2,
+                tree_oid: oid2,
+                snapshot_id: Some("snap_old_pinned".into()),
+                changed_paths: vec![],
+                message: "v1".into(),
+                author: "a".into(),
+                created_at: now - 7200,
+            }],
+        };
+        primary.upsert_change(ch.clone()).unwrap();
+        ch.revisions[0].message = "v2".into();
+        primary.upsert_change(ch).unwrap();
+
+        // Sync readonly peer BEFORE compaction.
+        ro.refresh().unwrap();
+        assert_eq!(ro.list_snapshots().len(), 3);
+
+        // Compact meta: prune snapshots older than 3600s, keeping at least 1 newest + pinned.
+        let rep = primary.compact_meta(Some(3600), Some(1)).unwrap();
+        assert_eq!(rep.before_snapshots, 3);
+        assert_eq!(rep.pruned_snapshots, 1);
+        assert_eq!(rep.after_snapshots, 2);
+        assert!(rep.after_bytes < rep.before_bytes);
+        assert!(primary.get_snapshot("snap_old_unpinned").is_none());
+        assert!(primary.get_snapshot("snap_old_pinned").is_some());
+        assert!(primary.get_snapshot("snap_recent").is_some());
+        assert_eq!(primary.resolve_named("@1"), Some(oid1));
+        assert_eq!(primary.resolve_named("@2"), Some(oid2));
+
+        // Readonly peer detects checkpoint inode/size replacement and reloads cleanly!
+        ro.refresh().unwrap();
+        assert_eq!(ro.list_snapshots().len(), 2);
+        assert!(ro.get_snapshot("snap_old_unpinned").is_none());
+        assert!(ro.get_snapshot("snap_old_pinned").is_some());
+        assert_eq!(ro.resolve_named("@1"), Some(oid1));
+        assert_eq!(ro.main_oid(), Some(oid2));
+
+        // Subsequent append after checkpoint is still tailed incrementally by readonly peer.
+        let oid3 = Oid::from_hex("3333333333333333333333333333333333333333").unwrap();
+        primary
+            .set_ref_cas("refs/heads/main", Some(oid2), oid3, "t", "land", serde_json::json!({}))
+            .unwrap();
+        assert_eq!(ro.refresh().unwrap(), 1);
+        assert_eq!(ro.main_oid(), Some(oid3));
 
         let _ = fs::remove_dir_all(&dir);
     }

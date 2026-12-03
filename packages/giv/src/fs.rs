@@ -44,6 +44,7 @@ fn stale() -> Errno {
 pub struct Table {
     pub by_slot: HashMap<u64, Arc<Workspace>>,
     pub by_name: BTreeMap<String, u64>,
+    pub by_token: HashMap<String, u64>,
     pub pending: HashSet<String>,
     pub slots: u64,
 }
@@ -147,6 +148,7 @@ pub struct Shared {
     pub state: PathBuf,
     pub mount: PathBuf,
     pub control: PathBuf,
+    pub worker_control: Option<PathBuf>,
     pub uid: u32,
     pub gid: u32,
     pub threads: usize,
@@ -189,13 +191,15 @@ impl Shared {
         cv.notify_all();
     }
 
-    pub fn marker_json(&self, ws_name: &str, readonly: bool) -> Vec<u8> {
+    pub fn marker_json(&self, ws_name: &str, readonly: bool, token: &str) -> Vec<u8> {
+        let sock = self.worker_control.as_ref().unwrap_or(&self.control);
         let mut bytes = serde_json::json!({
-            "socket": self.control.to_string_lossy(),
+            "socket": sock.to_string_lossy(),
             "workspace": ws_name,
             "repo": self.repo_dir.to_string_lossy(),
             "mount": self.mount.to_string_lossy(),
             "readonly": readonly,
+            "token": token,
         })
         .to_string()
         .into_bytes();

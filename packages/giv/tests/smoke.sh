@@ -75,7 +75,7 @@ echo "=== 3. Init giv repo (full copy into pack slab, zero loose objects) & star
 ok "giv init --from-git --copy succeeded"
 
 mkdir -p "$TMP/state" "$TMP/mnt"
-"$GIV" daemon --repo "$TMP/repo.giv" --state "$TMP/state" --control "$TMP/givd.sock" --threads 16 "$TMP/mnt" >"$TMP/givd.log" 2>&1 &
+"$GIV" daemon --repo "$TMP/repo.giv" --state "$TMP/state" --control "$TMP/givd.sock" --worker-control "$TMP/givd-worker.sock" --threads 16 "$TMP/mnt" >"$TMP/givd.log" 2>&1 &
 DAEMON_PID=$!
 for _ in $(seq 1 100); do
   if [[ -S "$TMP/givd.sock" ]] && "$GIV" ctl --control "$TMP/givd.sock" stat >/dev/null 2>&1; then
@@ -238,7 +238,7 @@ assert_eq "$CONF_N" "1" "w3 must be isolated as conflict"
 ok "batch land: w1 + w2 3-way merged atomically, w3 isolated as conflict"
 
 # Sync w1 to main: must see w2.txt AND merged shared.txt while keeping build/out.o!
-(cd "$WS1" && "$GIV" sync main --mode reset >/dev/null)
+"$GIV" sync --control "$TMP/givd.sock" --ws w1 main --mode reset >/dev/null
 assert_eq "$(cat "$WS1/w2.txt")" "w2 feature" "ws_sync exposes w2.txt"
 assert_eq "$(head -n1 "$WS1/shared.txt")" "LINE1_W1" "merged top line"
 assert_eq "$(tail -n1 "$WS1/shared.txt")" "LINE5_W2" "merged bottom line"
@@ -306,7 +306,7 @@ kill -9 "$DAEMON_PID"
 wait "$DAEMON_PID" 2>/dev/null || true
 DAEMON_PID=""
 
-"$GIV" daemon --repo "$TMP/repo.giv" --state "$TMP/state" --control "$TMP/givd.sock" --threads 16 "$TMP/mnt" >>"$TMP/givd.log" 2>&1 &
+"$GIV" daemon --repo "$TMP/repo.giv" --state "$TMP/state" --control "$TMP/givd.sock" --worker-control "$TMP/givd-worker.sock" --threads 16 "$TMP/mnt" >>"$TMP/givd.log" 2>&1 &
 DAEMON_PID=$!
 for _ in $(seq 1 100); do
   if [[ -S "$TMP/givd.sock" ]] && "$GIV" ctl --control "$TMP/givd.sock" stat >/dev/null 2>&1; then
@@ -425,19 +425,71 @@ EXEC_FUSE="$("$GIV" exec --repo "$TMP/repo.giv" --snapshot "$SNAP2_ID" --mode fu
 python3 -S -c 'import sys,json; d=json.load(sys.stdin); assert d["cached"] is False and d["mode"]=="fuse" and d["status"]=="pass", d' <<<"$EXEC_FUSE"
 ok "giv exec --mode fuse --writable spawned and cleaned up ephemeral readonly givd cleanly"
 
-echo "=== 13. Pack segment compaction & GC (giv compact --gc) ==="
+echo "=== 13. Worker control socket privilege isolation & capability token enforcement ==="
+W1_MARKER="$(cat "$WS1/.giv-ws")"
+W1_SOCK="$(python3 -S -c 'import sys,json; print(json.load(sys.stdin)["socket"])' <<<"$W1_MARKER")"
+W1_TOK="$(python3 -S -c 'import sys,json; print(json.load(sys.stdin)["token"])' <<<"$W1_MARKER")"
+assert_eq "$W1_SOCK" "$TMP/givd-worker.sock" ".giv-ws points to scoped worker socket (not admin)"
+[[ "$W1_TOK" == ws_* ]] || fail "expected ws_* capability token, got '$W1_TOK'"
+# Worker socket must REJECT admin ops even with valid token
+for BAD_OP in shutdown ws_list ws_create ws_remove ws_sync compact land revert undo; do
+  if "$GIV" ctl --control "$W1_SOCK" "$BAD_OP" name=w1 token="$W1_TOK" >/dev/null 2>&1; then
+    fail "worker socket must reject admin op $BAD_OP"
+  fi
+done
+# Worker socket must REJECT requests with missing or wrong-workspace token
+if "$GIV" ctl --control "$W1_SOCK" ws_status name=w1 >/dev/null 2>&1; then
+  fail "worker socket must reject request without token"
+fi
+if "$GIV" ctl --control "$W1_SOCK" ws_status name=w2 token="$W1_TOK" >/dev/null 2>&1; then
+  fail "worker socket must reject cross-workspace access (w1 token -> w2)"
+fi
+# Worker socket ALLOWS self ws_status with matching token
+"$GIV" ctl --control "$W1_SOCK" ws_status name=w1 token="$W1_TOK" >/dev/null
+ok "worker socket + capability token enforces least privilege and cross-workspace isolation"
+
+echo "=== 14. Nested .gitignore rules & precedence ==="
+mkdir -p "$WS1/sub"
+printf '*.log\n' > "$WS1/.gitignore"
+printf '!keep.log\n*.gen\n' > "$WS1/sub/.gitignore"
+printf 'x\n' > "$WS1/root.log"
+printf 'x\n' > "$WS1/sub/drop.log"
+printf 'x\n' > "$WS1/sub/keep.log"
+printf 'x\n' > "$WS1/sub/out.gen"
+ST_NESTED="$(cd "$WS1" && "$GIV" status --json)"
+python3 -S -c '
+import sys, json
+paths = {e["path"] for e in json.load(sys.stdin)["entries"]}
+assert "sub/keep.log" in paths, f"sub/keep.log must be un-ignored: {paths}"
+assert "root.log" not in paths, f"root.log must be ignored: {paths}"
+assert "sub/drop.log" not in paths, f"sub/drop.log must be ignored: {paths}"
+assert "sub/out.gen" not in paths, f"sub/out.gen must be ignored by nested .gitignore: {paths}"
+' <<<"$ST_NESTED"
+ok "nested .gitignore (parent/child negation + subdir rules) enforced in status & check-ignore"
+
+echo "=== 15. Meta checkpoint, snapshot pruning & grace-period pack compaction ==="
 # Stop ro daemon first before compacting segments
 "$GIV" ctl --control "$TMP/givd-ro.sock" shutdown >/dev/null 2>&1 || true
 wait "$RO_DAEMON_PID" 2>/dev/null || true
 RO_DAEMON_PID=""
-COMP_JSON="$("$GIV" ctl --control "$TMP/givd.sock" compact gc=true)"
-python3 -S -c 'import sys,json; c=json.load(sys.stdin)["compact"]; assert c["before_segments"] >= 1 and c["after_segments"] == 2 and c["kept_objects"] > 0, c' <<<"$COMP_JSON"
-# Verify main commit and snapshot tree remain completely readable after compaction
+EV_BEFORE="$(wc -c < "$TMP/repo.giv/meta/events.jsonl")"
+COMP_JSON="$("$GIV" ctl --control "$TMP/givd.sock" compact gc=true grace_secs=3600 compact_meta=true keep_snapshots=1)"
+python3 -S -c '
+import sys, json
+d = json.load(sys.stdin)
+c = d["compact"]
+m = d["meta_compact"]
+assert c["before_segments"] >= 1 and c["after_segments"] == 2 and c["kept_objects"] > 0, c
+assert c["deferred_segments"] >= 1, c
+assert m["after_snapshots"] <= m["before_snapshots"] and m["after_bytes"] <= m["before_bytes"], m
+' <<<"$COMP_JSON"
+[[ -f "$TMP/repo.giv/objects/retired.json" ]] || fail "grace-period compaction must record retired.json"
+# Verify main commit remains completely readable after compaction
 "$GIV" materialize --repo "$TMP/repo.giv" --rev refs/heads/main "$TMP/post-compact" >/dev/null
 assert_eq "$(cat "$TMP/post-compact/agent_sync.txt")" "agent remote sync" "post-compact main readable"
 ST_COMP="$("$GIV" ctl --control "$TMP/givd.sock" stat)"
 assert_eq "$(python3 -S -c 'import sys,json; print(json.load(sys.stdin)["store"]["loose_objects"])' <<<"$ST_COMP")" "0" "0 loose objects after compaction"
-ok "giv compact --gc consolidated pack segments while preserving all reachable objects"
+ok "meta checkpoint + snapshot pruning + grace-period compaction preserved reachable objects"
 
 echo ""
 echo "ALL $PASS SMOKE CHECKS PASSED!"

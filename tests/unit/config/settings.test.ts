@@ -33,6 +33,7 @@ binaryPath = "claude"
 [workflow]
 train_directory = "/tmp/trains"
 wsfs_state_directory = "~/wsfs-state"
+giv_repo_directory = "/hf3fs/giv-repos"
 signal_isolation = false
 [model_services.svc]
 protocol = "responses"
@@ -130,6 +131,7 @@ describe('setting registry', () => {
     ['monitorConfigFile', 'monitoring'],
     ['profiles.newbot', 'restart'],
     ['workflow.wsfsStateDirectory', 'live'],
+    ['workflow.givRepoDirectory', 'live'],
   ])('classifies root %s as %s', (path, apply) => {
     expect(classifySetting(ROOT_SETTINGS, path.split('.'))).toBe(apply);
   });

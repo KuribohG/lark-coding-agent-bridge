@@ -200,8 +200,10 @@ interface LandInput { workspace: string; taskId: string;
 export interface WorkspacePlaces {
   /** The directory the trains' own worktrees are made in: plain worktrees there, whatever the members' workspaces are. */
   trainRoot?: () => string | undefined;
-  /** The directory wsfs workspaces keep what they change in, asked for when a workflow's first one in a repository is made. */
+  /** The directory wsfs/giv workspaces keep local upper overlays in, asked for when a workflow's first one in a repository is made. */
   wsfsStateRoot?: () => string | undefined;
+  /** The directory giv pack-slab repositories live in (e.g. shared 3FS for cross-node snap_id); falls back to wsfsStateRoot when absent. */
+  givRepoRoot?: () => string | undefined;
 }
 export interface TrainTiming { retryDelaysMs: readonly number[]; staleLockMs: number; haltPollMs: number; slowCheckFactor: number; slowCheckExtraMs: number; stallWaitMs: number; packLooseObjects: number; packStaleLockMs: number }
 /** What Git says when the index of a worktree cannot be read at all. */
@@ -286,7 +288,7 @@ export class WorkflowWorkspaces {
       slowCheckFactor: TRAIN_SLOW_CHECK_FACTOR, slowCheckExtraMs: TRAIN_SLOW_CHECK_EXTRA_MS, stallWaitMs: TRAIN_STALL_WAIT_MS,
       packLooseObjects: TRAIN_PACK_LOOSE_OBJECTS, packStaleLockMs: TRAIN_PACK_STALE_LOCK_MS, ...timing };
     this.mounts = new WsfsMounts(directory, processes, () => this.places.wsfsStateRoot?.());
-    this.givMounts = new GivMounts(directory, processes, () => this.places.wsfsStateRoot?.());
+    this.givMounts = new GivMounts(directory, processes, () => this.places.wsfsStateRoot?.(), () => this.places.givRepoRoot?.());
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     this.db = new Database(path);
     if (path !== ':memory:') chmodSync(path, 0o600);

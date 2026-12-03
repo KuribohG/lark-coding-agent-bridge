@@ -9,18 +9,20 @@ Developed as a standalone Rust module (`packages/giv`) matching the packaging co
 1. **Pack-Only Object Store (`src/store.rs`)**:
    - Uses exact Git SHA-1 canonical serialization (`blob`/`tree`/`commit`), so every commit and tree OID is 100% GitLab-compatible.
    - All writes append sequentially into framed, zlib-compressed, CRC32-checked pack segments (`objects/seg-*.gseg` + `.gidx`) — **zero loose object files**.
-   - Reads use `pread()` (never `mmap()`), avoiding stale-mmap corruption on 3FS/Weka, with `open_readonly()` + incremental `refresh()` for cross-node CitC readers and `compact [--gc]` for segment consolidation.
+   - Reads use `pread()` (never `mmap()`), avoiding stale-mmap corruption on 3FS/Weka, with `open_readonly()` + incremental `refresh()` for cross-node CitC readers, bounded in-memory `trees`/`sizes`/`commits`/`.gitignore` caches, and `compact [--gc] [--grace-secs <secs>]` with `retired.json` deferred segment unlinking for safe cross-node compaction.
    - Supports zero-copy onboarding over an immutable base Git repository (`--from-git`) or full self-contained copy (`--copy`).
 
 2. **Stable `ChangeId`, Immutable `Snapshot`, Op Log & Observation Cache (`src/meta.rs`)**:
    - Every logical change has a stable `chg_<hex>` ID that survives rebases and landing replays, linking revisions cleanly even when Git commit SHAs change (`Giv-Change-Id` trailer emitted in exported commits).
    - `ws_snap` freezes O(changed) workspace edits into a content-addressed `snap_<hex>` that can be mounted read-only or with a local scratch overlay (`scratch=true`) in milliseconds (`snap_mount`, including from cross-node `giv daemon --readonly` instances), materialized directly without a daemon (`giv materialize`), or executed with `giv exec --repo <repo> --snapshot <sid> [--daemon-socket <ro.sock>] [--mode auto|fuse|materialize] [--writable] [--cache-target <t>] [--skip-if-cached] -- <cmd...>`.
    - `obs_record` / `obs_query` attach build/test results directly to `(tree_oid, target)` via lock-free atomic per-record files under `meta/obs/<aa>/<tree_oid>/<obs_id>.json` (safe for concurrent remote HFAI/DSec nodes over 3FS/Weka without touching `events.jsonl`).
-   - `op_log` + `undo` record and reverse ref movements safely.
+   - `op_log` + `undo` record and reverse ref movements safely; `giv compact --compact-meta [--prune-snapshots-older-than <secs>] [--keep-snapshots <n>]` prunes expired unpinned snapshots and atomically checkpoints `meta/events.jsonl` (detected cleanly by remote `--readonly` peers on `refresh()`).
 
 3. **CitC-Style FUSE3 Thin Workspaces (`src/fs.rs`, `src/workspace.rs`, `src/setbase.rs`)**:
    - **No `.git` directory, no Git index, no `index.lock`** inside worker workspaces.
-   - Hidden lookup-only `.giv-ws` marker (omitted from `readdir`) lets `giv` and the `git` shim discover the daemon socket automatically.
+   - Hidden lookup-only `.giv-ws` marker (omitted from `readdir`) lets `giv` and the `git` shim discover the daemon socket and per-workspace 128-bit capability `token` (`ws_*`) automatically.
+   - Least-privilege dual control sockets (`--control <admin.sock>` + `--worker-control <worker.sock>`): worker sockets enforce capability tokens, block all admin/daemon operations (`shutdown`, `ws_create`, `ws_remove`, `ws_sync`, `ws_list`, `land`, `revert`, `undo`, `compact`, `snap_materialize`, etc.), and prevent cross-workspace access.
+   - Full `.gitignore` support across root, nested subdirectory `.gitignore` files (cached per `root_tree` with O(dirty dirs) overlay/whiteout updates), and `<base_git>/info/exclude`.
    - 128 KiB `blksize`, 2048 open-file LRU, 64 default FUSE threads, hf3fs `late_times` mtime settling (`GIV_LATE_TIMES` / auto-detected via `statfs`), crash-safe `pending.json` syncs, and O(changed) `ws_sync` with surgical kernel cache invalidation.
 
 4. **In-Process 3-Way Merge, Batch Landing & GitLab Bridge (`src/merge.rs`, `src/git_bridge.rs`)**:
@@ -37,7 +39,7 @@ Developed as a standalone Rust module (`packages/giv`) matching the packaging co
 
 - Built automatically via `npm run build:native` (`native/build-giv.mjs`), installing `bin/giv` and the Tier-2 shim symlink `bin/giv-shim/git -> ../giv` (`GIV_BUILD=required|skip`, override runtime binary via `WORKFLOW_GIV_COMMAND`).
 - Enabled in workflow scripts via `createWorkspace({ key, isolation: "giv", ... })`, `snapshotWorkspace({ key, workspace, label? })` + `createWorkspace({ key, snapshot })`, or `staff_swarm({ workspace: { isolation: "giv" }, ... })`.
-- `packages/workflow-engine/src/engine/workspace-giv.ts` (`GivMounts`) manages per-repository `giv` FUSE mounts, pack-slab repos, crash auto-restart, worker `PATH` shim injection, packfile commit export (`export_git`) on `freeze`/`submit_work`, zero-`.git` landing trains, and automatic `GIV_REPO`/`GIV_SNAPSHOT_ID`/`GIV_TREE_OID` injection + lock-free observation recording on `precheck`/`train`/`check`.
+- `packages/workflow-engine/src/engine/workspace-giv.ts` (`GivMounts`) manages per-repository `giv` FUSE mounts, separated `--control` / `--worker-control` sockets, Landlock `worker_sandbox` allowlisting of only `worker.sock` (`givWritePaths`, keeping `admin.sock`, `repo.giv`, and `.git/objects` closed), independent `workflow.giv_repo_directory` (e.g. shared 3FS for `repo.giv` while `wsfs_state_directory` keeps local upper overlays), crash auto-restart, worker `PATH` shim injection, packfile commit export (`export_git`) on `freeze`/`submit_work`, zero-`.git` landing trains, and automatic `GIV_REPO`/`GIV_SNAPSHOT_ID`/`GIV_TREE_OID` injection + lock-free observation recording on `precheck`/`train`/`check`.
 
 ## Build & Verify
 

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { buildExecSandboxCommand } from '../../src/platform/exec-sandbox';
-import { gitWritePaths } from '../../src/workflows/bridge/runtime';
+import { gitWritePaths, givWritePaths } from '../../src/workflows/bridge/runtime';
 
 const launcher = fileURLToPath(new URL('../../bin/landlock-exec', import.meta.url));
 const buildScript = fileURLToPath(new URL('../../native/build.mjs', import.meta.url));
@@ -117,6 +117,22 @@ describe.skipIf(process.platform !== 'linux')('landlock-exec', () => {
       expect(git(repo, 'config', '--get', 'core.bare')).toBe('false');
       expect(readFileSync(join(other, 'file'), 'utf8')).toBe('base\n');
       expect(git(other, 'log', '--format=%s', '-1')).toBe('base');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('discovers only the scoped worker socket from .giv-ws for giv workspaces', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'll-giv-'));
+    try {
+      expect(await givWritePaths(dir)).toEqual([]);
+      writeFileSync(join(dir, '.giv-ws'), JSON.stringify({
+        socket: '/tmp/bridge-giv-1000/abc.worker.sock',
+        workspace: 'w1',
+        repo: '/hf3fs/repo.giv',
+        token: 'ws_deadbeef',
+      }));
+      expect(await givWritePaths(dir)).toEqual(['/tmp/bridge-giv-1000/abc.worker.sock']);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

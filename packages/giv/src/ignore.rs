@@ -1,7 +1,9 @@
 //! Fast `.gitignore` matcher for workspace status, snapshotting, and `git check-ignore`/`ls-files`.
 
 use crate::oid::Oid;
-use crate::store::{EntryKind, ObjectStore};
+use crate::store::ObjectStore;
+use crate::workspace::{Found, View};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 
@@ -29,21 +31,111 @@ impl IgnoreRules {
         ig
     }
 
-    /// Loads root `.gitignore` (and any nested `.gitignore` in the committed tree or upper overlay).
-    pub fn load(store: &ObjectStore, root_tree: &Oid, upper_dir: Option<&Path>) -> io::Result<IgnoreRules> {
+    /// Loads `.git/info/exclude` plus all committed and overlay `.gitignore` files (root + nested),
+    /// honoring upper-dir overrides and whiteout deletions in O(dirty dirs) + cached tree scan.
+    pub fn load_view(store: &ObjectStore, view: &View, upper_dir: Option<&Path>) -> io::Result<IgnoreRules> {
         let mut ig = IgnoreRules::default();
-        // Fast path: root `.gitignore` from upper if modified, else from committed tree.
-        let root_upper = upper_dir.map(|d| d.join(".gitignore"));
-        if let Some(p) = root_upper.filter(|p| p.is_file()) {
-            if let Ok(text) = std::fs::read_to_string(p) {
-                ig.add_rules("", &text);
-            }
-        } else if let Some(entry) = store.lookup_path(root_tree, b".gitignore")? {
-            if matches!(entry.kind, EntryKind::File | EntryKind::Exec) {
-                if let Ok(blob) = store.blob(&entry.oid) {
-                    ig.add_rules("", &String::from_utf8_lossy(&blob));
+        // Lowest precedence: `$GIT_DIR/info/exclude` (when backed by a base Git repo).
+        if let Some(excl) = store.git_exclude_path() {
+            if excl.is_file() {
+                if let Ok(text) = std::fs::read_to_string(excl) {
+                    ig.add_rules("", &text);
                 }
             }
+        }
+
+        // Collect all live `.gitignore` texts keyed by base_dir ("" for root, "a/b" for a/b/.gitignore).
+        let mut by_dir: BTreeMap<String, String> = BTreeMap::new();
+        for (base_dir, blob_oid) in store.gitignore_files(&view.root)?.iter() {
+            let rel = if base_dir.is_empty() {
+                ".gitignore".to_string()
+            } else {
+                format!("{base_dir}/.gitignore")
+            };
+            match view.find(store, rel.as_bytes())? {
+                None => continue, // Deleted/whited out (or ancestor dir removed).
+                Some(Found::Upper { dir: false, .. }) => {
+                    if let Some(up) = upper_dir {
+                        if let Ok(text) = std::fs::read_to_string(up.join(&rel)) {
+                            by_dir.insert(base_dir.clone(), text);
+                        }
+                    }
+                }
+                Some(Found::Lower(_)) => {
+                    if let Ok(blob) = store.blob(blob_oid) {
+                        by_dir.insert(base_dir.clone(), String::from_utf8_lossy(&blob).into_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Add any brand-new `.gitignore` files created in the upper overlay.
+        if let Some(up) = upper_dir {
+            for base_dir in view.upper_gitignore_dirs() {
+                if by_dir.contains_key(&base_dir) {
+                    continue;
+                }
+                let rel = if base_dir.is_empty() {
+                    ".gitignore".to_string()
+                } else {
+                    format!("{base_dir}/.gitignore")
+                };
+                if let Ok(text) = std::fs::read_to_string(up.join(&rel)) {
+                    by_dir.insert(base_dir, text);
+                }
+            }
+        }
+
+        // Sort parent directories before child directories so deeper `.gitignore` rules override shallower ones.
+        let mut ordered: Vec<(String, String)> = by_dir.into_iter().collect();
+        ordered.sort_by(|(a, _), (b, _)| {
+            let da = if a.is_empty() { 0 } else { a.matches('/').count() + 1 };
+            let db = if b.is_empty() { 0 } else { b.matches('/').count() + 1 };
+            da.cmp(&db).then_with(|| a.cmp(b))
+        });
+        for (base_dir, text) in ordered {
+            ig.add_rules(&base_dir, &text);
+        }
+        Ok(ig)
+    }
+
+    /// Loads `.git/info/exclude` plus all committed `.gitignore` files in `root_tree` (and optional `upper_dir`).
+    #[allow(dead_code)]
+    pub fn load(store: &ObjectStore, root_tree: &Oid, upper_dir: Option<&Path>) -> io::Result<IgnoreRules> {
+        let mut ig = IgnoreRules::default();
+        if let Some(excl) = store.git_exclude_path() {
+            if excl.is_file() {
+                if let Ok(text) = std::fs::read_to_string(excl) {
+                    ig.add_rules("", &text);
+                }
+            }
+        }
+        let mut by_dir: BTreeMap<String, String> = BTreeMap::new();
+        for (base_dir, blob_oid) in store.gitignore_files(root_tree)?.iter() {
+            let rel = if base_dir.is_empty() {
+                ".gitignore".to_string()
+            } else {
+                format!("{base_dir}/.gitignore")
+            };
+            if let Some(p) = upper_dir.map(|d| d.join(&rel)).filter(|p| p.is_file()) {
+                if let Ok(text) = std::fs::read_to_string(p) {
+                    by_dir.insert(base_dir.clone(), text);
+                    continue;
+                }
+            }
+            if let Ok(blob) = store.blob(blob_oid) {
+                by_dir.insert(base_dir.clone(), String::from_utf8_lossy(&blob).into_owned());
+            }
+        }
+        let mut ordered: Vec<(String, String)> = by_dir.into_iter().collect();
+        ordered.sort_by(|(a, _), (b, _)| {
+            let da = if a.is_empty() { 0 } else { a.matches('/').count() + 1 };
+            let db = if b.is_empty() { 0 } else { b.matches('/').count() + 1 };
+            da.cmp(&db).then_with(|| a.cmp(b))
+        });
+        for (base_dir, text) in ordered {
+            ig.add_rules(&base_dir, &text);
         }
         Ok(ig)
     }
@@ -254,5 +346,71 @@ mod tests {
         assert!(ig.is_ignored("a/b/tmp/x.log", false));
         assert!(ig.is_ignored("root_only", false));
         assert!(!ig.is_ignored("sub/root_only", false));
+    }
+
+    #[test]
+    fn nested_gitignore_precedence_overlay_and_whiteout() {
+        use crate::store::{EntryKind, TreePatch};
+        use std::fs;
+
+        let tmp = std::env::temp_dir().join(format!("giv-ignore-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let store = ObjectStore::open(&tmp.join("objects"), None).unwrap();
+        let empty = store.empty_tree_oid().unwrap();
+
+        let root_ig = store.write_blob(b"*.log\nbuild/\n").unwrap();
+        let sub_ig = store.write_blob(b"!keep.log\n*.tmp\n").unwrap();
+        let deep_ig = store.write_blob(b"!special.tmp\n").unwrap();
+        let root_tree = store
+            .patch_tree(
+                empty,
+                &[
+                    TreePatch::Set {
+                        path: b".gitignore".to_vec(),
+                        kind: EntryKind::File,
+                        oid: root_ig,
+                        size: 13,
+                    },
+                    TreePatch::Set {
+                        path: b"sub/.gitignore".to_vec(),
+                        kind: EntryKind::File,
+                        oid: sub_ig,
+                        size: 16,
+                    },
+                    TreePatch::Set {
+                        path: b"sub/deep/.gitignore".to_vec(),
+                        kind: EntryKind::File,
+                        oid: deep_ig,
+                        size: 13,
+                    },
+                ],
+            )
+            .unwrap();
+
+        let upper = tmp.join("upper");
+        fs::create_dir_all(upper.join("other")).unwrap();
+        let mut view = View::new(root_tree, root_tree, 1);
+
+        // 1. Committed nested .gitignore rules & precedence:
+        let ig = IgnoreRules::load_view(&store, &view, Some(&upper)).unwrap();
+        assert!(ig.is_ignored("a.log", false));
+        assert!(ig.is_ignored("sub/a.log", false));
+        assert!(!ig.is_ignored("sub/keep.log", false)); // negated by sub/.gitignore
+        assert!(ig.is_ignored("sub/x.tmp", false)); // ignored by sub/.gitignore
+        assert!(!ig.is_ignored("other/x.tmp", false)); // sub/.gitignore does not affect other/
+        assert!(!ig.is_ignored("sub/deep/special.tmp", false)); // negated by sub/deep/.gitignore
+
+        // 2. New `.gitignore` added in upper overlay + whiteout deletion of committed `sub/.gitignore`:
+        fs::write(upper.join("other/.gitignore"), b"*.gen\n").unwrap();
+        view.add_upper(b"other", true);
+        view.add_upper(b"other/.gitignore", false);
+        view.add_white(b"sub/.gitignore");
+        let ig2 = IgnoreRules::load_view(&store, &view, Some(&upper)).unwrap();
+        assert!(ig2.is_ignored("other/foo.gen", false));
+        assert!(!ig2.is_ignored("sub/x.tmp", false)); // sub/.gitignore was whited out!
+        assert!(ig2.is_ignored("sub/keep.log", false)); // root *.log applies again!
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
