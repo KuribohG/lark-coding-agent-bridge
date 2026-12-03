@@ -33,6 +33,12 @@ Developed as a standalone Rust module (`packages/giv`) matching the packaging co
    - Blocks mutating `git` commands (`config <k> <v>`, `checkout`, `reset`, `rebase`, `commit`, `push`, `worktree`, etc.) with exit code 2 and actionable `giv` guidance.
    - Transparently `execvp`s real `/usr/bin/git` outside giv workspaces or inside nested test repos created with `git init`.
 
+## Workflow Engine Integration (`isolation: "giv"`)
+
+- Built automatically via `npm run build:native` (`native/build-giv.mjs`), installing `bin/giv` and the Tier-2 shim symlink `bin/giv-shim/git -> ../giv` (`GIV_BUILD=required|skip`, override runtime binary via `WORKFLOW_GIV_COMMAND`).
+- Enabled in workflow scripts via `createWorkspace({ key, isolation: "giv", ... })` or `staff_swarm({ workspace: { isolation: "giv" }, ... })`.
+- `packages/workflow-engine/src/engine/workspace-giv.ts` (`GivMounts`) manages per-repository `giv` FUSE mounts, pack-slab repos, crash auto-restart, worker `PATH` shim injection, packfile commit export (`export_git`) on `freeze`/`submit_work`, and zero-`.git` landing trains.
+
 ## Build & Verify
 
 ```bash
@@ -42,4 +48,8 @@ cargo test --release --offline
 cargo build --release --offline
 GIV="$CARGO_TARGET_DIR/release/giv" bash tests/smoke.sh
 GIV="$CARGO_TARGET_DIR/release/giv" bash tests/bench.sh /path/to/git-repo HEAD
+
+# Bridge native build & workflow-engine integration tests:
+node native/build-giv.mjs
+npx vitest run packages/workflow-engine/tests/giv-workspaces.test.ts
 ```
