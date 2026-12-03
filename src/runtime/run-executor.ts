@@ -2,6 +2,7 @@ import { snapshotRunOptions } from '../agent/prepared-run';
 import { randomUUID } from 'node:crypto';
 import type { AgentAdapter, AgentEvent, AgentRun, NativeTurnBinding, PreparedAgentRun, RunStopReason, StopSettlement } from '../agent/types';
 import { ActiveRuns, markRunStopped, stopRun, type RunHandle } from './active-runs';
+import { RunProgressTracker } from './run-progress';
 import { ProcessPool } from './process-pool';
 import type { RunPolicyAllow } from '../policy/run-policy';
 import { log } from '../core/logger';
@@ -160,10 +161,21 @@ export class RunExecutor {
       ...(prepared.provider?.requestedId ? { requestedModelProvider: prepared.provider.requestedId } : {}),
     });
 
+    const progress = new RunProgressTracker({
+      runId,
+      scopeId: input.scopeId,
+      agentId: agent.id,
+      agentName: agent.displayName,
+      model: prepared.modelSettings.model,
+      reasoningEffort: prepared.modelSettings.reasoningEffort,
+      startedAt,
+      now: this.now,
+    });
     try {
       handle = this.activeRuns.register(input.scopeId, run);
       handle.holdsScopeUntilDrained = governed;
       handle.modelSettings = { ...prepared.modelSettings };
+      handle.progress = progress;
     } catch (err) {
       slot.abandon();
       await run.stop('cleanup').catch(() => {});
@@ -189,6 +201,18 @@ export class RunExecutor {
       if (run.waitForQuiescence) return run.waitForQuiescence(quiescenceTimeoutMs);
       return { state: await run.waitForExit(quiescenceTimeoutMs) ? 'quiescent' : 'unknown' };
     };
+    const finalizeProgress = () => {
+      if (progress.ended) return;
+      const finalPhase =
+        handle.stopReason === 'deadline' || handle.stopReason === 'idle'
+          ? 'timeout'
+          : handle.interrupted
+            ? 'interrupted'
+            : terminal === 'completed'
+              ? 'completed'
+              : 'error';
+      progress.markEnded(finalPhase);
+    };
     const cleanup = async (waitForExit: boolean, reconciled = false): Promise<void> => {
       if (cleaned) return;
       if (cleaning) return cleaning;
@@ -209,6 +233,7 @@ export class RunExecutor {
           log.warn('run', 'post-done-cleanup-failed', { ...dimensions, err: String(err) });
           await run.stop('cleanup').catch(error => log.warn('run', 'cleanup-stop-failed', { ...dimensions, err: String(error) }));
         } finally {
+          finalizeProgress();
           this.activeRuns.unregister(input.scopeId, run);
           slot.releasePool();
           finish(handle.stopReason === 'deadline' ? 'expired' : handle.interrupted ? 'stopped' : terminal);
@@ -235,6 +260,7 @@ export class RunExecutor {
         return;
       }
       cleaned = true;
+      finalizeProgress();
       this.activeRuns.unregister(input.scopeId, run);
       slot.releasePool();
       finish(terminal === 'completed' || terminal === 'quota' || terminal === 'failed' && terminalObserved && !nativeInterrupted ? terminal
@@ -246,6 +272,7 @@ export class RunExecutor {
       dimensions,
       startedAt,
       now: this.now,
+      onEvent: (event) => progress.observe(event),
       onTerminal: (event) => {
         terminalObserved = true;
         nativeInterrupted = (event.type === 'done' || event.type === 'error') && event.terminationReason !== 'normal' && event.terminationReason !== 'failed';
@@ -468,12 +495,14 @@ function observeRunEvents(
     dimensions: Record<string, unknown>;
     startedAt: number;
     now: () => number;
+    onEvent?(event: AgentEvent): void;
     onTerminal(event: AgentEvent): void;
   },
 ): AsyncIterable<AgentEvent> {
   return {
     async *[Symbol.asyncIterator](): AsyncIterator<AgentEvent> {
       for await (const event of events) {
+        opts.onEvent?.(event);
         if (event.type === 'done') {
           opts.onTerminal(event);
           log.info('run', 'completed', {

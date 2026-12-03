@@ -413,7 +413,11 @@ async function fetchUnseenTopicContext(services: LarkRunServices, input: {
       : {}),
     reads: services.userReads,
   });
-  const messages = fetched.messages.filter(message => !controls.channel?.btw.excludes(scope, message));
+  const messages = fetched.messages.filter(
+    message =>
+      !controls.channel?.btw.excludes(scope, message) &&
+      !isProgressCommandTopicMessage(message, channel.botIdentity?.name),
+  );
   if (messages.length > 0) {
     log.info('topic', 'context-fetched', {
       scope,
@@ -437,6 +441,24 @@ async function fetchUnseenTopicContext(services: LarkRunServices, input: {
     ...(fetched.complete && until > 0 ? { through: until } : {}),
     seenMessageIds,
   };
+}
+
+export function isProgressCommandTopicMessage(
+  msg: { senderType?: string; content: string },
+  botName?: string,
+): boolean {
+  if (msg.senderType === 'bot') return false;
+  let text = msg.content.trim();
+  if (botName) {
+    const prefix = `@${botName}`;
+    while (text.startsWith(prefix) && /^(?:\s|\/|$)/.test(text.slice(prefix.length))) {
+      text = text.slice(prefix.length).trimStart();
+    }
+  }
+  while (/^@_user_\d+(?:\s|\/|$)/.test(text)) {
+    text = text.replace(/^@_user_\d+/, '').trimStart();
+  }
+  return /^\/progress(?:\s|$)/.test(text);
 }
 
 function summarizeRunInput(batch: NormalizedMessage[]): string {
