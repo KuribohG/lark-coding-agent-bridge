@@ -596,27 +596,63 @@ impl MetaStore {
             .collect()
     }
 
+    pub fn obs_dir_for_tree(&self, tree_oid: &Oid) -> PathBuf {
+        let hex = tree_oid.to_hex();
+        self.meta_dir.join("obs").join(&hex[..2]).join(&hex)
+    }
+
+    /// Writes an observation atomically as a per-record JSON file under `meta/obs/<aa>/<tree_oid>/<obs_id>.json`.
+    /// Safe for lock-free concurrent writes from multiple remote nodes (HFAI / DSec) over 3FS/Weka without
+    /// touching `events.jsonl`.
     pub fn record_observation(&self, obs: Observation) -> io::Result<Observation> {
+        let dir = self.obs_dir_for_tree(&obs.tree_oid);
+        fs::create_dir_all(&dir)?;
+        let final_path = dir.join(format!("{}.json", obs.id));
+        let tmp_path = dir.join(format!("{}.tmp.{}", obs.id, std::process::id()));
+        let data = serde_json::to_vec_pretty(&obs).map_err(io::Error::other)?;
+        {
+            let mut f = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp_path)?;
+            f.write_all(&data)?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp_path, &final_path)?;
+
         let mut st = self.state.write().unwrap();
-        let ev = MetaEvent::RecordObs { obs: obs.clone() };
-        st.events_offset += append_jsonl(&self.meta_dir.join("events.jsonl"), &ev)?;
-        apply_event(&mut st, ev);
+        let entry = st.obs_by_tree.entry(obs.tree_oid).or_default();
+        if !entry.iter().any(|existing| existing.id == obs.id) {
+            entry.push(obs.clone());
+        }
         Ok(obs)
     }
 
     pub fn query_observations(&self, tree_oid: &Oid, target: Option<&str>) -> Vec<Observation> {
-        self.state
-            .read()
-            .unwrap()
-            .obs_by_tree
-            .get(tree_oid)
-            .map(|list| {
-                list.iter()
-                    .filter(|o| target.is_none_or(|t| o.target == t))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default()
+        let mut by_id: BTreeMap<String, Observation> = BTreeMap::new();
+        if let Some(list) = self.state.read().unwrap().obs_by_tree.get(tree_oid) {
+            for o in list {
+                if target.is_none_or(|t| o.target == t) {
+                    by_id.insert(o.id.clone(), o.clone());
+                }
+            }
+        }
+        let dir = self.obs_dir_for_tree(tree_oid);
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if p.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                if let Ok(bytes) = fs::read(&p) {
+                    if let Ok(o) = serde_json::from_slice::<Observation>(&bytes) {
+                        if o.tree_oid == *tree_oid && target.is_none_or(|t| o.target == t) {
+                            by_id.insert(o.id.clone(), o);
+                        }
+                    }
+                }
+            }
+        }
+        let mut out: Vec<Observation> = by_id.into_values().collect();
+        out.sort_by(|a, b| a.recorded_at.cmp(&b.recorded_at).then_with(|| a.id.cmp(&b.id)));
+        out
     }
 
     pub fn set_last_exported(&self, oid: Oid) -> io::Result<()> {
@@ -733,5 +769,36 @@ mod tests {
         assert_eq!(ro.refresh().unwrap(), 0);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn atomic_obs_visible_across_independent_readers() {
+        let dir = std::env::temp_dir().join(format!("giv-obs-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let primary = MetaStore::init(&dir, RepoConfig::default()).unwrap();
+        let remote = MetaStore::open(&dir).unwrap();
+
+        let tree = Oid::hash_git_object(crate::oid::ObjKind::Tree, b"");
+        let obs = Observation {
+            id: make_id("obs", &[tree.as_bytes(), b"unit", &1234i64.to_le_bytes()]),
+            tree_oid: tree,
+            snapshot_id: Some("snap_test123".into()),
+            change_id: None,
+            target: "unit-tests".into(),
+            status: "pass".into(),
+            duration_ms: 321,
+            recorded_at: 1234,
+            meta: serde_json::json!({ "host": "hfai-node-07", "exit_code": 0 }),
+        };
+        remote.record_observation(obs.clone()).unwrap();
+
+        // Primary sees the remote observation immediately without calling refresh() or touching events.jsonl.
+        let found = primary.query_observations(&tree, Some("unit-tests"));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, obs.id);
+        assert_eq!(found[0].status, "pass");
+        assert!(primary.query_observations(&tree, Some("other")).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

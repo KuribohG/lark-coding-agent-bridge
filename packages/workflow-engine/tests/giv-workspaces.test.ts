@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { WorkflowKernel } from '../src/engine/kernel';
 import { workspaceCommand } from '../src/engine/workspace-process';
 import { WorkflowWorkspaces, type WorkspacePlaces } from '../src/engine/workspaces';
-import type { WorkspaceBinding, WorkspaceChange, WorkspaceLanding } from '../src/engine/workspace-types';
+import type { WorkspaceBinding, WorkspaceChange, WorkspaceLanding, WorkspaceSnapshot } from '../src/engine/workspace-types';
 
 const closes: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const close of closes.splice(0).reverse()) await close(); });
@@ -242,6 +242,72 @@ describe.skipIf(!mounts)('giv workspaces', () => {
 
     a.idle(); b.idle();
     for (const member of [a, b]) expect(await h.op('cleanup', 'clean-' + member.ws.id, { workspace: member.ws.id })).toMatchObject({ removed: true });
+  }, 60_000);
+
+  it('captures immutable CitC snap_id on dirty workspace, mounts readonly review, runs giv exec, and records precheck/train obs', async () => {
+    const h = await fixture();
+    const envLog = join(h.dir, 'snap-env.jsonl');
+    const logEnvScript = `const fs=require('fs');fs.appendFileSync(${JSON.stringify(envLog)},JSON.stringify({phase:process.argv[1],repo:process.env.GIV_REPO,snap:process.env.GIV_SNAPSHOT_ID,tree:process.env.GIV_TREE_OID,commit:process.env.GIV_COMMIT_OID})+'\\n')`;
+    await h.op<WorkspaceLanding>('landing', 'landing-' + randomUUID(), {
+      precheck: [{ argv: [process.execPath, '-e', logEnvScript, 'precheck'] }],
+      checks: [{ argv: [process.execPath, '-e', logEnvScript, 'train'] }],
+    });
+
+    const a = await h.member('a');
+    // Dirty uncommitted edit captured into an immutable CitC snap_id while worker keeps editing!
+    await writeFile(join(a.ws.path, 'wip.txt'), 'v1 snapshot\n');
+    const snap = await h.op<WorkspaceSnapshot>('snapshot', 'snap-a1', { workspace: a.ws.id, label: 'wip-1' });
+    expect(snap.snapshotId).toMatch(/^snap_/);
+    expect(snap.changedFiles).toEqual(['wip.txt']);
+    expect(await exists(join(snap.repoPath, 'config.json'))).toBe(true);
+
+    // Worker continues modifying wip.txt in place; the captured snap_id stays immutable.
+    await writeFile(join(a.ws.path, 'wip.txt'), 'v2 later edit\n');
+
+    // Mount snap_id directly as a read-only review workspace.
+    const revWs = await h.op<WorkspaceBinding>('create', 'rev-snap', { snapshot: snap.id });
+    expect(revWs).toMatchObject({ isolation: 'giv', kind: 'review', snapshotId: snap.snapshotId, status: 'ready' });
+    expect(await readFile(join(revWs.path, 'wip.txt'), 'utf8')).toBe('v1 snapshot\n');
+    await expect(writeFile(join(revWs.path, 'wip.txt'), 'hack\n')).rejects.toThrow();
+
+    // Run `giv exec` directly against snap.repoPath + snap.snapshotId (no daemon socket needed!) + verify cross-node cache hit.
+    const exec1 = await run(binary, [
+      'exec', '--repo', snap.repoPath, '--snapshot', snap.snapshotId,
+      '--mode', 'materialize', '--cache-target', 'wf-snap-unit', '--json',
+      '--', process.execPath, '-e', 'const fs=require("fs");if(fs.readFileSync("wip.txt","utf8")!=="v1 snapshot\\n")process.exit(1)',
+    ]);
+    expect(exec1.code).toBe(0);
+    const r1 = JSON.parse(exec1.stdout) as { cached: boolean; status: string; mode: string; tree_oid: string };
+    expect(r1).toMatchObject({ cached: false, status: 'pass', mode: 'materialize', tree_oid: snap.treeOid });
+
+    const exec2 = await run(binary, [
+      'exec', '--repo', snap.repoPath, '--snapshot', snap.snapshotId,
+      '--mode', 'materialize', '--cache-target', 'wf-snap-unit', '--skip-if-cached', '--json',
+      '--', process.execPath, '-e', 'process.exit(99)',
+    ]);
+    expect(exec2.code).toBe(0);
+    expect(JSON.parse(exec2.stdout)).toMatchObject({ cached: true, status: 'pass', exit_code: 0 });
+
+    // Commit and land: verify precheck & train automatically received GIV_REPO/GIV_SNAPSHOT_ID/GIV_TREE_OID and wrote atomic obs!
+    await a.commit('wip.txt', 'v2 committed\n');
+    expect(await a.land()).toMatchObject({ status: 'landed', commits: 1 });
+    const records = (await readFile(envLog, 'utf8')).trim().split('\n').map(l => JSON.parse(l) as { phase: string; repo: string; snap: string; tree: string; commit: string });
+    const pre = records.find(r => r.phase === 'precheck');
+    const trn = records.find(r => r.phase === 'train');
+    expect(pre?.repo).toBe(snap.repoPath);
+    expect(pre?.snap).toMatch(/^snap_/);
+    expect(trn?.repo).toBe(snap.repoPath);
+    expect(trn?.snap).toMatch(/^snap_/);
+
+    // Wait briefly for fire-and-forget obsRecord RPC to flush, then query via standalone `giv obs query --repo`.
+    await expect.poll(async () => {
+      const q = await run(binary, ['obs', 'query', '--repo', snap.repoPath, '--tree', trn!.tree]);
+      const obs = (JSON.parse(q.stdout) as { observations: Array<{ status: string; target: string }> }).observations;
+      return obs.filter(o => o.status === 'pass' && (o.target.startsWith('precheck:') || o.target.startsWith('train:'))).length;
+    }, { timeout: 5_000 }).toBeGreaterThanOrEqual(2);
+
+    a.idle();
+    for (const id of [revWs.id, a.ws.id]) expect(await h.op('cleanup', 'clean-' + id, { workspace: id })).toMatchObject({ removed: true });
   }, 60_000);
 
   it('refuses non-compliant repositories before recording and validates isolation names', async () => {

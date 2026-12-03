@@ -526,7 +526,6 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value) -> io::Result<Value> {
                 | "merge_tree"
                 | "land"
                 | "revert"
-                | "obs_record"
                 | "import_git"
                 | "export_git"
                 | "sync_remote"
@@ -597,13 +596,18 @@ fn op_ws_create(shared: &Arc<Shared>, req: &Value) -> io::Result<Value> {
     let started = Instant::now();
     let name = req_str(req, "name")?;
     validate_ws_name(name)?;
-    if shared.daemon_readonly && req.get("readonly") == Some(&Value::Bool(false)) {
+    let scratch = flag(req, "scratch");
+    if shared.daemon_readonly && !scratch && req.get("readonly") == Some(&Value::Bool(false)) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "cannot create writable workspace on a --readonly givd instance",
+            "cannot create writable workspace on a --readonly givd instance (pass scratch=true for an ephemeral local overlay)",
         ));
     }
-    let readonly = flag(req, "readonly") || shared.daemon_readonly;
+    let readonly = if scratch {
+        false
+    } else {
+        flag(req, "readonly") || shared.daemon_readonly
+    };
     let target_ref = opt_str(req, "target_ref").map(str::to_string);
     let change_id = opt_str(req, "change_id").map(str::to_string);
 
@@ -940,24 +944,34 @@ fn op_ws_commit(shared: &Arc<Shared>, req: &Value) -> io::Result<Value> {
 
 fn op_snap_mount(shared: &Arc<Shared>, req: &Value) -> io::Result<Value> {
     let sid = req_str(req, "snapshot")?;
+    let scratch = flag(req, "scratch");
     let mount_name = opt_str(req, "name")
         .map(str::to_string)
-        .unwrap_or_else(|| format!("ro-{sid}"));
+        .unwrap_or_else(|| format!("{}-{sid}", if scratch { "sc" } else { "ro" }));
     let create_req = json!({
         "name": mount_name,
         "snapshot": sid,
-        "readonly": true,
+        "readonly": !scratch,
+        "scratch": scratch,
     });
     op_ws_create(shared, &create_req)
 }
 
 fn op_snap_get(shared: &Shared, req: &Value) -> io::Result<Value> {
     let sid = req_str(req, "snapshot")?;
-    let snap = shared
-        .meta
-        .get_snapshot(sid)
+    let mut snap_opt = shared.meta.get_snapshot(sid);
+    if snap_opt.is_none() && shared.daemon_readonly {
+        let _ = shared.meta.refresh();
+        let _ = shared.store.refresh();
+        snap_opt = shared.meta.get_snapshot(sid);
+    }
+    let snap = snap_opt
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("snapshot `{sid}` not found")))?;
-    Ok(json!({ "snapshot": snap }))
+    let obs = snap
+        .tree_oid
+        .map(|t| shared.meta.query_observations(&t, None))
+        .unwrap_or_default();
+    Ok(json!({ "snapshot": snap, "observations": obs }))
 }
 
 fn op_snap_list(shared: &Shared) -> io::Result<Value> {
@@ -1226,6 +1240,27 @@ fn op_revert(shared: &Shared, req: &Value) -> io::Result<Value> {
     }))
 }
 
+fn resolve_snapshot_tree_for_obs(shared: &Shared, sid: &str) -> io::Result<Oid> {
+    let mut snap_opt = shared.meta.get_snapshot(sid);
+    if snap_opt.is_none() && shared.daemon_readonly {
+        let _ = shared.meta.refresh();
+        let _ = shared.store.refresh();
+        snap_opt = shared.meta.get_snapshot(sid);
+    }
+    let snap = snap_opt
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("snapshot `{sid}` not found")))?;
+    if shared.daemon_readonly {
+        snap.tree_oid.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("snapshot `{sid}` has no materialized tree_oid"),
+            )
+        })
+    } else {
+        ensure_snapshot_tree(shared, &snap)
+    }
+}
+
 fn op_obs_record(shared: &Shared, req: &Value) -> io::Result<Value> {
     let target = req_str(req, "target")?.to_string();
     let status = req_str(req, "status")?.to_string();
@@ -1235,11 +1270,7 @@ fn op_obs_record(shared: &Shared, req: &Value) -> io::Result<Value> {
     let tree_oid = if let Some(t) = opt_str(req, "tree") {
         Oid::from_hex(t)?
     } else if let Some(sid) = &snapshot_id {
-        let snap = shared
-            .meta
-            .get_snapshot(sid)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("snapshot `{sid}` not found")))?;
-        ensure_snapshot_tree(shared, &snap)?
+        resolve_snapshot_tree_for_obs(shared, sid)?
     } else if let Some(rev) = opt_str(req, "rev") {
         let oid = resolve_rev_spec(shared, None, rev)?;
         shared.store.commit_tree(&oid)?
@@ -1247,8 +1278,19 @@ fn op_obs_record(shared: &Shared, req: &Value) -> io::Result<Value> {
         return Err(bad("tree, snapshot, or rev is required"));
     };
     let ts = now_unix();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
     let obs = Observation {
-        id: make_id("obs", &[tree_oid.as_bytes(), target.as_bytes(), &ts.to_le_bytes()]),
+        id: make_id(
+            "obs",
+            &[
+                tree_oid.as_bytes(),
+                target.as_bytes(),
+                &nanos.to_le_bytes(),
+                &std::process::id().to_le_bytes(),
+            ],
+        ),
         tree_oid,
         snapshot_id,
         change_id,
@@ -1266,11 +1308,7 @@ fn op_obs_query(shared: &Shared, req: &Value) -> io::Result<Value> {
     let tree_oid = if let Some(t) = opt_str(req, "tree") {
         Oid::from_hex(t)?
     } else if let Some(sid) = opt_str(req, "snapshot") {
-        let snap = shared
-            .meta
-            .get_snapshot(sid)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("snapshot `{sid}` not found")))?;
-        ensure_snapshot_tree(shared, &snap)?
+        resolve_snapshot_tree_for_obs(shared, sid)?
     } else {
         let rev = req_str(req, "rev")?;
         let oid = resolve_rev_spec(shared, opt_str(req, "workspace"), rev)?;

@@ -6,6 +6,7 @@
 
 mod admission;
 mod daemon;
+mod exec;
 mod fs;
 mod git_bridge;
 mod git_shim;
@@ -33,6 +34,7 @@ usage:
   giv export-git --repo <giv-repo> --to-git <git-repo> [--ref <giv-ref>] [--as <git-ref>]
   giv sync-remote --repo <giv-repo> --remote <url> [--ref <giv-ref>] [--remote-ref <git-ref>]
   giv materialize --repo <giv-repo> (--snapshot <sid> | --rev <rev>) [--threads <n>] <dest>
+  giv exec [--repo <giv-repo>|--control <sock>] (--snapshot <sid>|--rev <rev>) [--mode auto|fuse|materialize] [--daemon-socket <sock>] [--writable] [--cache-target <name>] [--skip-if-cached] [--record-obs] [--json] -- <cmd...>
   giv compact --repo <giv-repo> [--gc]
   giv daemon --repo <giv-repo> --state <dir> --control <socket> [--threads <n>] [--readonly] <mountpoint>
   giv ctl --control <socket> <op> [key=value ...]
@@ -42,14 +44,16 @@ workspace commands (auto-discover daemon via .giv-ws in cwd, or pass --control <
   giv status [--ignored]
   giv diff [<revA> [<revB>]] [--name-only|--name-status|--stat]
   giv snap [--label <label>] [--no-tree]
+  giv snap show [--repo <giv-repo>|--control <sock>] <snap_id>
+  giv snap list [--repo <giv-repo>|--control <sock>]
   giv commit -m <msg> [--author <author>] [--new]
   giv sync [<target>] [--mode reset|keep]
   giv land <change_id...> [--target <ref>] [--dry-run]
   giv revert <rev> [--target <ref>]
   giv changes [--status open|landed]
   giv log [-n <N>] [<rev>]
-  giv obs record --target <name> --status <pass|fail> [--snapshot <sid>|--rev <r>] [--duration-ms <ms>]
-  giv obs query [--snapshot <sid>|--rev <r>] [--target <name>]
+  giv obs record [--repo <giv-repo>|--control <sock>] --target <name> --status <pass|fail> [--snapshot <sid>|--tree <oid>|--rev <r>] [--duration-ms <ms>]
+  giv obs query [--repo <giv-repo>|--control <sock>] [--snapshot <sid>|--tree <oid>|--rev <r>] [--target <name>]
   giv op-log [-n <N>]
   giv undo [<op_id>]
   giv stat";
@@ -167,6 +171,7 @@ fn main() {
         "export-git" => cmd_export_git(rest),
         "sync-remote" => cmd_sync_remote(rest),
         "materialize" => cmd_materialize(rest),
+        "exec" => cmd_exec(rest),
         "compact" => cmd_compact(rest),
         "daemon" => cmd_daemon(rest),
         "ctl" => cmd_ctl(rest),
@@ -467,6 +472,47 @@ fn cmd_diff(args: &[String]) {
 }
 
 fn cmd_snap(args: &[String]) {
+    if let Some(sub) = args.first().map(String::as_str) {
+        if sub == "show" {
+            let rest = &args[1..];
+            let pos = positional(rest, &["--repo", "--control", "--ws"]);
+            let sid = pos.first().unwrap_or_else(|| die("snap show requires <snap_id>"));
+            if let Some(repo) = get_opt(rest, "--repo") {
+                let meta = MetaStore::open(Path::new(repo)).unwrap_or_else(|e| die(e));
+                let snap = meta
+                    .get_snapshot(sid)
+                    .unwrap_or_else(|| die(format!("snapshot `{sid}` not found")));
+                let obs = snap
+                    .tree_oid
+                    .map(|t| meta.query_observations(&t, None))
+                    .unwrap_or_default();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "snapshot": snap, "observations": obs })).unwrap()
+                );
+                return;
+            }
+            let (sock, _) = discover_ctx(rest);
+            let resp = rpc_call(&sock, &json!({ "op": "snap_get", "snapshot": sid })).unwrap_or_else(|e| die(e));
+            println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            return;
+        }
+        if sub == "list" {
+            let rest = &args[1..];
+            if let Some(repo) = get_opt(rest, "--repo") {
+                let meta = MetaStore::open(Path::new(repo)).unwrap_or_else(|e| die(e));
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "snapshots": meta.list_snapshots() })).unwrap()
+                );
+                return;
+            }
+            let (sock, _) = discover_ctx(rest);
+            let resp = rpc_call(&sock, &json!({ "op": "snap_list" })).unwrap_or_else(|e| die(e));
+            println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            return;
+        }
+    }
     let (sock, ws) = discover_ctx(args);
     let ws = ws.unwrap_or_else(|| die("workspace not detected"));
     let resp = rpc_call(
@@ -480,6 +526,53 @@ fn cmd_snap(args: &[String]) {
     )
     .unwrap_or_else(|e| die(e));
     println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+}
+
+fn cmd_exec(args: &[String]) {
+    let sep = args.iter().position(|a| a == "--");
+    let (opt_args, cmd_args) = match sep {
+        Some(idx) => (&args[..idx], args[idx + 1..].to_vec()),
+        None => die("exec requires `-- <command> [args...]`"),
+    };
+    if cmd_args.is_empty() {
+        die("exec requires a command after `--`");
+    }
+
+    let repo_dir = if let Some(r) = get_opt(opt_args, "--repo") {
+        PathBuf::from(r)
+    } else {
+        let (sock, _) = discover_ctx(opt_args);
+        let st = rpc_call(&sock, &json!({ "op": "stat" })).unwrap_or_else(|e| die(e));
+        st["repo"]
+            .as_str()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| die("daemon stat did not report repo path"))
+    };
+
+    let mode = exec::ExecMode::parse(get_opt(opt_args, "--mode").unwrap_or("auto")).unwrap_or_else(|e| die(e));
+    let threads: usize = get_opt(opt_args, "--threads")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(16);
+
+    let opts = exec::ExecOptions {
+        repo_dir,
+        snapshot_id: get_opt(opt_args, "--snapshot").map(str::to_string),
+        rev: get_opt(opt_args, "--rev").map(str::to_string),
+        mode,
+        daemon_socket: get_opt(opt_args, "--daemon-socket").map(PathBuf::from),
+        writable: has_flag(opt_args, "--writable"),
+        cache_target: get_opt(opt_args, "--cache-target").map(str::to_string),
+        skip_if_cached: has_flag(opt_args, "--skip-if-cached"),
+        record_obs: has_flag(opt_args, "--record-obs"),
+        json_output: has_flag(opt_args, "--json"),
+        threads,
+        command: cmd_args,
+    };
+
+    match exec::run_exec(opts) {
+        Ok(code) => exit(code),
+        Err(e) => die(e),
+    }
 }
 
 fn cmd_commit(args: &[String]) {
@@ -577,9 +670,81 @@ fn cmd_log(args: &[String]) {
 }
 
 fn cmd_obs(args: &[String]) {
-    let (sock, ws) = discover_ctx(args);
     let sub = args.first().map(String::as_str).unwrap_or("");
     let rest = if args.len() > 1 { &args[1..] } else { &[] };
+
+    if let Some(repo) = get_opt(rest, "--repo") {
+        let repo_dir = PathBuf::from(repo);
+        let meta = MetaStore::open(&repo_dir).unwrap_or_else(|e| die(e));
+        let base_git = meta.config().base_git_dir.map(PathBuf::from);
+        let store = ObjectStore::open_readonly(&repo_dir.join("objects"), base_git.as_deref())
+            .unwrap_or_else(|e| die(e));
+        let resolve_tree = || -> crate::oid::Oid {
+            if let Some(t) = get_opt(rest, "--tree") {
+                crate::oid::Oid::from_hex(t).unwrap_or_else(|e| die(e))
+            } else if let Some(sid) = get_opt(rest, "--snapshot") {
+                let snap = meta
+                    .get_snapshot(sid)
+                    .unwrap_or_else(|| die(format!("snapshot `{sid}` not found")));
+                snap.tree_oid
+                    .unwrap_or_else(|| die(format!("snapshot `{sid}` has no tree_oid")))
+            } else {
+                let rev = get_opt(rest, "--rev").unwrap_or("main");
+                let cid = meta
+                    .resolve_named(rev)
+                    .or_else(|| store.resolve_oid_prefix(rev).ok().flatten())
+                    .unwrap_or_else(|| die(format!("revision `{rev}` not found")));
+                store.commit_tree(&cid).unwrap_or_else(|e| die(e))
+            }
+        };
+        match sub {
+            "record" => {
+                let target = get_opt(rest, "--target").unwrap_or_else(|| die("--target required"));
+                let status = get_opt(rest, "--status").unwrap_or_else(|| die("--status required"));
+                let duration_ms: u64 = get_opt(rest, "--duration-ms")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let tree_oid = resolve_tree();
+                let ts = meta::now_unix();
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos());
+                let obs = meta::Observation {
+                    id: oid::make_id(
+                        "obs",
+                        &[
+                            tree_oid.as_bytes(),
+                            target.as_bytes(),
+                            &nanos.to_le_bytes(),
+                            &std::process::id().to_le_bytes(),
+                        ],
+                    ),
+                    tree_oid,
+                    snapshot_id: get_opt(rest, "--snapshot").map(str::to_string),
+                    change_id: get_opt(rest, "--change").map(str::to_string),
+                    target: target.to_string(),
+                    status: status.to_string(),
+                    duration_ms,
+                    recorded_at: ts,
+                    meta: Value::Null,
+                };
+                let saved = meta.record_observation(obs).unwrap_or_else(|e| die(e));
+                println!("{}", serde_json::to_string_pretty(&json!({ "observation": saved })).unwrap());
+            }
+            "query" => {
+                let tree_oid = resolve_tree();
+                let list = meta.query_observations(&tree_oid, get_opt(rest, "--target"));
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "tree_oid": tree_oid, "observations": list })).unwrap()
+                );
+            }
+            _ => die("usage: giv obs record|query ..."),
+        }
+        return;
+    }
+
+    let (sock, ws) = discover_ctx(rest);
     match sub {
         "record" => {
             let target = get_opt(rest, "--target").unwrap_or_else(|| die("--target required"));

@@ -12,7 +12,7 @@ import { GivMounts } from './workspace-giv';
 import { WsfsMounts, type WsfsOwner } from './workspace-wsfs';
 import type { WorkflowProcesses } from './ports';
 import { MAIN_WORKSPACE } from './workspace-types';
-import type { LandingChange, LandingHead, LandingLive, LandingOverride, LandingRefusal, LandingRider, LandingTrain, LandingUse, LandingView, LandingWorktree, LandExpedite, LandLabel, LandPosition, LandReport, LandResume, LandSubmitted, LandWithdrawal, WorkspaceApproval, WorkspaceBinding, WorkspaceChange, WorkspaceChecks, WorkspaceCommands, WorkspaceContext, WorkspaceIntegration, WorkspaceLanding } from './workspace-types';
+import type { LandingChange, LandingHead, LandingLive, LandingOverride, LandingRefusal, LandingRider, LandingTrain, LandingUse, LandingView, LandingWorktree, LandExpedite, LandLabel, LandPosition, LandReport, LandResume, LandSubmitted, LandWithdrawal, WorkspaceApproval, WorkspaceBinding, WorkspaceChange, WorkspaceChecks, WorkspaceCommands, WorkspaceContext, WorkspaceIntegration, WorkspaceLanding, WorkspaceSnapshot } from './workspace-types';
 import type { WorkflowRoot } from './types';
 
 interface RecordRow { id: string; workflow: string; key: string; kind: string; digest: string; done: number; data: string; created: number }
@@ -692,7 +692,7 @@ export class WorkflowWorkspaces {
    * Records the worktree a creation makes and writes its files. With `defer` it answers as soon as the record exists,
    * the worktree still being prepared: whoever is bound to it is held back until `standing` says its files are there.
    */
-  private async materialize(ctx: WorkspaceContext, op: RecordRow, seed: { repository: string; commonDir: string; baseCommit: string; kind: WorkspaceBinding['kind']; isolation?: 'clone' | 'wsfs' | 'giv'; changeId?: string }, checkout = seed.baseCommit, defer = false): Promise<WorkspaceBinding> {
+  private async materialize(ctx: WorkspaceContext, op: RecordRow, seed: { repository: string; commonDir: string; baseCommit: string; kind: WorkspaceBinding['kind']; isolation?: 'clone' | 'wsfs' | 'giv'; changeId?: string; snapshotId?: string }, checkout = seed.baseCommit, defer = false): Promise<WorkspaceBinding> {
     // Removed worktrees are kept as records for replay and audit, but they no longer hold a directory or a slot.
     const count = (this.db.prepare("SELECT COUNT(*) AS n FROM workspace_records WHERE workflow=? AND kind='workspace' AND COALESCE(json_extract(data,'$.status'),'')!='removed'").get(op.workflow) as { n: number }).n;
     const existing = this.db.prepare('SELECT id FROM workspace_records WHERE workflow=? AND key=?').get(op.workflow, `@${op.id}/workspace`);
@@ -730,7 +730,10 @@ export class WorkflowWorkspaces {
       // the object database, so nothing waits for a turn to write here and nothing is left to compare afterwards.
       let written = true;
       if (ws.isolation === 'wsfs') await this.mounts.create(ws, checkout, ends);
-      else if (ws.isolation === 'giv') await this.givMounts.create(ws, checkout, ends, ws.kind === 'review');
+      else if (ws.isolation === 'giv') {
+        if (ws.snapshotId) await this.givMounts.createFromSnapshot(ws, ws.snapshotId, ends, ws.kind === 'review');
+        else await this.givMounts.create(ws, checkout, ends, ws.kind === 'review');
+      }
       else {
         await mkdir(dirname(ws.path), { recursive: true, mode: 0o700 });
         if (ws.isolation === 'clone') await this.clone(ws, checkout, ends);
@@ -853,7 +856,7 @@ export class WorkflowWorkspaces {
   }
   private async performInner(ctx: WorkspaceContext, input: Record<string, unknown>): Promise<unknown> {
     const { kind, key, wait, ...args } = input;
-    const allowed: Record<string, string[]> = { create: ['base', 'change', 'repo', 'isolation'], freeze: ['workspace'], approve: ['change', 'taskId'],
+    const allowed: Record<string, string[]> = { create: ['base', 'change', 'snapshot', 'repo', 'isolation'], snapshot: ['workspace', 'label'], freeze: ['workspace'], approve: ['change', 'taskId'],
       integrate: ['base', 'approvals', 'target'], landing: ['checks', 'target', 'precheck', 'protect', 'batch'], check: ['workspace', 'commands'], accept: ['workspace', 'checks'], cleanup: ['workspace'] };
     if (!Object.hasOwn(allowed, String(kind)) || Object.keys(args).some(key => !allowed[String(kind)]!.includes(key))) throw new Error('Unsupported workspace operation or option');
     // Whether the caller waits for the files says nothing about the worktree: the same key asks for the same one either way.
@@ -891,9 +894,15 @@ export class WorkflowWorkspaces {
   private async apply(ctx: WorkspaceContext, op: RecordRow, kind: string, args: Record<string, unknown>, defer = false): Promise<unknown> {
     const id = (value: unknown) => scriptText(value, 'artifact ID', 100);
     if (kind === 'create') {
-      if (args.change !== undefined && (args.base !== undefined || args.repo !== undefined || args.isolation !== undefined)) throw new Error('Choose base, repo and isolation, or change');
+      if (args.change !== undefined && (args.base !== undefined || args.repo !== undefined || args.isolation !== undefined || args.snapshot !== undefined)) throw new Error('Choose base, repo and isolation, or change, or snapshot');
+      if (args.snapshot !== undefined && (args.base !== undefined || args.repo !== undefined || args.change !== undefined || args.isolation !== undefined && args.isolation !== 'giv')) throw new Error('Choose snapshot alone (isolation is "giv")');
       if (args.isolation !== undefined && args.isolation !== 'worktree' && args.isolation !== 'clone' && args.isolation !== 'wsfs' && args.isolation !== 'giv') throw new Error('isolation is "worktree", "clone", "wsfs" or "giv"');
       const isolation: { isolation?: 'clone' | 'wsfs' | 'giv' } = args.isolation === 'clone' || args.isolation === 'wsfs' || args.isolation === 'giv' ? { isolation: args.isolation } : {};
+      if (args.snapshot !== undefined) {
+        const snap = this.value<WorkspaceSnapshot>(id(args.snapshot), op.workflow, 'snapshot');
+        const source = this.value<WorkspaceBinding>(snap.workspaceId, op.workflow, 'workspace');
+        return this.materialize(ctx, op, { repository: source.repository, commonDir: source.commonDir, baseCommit: snap.baseCommit, kind: 'review', isolation: 'giv', snapshotId: snap.snapshotId }, snap.baseCommit, defer);
+      }
       if (args.change !== undefined) {
         const change = this.value<WorkspaceChange>(id(args.change), op.workflow, 'change');
         const source = this.value<WorkspaceBinding>(change.workspaceId, op.workflow, 'workspace');
@@ -918,6 +927,14 @@ export class WorkflowWorkspaces {
       }
       await this.supportedTree(seed.repository, seed.baseCommit, ctx.signal);
       return this.materialize(ctx, op, { ...seed, kind: 'task', ...isolation }, seed.baseCommit, defer);
+    }
+    if (kind === 'snapshot') {
+      const ws = this.preparing(ctx.state.root, op.workflow, id(args.workspace)) ? await this.prepared(ctx.state.root, op.workflow, id(args.workspace), ctx.signal)
+        : await this.binding(ctx.state.root, op.workflow, id(args.workspace), ctx.signal);
+      if (ws.isolation !== 'giv') throw new Error('snapshot requires a giv workspace (isolation: "giv")');
+      const label = args.label === undefined ? undefined : scriptText(args.label, 'snapshot label', 128);
+      const snap = await this.givMounts.snapshot(ws, ctx.signal, label);
+      return this.internal<WorkspaceSnapshot>(op, 'snapshot', 'snapshot', id => ({ id, workspaceId: ws.id, ...snap, ...(label ? { label } : {}) }));
     }
     if (kind === 'cleanup') return this.cleanup(ctx, op, id(args.workspace));
     if (kind === 'landing') {
@@ -1306,9 +1323,22 @@ export class WorkflowWorkspaces {
     }
     if (landing.precheck) {
       if (at !== head) { await this.reset(ws, head, signal); at = head; }
-      const commands = tail(await this.run(ws.path, landing.precheck, signal, ctx.state.deadlineAt, ws.isolation === 'giv' ? this.givMounts.workerEnv() : undefined));
+      const givSnap = ws.isolation === 'giv' ? await this.givMounts.checkEnvFor(ws, signal, 'precheck') : undefined;
+      const precheckBegan = Date.now();
+      const commands = tail(await this.run(ws.path, landing.precheck, signal, ctx.state.deadlineAt, givSnap?.env));
       const failed = { status: 'check_failed' as const, targetRef, targetCommit, headCommit: head, commands };
       const blocked = precheckBlocked(commands);
+      const precheckOk = !blocked && commands.length === landing.precheck.length && commands.every(result => !result.code);
+      if (givSnap) {
+        await this.givMounts.obsRecord(ws, {
+          snapshot: givSnap.snapshotId,
+          tree: givSnap.treeOid,
+          target: `precheck:${workflowDigest(landing.precheck).slice(0, 16)}`,
+          status: precheckOk ? 'pass' : 'fail',
+          durationMs: Date.now() - precheckBegan,
+          meta: { phase: 'precheck', workspace: ws.id, head },
+        }, new AbortController().signal).catch(() => undefined);
+      }
       if (blocked) return { ...failed, reason: blocked };
       if (commands.length !== landing.precheck.length || commands.some(result => result.code)) return failed;
       const after = await this.clean(ws, signal).catch((error: Error) => error.message);
@@ -1971,8 +2001,20 @@ export class WorkflowWorkspaces {
         // A withdrawal stops the commands that run; what Git does around them is left to finish.
         // Commits no worktree prechecked pass the precheck here.
         const checks = landing.precheck && stack.slice(0, count).some(candidate => candidate.unchecked) ? [...landing.precheck, ...landing.commands] : landing.commands;
-        const commands = tail(await this.run(path, checks, AbortSignal.any([signal, run.stop.signal]), deadlineAt, trainIsGiv ? this.givMounts.workerEnv() : undefined));
-        if (commands.length !== checks.length || commands.some(result => result.code)) {
+        const givSnap = trainIsGiv ? await this.givMounts.checkEnvFor(this.trainOwner(ws), signal, 'train') : undefined;
+        const commands = tail(await this.run(path, checks, AbortSignal.any([signal, run.stop.signal]), deadlineAt, givSnap?.env));
+        const checksOk = commands.length === checks.length && commands.every(result => !result.code);
+        if (givSnap) {
+          await this.givMounts.obsRecord(this.trainOwner(ws), {
+            snapshot: givSnap.snapshotId,
+            tree: givSnap.treeOid,
+            target: `train:${workflowDigest(checks).slice(0, 16)}`,
+            status: checksOk ? 'pass' : 'fail',
+            durationMs: Date.now() - began,
+            meta: { phase: 'train', submissions: count, headCommit: commit },
+          }, new AbortController().signal).catch(() => undefined);
+        }
+        if (!checksOk) {
           // The precheck ran here for commits no worktree prechecked; one that could not run says so, as it does there.
           const blocked = checks === landing.commands ? undefined : precheckBlocked(commands);
           return noted({ commands, ...(blocked ? { reason: blocked } : {}) });
@@ -2468,9 +2510,21 @@ export class WorkflowWorkspaces {
   private async check(ctx: WorkspaceContext, op: RecordRow, ws: WorkspaceBinding, value: unknown): Promise<WorkspaceChecks> {
     const commands = this.commands(value);
     const pinned = await this.clean(ws, ctx.signal);
-    const results = await this.run(ws.path, commands, ctx.signal, ctx.state.deadlineAt, ws.isolation === 'giv' ? this.givMounts.workerEnv() : undefined);
+    const givSnap = ws.isolation === 'giv' ? await this.givMounts.checkEnvFor(ws, ctx.signal, 'check') : undefined;
+    const began = Date.now();
+    const results = await this.run(ws.path, commands, ctx.signal, ctx.state.deadlineAt, givSnap?.env);
     const after = await this.clean(ws, ctx.signal);
     const passed = results.length === commands.length && results.every(result => result.code === 0) && after.headCommit === pinned.headCommit && after.tree === pinned.tree;
+    if (givSnap) {
+      await this.givMounts.obsRecord(ws, {
+        snapshot: givSnap.snapshotId,
+        tree: givSnap.treeOid,
+        target: `check:${workflowDigest(commands).slice(0, 16)}`,
+        status: passed ? 'pass' : 'fail',
+        durationMs: Date.now() - began,
+        meta: { phase: 'check', workspace: ws.id, headCommit: pinned.headCommit },
+      }, new AbortController().signal).catch(() => undefined);
+    }
     return this.internal<WorkspaceChecks>(op, 'checks', 'checks', id => ({ id, workspaceId: ws.id, ...pinned, passed, commands: results }));
   }
 

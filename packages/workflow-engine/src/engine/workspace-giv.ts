@@ -25,6 +25,13 @@ type Answer = {
   change_id?: string;
   commit_oid?: string;
   tree_oid?: string;
+  snapshot?: {
+    id?: string;
+    base_commit?: string;
+    tree_oid?: string;
+    changes?: Array<{ path?: string }>;
+  };
+  observations?: Array<{ id: string; tree_oid: string; snapshot_id?: string | null; target: string; status: string; duration_ms: number; recorded_at: number }>;
   export?: { to_oid?: string; exported_commits?: number; exported_objects?: number };
 } & Record<string, unknown>;
 
@@ -304,6 +311,55 @@ export class GivMounts {
       if (await this.listed(place, ws)) await this.call(place, { op: 'ws_remove', name: ws.id }, signal);
       await this.call(place, { op: 'ws_create', name: ws.id, base: commit, readonly }, signal);
     }, commit);
+  }
+
+  /** Mounts an immutable `snap_id` directly as a workspace (read-only by default, or local scratch overlay when `readonly=false`). */
+  async createFromSnapshot(ws: GivOwner, snapshotId: string, signal: AbortSignal, readonly = true): Promise<void> {
+    await this.served(ws, async place => {
+      if (await this.listed(place, ws)) await this.call(place, { op: 'ws_remove', name: ws.id }, signal);
+      await this.call(place, { op: 'ws_create', name: ws.id, snapshot: snapshotId, readonly, scratch: !readonly }, signal);
+    });
+  }
+
+  /** Captures an immutable CitC-style `snap_id` for `ws` (even with uncommitted edits) and returns its shareable coordinates. */
+  async snapshot(ws: GivOwner, signal: AbortSignal, label?: string): Promise<{ snapshotId: string; repoPath: string; baseCommit: string; treeOid: string; changedFiles: string[] }> {
+    return this.served(ws, async place => {
+      const ans = await this.call(place, { op: 'ws_snap', name: ws.id, ...(label ? { label } : {}), compute_tree: true }, signal);
+      const snap = ans.snapshot;
+      if (!snap?.id || !snap.base_commit || !snap.tree_oid) throw new Error(`giv ws_snap returned incomplete snapshot for ${ws.id}`);
+      const changedFiles = (snap.changes ?? []).map(c => c.path).filter((p): p is string => typeof p === 'string');
+      return { snapshotId: snap.id, repoPath: place.repo, baseCommit: snap.base_commit, treeOid: snap.tree_oid, changedFiles };
+    });
+  }
+
+  /** Takes an instant snapshot of `ws` and builds the check environment (`GIV_REPO`, `GIV_SNAPSHOT_ID`, `GIV_TREE_OID`, `GIV_COMMIT_OID` + git shim PATH). */
+  async checkEnvFor(ws: GivOwner, signal: AbortSignal, label: string): Promise<{ env: Record<string, string>; snapshotId: string; repoPath: string; baseCommit: string; treeOid: string }> {
+    const snap = await this.snapshot(ws, signal, label);
+    return {
+      ...snap,
+      env: {
+        ...this.workerEnv(),
+        GIV_REPO: snap.repoPath,
+        GIV_SNAPSHOT_ID: snap.snapshotId,
+        GIV_TREE_OID: snap.treeOid,
+        GIV_COMMIT_OID: snap.baseCommit,
+      },
+    };
+  }
+
+  /** Atomically records a content-addressed observation in `<repo>/meta/obs/` for `(tree_oid, target)`. */
+  async obsRecord(ws: GivOwner, rec: { snapshot?: string; tree?: string; target: string; status: 'pass' | 'fail'; durationMs: number; meta?: Record<string, unknown> }, signal: AbortSignal): Promise<void> {
+    await this.served(ws, async place => {
+      await this.call(place, {
+        op: 'obs_record',
+        ...(rec.snapshot ? { snapshot: rec.snapshot } : {}),
+        ...(rec.tree ? { tree: rec.tree } : {}),
+        target: rec.target,
+        status: rec.status,
+        duration_ms: Math.max(0, Math.round(rec.durationMs)),
+        ...(rec.meta ? { meta: rec.meta } : {}),
+      }, signal);
+    });
   }
 
   async status(ws: GivOwner, signal: AbortSignal): Promise<{ base: string; root: string; entries: Array<{ path: string; kind: string }> }> {

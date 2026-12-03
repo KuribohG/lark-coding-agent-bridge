@@ -20,6 +20,8 @@ export interface WorkspaceBinding {
    */
   isolation?: 'clone' | 'wsfs' | 'giv';
   changeId?: string;
+  /** Immutable `giv` snapshot ID (`snap_<hex>`) for read-only CitC snapshot review/verification mounts. */
+  snapshotId?: string;
   status: 'preparing' | 'ready' | 'removed';
   /** `hostKey` names the hosted worker process that runs here; it keeps the lease while no service is attached to it. */
   busy?: { token: string; taskId?: string; ownerPid: number; hostKey?: string };
@@ -33,6 +35,18 @@ export interface WorkspaceChange {
   tree: string;
   diffDigest: string;
   files: string[];
+}
+
+/** An immutable CitC-style `giv` snapshot (`snap_<hex>`) of a workspace's exact tree, shareable across nodes via `repoPath`. */
+export interface WorkspaceSnapshot {
+  id: string;
+  workspaceId: string;
+  snapshotId: string;
+  repoPath: string;
+  baseCommit: string;
+  treeOid: string;
+  changedFiles: string[];
+  label?: string;
 }
 
 export interface WorkspaceApproval {

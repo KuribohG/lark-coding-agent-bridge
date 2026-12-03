@@ -14,8 +14,8 @@ Developed as a standalone Rust module (`packages/giv`) matching the packaging co
 
 2. **Stable `ChangeId`, Immutable `Snapshot`, Op Log & Observation Cache (`src/meta.rs`)**:
    - Every logical change has a stable `chg_<hex>` ID that survives rebases and landing replays, linking revisions cleanly even when Git commit SHAs change (`Giv-Change-Id` trailer emitted in exported commits).
-   - `ws_snap` freezes O(changed) workspace edits into a content-addressed `snap_<hex>` that can be mounted read-only in milliseconds (`snap_mount`, including from cross-node `giv daemon --readonly` instances) or materialized directly without a daemon (`giv materialize --repo ... --snapshot <sid> <dest>`).
-   - `obs_record` / `obs_query` attach build/test results directly to `(tree_oid, target)`.
+   - `ws_snap` freezes O(changed) workspace edits into a content-addressed `snap_<hex>` that can be mounted read-only or with a local scratch overlay (`scratch=true`) in milliseconds (`snap_mount`, including from cross-node `giv daemon --readonly` instances), materialized directly without a daemon (`giv materialize`), or executed with `giv exec --repo <repo> --snapshot <sid> [--daemon-socket <ro.sock>] [--mode auto|fuse|materialize] [--writable] [--cache-target <t>] [--skip-if-cached] -- <cmd...>`.
+   - `obs_record` / `obs_query` attach build/test results directly to `(tree_oid, target)` via lock-free atomic per-record files under `meta/obs/<aa>/<tree_oid>/<obs_id>.json` (safe for concurrent remote HFAI/DSec nodes over 3FS/Weka without touching `events.jsonl`).
    - `op_log` + `undo` record and reverse ref movements safely.
 
 3. **CitC-Style FUSE3 Thin Workspaces (`src/fs.rs`, `src/workspace.rs`, `src/setbase.rs`)**:
@@ -36,8 +36,8 @@ Developed as a standalone Rust module (`packages/giv`) matching the packaging co
 ## Workflow Engine Integration (`isolation: "giv"`)
 
 - Built automatically via `npm run build:native` (`native/build-giv.mjs`), installing `bin/giv` and the Tier-2 shim symlink `bin/giv-shim/git -> ../giv` (`GIV_BUILD=required|skip`, override runtime binary via `WORKFLOW_GIV_COMMAND`).
-- Enabled in workflow scripts via `createWorkspace({ key, isolation: "giv", ... })` or `staff_swarm({ workspace: { isolation: "giv" }, ... })`.
-- `packages/workflow-engine/src/engine/workspace-giv.ts` (`GivMounts`) manages per-repository `giv` FUSE mounts, pack-slab repos, crash auto-restart, worker `PATH` shim injection, packfile commit export (`export_git`) on `freeze`/`submit_work`, and zero-`.git` landing trains.
+- Enabled in workflow scripts via `createWorkspace({ key, isolation: "giv", ... })`, `snapshotWorkspace({ key, workspace, label? })` + `createWorkspace({ key, snapshot })`, or `staff_swarm({ workspace: { isolation: "giv" }, ... })`.
+- `packages/workflow-engine/src/engine/workspace-giv.ts` (`GivMounts`) manages per-repository `giv` FUSE mounts, pack-slab repos, crash auto-restart, worker `PATH` shim injection, packfile commit export (`export_git`) on `freeze`/`submit_work`, zero-`.git` landing trains, and automatic `GIV_REPO`/`GIV_SNAPSHOT_ID`/`GIV_TREE_OID` injection + lock-free observation recording on `precheck`/`train`/`check`.
 
 ## Build & Verify
 

@@ -378,6 +378,53 @@ fi
 assert_eq "$(cat "$TMP/standalone-mat/cross_node.txt")" "cross node snap content" "standalone giv materialize content"
 ok "cross-node readonly givd auto-refresh, GIV_LATE_TIMES=1, and standalone giv materialize verified"
 
+echo "=== 12b. CitC + TAP snap_id execution (giv exec daemon/fuse/materialize + cross-node obs cache) ==="
+SNAP2_SHOW="$("$GIV" snap show --repo "$TMP/repo.giv" "$SNAP2_ID")"
+SNAP2_TREE="$(python3 -S -c 'import sys,json; d=json.load(sys.stdin); assert d["snapshot"]["id"]=="'"$SNAP2_ID"'" and d["snapshot"]["tree_oid"]; print(d["snapshot"]["tree_oid"])' <<<"$SNAP2_SHOW")"
+"$GIV" snap list --repo "$TMP/repo.giv" | python3 -S -c 'import sys,json; s=json.load(sys.stdin)["snapshots"]; assert any(x["id"]=="'"$SNAP2_ID"'" for x in s)'
+ok "giv snap show/list works directly against repo.giv without daemon socket"
+
+# 1) Persistent readonly daemon + scratch writable overlay + git shim + atomic obs record
+EXEC_DAEMON="$("$GIV" exec --repo "$TMP/repo.giv" --snapshot "$SNAP2_ID" --daemon-socket "$TMP/givd-ro.sock" --writable --cache-target tap-unit --json -- bash -c '
+  set -euo pipefail
+  [[ "$GIV_SNAPSHOT_ID" == "'"$SNAP2_ID"'" ]]
+  [[ "$GIV_TREE_OID" == "'"$SNAP2_TREE"'" ]]
+  [[ "$GIV_EXEC_MODE" == "daemon" ]]
+  [[ "$(cat cross_node.txt)" == "cross node snap content" ]]
+  [[ "$(git rev-parse --is-inside-work-tree)" == "true" ]]
+  mkdir -p build && echo "built" > build/out.txt
+')"
+python3 -S -c 'import sys,json; d=json.load(sys.stdin); assert d["cached"] is False and d["mode"]=="daemon" and d["status"]=="pass" and d["exit_code"]==0 and d["observation"]["status"]=="pass", d' <<<"$EXEC_DAEMON"
+# Original immutable snapshot must remain untouched!
+[[ ! -e "$TMP/mnt-ro/ro-xnode/build/out.txt" ]] || fail "scratch exec write leaked into immutable snapshot"
+ok "giv exec --daemon-socket --writable ran in scratch overlay over immutable snap_id with git shim"
+
+# 2) Cross-node cache HIT in materialize mode (skips running failing command `false`!)
+EXEC_HIT="$("$GIV" exec --repo "$TMP/repo.giv" --snapshot "$SNAP2_ID" --mode materialize --cache-target tap-unit --skip-if-cached --json -- false)"
+python3 -S -c 'import sys,json; d=json.load(sys.stdin); assert d["cached"] is True and d["status"]=="pass" and d["exit_code"]==0, d' <<<"$EXEC_HIT"
+ok "giv exec --skip-if-cached hit cross-node atomic obs cache without executing command"
+
+# 3) DSec fallback mode (--mode materialize, no /dev/fuse needed) + atomic obs immediately visible on primary givd!
+EXEC_MAT="$("$GIV" exec --repo "$TMP/repo.giv" --snapshot "$SNAP2_ID" --mode materialize --cache-target dsec-fallback --json -- bash -c '
+  set -euo pipefail
+  [[ "$GIV_EXEC_MODE" == "materialize" ]]
+  [[ "$(cat cross_node.txt)" == "cross node snap content" ]]
+')"
+python3 -S -c 'import sys,json; d=json.load(sys.stdin); assert d["cached"] is False and d["mode"]=="materialize" and d["status"]=="pass", d' <<<"$EXEC_MAT"
+OBS_REMOTE="$("$GIV" obs query --control "$TMP/givd.sock" --tree "$SNAP2_TREE" --target dsec-fallback)"
+python3 -S -c 'import sys,json; obs=json.load(sys.stdin)["observations"]; assert len(obs)==1 and obs[0]["status"]=="pass", obs' <<<"$OBS_REMOTE"
+ok "giv exec --mode materialize recorded atomic obs visible immediately on primary givd without refresh"
+
+# 4) Ephemeral self-contained FUSE mode (--mode fuse --writable)
+EXEC_FUSE="$("$GIV" exec --repo "$TMP/repo.giv" --snapshot "$SNAP2_ID" --mode fuse --writable --json -- bash -c '
+  set -euo pipefail
+  [[ "$GIV_EXEC_MODE" == "fuse" ]]
+  [[ "$(cat cross_node.txt)" == "cross node snap content" ]]
+  echo scratch > local_tmp.txt
+')"
+python3 -S -c 'import sys,json; d=json.load(sys.stdin); assert d["cached"] is False and d["mode"]=="fuse" and d["status"]=="pass", d' <<<"$EXEC_FUSE"
+ok "giv exec --mode fuse --writable spawned and cleaned up ephemeral readonly givd cleanly"
+
 echo "=== 13. Pack segment compaction & GC (giv compact --gc) ==="
 # Stop ro daemon first before compacting segments
 "$GIV" ctl --control "$TMP/givd-ro.sock" shutdown >/dev/null 2>&1 || true
