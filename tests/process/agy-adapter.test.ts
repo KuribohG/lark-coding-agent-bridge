@@ -1,9 +1,12 @@
+import { existsSync, readFileSync } from 'node:fs';
 import { chmod, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { AgyAdapter } from '../../src/agent/agy/adapter';
+import { newRunHostKey, probeRunHost, readRunHostInput } from '../../src/agent/run-host';
 import type { AgentEvent } from '../../src/agent/types';
+import { isolateRunHosts } from '../helpers/run-hosts';
 
 const dirs: string[] = [];
 afterEach(async () => { await Promise.all(dirs.splice(0).map(path => rm(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 25 }))); });
@@ -177,4 +180,156 @@ describe('Antigravity process contract', () => {
     const offRecord = JSON.parse(await readFile(join(offH.dir, 'request.json'), 'utf8'));
     expect(offRecord.argv[offRecord.argv.indexOf('--model') + 1]).toBe('gemini-4-pro');
   });
+});
+
+describe.skipIf(process.platform === 'win32')('Antigravity under run hosts', () => {
+  let dir: string;
+  let restoreHosts: (() => Promise<void>) | undefined;
+
+  beforeEach(async () => {
+    dir = await realpath(await mkdtemp(join(tmpdir(), 'agy-run-host-')));
+    restoreHosts = isolateRunHosts(join(dir, 'hosts'));
+  });
+
+  afterEach(async () => {
+    await writeFile(join(dir, 'release'), '').catch(() => {});
+    await restoreHosts?.();
+    await rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  });
+
+  async function hostedAgy() {
+    const binary = join(dir, 'agy-hosted.mjs');
+    await writeFile(binary, `#!${process.execPath}
+import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const argv = process.argv.slice(2);
+if (argv.includes('--version')) { console.log('1.5.22'); process.exit(0); }
+const dir = ${JSON.stringify(dir)};
+const emit = (value, done) => process.stdout.write(JSON.stringify(value) + '\\n', done);
+appendFileSync(join(dir, 'pids.log'), process.pid + '\\n');
+let input = '';
+process.stdin.on('data', chunk => { input += chunk; });
+process.stdin.on('end', () => {
+  writeFileSync(join(dir, 'request.json'), JSON.stringify({ argv, input }));
+  emit({ event: 'init', conversation_id: 'agy-hosted', init: { cwd: process.cwd(), model: 'gemini-4-carbon' } });
+  emit({ event: 'step_update', step_update: { conversation_id: 'agy-hosted', step_index: 1, state: 'ACTIVE', step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', parameters: { CommandLine: 'sleep 5' } } } });
+  emit({ event: 'step_update', step_update: { conversation_id: 'agy-hosted', step_index: 2, state: 'ACTIVE', step_type: 'agent_response', text_delta: 'working' } });
+  const timer = setInterval(() => {
+    if (!existsSync(join(dir, 'release'))) return;
+    clearInterval(timer);
+    emit({ event: 'step_update', step_update: { conversation_id: 'agy-hosted', step_index: 1, state: 'DONE', step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', output: 'ok\\n' } } });
+    emit({ event: 'step_update', step_update: { conversation_id: 'agy-hosted', step_index: 3, state: 'DONE', step_type: 'agent_response', text_delta: 'finished after restart', usage: { input_tokens: 10, output_tokens: 4, cache_read_tokens: 2, thinking_tokens: 1 } } });
+    emit({ event: 'result', result: { status: 'SUCCESS', conversation_id: 'agy-hosted', response: 'finished after restart' } }, () => process.exit(0));
+  }, 20);
+});
+`);
+    await chmod(binary, 0o755);
+    const adapter = new AgyAdapter({ binary, systemPrompt: 'HOSTED AGY PROMPT' });
+    const pids = async () => (await readFile(join(dir, 'pids.log'), 'utf8')).trim().split('\n').filter(Boolean).map(Number);
+    return { adapter, pids };
+  }
+
+  async function next<T extends AgentEvent['type']>(
+    iterator: AsyncIterator<AgentEvent>,
+    type: T,
+  ): Promise<Extract<AgentEvent, { type: T }>> {
+    for (;;) {
+      const result = await iterator.next();
+      if (result.done) throw new Error(`stream ended before ${type}`);
+      if (result.value.type === type) return result.value as Extract<AgentEvent, { type: T }>;
+    }
+  }
+
+  async function until(predicate: () => boolean | Promise<boolean>, timeoutMs = 5000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (!await predicate()) {
+      if (Date.now() > deadline) throw new Error('condition not reached');
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+  }
+
+  function alive(pid: number): boolean {
+    try { process.kill(pid, 0); } catch { return false; }
+    try { return readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1]?.[0] !== 'Z'; } catch { return true; }
+  }
+
+  it('keeps a run alive across a shutdown and replays it to the next bridge process', async () => {
+    const agy = await hostedAgy();
+    const key = newRunHostKey();
+    const options = { runId: 'agy-hosted', prompt: 'hosted prompt', cwd: dir };
+    const first = (await agy.adapter.prepareRun({ ...options, host: { key } })).start();
+    expect(first.detachOnShutdown).toBe(true);
+    const stream = first.events[Symbol.asyncIterator]();
+    expect(await next(stream, 'system')).toMatchObject({ sessionId: 'agy-hosted' });
+    expect(await next(stream, 'tool_use')).toMatchObject({ name: 'run_command' });
+    await until(() => existsSync(join(dir, 'request.json')));
+
+    await first.stop('shutdown');
+    const tail: AgentEvent[] = [];
+    for (let step = await stream.next(); !step.done; step = await stream.next()) tail.push(step.value);
+    expect(tail.at(-1)).toMatchObject({ type: 'done', terminationReason: 'interrupted' });
+
+    const [pid] = await agy.pids();
+    expect(alive(pid!)).toBe(true);
+    expect(await probeRunHost(key)).toBe('running');
+
+    const second = (await agy.adapter.prepareRun({ ...options, host: { key, attach: true } })).start();
+    const replayed = collect(second.events);
+    await writeFile(join(dir, 'release'), '');
+    const events = await replayed;
+    expect(events).toContainEqual({ type: 'system', sessionId: 'agy-hosted', cwd: dir, model: 'gemini-4-carbon' });
+    expect(events).toContainEqual({ type: 'final_text', content: 'finished after restart' });
+    expect(events.at(-1)).toEqual({ type: 'done', sessionId: 'agy-hosted', terminationReason: 'normal' });
+    expect(await second.waitForExit(3000)).toBe(true);
+    expect(await agy.pids()).toEqual([pid]);
+    expect(readRunHostInput(key).filter(line => line.includes('hosted prompt'))).toHaveLength(1);
+  }, 20_000);
+
+  it('delivers a run that finished while no bridge was attached', async () => {
+    const agy = await hostedAgy();
+    const key = newRunHostKey();
+    const options = { runId: 'agy-hosted', prompt: 'hosted prompt', cwd: dir };
+    const first = (await agy.adapter.prepareRun({ ...options, host: { key } })).start();
+    const stream = first.events[Symbol.asyncIterator]();
+    await next(stream, 'system');
+    await first.stop('shutdown');
+    while (!(await stream.next()).done) { /* drained */ }
+
+    await writeFile(join(dir, 'release'), '');
+    await until(async () => await probeRunHost(key) === 'exited');
+
+    const second = (await agy.adapter.prepareRun({ ...options, host: { key, attach: true } })).start();
+    const events = await collect(second.events);
+    expect(events).toContainEqual({ type: 'final_text', content: 'finished after restart' });
+    expect(events.at(-1)).toEqual({ type: 'done', sessionId: 'agy-hosted', terminationReason: 'normal' });
+  }, 20_000);
+
+  it('preserves input queued before the first connection when shutdown starts immediately', async () => {
+    const agy = await hostedAgy();
+    const key = newRunHostKey();
+    const options = { runId: 'agy-hosted', prompt: 'hosted prompt', cwd: dir };
+    const first = (await agy.adapter.prepareRun({ ...options, host: { key } })).start();
+    await first.stop('shutdown');
+    expect(readRunHostInput(key).filter(line => line.includes('hosted prompt'))).toHaveLength(1);
+
+    const second = (await agy.adapter.prepareRun({ ...options, host: { key, attach: true } })).start();
+    await writeFile(join(dir, 'release'), '');
+    const events = await collect(second.events);
+    expect(events).toContainEqual({ type: 'final_text', content: 'finished after restart' });
+    expect(events.at(-1)).toEqual({ type: 'done', sessionId: 'agy-hosted', terminationReason: 'normal' });
+    expect(readRunHostInput(key).filter(line => line.includes('hosted prompt'))).toHaveLength(1);
+  }, 20_000);
+
+  it('ends the agent when stopped for a non-shutdown reason', async () => {
+    const agy = await hostedAgy();
+    const key = newRunHostKey();
+    const run = (await agy.adapter.prepareRun({ runId: 'agy-hosted', prompt: 'hosted prompt', cwd: dir, host: { key } })).start();
+    const stream = run.events[Symbol.asyncIterator]();
+    await next(stream, 'system');
+    const [pid] = await agy.pids();
+    await run.stop('cancelled');
+    while (!(await stream.next()).done) { /* drained */ }
+    expect(await run.waitForExit(3000)).toBe(true);
+    await until(() => !alive(pid!));
+  }, 20_000);
 });

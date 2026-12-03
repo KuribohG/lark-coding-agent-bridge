@@ -94,6 +94,10 @@ reported, not retried with another account.
   protocol does not supply a correlated active-turn acknowledgement.
 - Stop uses SIGINT, followed by bounded process-tree termination. Runs with a
   deadline use the existing independent deadline supervisor.
+- On Linux and macOS, active runs execute under the detached run host
+  (`bin/run-host.mjs`), so a bridge restart detaches without interrupting `agy`
+  and reattaches to replay journaled output (or deliver a result that finished
+  while no bridge was attached).
 - Only `full` access is advertised. The CLI can silently ignore an unavailable
   sandbox, so Bridge rejects `read-only` and `workspace` instead of claiming
   those restrictions are enforced.

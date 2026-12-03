@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { callWorkflow, type WorkflowRoot } from '@kuribohg/agent-workflows';
+import { AgyAdapter } from '../../src/agent/agy/adapter';
 import { ClaudeAdapter } from '../../src/agent/claude/adapter';
 import { PiAdapter } from '../../src/agent/pi/adapter';
 import type { RunPolicyAllow } from '../../src/policy/run-policy';
@@ -83,6 +84,27 @@ const timer = setInterval(() => {
 }, 20);
 `;
 
+// The same worker as an Antigravity CLI in stream-json mode: stdin carries one
+// prompt then closes, and the process finishes once the test releases it.
+const FAKE_AGY = `
+import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
+if (process.argv.includes('--version')) { console.log('1.5.22'); process.exit(0); }
+const dir = process.env.FAKE_DIR;
+const out = (value, done) => process.stdout.write(JSON.stringify(value) + '\\n', done);
+appendFileSync(dir + '/pids.log', process.pid + '\\n');
+appendFileSync(dir + '/cwd.log', process.cwd() + '\\n');
+writeFileSync(dir + '/env.json', JSON.stringify(Object.fromEntries(Object.entries(process.env).filter(([name]) => name.startsWith('AGENT_WORKFLOW_')))));
+process.stdin.resume();
+process.stdin.on('end', () => {
+  out({ event: 'init', conversation_id: 'worker-session', init: { cwd: process.cwd() } });
+  const timer = setInterval(() => {
+    if (!existsSync(dir + '/release')) return;
+    clearInterval(timer);
+    out({ event: 'result', result: { status: 'SUCCESS', conversation_id: 'worker-session', response: 'worker finished after restart' } }, () => process.exit(0));
+  }, 20);
+});
+`;
+
 describe.skipIf(process.platform === 'win32')('workflow workers under run hosts', () => {
   let tmp: TmpProfile;
   let previousRoot: string | undefined;
@@ -157,15 +179,20 @@ describe.skipIf(process.platform === 'win32')('workflow workers under run hosts'
     await until(() => expect(readdirSync(process.env.LARK_RUN_HOST_DIR!)).toEqual([]));
   }, 40_000);
 
-  it.each(['claude', 'pi'] as const)('keeps a %s worker running in its managed worktree across a bridge restart, and holds the worktree for it meanwhile', async kind => {
+  it.each(['claude', 'pi', 'agy'] as const)('keeps a %s worker running in its managed worktree across a bridge restart, and holds the worktree for it meanwhile', async kind => {
     const git = async (cwd: string, ...argv: string[]) => (await promisify(execFile)('git', argv, { cwd })).stdout.trim();
     const repo = join(await realpath(tmp.root), 'repo');
     await mkdir(repo);
     await git(repo, 'init', '-b', 'main'); await git(repo, 'config', 'user.name', 'Test'); await git(repo, 'config', 'user.email', 'test@localhost');
     await writeFile(join(repo, 'README'), 'base\n'); await git(repo, 'add', '.'); await git(repo, 'commit', '-m', 'base');
     const binary = join(tmp.root, `fake-${kind}.mjs`);
-    await writeFile(binary, `#!${process.execPath}\n${kind === 'pi' ? FAKE_PI : FAKE_CLAUDE}`, { mode: 0o700 });
-    const adapter = kind === 'pi' ? new PiAdapter({ binary, env: { FAKE_DIR: tmp.root } }) : new ClaudeAdapter({ binary, env: { FAKE_DIR: tmp.root } });
+    const script = kind === 'pi' ? FAKE_PI : kind === 'agy' ? FAKE_AGY : FAKE_CLAUDE;
+    await writeFile(binary, `#!${process.execPath}\n${script}`, { mode: 0o700 });
+    const adapter = kind === 'pi'
+      ? new PiAdapter({ binary, env: { FAKE_DIR: tmp.root } })
+      : kind === 'agy'
+        ? new AgyAdapter({ binary, env: { FAKE_DIR: tmp.root } })
+        : new ClaudeAdapter({ binary, env: { FAKE_DIR: tmp.root } });
     const root: WorkflowRoot = { scopeId: 'topic', profile: 'default', agentKind: kind, cwdRealpath: repo,
       policyFingerprint: 'policy', catalogBinding: 'root', modelSettings: {} };
     const policy: RunPolicyAllow = { ok: true, prompt: '', requestedCwd: repo, cwdRealpath: repo,
