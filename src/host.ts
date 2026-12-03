@@ -28,7 +28,7 @@ export type { ClaudeAdapterOptions, ClaudeAuthMode } from './agent/claude/adapte
 export { CodexAdapter } from './agent/codex/adapter';
 export type { CodexAdapterOptions, CodexAuthMode } from './agent/codex/adapter';
 export { AgyAdapter } from './agent/agy/adapter';
-export type { AgyAdapterOptions, AgyAuthMode } from './agent/agy/adapter';
+export type { AgyAdapterOptions, AgyAuthMode, AgyTransport } from './agent/agy/adapter';
 export { ModelProviderRegistry, NATIVE_MODEL_PROVIDER } from './model-provider/provider';
 export type { ModelProviderOption, ModelProviderSelection, ResolvedModelProvider } from './model-provider/provider';
 export { normalizeModelService } from './model-service/config';

@@ -9,24 +9,26 @@ import { withExecutionContract } from '../execution';
 import { parseEffort } from '../model-settings';
 import { append1mSuffix, resolveModelArg, strip1mSuffix, validateModelId } from '../models';
 import { startProcessRun } from '../process-run';
+import { readRunHostInput } from '../run-host';
 import { resolveSystemPrompt, type AgentSystemPrompt } from '../system-prompt';
 import type { AgentAdapter, AgentBotIdentity, AgentExecutionCapabilities, AgentRun, AgentRunOptions } from '../types';
+import { startAgyAcpRun } from './acp';
+import { agyExecutionCapabilities } from './capabilities';
+import type { AgyTransport } from './config';
 import { AgyStreamTranslator } from './stream-json';
 import { agyProviderLaunch, DEFAULT_AGY_CONTEXT_WINDOW } from './provider';
 
 export type AgyAuthMode = AgentAuthMode;
+export type { AgyTransport };
 
 export const AGY_OAUTH_SCRUB_ENV = Object.freeze([
   'GEMINI_API_KEY',
   'GOOGLE_GEMINI_BASE_URL',
 ] as const);
 
-export const AGY_EXECUTION_CAPABILITIES: AgentExecutionCapabilities = Object.freeze({
-  finalAnswer: 'separate-event', input: 'unsupported',
-});
-
 export interface AgyAdapterOptions {
   binary?: string;
+  transport?: AgyTransport;
   authMode?: AgyAuthMode;
   /** Explicit Gemini API key used in `api_key` mode (injected as GEMINI_API_KEY). */
   apiKey?: string;
@@ -43,15 +45,24 @@ export interface AgyAdapterOptions {
   unsetEnv?: readonly string[];
   env?: NodeJS.ProcessEnv;
   systemPrompt?: AgentSystemPrompt;
+  /** Override ACP steer acknowledgement timeout in milliseconds (primarily for tests). */
+  steerAckTimeoutMs?: number;
 }
 
 export class AgyAdapter implements AgentAdapter {
   readonly id = 'agy';
   readonly displayName = 'Antigravity CLI';
-  readonly capabilities = AGY_EXECUTION_CAPABILITIES;
+  readonly capabilities: AgentExecutionCapabilities;
+  private readonly transport: AgyTransport;
   private botIdentity?: AgentBotIdentity;
 
-  constructor(private readonly options: AgyAdapterOptions = {}) {}
+  constructor(private readonly options: AgyAdapterOptions = {}) {
+    if (options.transport !== undefined && options.transport !== 'stream-json' && options.transport !== 'acp') {
+      throw new Error(`Unsupported Antigravity transport: ${String(options.transport)}`);
+    }
+    this.transport = options.transport ?? 'acp';
+    this.capabilities = agyExecutionCapabilities(this.transport);
+  }
   setBotIdentity(identity: AgentBotIdentity): void { this.botIdentity = identity; }
   async isAvailable(): Promise<boolean> { return (await this.checkAvailability()).ok; }
   checkAvailability(): Promise<AgentAvailability> {
@@ -72,7 +83,7 @@ export class AgyAdapter implements AgentAdapter {
   async prepareRun(input: AgentRunOptions): Promise<PreparedAgentRun> {
     const context1m = input.context1m ?? this.options.context1m;
     const rawModel = resolveModelArg('agy', input.model ?? this.options.model);
-    const model = resolveAgyEffectiveModel(rawModel, this.options.authMode, context1m);
+    const model = resolveAgyEffectiveModel(rawModel, this.options.authMode, context1m, this.transport);
     const options = snapshotRunOptions({
       ...input,
       ...(model !== undefined ? { model } : {}),
@@ -98,7 +109,7 @@ export class AgyAdapter implements AgentAdapter {
       || readEnvCI(this.options.env, 'GOOGLE_GEMINI_BASE_URL')
       || readEnvCI(options.env, 'GOOGLE_GEMINI_BASE_URL');
     const rawRequested = resolveModelArg('agy', options.model ?? this.options.model);
-    const requestedModel = resolveAgyEffectiveModel(rawRequested, authMode, context1m);
+    const requestedModel = resolveAgyEffectiveModel(rawRequested, authMode, context1m, this.transport);
     if (requestedModel) validateModelId(requestedModel);
 
     let customLaunch: {
@@ -135,30 +146,8 @@ export class AgyAdapter implements AgentAdapter {
     }
 
     const activeLaunch = provider ?? customLaunch;
-    const settingsObj = {
-      ...activeLaunch?.settings,
-      artifactReviewPolicy: 'always-proceed',
-      allowNonWorkspaceAccess: sandbox === 'danger-full-access',
-    };
-    const args = ['--input-format', 'stream-json', '--output-format', 'stream-json',
-      '--disable-slash-commands', '--print-timeout', '0'];
-    if (sandbox === 'read-only') {
-      args.push('--mode', 'plan');
-    } else if (sandbox === 'workspace-write') {
-      args.push('--sandbox', '--dangerously-skip-permissions');
-      const dirs = [...new Set((options.additionalDirs ?? this.options.additionalDirs ?? []).map((d) => d.trim()).filter(Boolean))];
-      for (const dir of dirs) args.push('--add-dir', dir);
-    } else {
-      args.push('--dangerously-skip-permissions');
-    }
-    args.push('--settings', JSON.stringify(settingsObj));
-    if (options.sessionId) args.push('--conversation', options.sessionId);
-    const model = provider?.model ?? customLaunch?.model ?? requestedModel;
-    if (model) args.push('--model', model);
-    if (options.reasoningEffort) args.push('--effort', parseEffort(options.reasoningEffort, 'agy')!);
+    const additionalDirs = [...new Set((options.additionalDirs ?? this.options.additionalDirs ?? []).map((d) => d.trim()).filter(Boolean))];
     const instructions = options.systemPrompt ?? resolveSystemPrompt(this.options.systemPrompt, this.botIdentity);
-    const attachments = options.images?.length ? `\n\nAttached image files (absolute paths):\n${JSON.stringify(options.images)}` : '';
-    const content = `${instructions}\n\n${options.prompt}${attachments}`;
 
     let spawnEnv: NodeJS.ProcessEnv;
     if (authMode === 'oauth') {
@@ -186,6 +175,50 @@ export class AgyAdapter implements AgentAdapter {
       );
     }
 
+    const effectiveTransport = options.host?.attach
+      ? detectHostedTransport(options.host.key, this.transport)
+      : this.transport;
+    if (effectiveTransport === 'acp') {
+      // ACP does not load customModelsConfig; forward the provider's underlying model ID directly.
+      const acpModel = options.modelProvider?.model
+        ?? (rawRequested ? strip1mSuffix(rawRequested) : undefined);
+      if (acpModel) validateModelId(acpModel);
+      return withExecutionContract(startAgyAcpRun({
+        binary: this.options.binary ?? 'agy',
+        opts: options,
+        env: spawnEnv,
+        sandbox,
+        additionalDirs,
+        model: acpModel,
+        instructions,
+        stopGraceMs: options.stopGraceMs ?? 1000,
+        ackTimeoutMs: this.options.steerAckTimeoutMs,
+      }), agyExecutionCapabilities('acp'));
+    }
+
+    const settingsObj = {
+      ...activeLaunch?.settings,
+      artifactReviewPolicy: 'always-proceed',
+      allowNonWorkspaceAccess: sandbox === 'danger-full-access',
+    };
+    const args = ['--input-format', 'stream-json', '--output-format', 'stream-json',
+      '--disable-slash-commands', '--print-timeout', '0'];
+    if (sandbox === 'read-only') {
+      args.push('--mode', 'plan');
+    } else if (sandbox === 'workspace-write') {
+      args.push('--sandbox', '--dangerously-skip-permissions');
+      for (const dir of additionalDirs) args.push('--add-dir', dir);
+    } else {
+      args.push('--dangerously-skip-permissions');
+    }
+    args.push('--settings', JSON.stringify(settingsObj));
+    if (options.sessionId) args.push('--conversation', options.sessionId);
+    const model = provider?.model ?? customLaunch?.model ?? requestedModel;
+    if (model) args.push('--model', model);
+    if (options.reasoningEffort) args.push('--effort', parseEffort(options.reasoningEffort, 'agy')!);
+    const attachments = options.images?.length ? `\n\nAttached image files (absolute paths):\n${JSON.stringify(options.images)}` : '';
+    const content = `${instructions}\n\n${options.prompt}${attachments}`;
+
     return withExecutionContract(startProcessRun({
       agent: this.id, runId: options.runId, command: this.options.binary ?? 'agy', args,
       cwd: options.cwd!, env: spawnEnv,
@@ -193,13 +226,22 @@ export class AgyAdapter implements AgentAdapter {
       translator: new AgyStreamTranslator(options.answerIncludesInterimText === true), strictJson: true,
       deadlineAt: options.deadlineAt, execSandbox: options.execSandbox, signalCell: options.signalCell,
       host: options.host, stopGraceMs: options.stopGraceMs ?? 1000, stopSignal: 'SIGINT',
-    }), this.capabilities);
+    }), agyExecutionCapabilities('stream-json'));
   }
 }
 
 function validateRun(options: AgentRunOptions, adapterOptions: AgyAdapterOptions): void {
   if (!options.cwd) throw new Error('cwd is required for AgyAdapter.run');
-  if (options.forkSession) throw new Error('Antigravity headless mode does not support conversation forks');
+  if (options.forkSession) {
+    const transport = options.host?.attach
+      ? detectHostedTransport(options.host.key, adapterOptions.transport ?? 'acp')
+      : (adapterOptions.transport ?? 'acp');
+    if (transport === 'acp') {
+      if (!options.sessionId) throw new Error('Antigravity ACP conversation fork requires a parent session');
+    } else {
+      throw new Error('Antigravity headless mode does not support conversation forks');
+    }
+  }
   if (adapterOptions.authMode === 'oauth' && options.modelProvider) {
     throw new Error('Antigravity oauth mode cannot be combined with a modelProvider binding');
   }
@@ -228,8 +270,13 @@ function resolveAgyEffectiveModel(
   rawModel: string | undefined,
   authMode: AgyAuthMode | undefined,
   context1m: boolean | undefined,
+  transport: AgyTransport = 'acp',
 ): string | undefined {
   if (!rawModel) return undefined;
+  if (transport === 'acp') {
+    // ACP uses Antigravity's built-in 1M Gemini slugs; never append `[1m]`.
+    return strip1mSuffix(rawModel);
+  }
   if (authMode === 'api_key') {
     if (context1m === true) return append1mSuffix(rawModel);
     if (context1m === false) return strip1mSuffix(rawModel);
@@ -237,6 +284,17 @@ function resolveAgyEffectiveModel(
   }
   // Google OAuth Gemini models are natively 1M; never append `[1m]` to their model ID.
   return context1m !== undefined ? strip1mSuffix(rawModel) : rawModel;
+}
+
+function detectHostedTransport(key: string, fallback: AgyTransport): AgyTransport {
+  for (const line of readRunHostInput(key)) {
+    try {
+      const parsed = JSON.parse(line) as Record<string, unknown>;
+      if (parsed.jsonrpc === '2.0') return 'acp';
+      if (parsed.event === 'user') return 'stream-json';
+    } catch { /* ignore malformed lines */ }
+  }
+  return fallback;
 }
 
 function readEnvCI(env: Readonly<NodeJS.ProcessEnv> | undefined, name: string): string | undefined {

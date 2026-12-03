@@ -154,6 +154,7 @@ function checkLaunch(value: unknown, agent: string, path: string): void {
     if (typeof v !== kind) throw new Error(`${path}.${k}: expected ${kind}`);
     if (k === 'transport' && agent === 'codex' && v !== 'app-server') throw new Error(`${path}.transport: Codex exec transport has been removed; use app-server`);
     if (k === 'transport' && agent === 'pi' && v !== 'cli' && v !== 'sdk') throw new Error(`${path}.transport: expected cli or sdk`);
+    if (k === 'transport' && agent === 'agy' && v !== 'stream-json' && v !== 'acp') throw new Error(`${path}.transport: expected stream-json or acp`);
     if (k === 'sessionPersistence' && v !== 'file' && v !== 'memory') throw new Error(`${path}.sessionPersistence: expected file or memory`);
     if (k === 'appServerMode' && !['daemon', 'per-run'].includes(v)) {
       throw new Error(`${path}.${k}: expected daemon or per-run`);

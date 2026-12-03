@@ -84,24 +84,39 @@ const timer = setInterval(() => {
 }, 20);
 `;
 
-// The same worker as an Antigravity CLI in stream-json mode: stdin carries one
-// prompt then closes, and the process finishes once the test releases it.
+// The same worker as an Antigravity CLI in default ACP mode: JSON-RPC 2.0 over
+// stdio, finishing the active prompt once the test releases it and exiting on stdin EOF.
 const FAKE_AGY = `
 import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
 if (process.argv.includes('--version')) { console.log('1.5.22'); process.exit(0); }
 const dir = process.env.FAKE_DIR;
-const out = (value, done) => process.stdout.write(JSON.stringify(value) + '\\n', done);
+const out = value => process.stdout.write(JSON.stringify(value) + '\\n');
 appendFileSync(dir + '/pids.log', process.pid + '\\n');
 appendFileSync(dir + '/cwd.log', process.cwd() + '\\n');
 writeFileSync(dir + '/env.json', JSON.stringify(Object.fromEntries(Object.entries(process.env).filter(([name]) => name.startsWith('AGENT_WORKFLOW_')))));
-process.stdin.resume();
-process.stdin.on('end', () => {
-  out({ event: 'init', conversation_id: 'worker-session', init: { cwd: process.cwd() } });
-  const timer = setInterval(() => {
-    if (!existsSync(dir + '/release')) return;
-    clearInterval(timer);
-    out({ event: 'result', result: { status: 'SUCCESS', conversation_id: 'worker-session', response: 'worker finished after restart' } }, () => process.exit(0));
-  }, 20);
+let timer = null;
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', line => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') out({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } });
+  else if (msg.method === 'authenticate') out({ jsonrpc: '2.0', id: msg.id, result: {} });
+  else if (msg.method === 'session/new') out({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'worker-session', models: { currentModelId: 'gemini-4-carbon' }, configOptions: [] } });
+  else if (msg.method === 'session/prompt') {
+    const promptId = msg.id;
+    timer = setInterval(() => {
+      if (!existsSync(dir + '/release')) return;
+      clearInterval(timer);
+      timer = null;
+      out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'worker-session', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'worker finished after restart' } } } });
+      out({ jsonrpc: '2.0', id: promptId, result: { stopReason: 'end_turn' } });
+    }, 20);
+  }
+});
+rl.on('close', () => {
+  if (timer) clearInterval(timer);
+  process.exit(0);
 });
 `;
 

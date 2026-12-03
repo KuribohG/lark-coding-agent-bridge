@@ -27,7 +27,8 @@ it.skipIf(!binary || (!oauth && !configPath) || !workspace || !selection)('runs 
   if (!oauth) expect(provider?.agy).toBeDefined();
   await mkdir(workspace!, { recursive: true });
   const env = oauth ? Object.fromEntries(['GEMINI_API_KEY','GOOGLE_API_KEY','GOOGLE_GEMINI_BASE_URL','GOOGLE_VERTEX_BASE_URL','GOOGLE_GENAI_USE_VERTEXAI','GOOGLE_GENAI_USE_GCA','AGY_ADC_AUTH','GEMINI_CLI_AUTH_OVERRIDE'].map(key => [key, ''])) : undefined;
-  const adapter = new AgyAdapter({ binary, env, systemPrompt: 'Follow the test instructions exactly. Do not contact messaging services or modify files.' });
+  const transport = process.env.LARK_TEST_AGY_TRANSPORT === 'acp' ? 'acp' : 'stream-json';
+  const adapter = new AgyAdapter({ binary, transport, env, systemPrompt: 'Follow the test instructions exactly. Do not contact messaging services or modify files.' });
   const options = { runId: 'native-smoke', cwd: workspace!, sandbox: 'danger-full-access' as const,
     model: provider?.model || selection, modelProvider: provider, reasoningEffort: 'medium' as const,
     prompt: 'Use run_command to execute exactly: printf "bridge-agy-smoke-6241\\n". Then reply with the printed marker. Do not run other commands or read files.' };

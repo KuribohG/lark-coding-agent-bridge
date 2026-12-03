@@ -290,21 +290,42 @@ describe('per-harness auth hygiene and host exports', () => {
       const script = join(dir, 'fake-agy.mjs');
       await writeFile(script, `
         import { writeFileSync } from 'node:fs';
+        import { createInterface } from 'node:readline';
         const argv = process.argv.slice(2);
-        if (argv.includes('--version')) { console.log('1.4.10'); process.exit(0); }
-        let input = '';
-        process.stdin.on('data', (c) => { input += c; });
-        process.stdin.on('end', () => {
-          writeFileSync(${JSON.stringify(recordPath)}, JSON.stringify({
-            argv,
-            env: {
-              GEMINI_API_KEY: process.env.GEMINI_API_KEY,
-              GOOGLE_GEMINI_BASE_URL: process.env.GOOGLE_GEMINI_BASE_URL,
-            },
-          }));
-          console.log(JSON.stringify({ event: 'init', conversation_id: 'agy-1', init: {} }));
-          console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', conversation_id: 'agy-1', response: 'ok' } }));
-        });
+        if (argv.includes('--version')) { console.log('1.5.22'); process.exit(0); }
+        const save = () => writeFileSync(${JSON.stringify(recordPath)}, JSON.stringify({
+          argv,
+          env: {
+            GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+            GOOGLE_GEMINI_BASE_URL: process.env.GOOGLE_GEMINI_BASE_URL,
+          },
+        }));
+        if (argv[0] === 'acp') {
+          const send = msg => process.stdout.write(JSON.stringify(msg) + '\\n');
+          const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+          rl.on('line', line => {
+            if (!line.trim()) return;
+            const msg = JSON.parse(line);
+            save();
+            if (msg.method === 'initialize') send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } });
+            else if (msg.method === 'authenticate') send({ jsonrpc: '2.0', id: msg.id, result: {} });
+            else if (msg.method === 'session/new') send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-acp-1', models: { currentModelId: 'gemini-4-carbon' }, configOptions: [] } });
+            else if (msg.method === 'session/set_config_option' || msg.method === 'session/set_model') send({ jsonrpc: '2.0', id: msg.id, result: {} });
+            else if (msg.method === 'session/prompt') {
+              send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'agy-acp-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } } } });
+              send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+            }
+          });
+          rl.on('close', () => process.exit(0));
+        } else {
+          let input = '';
+          process.stdin.on('data', (c) => { input += c; });
+          process.stdin.on('end', () => {
+            save();
+            console.log(JSON.stringify({ event: 'init', conversation_id: 'agy-1', init: {} }));
+            console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', conversation_id: 'agy-1', response: 'ok' } }));
+          });
+        }
       `);
       const binary = await writeNodeFixtureLauncher(dir, 'fake-agy', script);
       return { binary, recordPath };
@@ -335,17 +356,34 @@ describe('per-harness auth hygiene and host exports', () => {
       const oauthAdapter = new AgyAdapter({ binary, authMode: 'oauth' });
       await collect((await oauthAdapter.prepareRun({ runId: 'r-oauth', cwd: dir, prompt: 'hi' })).start().events);
       const oauthRecord = JSON.parse(await readFile(recordPath, 'utf8'));
+      expect(oauthRecord.argv[0]).toBe('acp');
       expect(oauthRecord.env).toEqual({});
       expect(process.env.GEMINI_API_KEY).toBe('ambient-gemini-key');
 
-      const apiKeyAdapter = new AgyAdapter({
+      const apiKeyAcpAdapter = new AgyAdapter({
         binary,
+        authMode: 'api_key',
+        apiKey: 'explicit-gemini-key',
+        baseUrl: 'https://gemini-gw.example',
+        model: 'gemini-4-carbon',
+      });
+      await collect((await apiKeyAcpAdapter.prepareRun({ runId: 'r-apikey-acp', cwd: dir, prompt: 'hi' })).start().events);
+      const apiKeyAcpRecord = JSON.parse(await readFile(recordPath, 'utf8'));
+      expect(apiKeyAcpRecord.argv[0]).toBe('acp');
+      expect(apiKeyAcpRecord.env).toEqual({
+        GEMINI_API_KEY: 'explicit-gemini-key',
+        GOOGLE_GEMINI_BASE_URL: 'https://gemini-gw.example',
+      });
+
+      const apiKeyStreamAdapter = new AgyAdapter({
+        binary,
+        transport: 'stream-json',
         authMode: 'api_key',
         apiKey: 'explicit-gemini-key',
         baseUrl: 'https://gemini-gw.example',
         model: 'google/gemini-2.5-flash',
       });
-      await collect((await apiKeyAdapter.prepareRun({ runId: 'r-apikey', cwd: dir, prompt: 'hi' })).start().events);
+      await collect((await apiKeyStreamAdapter.prepareRun({ runId: 'r-apikey', cwd: dir, prompt: 'hi' })).start().events);
       const apiKeyRecord = JSON.parse(await readFile(recordPath, 'utf8'));
       expect(apiKeyRecord.env).toEqual({
         GEMINI_API_KEY: 'explicit-gemini-key',

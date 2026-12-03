@@ -175,7 +175,7 @@ const AGY_SPEC: AgentBackendSpec = Object.freeze({
   defaultCommand: 'agy',
   commandEnv: 'LARK_CHANNEL_AGY_BIN',
   launchRequired: true,
-  launchKeys: Object.freeze([...COMMON_AGENT_LAUNCH_KEYS, 'authMode']),
+  launchKeys: Object.freeze([...COMMON_AGENT_LAUNCH_KEYS, 'transport', 'authMode']),
   includeStateDirectoryInPolicy: false,
   sessionKind: 'agy-session',
   sessionIdField: 'sessionId',

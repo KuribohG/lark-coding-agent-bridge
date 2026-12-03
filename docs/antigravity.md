@@ -28,6 +28,7 @@ contextWindow = 1048576
 
 [agents.agy.launch]
 binaryPath = "agy"
+# transport = "acp"  # optional: full-duplex JSON-RPC (`agy acp`), supports mid-turn steering & native images (built-in model IDs only)
 
 [agents.agy.run]
 provider = "high-five-ai"          # or "native" to keep agy's own Google login
@@ -86,26 +87,38 @@ reported, not retried with another account.
 
 ## Execution contract
 
-- One prompt is submitted on stdin per process. Replies and tool activity use
-  `stream-json`; only `result.response` is the final answer.
+- Default `transport = "acp"` (`[agents.agy.launch]`): runs one `agy acp`
+  JSON-RPC 2.0 stdio server per run (`input: 'active-turn'`). Follow-up messages
+  sent while a turn is active steer the running turn via `session/prompt`,
+  images are attached natively as base64 content blocks, conversation forks
+  (`session/fork`) and protocol-level cancellation (`session/cancel`) are
+  supported, and host system instructions are injected through
+  `_meta.antigravity.systemPrompt.append`. Note: `agy acp` does not load
+  `customModelsConfig` aliases and only accepts Antigravity's built-in model
+  IDs (which still route through `GOOGLE_GEMINI_BASE_URL` + `GEMINI_API_KEY`).
+- Optional `transport = "stream-json"`: one prompt is submitted on stdin per
+  process, supporting `--settings` `customModelsConfig` and `[1m]` custom model
+  aliases. Replies and tool activity use `stream-json`; only `result.response`
+  is the final answer. Text sent during an active task queues for the next turn
+  because the headless protocol does not supply a correlated active-turn
+  acknowledgement.
 - The native conversation ID is persisted and explicitly resumed with
-  `--conversation`. Shared working directories never imply “resume latest.”
-- Text sent during an active task queues for the next turn. The headless input
-  protocol does not supply a correlated active-turn acknowledgement.
-- Stop uses SIGINT, followed by bounded process-tree termination. Runs with a
-  deadline use the existing independent deadline supervisor.
-- On Linux and macOS, active runs execute under the detached run host
-  (`bin/run-host.mjs`), so a bridge restart detaches without interrupting `agy`
-  and reattaches to replay journaled output (or deliver a result that finished
-  while no bridge was attached).
+  `session/resume` (`acp`) or `--conversation` (`stream-json`). Shared working
+  directories never imply “resume latest.”
+- Stop uses `session/cancel` (`acp`) or SIGINT (`stream-json`), followed by
+  bounded process-tree termination. Runs with a deadline use the existing
+  independent deadline supervisor.
+- On Linux and macOS, active runs of both transports execute under the detached
+  run host (`bin/run-host.mjs`), so a bridge restart detaches without
+  interrupting `agy` and reattaches to replay journaled output (or deliver a
+  result that finished while no bridge was attached).
 - Only `full` access is advertised. The CLI can silently ignore an unavailable
   sandbox, so Bridge rejects `read-only` and `workspace` instead of claiming
   those restrictions are enforced.
-- Native headless approval/control requests and conversation forks are not
-  supported. Permission denials appear in progress and tool results; exit code
-  zero alone is not a completion signal.
-- Images are supplied as absolute local file references for agy's tools. The
-  headless protocol itself accepts text blocks, not uploaded image blocks.
+- In `stream-json` mode, native headless approval/control requests and
+  conversation forks are not supported, and images are supplied as absolute
+  local file references for agy's tools. Permission denials appear in progress
+  and tool results; exit code zero alone is not a completion signal.
 - Token usage comes from native metadata. Some API-key runs report zero usage;
   Bridge does not invent an estimate.
 

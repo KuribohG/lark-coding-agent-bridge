@@ -275,6 +275,29 @@ bashMaxTimeoutSeconds = 7200
     expect(() => parseDocument(source + '\n' + fragment)).toThrow();
   });
 
+  it('preserves agy transport launch settings across round trips and rejects invalid values', () => {
+    const text = source + `
+[agents.agy.launch]
+binaryPath = "/opt/agy"
+transport = "acp"
+[profiles.agybot]
+agent = "agy"
+[profiles.agybot.accounts.app]
+id = "cli_agy"
+secret = { source = "env", id = "AGY_SECRET" }
+tenant = "feishu"
+[profiles.agybot.launch]
+transport = "stream-json"
+`;
+    const root = documentToRoot(parseDocument(text));
+    expect(root.profiles.bot!.agy).toMatchObject({ binaryPath: '/opt/agy', transport: 'acp' });
+    expect(root.profiles.agybot!.agy).toMatchObject({ binaryPath: '/opt/agy', transport: 'stream-json' });
+    const roundtripped = documentToRoot(parseDocument(formatDocument(rootToDocument(root))));
+    expect(roundtripped.profiles.bot!.agy).toMatchObject({ binaryPath: '/opt/agy', transport: 'acp' });
+    expect(roundtripped.profiles.agybot!.agy).toMatchObject({ binaryPath: '/opt/agy', transport: 'stream-json' });
+    expect(() => parseDocument(source + '\n[agents.agy.launch]\ntransport = "sdk"\n')).toThrow(/stream-json or acp/);
+  });
+
   it('inherits, merges and round-trips launch environment values', () => {
     const text = source + `
 [agents.codex.launch.env]

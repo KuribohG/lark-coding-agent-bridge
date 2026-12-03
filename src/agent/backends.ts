@@ -1,6 +1,7 @@
 import { ensureSharedAgentAssets, resolveAgentState } from './state-layout';
 import { log } from '../core/logger';
-import { AgyAdapter, AGY_EXECUTION_CAPABILITIES } from './agy/adapter';
+import { AgyAdapter } from './agy/adapter';
+import { agyExecutionCapabilities } from './agy/capabilities';
 import type { AgentLaunchProfiles } from './launch-config';
 import { ClaudeAdapter } from './claude/adapter';
 import { CLAUDE_EXECUTION_CAPABILITIES } from './claude/capabilities';
@@ -38,7 +39,7 @@ import type { ModelProviderRegistry } from '../model-provider/provider';
 export interface AgentBackend extends AgentBackendSpec {
   capability(profile: Pick<AgentExecutionProfile, 'agentKind' | 'permissions'>): AgentCapability;
   executionCapabilities(
-    profile: Pick<AgentExecutionProfile, 'agentKind' | 'permissions' | 'pi'>,
+    profile: Pick<AgentExecutionProfile, 'agentKind' | 'permissions' | 'pi' | 'agy'>,
   ): AgentExecutionCapabilities;
   existingProfile(profile: AgentExecutionProfile): Partial<AgentExecutionProfile>;
   launchPatch(binaryPath: string): AgentLaunchProfiles;
@@ -57,9 +58,10 @@ export interface CreateAgentAdapterInput {
 
 const IMPLEMENTATIONS: Record<AgentKind, Pick<AgentBackend, 'executionCapabilities' | 'createAdapter'>> = {
   agy: {
-    executionCapabilities: () => AGY_EXECUTION_CAPABILITIES,
+    executionCapabilities: (profile) => agyExecutionCapabilities(profile.agy?.transport),
     createAdapter: ({ profile, env, systemPrompt }) => new AgyAdapter({
       binary: profile.agy?.binaryPath,
+      transport: profile.agy?.transport,
       authMode: profile.agy?.authMode,
       apiKey: profile.agy?.apiKey,
       baseUrl: profile.agy?.baseUrl,
@@ -182,7 +184,7 @@ export function capabilityForProfile(
 }
 
 export function executionCapabilitiesForProfile(
-  profile: Pick<AgentExecutionProfile, 'agentKind' | 'permissions' | 'pi'>,
+  profile: Pick<AgentExecutionProfile, 'agentKind' | 'permissions' | 'pi' | 'agy'>,
 ): AgentExecutionCapabilities {
   return backendFor(profile.agentKind).executionCapabilities(profile);
 }

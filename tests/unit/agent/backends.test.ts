@@ -122,4 +122,28 @@ describe('agent backend registry', () => {
     const adapter = backendFor('pi').createAdapter({ profile, profileDir: '/tmp/profile', env: {}, systemPrompt: '' });
     expect(adapter).toBeInstanceOf(PiAdapter);
   });
+
+  it('defaults Antigravity to ACP active-turn capability and drops to unsupported for stream-json', () => {
+    const base = createDefaultProfileConfig({
+      agentKind: 'agy',
+      accounts: {
+        app: { id: 'cli_test', secret: '${APP_SECRET}', tenant: 'feishu' },
+      },
+      agy: { binaryPath: '/usr/local/bin/agy' },
+    });
+    expect(executionCapabilitiesForProfile(base)).toEqual({ finalAnswer: 'separate-event', input: 'active-turn' });
+    const defaultAdapter = backendFor('agy').createAdapter({ profile: base, profileDir: '/tmp/profile', env: {}, systemPrompt: '' });
+    expect(defaultAdapter.capabilities).toEqual({ finalAnswer: 'separate-event', input: 'active-turn' });
+
+    const streamProfile = createDefaultProfileConfig({
+      agentKind: 'agy',
+      accounts: {
+        app: { id: 'cli_test', secret: '${APP_SECRET}', tenant: 'feishu' },
+      },
+      agy: { binaryPath: '/usr/local/bin/agy', transport: 'stream-json' },
+    });
+    expect(executionCapabilitiesForProfile(streamProfile)).toEqual({ finalAnswer: 'separate-event', input: 'unsupported' });
+    const streamAdapter = backendFor('agy').createAdapter({ profile: streamProfile, profileDir: '/tmp/profile', env: {}, systemPrompt: '' });
+    expect(streamAdapter.capabilities).toEqual({ finalAnswer: 'separate-event', input: 'unsupported' });
+  });
 });
