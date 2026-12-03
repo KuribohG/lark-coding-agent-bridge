@@ -58,6 +58,7 @@ export const commandDefinitions = [
     slack: ['`/status` — show engine and run state'],
     web: ['`/status` — show engine and run state'],
   }, help: ['`/status` — 当前状态'] },
+  { name: 'progress', access: 'user', pending: 'preserve', arguments: 'words', help: ['`/progress` — 查看当前任务的实时进度（不打断运行）'] },
   // /stop owns cancellation so it can report how many pending messages it removed.
   { name: 'stop', access: 'user', pending: 'preserve', arguments: 'words', channels: ['lark', 'slack', 'web'], channelHelp: {
     slack: ['`/stop` — stop the active run'],

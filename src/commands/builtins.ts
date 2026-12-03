@@ -5,6 +5,7 @@ import { handleNew, handleCd, handleWs } from './workspace';
 import { handleResume } from './resume';
 import { handleRecent } from './recent';
 import { handleStatus } from './status';
+import { handleProgress } from './progress';
 import { handleHelp } from './utility';
 import { handleAccount } from './account';
 import { handleConfig } from './config';
@@ -21,6 +22,7 @@ export const builtinHandlers = {
   resume: handleResume,
   recent: handleRecent,
   status: handleStatus,
+  progress: handleProgress,
   help: handleHelp,
   account: handleAccount,
   config: handleConfig,
