@@ -127,11 +127,17 @@ describe.skipIf(!mounts)('giv workspaces', () => {
     expect(await readFile(join(h.repo, 'src/code.txt'), 'utf8')).toBe('code\n');
   }, 60_000);
 
-  it('lands commits via packfile export, runs zero-.git giv train, and preserves build outputs', async () => {
+  it('lands commits via in-process givd graft + single packfile export with 0 loose objects in source .git', async () => {
     const h = await fixture();
-    const check = 'const fs=require("fs"),cp=require("child_process");if(fs.existsSync(".git"))process.exit(2);if(!fs.existsSync("src/code.txt"))process.exit(1);if(!cp.execFileSync("git",["rev-parse","HEAD"],{encoding:"utf8"}).trim())process.exit(3);fs.mkdirSync("build",{recursive:true});fs.writeFileSync("build/checked",process.cwd())';
+    const looseCount = async () => {
+      const all = await files(join(h.repo, '.git', 'objects'));
+      return all.filter(p => /^[0-9a-f]{2}\/[0-9a-f]{38}$/.test(p)).length;
+    };
+    const looseBefore = await looseCount();
+
+    const check = 'const fs=require("fs"),cp=require("child_process");if(fs.existsSync(".git"))process.exit(2);if(!fs.existsSync("src/code.txt"))process.exit(1);if(fs.existsSync("breaks.txt"))process.exit(4);if(!cp.execFileSync("git",["rev-parse","HEAD"],{encoding:"utf8"}).trim())process.exit(3);fs.mkdirSync("build",{recursive:true});fs.writeFileSync("build/checked",process.cwd())';
     const landing = await h.op<WorkspaceLanding>('landing', 'landing', { checks: [{ argv: [process.execPath, '-e', check] }] });
-    const a = await h.member('a'), b = await h.member('b');
+    const a = await h.member('a'), b = await h.member('b'), c = await h.member('c');
     const mount = a.ws.path.slice(0, a.ws.path.lastIndexOf('/'));
     const train = join(mount, `train-${h.state.workflowId}`);
 
@@ -141,19 +147,36 @@ describe.skipIf(!mounts)('giv workspaces', () => {
     expect(await git(h.repo, 'log', '-1', '--format=%B', first)).toContain('Giv-Change-Id:');
     await git(h.repo, 'fsck', '--full', '--strict');
 
-    // b started before a landed; its build output survives landing & workspace sync.
+    // b started before a landed; its build output survives in-process givd graft + workspace sync.
     await mkdir(join(b.ws.path, 'build'));
     await writeFile(join(b.ws.path, 'build/out.o'), 'object\n');
     const mine = await b.commit('src/code.txt', 'from b\n');
-    const second = await b.land() as { status: string; headCommit: string };
+    // c introduces a breaking file that fails train checks and must NEVER pollute source .git!
+    const badCommit = await c.commit('breaks.txt', 'boom\n');
+    const [second, third] = await Promise.all([b.land(), c.land()]);
     expect(second).toMatchObject({ status: 'landed', commits: 1 });
-    expect(second.headCommit).not.toBe(mine);
-    expect(await git(h.repo, 'rev-parse', `${second.headCommit}^`)).toBe(first);
+    expect((second as { headCommit: string }).headCommit).not.toBe(mine);
+    expect(third).toMatchObject({ status: 'check_failed' });
+    const thirdHead = (third as { headCommit: string; targetCommit: string }).headCommit;
+    const thirdBase = (third as { targetCommit: string }).targetCommit;
+
+    // Returned unlanded commit lives in givd's pack slab; position() moves c onto it without needing source .git!
+    expect(await h.manager.position(h.ctx, { workspace: c.ws.id, taskId: 'c', commits: `${thirdBase}..${thirdHead}` }))
+      .toEqual({ worktree: 'commits', headCommit: thirdHead });
+    expect(await readFile(join(c.ws.path, 'breaks.txt'), 'utf8')).toBe('boom\n');
+    expect(badCommit.length).toBe(40);
+
+    expect(await git(h.repo, 'rev-parse', `${(second as { headCommit: string }).headCommit}^`)).toBe(first);
     expect(await b.shimGit('rev-parse', 'HEAD')).toBe(first);
     expect(await b.shimGit('status', '--porcelain')).toBe('');
     expect(await readFile(join(b.ws.path, 'a.txt'), 'utf8')).toBe('a\n');
     expect(await readFile(join(b.ws.path, 'src/code.txt'), 'utf8')).toBe('code\n');
     expect(await b.own()).toEqual(['build/out.o']);
+
+    // Crucial invariant (Item 2.1): ZERO new loose objects and ZERO work refs written to source .git!
+    expect(await looseCount()).toBe(looseBefore);
+    expect(await git(h.repo, 'for-each-ref', `refs/bridge-workflow/${h.state.workflowId}/work/`)).toBe('');
+    await git(h.repo, 'fsck', '--full', '--strict');
 
     // The train ran in a zero-.git giv workspace beside the members and kept its build output.
     expect(await exists(join(train, '.git'))).toBe(false);
@@ -161,8 +184,8 @@ describe.skipIf(!mounts)('giv workspaces', () => {
     expect((await git(h.repo, 'ls-tree', '-r', '--name-only', landing.targetRef)).split('\n').sort()).toEqual(['.gitignore', 'a.txt', 'shared.txt', 'src/code.txt']);
 
     // Cleanup removes workspaces, train, mount, state, repo, and stops givd cleanly.
-    a.idle(); b.idle();
-    for (const member of [a, b]) expect(await h.op('cleanup', 'clean-' + member.ws.id, { workspace: member.ws.id })).toMatchObject({ removed: true });
+    a.idle(); b.idle(); c.idle();
+    for (const member of [a, b, c]) expect(await h.op('cleanup', 'clean-' + member.ws.id, { workspace: member.ws.id })).toMatchObject({ removed: true });
     expect((await readFile('/proc/self/mountinfo', 'utf8')).includes(mount)).toBe(false);
     for (const left of [mount, `${mount}.state`, `${mount}.giv`, `${mount}.json`]) expect(await exists(left)).toBe(false);
     expect((await run('pgrep', ['-f', `giv daemon .*${h.dir}/`])).stdout.trim()).toBe('');

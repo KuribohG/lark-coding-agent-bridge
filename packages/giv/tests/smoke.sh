@@ -467,12 +467,11 @@ assert "sub/out.gen" not in paths, f"sub/out.gen must be ignored by nested .giti
 ' <<<"$ST_NESTED"
 ok "nested .gitignore (parent/child negation + subdir rules) enforced in status & check-ignore"
 
-echo "=== 15. Meta checkpoint, snapshot pruning & grace-period pack compaction ==="
+echo "=== 15. Meta checkpoint, snapshot pruning, atomic manifest.json & grace-period compaction ==="
 # Stop ro daemon first before compacting segments
 "$GIV" ctl --control "$TMP/givd-ro.sock" shutdown >/dev/null 2>&1 || true
 wait "$RO_DAEMON_PID" 2>/dev/null || true
 RO_DAEMON_PID=""
-EV_BEFORE="$(wc -c < "$TMP/repo.giv/meta/events.jsonl")"
 COMP_JSON="$("$GIV" ctl --control "$TMP/givd.sock" compact gc=true grace_secs=3600 compact_meta=true keep_snapshots=1)"
 python3 -S -c '
 import sys, json
@@ -480,16 +479,72 @@ d = json.load(sys.stdin)
 c = d["compact"]
 m = d["meta_compact"]
 assert c["before_segments"] >= 1 and c["after_segments"] == 2 and c["kept_objects"] > 0, c
-assert c["deferred_segments"] >= 1, c
+assert c["deferred_segments"] >= 1 and c["manifest_generation"] >= 2, c
 assert m["after_snapshots"] <= m["before_snapshots"] and m["after_bytes"] <= m["before_bytes"], m
 ' <<<"$COMP_JSON"
-[[ -f "$TMP/repo.giv/objects/retired.json" ]] || fail "grace-period compaction must record retired.json"
+[[ -f "$TMP/repo.giv/objects/manifest.json" ]] || fail "compaction must atomically publish objects/manifest.json"
+python3 -S -c '
+import json
+m = json.load(open("'"$TMP"'/repo.giv/objects/manifest.json"))
+assert m["generation"] >= 2 and len(m["retired"]) >= 1, m
+'
 # Verify main commit remains completely readable after compaction
 "$GIV" materialize --repo "$TMP/repo.giv" --rev refs/heads/main "$TMP/post-compact" >/dev/null
 assert_eq "$(cat "$TMP/post-compact/agent_sync.txt")" "agent remote sync" "post-compact main readable"
 ST_COMP="$("$GIV" ctl --control "$TMP/givd.sock" stat)"
 assert_eq "$(python3 -S -c 'import sys,json; print(json.load(sys.stdin)["store"]["loose_objects"])' <<<"$ST_COMP")" "0" "0 loose objects after compaction"
-ok "meta checkpoint + snapshot pruning + grace-period compaction preserved reachable objects"
+ok "meta checkpoint + snapshot pruning + atomic manifest.json + grace-period compaction verified"
+
+echo "=== 16. In-process graft, ref_set/ref_del & objects_only pack export (0 loose objects) ==="
+"$GIV" ctl --control "$TMP/givd.sock" ws_create name=wg1 base=main >/dev/null
+"$GIV" ctl --control "$TMP/givd.sock" ws_create name=wg2 base=main >/dev/null
+MAIN_BASE="$("$GIV" ctl --control "$TMP/givd.sock" resolve_rev rev=main | python3 -S -c 'import sys,json; print(json.load(sys.stdin)["oid"])')"
+echo "graft a" > "$TMP/mnt/wg1/graft_a.txt"
+GA_OID="$(cd "$TMP/mnt/wg1" && "$GIV" commit -m "graft a" | python3 -S -c 'import sys,json; print(json.load(sys.stdin)["commit_oid"])')"
+echo "graft b" > "$TMP/mnt/wg2/graft_b.txt"
+GB_OID="$(cd "$TMP/mnt/wg2" && "$GIV" commit -m "graft b" | python3 -S -c 'import sys,json; print(json.load(sys.stdin)["commit_oid"])')"
+GRAFT_JSON="$("$GIV" ctl --control "$TMP/givd.sock" graft onto="$GA_OID" base="$MAIN_BASE" head="$GB_OID")"
+GRAFT_HEAD="$(python3 -S -c 'import sys,json; d=json.load(sys.stdin); assert d["linear"] is True and d["commits"]==1 and d["head"], d; print(d["head"])' <<<"$GRAFT_JSON")"
+"$GIV" ctl --control "$TMP/givd.sock" ref_set name=refs/giv/work/smoke oid="$GRAFT_HEAD" >/dev/null
+"$GIV" ctl --control "$TMP/givd.sock" ref_del name=refs/giv/work/smoke >/dev/null
+"$REAL_GIT" init -q --bare -b main "$TMP/packonly.git"
+"$GIV" ctl --control "$TMP/givd.sock" export_git git_path="$TMP/packonly.git" commit="$GRAFT_HEAD" objects_only=true >/dev/null
+LOOSE_PACKONLY="$(find "$TMP/packonly.git/objects" -maxdepth 2 -type f ! -path '*/pack/*' ! -path '*/info/*' | wc -l)"
+assert_eq "$LOOSE_PACKONLY" "0" "objects_only export must create 0 loose objects"
+"$REAL_GIT" --git-dir="$TMP/packonly.git" cat-file -e "$GRAFT_HEAD^{commit}"
+ok "in-process graft + ref_set/ref_del + objects_only single packfile export (0 loose objects) verified"
+
+echo "=== 17. Automatic background maintenance loop (GC, snapshot cap, manifest bump) ==="
+"$GIV" ctl --control "$TMP/givd.sock" shutdown >/dev/null 2>&1 || true
+wait "$DAEMON_PID" 2>/dev/null || true
+DAEMON_PID=""
+"$GIV" daemon --repo "$TMP/repo.giv" --state "$TMP/state" \
+  --control "$TMP/givd.sock" --worker-control "$TMP/givd-worker.sock" \
+  --threads 8 --gc-interval-secs 1 --auto-compact-segments 2 --keep-snapshots 1 --snapshot-ttl-secs 0 --compact-grace-secs 60 \
+  "$TMP/mnt" >>"$TMP/givd.log" 2>&1 &
+DAEMON_PID=$!
+for _ in $(seq 1 100); do
+  if [[ -S "$TMP/givd.sock" ]] && "$GIV" ctl --control "$TMP/givd.sock" stat >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.05
+done
+for i in 1 2 3; do
+  echo "auto-gc-$i" > "$TMP/mnt/wg1/autogc.txt"
+  (cd "$TMP/mnt/wg1" && "$GIV" snap --label "auto-$i" >/dev/null)
+done
+SNAPS_BEFORE="$(python3 -S -c 'import sys,json; print(json.load(sys.stdin)["meta"]["snapshots"])' <<<"$("$GIV" ctl --control "$TMP/givd.sock" stat)")"
+sleep 2.2
+ST_AUTO="$("$GIV" ctl --control "$TMP/givd.sock" stat)"
+python3 -S -c '
+import sys, json
+d = json.load(sys.stdin)
+before = int(sys.argv[1])
+assert d["maintenance"]["gc_runs"] >= 1, d["maintenance"]
+assert d["meta"]["snapshots"] < before, (d["meta"], before)
+assert d["store"]["manifest_generation"] >= 3, d["store"]
+' "$SNAPS_BEFORE" <<<"$ST_AUTO"
+ok "automatic background maintenance loop ran checkpoint/snapshot-prune/slab-compact cleanly"
 
 echo ""
 echo "ALL $PASS SMOKE CHECKS PASSED!"

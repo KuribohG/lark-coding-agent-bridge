@@ -20,6 +20,9 @@ use std::collections::{HashSet, VecDeque};
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static PACK_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct ImportReport {
@@ -416,7 +419,8 @@ pub fn export_to_git(
         pack_bytes = pack.len();
         let pack_dir = target_repo.common_dir().join("objects").join("pack");
         std::fs::create_dir_all(&pack_dir)?;
-        let out_pack = pack_dir.join(format!("giv-export-{}-{}.pack", giv_tip.short(12), std::process::id()));
+        let seq = PACK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let out_pack = pack_dir.join(format!("giv-export-{}-{}-{seq}.pack", giv_tip.short(12), std::process::id()));
         let mut child = Command::new(real_git)
             .arg("--git-dir")
             .arg(target_repo.git_dir())
@@ -483,17 +487,18 @@ pub fn export_to_git(
 }
 
 /// Exports an arbitrary commit OID (and any ancestors/trees/blobs missing from `target_git`)
-/// via a single canonical Git packfile (`git index-pack`, 0 loose objects) and updates `dst_git_ref`.
-/// Unlike `export_to_git`, does not rebase or mutate `giv` refs; intended for workflow publishing.
+/// via a single canonical Git packfile (`git index-pack`, 0 loose objects), and optionally updates `dst_git_ref`.
+/// When `dst_git_ref` is `None`, only installs the packfile into `<target_git>/objects/pack/` (zero loose objects,
+/// leaving ref CAS/reflog updates to the caller).
 pub fn export_commit_to_git(
     store: &ObjectStore,
     target_git: &Path,
     commit_oid: Oid,
-    dst_git_ref: &str,
+    dst_git_ref: Option<&str>,
     real_git: &Path,
 ) -> io::Result<ExportReport> {
     let target_repo = gix::open(target_git).map_err(other)?;
-    let from_oid = resolve_git_ref(target_git, dst_git_ref).ok().map(|(_, oid)| oid);
+    let from_oid = dst_git_ref.and_then(|r| resolve_git_ref(target_git, r).ok().map(|(_, oid)| oid));
 
     // BFS ancestors stopping whenever `target_repo` already holds the commit.
     let mut queue = VecDeque::new();
@@ -536,7 +541,8 @@ pub fn export_commit_to_git(
         pack_bytes = pack.len();
         let pack_dir = target_repo.common_dir().join("objects").join("pack");
         std::fs::create_dir_all(&pack_dir)?;
-        let out_pack = pack_dir.join(format!("giv-export-{}-{}.pack", commit_oid.short(12), std::process::id()));
+        let seq = PACK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let out_pack = pack_dir.join(format!("giv-export-{}-{}-{seq}.pack", commit_oid.short(12), std::process::id()));
         let mut child = Command::new(real_git)
             .arg("--git-dir")
             .arg(target_repo.git_dir())
@@ -558,22 +564,24 @@ pub fn export_commit_to_git(
         }
     }
 
-    let out = Command::new(real_git)
-        .arg("--git-dir")
-        .arg(target_repo.git_dir())
-        .arg("update-ref")
-        .arg(dst_git_ref)
-        .arg(commit_oid.to_hex())
-        .output()?;
-    if !out.status.success() {
-        return Err(io::Error::other(format!(
-            "git update-ref failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        )));
+    if let Some(dst_ref) = dst_git_ref {
+        let out = Command::new(real_git)
+            .arg("--git-dir")
+            .arg(target_repo.git_dir())
+            .arg("update-ref")
+            .arg(dst_ref)
+            .arg(commit_oid.to_hex())
+            .output()?;
+        if !out.status.success() {
+            return Err(io::Error::other(format!(
+                "git update-ref failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
     }
 
     Ok(ExportReport {
-        ref_name: dst_git_ref.to_string(),
+        ref_name: dst_git_ref.unwrap_or("").to_string(),
         from_oid,
         to_oid: commit_oid,
         exported_commits,

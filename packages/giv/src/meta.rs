@@ -357,12 +357,34 @@ impl MetaStore {
         Ok(loaded)
     }
 
-    /// Collects all root commit/tree/blob OIDs referenced by refs, changes, and snapshots (for compaction GC).
-    pub fn reachable_slab_oids(&self, store: &crate::store::ObjectStore) -> io::Result<std::collections::HashSet<Oid>> {
+    /// Collects all root commit/tree/blob OIDs referenced by refs, changes, snapshots, and optional extra live roots (for compaction GC).
+    pub fn reachable_slab_oids(
+        &self,
+        store: &crate::store::ObjectStore,
+    ) -> io::Result<std::collections::HashSet<Oid>> {
+        self.reachable_slab_oids_with_extras(store, &[], &[])
+    }
+
+    pub fn reachable_slab_oids_with_extras(
+        &self,
+        store: &crate::store::ObjectStore,
+        extra_commits: &[Oid],
+        extra_trees: &[Oid],
+    ) -> io::Result<std::collections::HashSet<Oid>> {
         use std::collections::{HashSet, VecDeque};
         let mut keep = HashSet::new();
         let mut commit_q = VecDeque::new();
         let mut tree_q = VecDeque::new();
+        for &cid in extra_commits {
+            if store.has_in_slab(&cid) {
+                commit_q.push_back(cid);
+            }
+        }
+        for &tid in extra_trees {
+            if store.has_in_slab(&tid) {
+                tree_q.push_back(tid);
+            }
+        }
         {
             let st = self.state.read().unwrap();
             for &oid in st.refs.values().chain(st.rev_to_oid.values()) {
@@ -860,6 +882,41 @@ impl MetaStore {
             after_snapshots,
             pruned_snapshots,
         })
+    }
+
+    pub fn delete_ref(&self, name: &str, actor: &str) -> io::Result<bool> {
+        let mut st = self.state.write().unwrap();
+        let Some(prev) = st.refs.get(name).copied() else {
+            return Ok(false);
+        };
+        let ev = MetaEvent::DeleteRef {
+            name: name.to_string(),
+        };
+        st.events_offset += append_jsonl(&self.meta_dir.join("events.jsonl"), &ev)?;
+        apply_event(&mut st, ev);
+        let op_id = st.ops.last().map_or(1, |o| o.op_id + 1);
+        let op = OpRecord {
+            op_id,
+            ts: now_unix(),
+            kind: "delete_ref".to_string(),
+            actor: actor.to_string(),
+            ref_name: Some(name.to_string()),
+            before_oid: Some(prev),
+            after_oid: None,
+            main_rev: st.main_rev,
+            details: serde_json::json!({}),
+        };
+        st.ops_offset += append_jsonl(&self.meta_dir.join("ops.jsonl"), &op)?;
+        st.ops.push(op);
+        Ok(true)
+    }
+
+    pub fn events_file_bytes(&self) -> u64 {
+        fs::metadata(self.meta_dir.join("events.jsonl")).map_or(0, |m| m.len())
+    }
+
+    pub fn snapshot_count(&self) -> usize {
+        self.state.read().unwrap().snapshots.len()
     }
 
     pub fn counts(&self) -> (usize, usize, usize, usize) {

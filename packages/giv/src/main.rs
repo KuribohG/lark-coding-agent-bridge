@@ -36,7 +36,7 @@ usage:
   giv materialize --repo <giv-repo> (--snapshot <sid> | --rev <rev>) [--threads <n>] <dest>
   giv exec [--repo <giv-repo>|--control <sock>] (--snapshot <sid>|--rev <rev>) [--mode auto|fuse|materialize] [--daemon-socket <sock>] [--writable] [--cache-target <name>] [--skip-if-cached] [--record-obs] [--json] -- <cmd...>
   giv compact --repo <giv-repo> [--gc] [--grace-secs <secs>] [--compact-meta] [--prune-snapshots-older-than <secs>] [--keep-snapshots <n>]
-  giv daemon --repo <giv-repo> --state <dir> --control <socket> [--worker-control <socket>] [--threads <n>] [--readonly] <mountpoint>
+  giv daemon --repo <giv-repo> --state <dir> --control <socket> [--worker-control <socket>] [--threads <n>] [--readonly] [--gc-interval-secs <n>] [--snapshot-ttl-secs <n>] [--keep-snapshots <n>] [--compact-grace-secs <n>] [--auto-compact-segments <n>] [--auto-compact-events-mb <n>] [--max-rss-mb <n>] <mountpoint>
   giv ctl --control <socket> <op> [key=value ...]
   giv git-shim [git args...]
 
@@ -434,9 +434,47 @@ fn cmd_daemon(args: &[String]) {
         .and_then(|s| s.parse().ok())
         .unwrap_or(64);
     let readonly = has_flag(args, "--readonly");
-    let pos = positional(args, &["--repo", "--state", "--control", "--worker-control", "--threads"]);
+    let mut maintenance = fs::MaintenanceConfig::default();
+    if let Some(v) = get_opt(args, "--gc-interval-secs").and_then(|s| s.parse().ok()) {
+        maintenance.gc_interval_secs = v;
+    }
+    if let Some(v) = get_opt(args, "--snapshot-ttl-secs").and_then(|s| s.parse().ok()) {
+        maintenance.snapshot_ttl_secs = v;
+    }
+    if let Some(v) = get_opt(args, "--keep-snapshots").and_then(|s| s.parse().ok()) {
+        maintenance.keep_snapshots = v;
+    }
+    if let Some(v) = get_opt(args, "--compact-grace-secs").and_then(|s| s.parse().ok()) {
+        maintenance.compact_grace_secs = v;
+    }
+    if let Some(v) = get_opt(args, "--auto-compact-segments").and_then(|s| s.parse().ok()) {
+        maintenance.auto_compact_segments = v;
+    }
+    if let Some(v) = get_opt(args, "--auto-compact-events-mb").and_then(|s| s.parse::<u64>().ok()) {
+        maintenance.auto_compact_events_bytes = v * (1 << 20);
+    }
+    if let Some(v) = get_opt(args, "--max-rss-mb").and_then(|s| s.parse().ok()) {
+        maintenance.max_rss_mb = v;
+    }
+    let pos = positional(
+        args,
+        &[
+            "--repo",
+            "--state",
+            "--control",
+            "--worker-control",
+            "--threads",
+            "--gc-interval-secs",
+            "--snapshot-ttl-secs",
+            "--keep-snapshots",
+            "--compact-grace-secs",
+            "--auto-compact-segments",
+            "--auto-compact-events-mb",
+            "--max-rss-mb",
+        ],
+    );
     let mount = PathBuf::from(pos.first().unwrap_or_else(|| die("daemon requires <mountpoint>")));
-    if let Err(e) = daemon::run_daemon(repo, state, control, worker_control, mount, threads, readonly) {
+    if let Err(e) = daemon::run_daemon(repo, state, control, worker_control, mount, threads, readonly, maintenance) {
         die(e);
     }
 }

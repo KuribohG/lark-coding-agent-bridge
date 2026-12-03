@@ -141,6 +141,38 @@ impl Files {
     }
 }
 
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub struct MaintenanceConfig {
+    /// Seconds between background maintenance ticks (0 disables automatic periodic GC/checkpoint).
+    pub gc_interval_secs: u64,
+    /// Max age in seconds of unpinned snapshots before background pruning (0 disables age pruning).
+    pub snapshot_ttl_secs: u64,
+    /// Minimum newest snapshots always preserved during background pruning.
+    pub keep_snapshots: usize,
+    /// Grace period in seconds before unlinking compacted segments (`manifest.json` retired list).
+    pub compact_grace_secs: u64,
+    /// Live segment count threshold triggering background slab compaction.
+    pub auto_compact_segments: usize,
+    /// `meta/events.jsonl` size threshold (bytes) triggering background checkpoint compaction.
+    pub auto_compact_events_bytes: u64,
+    /// Optional VmRSS watermark (MiB) triggering proactive LRU cache trimming (0 disables).
+    pub max_rss_mb: u64,
+}
+
+impl Default for MaintenanceConfig {
+    fn default() -> Self {
+        Self {
+            gc_interval_secs: 0,
+            snapshot_ttl_secs: 86_400,
+            keep_snapshots: 256,
+            compact_grace_secs: 3_600,
+            auto_compact_segments: 16,
+            auto_compact_events_bytes: 16 << 20,
+            max_rss_mb: 0,
+        }
+    }
+}
+
 pub struct Shared {
     pub repo_dir: PathBuf,
     pub store: ObjectStore,
@@ -164,6 +196,10 @@ pub struct Shared {
     pub late_times: bool,
     pub dirty_mtime: Mutex<HashSet<u64>>,
     pub daemon_readonly: bool,
+    pub maintenance: MaintenanceConfig,
+    pub gc_runs: AtomicU64,
+    pub last_gc_at: AtomicU64,
+    pub rss_trims: AtomicU64,
 }
 
 #[derive(Clone, Copy)]

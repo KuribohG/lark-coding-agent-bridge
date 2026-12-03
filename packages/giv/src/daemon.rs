@@ -2,7 +2,7 @@
 //! FUSE3 thin workspaces + read-only snapshots, in-process 3-way merge/landing, GitLab bridge,
 //! and sub-millisecond JSON-line RPC over Unix socket (used by bridge, `giv` CLI, and `git` shim).
 
-use crate::fs::{Mount, Shared};
+use crate::fs::{MaintenanceConfig, Mount, Shared};
 use crate::git_bridge;
 use crate::ignore::IgnoreRules;
 use crate::merge;
@@ -155,6 +155,7 @@ pub fn run_daemon(
     mountpoint: PathBuf,
     threads: usize,
     daemon_readonly: bool,
+    maintenance: MaintenanceConfig,
 ) -> io::Result<()> {
     let _lock = lock_start(&control)?;
     let repo_dir = fs::canonicalize(&repo_dir)?;
@@ -208,6 +209,10 @@ pub fn run_daemon(
         late_times,
         dirty_mtime: Mutex::new(Default::default()),
         daemon_readonly,
+        maintenance,
+        gc_runs: AtomicU64::new(0),
+        last_gc_at: AtomicU64::new(0),
+        rss_trims: AtomicU64::new(0),
     });
 
     // Bind socket(s) BEFORE opening workspaces so callers immediately see the daemon and block on `wait_loaded`.
@@ -249,7 +254,14 @@ pub fn run_daemon(
     let stop_shared = shared.clone();
     let stop_control = control.clone();
     let stop_worker_control = worker_control.clone();
+    let maint_stop = Arc::new((Mutex::new(false), Condvar::new()));
+    let stop_maint = maint_stop.clone();
     let stop_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        {
+            let mut stopped = stop_maint.0.lock().unwrap();
+            *stopped = true;
+            stop_maint.1.notify_all();
+        }
         if !stop_shared.daemon_readonly {
             let _ = stop_shared.store.seal_on_shutdown();
         }
@@ -300,14 +312,24 @@ pub fn run_daemon(
         open_all_workspaces(&shared)?;
     }
     shared.mark_loaded();
+
+    // Spawn automatic background maintenance loop (expired segment sweep, meta checkpoint/TTL,
+    // slab compaction with grace window, and RSS cache-watermark trimming).
+    if !shared.daemon_readonly && (maintenance.gc_interval_secs > 0 || maintenance.max_rss_mb > 0) {
+        let m_shared = shared.clone();
+        let m_stop = maint_stop.clone();
+        std::thread::spawn(move || run_maintenance_loop(m_shared, m_stop));
+    }
+
     log::info!(
-        "givd ready: repo={} mount={} control={} threads={} readonly={} late_times={}",
+        "givd ready: repo={} mount={} control={} threads={} readonly={} late_times={} gc_interval={}s",
         shared.repo_dir.display(),
         shared.mount.display(),
         shared.control.display(),
         shared.threads,
         shared.daemon_readonly,
-        shared.late_times
+        shared.late_times,
+        shared.maintenance.gc_interval_secs
     );
 
     let res = session.run();
@@ -644,8 +666,11 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value) -> io::Result<Value> {
             "ws_snap"
                 | "ws_commit"
                 | "merge_tree"
+                | "graft"
                 | "land"
                 | "revert"
+                | "ref_set"
+                | "ref_del"
                 | "import_git"
                 | "export_git"
                 | "sync_remote"
@@ -673,8 +698,11 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value) -> io::Result<Value> {
         "change_list" => op_change_list(shared, req),
         "change_show" => op_change_show(shared, req),
         "merge_tree" => op_merge_tree(shared, req),
+        "graft" => op_graft(shared, req),
         "land" => op_land(shared, req),
         "revert" => op_revert(shared, req),
+        "ref_set" => op_ref_set(shared, req),
+        "ref_del" => op_ref_del(shared, req),
         "obs_record" => op_obs_record(shared, req),
         "obs_query" => op_obs_query(shared, req),
         "resolve_rev" => op_resolve_rev(shared, req),
@@ -1173,6 +1201,127 @@ fn op_merge_tree(shared: &Shared, req: &Value) -> io::Result<Value> {
         "conflicts": res.conflicts,
         "ms": ms(started),
     }))
+}
+
+/// Replays linear commits `base..head` onto `onto` purely in memory + pack-only slab (0 loose objects,
+/// 0 worktrees, 0 `git merge-tree`/`commit-tree` subprocesses). Used by `workflow-engine`'s landing train
+/// and rebase path so unlanded/trial stacks never touch the source `.git` repository.
+fn op_graft(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let started = Instant::now();
+    let onto = resolve_rev_spec(shared, None, req_str(req, "onto")?)?;
+    let base = resolve_rev_spec(shared, None, req_str(req, "base")?)?;
+    let head = resolve_rev_spec(shared, None, req_str(req, "head")?)?;
+
+    if base == head {
+        let tree = shared.store.commit_tree(&onto)?;
+        return Ok(json!({
+            "linear": true,
+            "head": onto,
+            "tree": tree,
+            "commits": 0,
+            "ms": ms(started),
+        }));
+    }
+
+    // Walk `head` back to `base`, enforcing a strictly linear single-parent chain.
+    let mut chain: Vec<(Oid, CommitObj)> = Vec::new();
+    let mut cur = head;
+    while cur != base {
+        if chain.len() >= 10_000 {
+            return Ok(json!({ "linear": false, "reason": "chain exceeds 10000 commits", "ms": ms(started) }));
+        }
+        let c = shared.store.read_commit(&cur)?;
+        if c.parents.len() != 1 {
+            return Ok(json!({ "linear": false, "reason": "non-linear or root commit in range", "ms": ms(started) }));
+        }
+        let next = c.parents[0];
+        chain.push((cur, c));
+        cur = next;
+    }
+    chain.reverse();
+
+    // Fast path: nothing landed since base, so commits apply verbatim!
+    if base == onto {
+        let tree = shared.store.commit_tree(&head)?;
+        return Ok(json!({
+            "linear": true,
+            "head": head,
+            "tree": tree,
+            "commits": chain.len(),
+            "ms": ms(started),
+        }));
+    }
+
+    let mut tip = onto;
+    let mut tip_tree = shared.store.commit_tree(&onto)?;
+    let mut parent_tree = shared.store.commit_tree(&base)?;
+    let mut replayed = 0usize;
+
+    for (_old_oid, c) in chain {
+        let merged = merge::merge_trees(&shared.store, Some(parent_tree), Some(tip_tree), Some(c.tree))?;
+        if !merged.conflicts.is_empty() {
+            let detail = merged
+                .conflicts
+                .iter()
+                .map(|cf| format!("CONFLICT ({}): {}", cf.reason, cf.path))
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Ok(json!({
+                "linear": true,
+                "conflict": detail,
+                "conflicts": merged.conflicts,
+                "ms": ms(started),
+            }));
+        }
+        // Skip commits whose diff is already present in `tip`, while preserving originally-empty commits.
+        if merged.tree_oid != tip_tree || c.tree == parent_tree {
+            let new_c = CommitObj {
+                tree: merged.tree_oid,
+                parents: vec![tip],
+                author: c.author,
+                committer: c.committer,
+                message: c.message,
+                extra_headers: c.extra_headers,
+            };
+            tip = shared.store.write_commit(&new_c)?;
+            tip_tree = merged.tree_oid;
+            replayed += 1;
+        }
+        parent_tree = c.tree;
+    }
+    if replayed > 0 {
+        shared.store.sync_slab()?;
+    }
+
+    Ok(json!({
+        "linear": true,
+        "head": tip,
+        "tree": tip_tree,
+        "commits": replayed,
+        "ms": ms(started),
+    }))
+}
+
+fn op_ref_set(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let name = req_str(req, "name")?;
+    let target = opt_str(req, "oid").or_else(|| opt_str(req, "rev")).ok_or_else(|| bad("oid or rev is required"))?;
+    let oid = resolve_rev_spec(shared, None, target)?;
+    let expected = match opt_str(req, "expected") {
+        Some(e) => Some(resolve_rev_spec(shared, None, e)?),
+        None => None,
+    };
+    let actor = opt_str(req, "actor").unwrap_or("admin");
+    let (op_id, main_rev) = shared
+        .meta
+        .set_ref_cas(name, expected, oid, actor, "ref_set", json!({}))?;
+    Ok(json!({ "name": name, "oid": oid, "op_id": op_id, "main_rev": main_rev }))
+}
+
+fn op_ref_del(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let name = req_str(req, "name")?;
+    let actor = opt_str(req, "actor").unwrap_or("admin");
+    let deleted = shared.meta.delete_ref(name, actor)?;
+    Ok(json!({ "name": name, "deleted": deleted }))
 }
 
 /// Atomically stacks and lands one or more `ChangeId`s onto `target` ref purely in memory + pack slab.
@@ -1932,11 +2081,13 @@ fn op_import_git(shared: &Shared, req: &Value) -> io::Result<Value> {
 
 fn op_export_git(shared: &Shared, req: &Value) -> io::Result<Value> {
     let git_path = PathBuf::from(req_str(req, "git_path")?);
+    let objects_only = flag(req, "objects_only");
     let dst_ref = opt_str(req, "dst_ref").unwrap_or("refs/heads/main");
     let real_git = crate::git_shim::find_real_git();
     let rep = if let Some(commit_spec) = opt_str(req, "commit") {
         let oid = resolve_rev_spec(shared, opt_str(req, "workspace"), commit_spec)?;
-        git_bridge::export_commit_to_git(&shared.store, &git_path, oid, dst_ref, &real_git)?
+        let opt_ref = if objects_only { None } else { Some(dst_ref) };
+        git_bridge::export_commit_to_git(&shared.store, &git_path, oid, opt_ref, &real_git)?
     } else {
         let src_ref = opt_str(req, "src_ref")
             .map(str::to_string)
@@ -1965,6 +2116,129 @@ fn op_sync_remote(shared: &Shared, req: &Value) -> io::Result<Value> {
     Ok(json!({ "sync": rep }))
 }
 
+fn proc_rss_kb() -> u64 {
+    fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmRSS:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse::<u64>().ok())
+        })
+        .unwrap_or(0)
+}
+
+fn reachable_with_workspaces(shared: &Shared) -> io::Result<std::collections::HashSet<Oid>> {
+    let mut ws_commits = Vec::new();
+    let mut ws_trees = Vec::new();
+    {
+        let tbl = shared.table.read().unwrap();
+        for ws in tbl.by_slot.values() {
+            let v = ws.view.read().unwrap();
+            ws_commits.push(v.base);
+            ws_trees.push(v.root);
+        }
+    }
+    shared
+        .meta
+        .reachable_slab_oids_with_extras(&shared.store, &ws_commits, &ws_trees)
+}
+
+fn run_maintenance_loop(shared: Arc<Shared>, stop: Arc<(Mutex<bool>, Condvar)>) {
+    let maint = shared.maintenance;
+    let interval = Duration::from_secs(if maint.gc_interval_secs > 0 {
+        maint.gc_interval_secs
+    } else {
+        30
+    });
+    loop {
+        {
+            let guard = stop.0.lock().unwrap();
+            if *guard {
+                break;
+            }
+            let (g, _) = stop.1.wait_timeout(guard, interval).unwrap();
+            if *g {
+                break;
+            }
+        }
+        let mut did_work = false;
+
+        // 1. Reap expired retired pack segments.
+        if let Ok(unlinked) = shared.store.sweep_retired() {
+            if unlinked > 0 {
+                log::info!("maintenance: swept {unlinked} expired retired pack segment(s)");
+                did_work = true;
+            }
+        }
+
+        // 2. Checkpoint events.jsonl / prune expired snapshots when thresholds are exceeded.
+        if maint.gc_interval_secs > 0 {
+            let ev_bytes = shared.meta.events_file_bytes();
+            let snap_count = shared.meta.snapshot_count();
+            let need_meta = (maint.auto_compact_events_bytes > 0 && ev_bytes >= maint.auto_compact_events_bytes)
+                || (maint.keep_snapshots > 0 && snap_count > maint.keep_snapshots);
+            if need_meta {
+                let age = (maint.snapshot_ttl_secs > 0).then_some(maint.snapshot_ttl_secs);
+                let keep = (maint.keep_snapshots > 0).then_some(maint.keep_snapshots);
+                match shared.meta.compact_meta(age, keep) {
+                    Ok(rep) => {
+                        log::info!(
+                            "maintenance: meta checkpoint {} -> {} bytes, pruned {} snapshots ({} left)",
+                            rep.before_bytes,
+                            rep.after_bytes,
+                            rep.pruned_snapshots,
+                            rep.after_snapshots
+                        );
+                        did_work = true;
+                    }
+                    Err(e) => log::warn!("maintenance: meta checkpoint failed: {e}"),
+                }
+            }
+
+            // 3. Compact slab segments with grace window when segment count reaches threshold.
+            if maint.auto_compact_segments > 0 && shared.store.segment_count() >= maint.auto_compact_segments {
+                match reachable_with_workspaces(&shared)
+                    .and_then(|keep| shared.store.compact(Some(&keep), maint.compact_grace_secs))
+                {
+                    Ok(rep) => {
+                        log::info!(
+                            "maintenance: compacted {} -> {} segments (kept {}, reclaimed {}, deferred {}, gen {})",
+                            rep.before_segments,
+                            rep.after_segments,
+                            rep.kept_objects,
+                            rep.reclaimed_objects,
+                            rep.deferred_segments,
+                            rep.manifest_generation
+                        );
+                        did_work = true;
+                    }
+                    Err(e) => log::warn!("maintenance: slab compact failed: {e}"),
+                }
+            }
+        }
+
+        // 4. Trim LRU caches when VmRSS exceeds configured watermark.
+        if maint.max_rss_mb > 0 {
+            let rss_kb = proc_rss_kb();
+            if rss_kb > maint.max_rss_mb * 1024 {
+                shared.store.trim_caches(0.35);
+                shared.rss_trims.fetch_add(1, Ordering::Relaxed);
+                log::info!(
+                    "maintenance: trimmed LRU caches (VmRSS={} MiB > watermark {} MiB)",
+                    rss_kb / 1024,
+                    maint.max_rss_mb
+                );
+            }
+        }
+
+        if did_work {
+            shared.gc_runs.fetch_add(1, Ordering::Relaxed);
+            shared.last_gc_at.store(now_unix().max(0) as u64, Ordering::Relaxed);
+        }
+    }
+}
+
 fn op_compact(shared: &Shared, req: &Value) -> io::Result<Value> {
     let gc = flag(req, "gc");
     let grace_secs = req.get("grace_secs").and_then(Value::as_u64).unwrap_or(0);
@@ -1979,7 +2253,7 @@ fn op_compact(shared: &Shared, req: &Value) -> io::Result<Value> {
     };
 
     let rep = if gc {
-        let reachable = shared.meta.reachable_slab_oids(&shared.store)?;
+        let reachable = reachable_with_workspaces(shared)?;
         shared.store.compact(Some(&reachable), grace_secs)?
     } else {
         shared.store.compact(None, grace_secs)?
@@ -1991,15 +2265,7 @@ fn op_stat(shared: &Shared) -> io::Result<Value> {
     let store_stats = shared.store.stats();
     let (refs, changes, snapshots, ops) = shared.meta.counts();
     let ws_count = shared.table.read().unwrap().by_name.len();
-    let rss_kb = fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with("VmRSS:"))
-                .and_then(|l| l.split_whitespace().nth(1))
-                .and_then(|v| v.parse::<u64>().ok())
-        })
-        .unwrap_or(0);
+    let rss_kb = proc_rss_kb();
     Ok(json!({
         "repo": shared.repo_dir,
         "mount": shared.mount,
@@ -2015,6 +2281,12 @@ fn op_stat(shared: &Shared) -> io::Result<Value> {
         "rss_kb": rss_kb,
         "meta": { "refs": refs, "changes": changes, "snapshots": snapshots, "ops": ops },
         "store": store_stats,
+        "maintenance": {
+            "config": shared.maintenance,
+            "gc_runs": shared.gc_runs.load(Ordering::Relaxed),
+            "last_gc_at": shared.last_gc_at.load(Ordering::Relaxed),
+            "rss_trims": shared.rss_trims.load(Ordering::Relaxed),
+        },
         "fuse_requests": {
             "lookup": shared.requests[0].load(Ordering::Relaxed),
             "attr": shared.requests[1].load(Ordering::Relaxed),

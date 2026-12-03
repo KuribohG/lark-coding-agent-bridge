@@ -25,6 +25,15 @@ type Answer = {
   change_id?: string;
   commit_oid?: string;
   tree_oid?: string;
+  head?: string;
+  tree?: string;
+  linear?: boolean;
+  conflict?: string;
+  is_ancestor?: boolean;
+  merge_base?: string | null;
+  kind?: string;
+  count?: number;
+  refs?: Record<string, string>;
   snapshot?: {
     id?: string;
     base_commit?: string;
@@ -301,11 +310,29 @@ export class GivMounts {
     }
     await mkdir(place.mount, { mode: 0o700 }).catch(() => undefined);
     const log = openSync(place.log, 'a', 0o600);
+    const gcInterval = process.env.WORKFLOW_GIV_GC_INTERVAL_SECS ?? '300';
+    const snapTtl = process.env.WORKFLOW_GIV_SNAPSHOT_TTL_SECS ?? '86400';
+    const keepSnaps = process.env.WORKFLOW_GIV_KEEP_SNAPSHOTS ?? '256';
+    const compactGrace = process.env.WORKFLOW_GIV_COMPACT_GRACE_SECS ?? '3600';
+    const maxRssMb = process.env.WORKFLOW_GIV_MAX_RSS_MB;
+    const daemonArgs = [
+      'daemon',
+      '--repo', place.repo,
+      '--state', place.state,
+      '--control', place.control,
+      '--worker-control', place.workerControl,
+      '--gc-interval-secs', gcInterval,
+      '--snapshot-ttl-secs', snapTtl,
+      '--keep-snapshots', keepSnaps,
+      '--compact-grace-secs', compactGrace,
+      ...(maxRssMb ? ['--max-rss-mb', maxRssMb] : []),
+      place.mount,
+    ];
     let child: ChildProcess;
     try {
       child = this.processes.spawn(
         command(),
-        ['daemon', '--repo', place.repo, '--state', place.state, '--control', place.control, '--worker-control', place.workerControl, place.mount],
+        daemonArgs,
         { cwd: '/', env: daemonEnv(), detached: true, shell: false, windowsHide: true, stdio: ['ignore', log, log] },
       );
       child.unref();
@@ -412,6 +439,90 @@ export class GivMounts {
   async exportCommit(ws: GivOwner, commit: string, dstRef: string, signal: AbortSignal): Promise<void> {
     await this.served(ws, async place => {
       await this.call(place, { op: 'export_git', git_path: ws.commonDir, commit, dst_ref: dstRef }, signal);
+    });
+  }
+
+  /** Streams only missing commits/trees/blobs into `ws.commonDir/objects/pack/` via ONE Git Packfile v2 (0 loose objects, no ref update). */
+  async exportObjects(ws: Mounted, commit: string, signal: AbortSignal): Promise<void> {
+    await this.served(ws, async place => {
+      await this.call(place, { op: 'export_git', git_path: ws.commonDir, commit, objects_only: true }, signal);
+    });
+  }
+
+  async isAncestor(ws: Mounted, older: string, newer: string, signal: AbortSignal): Promise<boolean> {
+    return this.served(ws, async place => {
+      try {
+        const ans = await this.call(place, { op: 'merge_base', a: older, b: newer, is_ancestor: true }, signal);
+        return Boolean(ans.is_ancestor);
+      } catch {
+        return false;
+      }
+    });
+  }
+
+  async mergeBase(ws: Mounted, a: string, b: string, signal: AbortSignal): Promise<string | undefined> {
+    return this.served(ws, async place => {
+      try {
+        const ans = await this.call(place, { op: 'merge_base', a, b }, signal);
+        return typeof ans.merge_base === 'string' ? ans.merge_base : undefined;
+      } catch {
+        return undefined;
+      }
+    });
+  }
+
+  async hasCommit(ws: Mounted, rev: string, signal: AbortSignal): Promise<boolean> {
+    return this.served(ws, async place => {
+      try {
+        const ans = await this.call(place, { op: 'cat_file', spec: `${rev}^{commit}` }, signal);
+        return ans.kind === 'commit';
+      } catch {
+        return false;
+      }
+    });
+  }
+
+  async revListCount(ws: Mounted, base: string, head: string, signal: AbortSignal): Promise<number> {
+    return this.served(ws, async place => {
+      const ans = await this.call(place, { op: 'rev_list', rev: head, stop: base, count_only: true }, signal);
+      return Number(ans.count ?? 0);
+    });
+  }
+
+  async diffNames(ws: Mounted, revA: string, revB: string, signal: AbortSignal): Promise<string[]> {
+    return this.served(ws, async place => {
+      const ans = await this.call(place, { op: 'diff', rev_a: revA, rev_b: revB, mode: 'name_only' }, signal);
+      return (ans.entries ?? []).map(entry => entry.path);
+    });
+  }
+
+  /** Replays linear commits `base..head` onto `onto` purely inside givd's pack-only slab (0 loose objects, 0 git subprocesses). */
+  async graft(ws: Mounted, onto: string, base: string, head: string, signal: AbortSignal): Promise<{ head: string } | { conflict: string } | undefined> {
+    return this.served(ws, async place => {
+      const ans = await this.call(place, { op: 'graft', onto, base, head }, signal);
+      if (ans.linear === false) return undefined;
+      if (typeof ans.conflict === 'string') return { conflict: ans.conflict };
+      if (typeof ans.head === 'string') return { head: ans.head };
+      throw new Error(`giv graft returned unexpected payload for ${base}..${head}`);
+    });
+  }
+
+  async setRef(ws: Mounted, name: string, oid: string, signal: AbortSignal): Promise<void> {
+    await this.served(ws, async place => {
+      await this.call(place, { op: 'ref_set', name, oid }, signal);
+    });
+  }
+
+  async deleteRef(ws: Mounted, name: string, signal: AbortSignal): Promise<void> {
+    await this.served(ws, async place => {
+      await this.call(place, { op: 'ref_del', name }, signal);
+    });
+  }
+
+  async listRefs(ws: Mounted, signal: AbortSignal): Promise<Record<string, string>> {
+    return this.served(ws, async place => {
+      const ans = await this.call(place, { op: 'refs' }, signal);
+      return (ans.refs as Record<string, string> | undefined) ?? {};
     });
   }
 

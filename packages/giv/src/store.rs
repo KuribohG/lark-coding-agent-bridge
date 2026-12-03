@@ -30,8 +30,9 @@ const FLAG_ZLIB: u8 = 1;
 const COMPRESS_MIN_BYTES: usize = 64;
 const SEGMENT_ROTATE_BYTES: u64 = 64 << 20;
 const BLOB_CACHE_BYTES: usize = 64 << 20;
-const SIZES_CAP: usize = 500_000;
+const SIZES_GEN_CAP: usize = 250_000;
 const TREES_CAP: usize = 250_000;
+const COMMITS_CAP: usize = 65_536;
 const GITIGNORE_CACHE_CAP: usize = 4_096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -232,7 +233,46 @@ struct ActiveWriter {
     records: Vec<(Oid, ObjLoc)>,
 }
 
-type BlobCache = HashMap<Oid, Arc<Vec<u8>>>;
+struct BlobCacheState {
+    map: HashMap<Oid, (Arc<Vec<u8>>, u64)>,
+    bytes: usize,
+    clock: u64,
+}
+
+impl Default for BlobCacheState {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            bytes: 0,
+            clock: 0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct SizeCache {
+    cur: HashMap<Oid, u64>,
+    prev: HashMap<Oid, u64>,
+}
+
+impl SizeCache {
+    fn get(&self, oid: &Oid) -> Option<u64> {
+        self.cur.get(oid).or_else(|| self.prev.get(oid)).copied()
+    }
+
+    fn insert(&mut self, oid: Oid, size: u64) {
+        if self.cur.len() >= SIZES_GEN_CAP {
+            self.prev = std::mem::take(&mut self.cur);
+        }
+        self.cur.insert(oid, size);
+    }
+
+    fn extend(&mut self, items: Vec<(Oid, u64)>) {
+        for (oid, sz) in items {
+            self.insert(oid, sz);
+        }
+    }
+}
 
 pub struct ObjectStore {
     objects_dir: PathBuf,
@@ -244,12 +284,14 @@ pub struct ObjectStore {
     index: RwLock<HashMap<Oid, ObjLoc>>,
     segments: RwLock<HashMap<u32, Arc<File>>>,
     seg_scanned: Mutex<HashMap<u32, u64>>,
+    manifest_gen: AtomicU64,
     writer: Mutex<Option<ActiveWriter>>,
-    commits: RwLock<HashMap<Oid, Arc<CommitObj>>>,
-    trees: RwLock<HashMap<Oid, Arc<Tree>>>,
+    cache_clock: AtomicU64,
+    commits: RwLock<HashMap<Oid, (Arc<CommitObj>, AtomicU64)>>,
+    trees: RwLock<HashMap<Oid, (Arc<Tree>, AtomicU64)>>,
     gitignores: RwLock<HashMap<Oid, Arc<Vec<(String, Oid)>>>>,
-    sizes: RwLock<HashMap<Oid, u64>>,
-    blobs: Mutex<(BlobCache, usize)>,
+    sizes: RwLock<SizeCache>,
+    blobs: Mutex<BlobCacheState>,
     large_blob: Mutex<Option<(Oid, Arc<Vec<u8>>)>>,
     written_objects: AtomicU64,
     written_bytes: AtomicU64,
@@ -263,7 +305,11 @@ fn idx_path(dir: &Path, seg_id: u32) -> PathBuf {
     dir.join(format!("seg-{seg_id:06}.gidx"))
 }
 
-fn retired_path(dir: &Path) -> PathBuf {
+fn manifest_path(dir: &Path) -> PathBuf {
+    dir.join("manifest.json")
+}
+
+fn legacy_retired_path(dir: &Path) -> PathBuf {
     dir.join("retired.json")
 }
 
@@ -273,29 +319,92 @@ struct RetiredSegment {
     retire_after: i64,
 }
 
-fn read_retired(dir: &Path) -> Vec<RetiredSegment> {
-    let p = retired_path(dir);
-    let Ok(bytes) = fs::read(&p) else {
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct SegmentManifest {
+    version: u32,
+    generation: u64,
+    segments: Vec<u32>,
+    #[serde(default)]
+    retired: Vec<RetiredSegment>,
+}
+
+fn read_manifest(dir: &Path) -> Option<SegmentManifest> {
+    let bytes = fs::read(manifest_path(dir)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn read_legacy_retired(dir: &Path) -> Vec<RetiredSegment> {
+    let Ok(bytes) = fs::read(legacy_retired_path(dir)) else {
         return Vec::new();
     };
     serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
-fn write_retired(dir: &Path, entries: &[RetiredSegment]) -> io::Result<()> {
-    let p = retired_path(dir);
-    if entries.is_empty() {
-        let _ = fs::remove_file(&p);
-        return Ok(());
-    }
-    let data = serde_json::to_vec_pretty(entries).map_err(io::Error::other)?;
-    let tmp = dir.join(format!(".retired.json.tmp.{}", std::process::id()));
+fn write_manifest(dir: &Path, manifest: &SegmentManifest) -> io::Result<()> {
+    let data = serde_json::to_vec_pretty(manifest).map_err(io::Error::other)?;
+    let tmp = dir.join(format!(".manifest.json.tmp.{}", std::process::id()));
     {
         let mut f = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp)?;
         f.write_all(&data)?;
         f.sync_all()?;
     }
-    fs::rename(&tmp, &p)?;
+    fs::rename(&tmp, manifest_path(dir))?;
+    let _ = fs::remove_file(legacy_retired_path(dir));
     Ok(())
+}
+
+fn scan_dir_segments(dir: &Path, skip: &HashSet<u32>) -> io::Result<Vec<u32>> {
+    let mut seg_ids = Vec::new();
+    if dir.exists() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if let Some(rest) = s.strip_prefix("seg-").and_then(|x| x.strip_suffix(".gseg")) {
+                if let Ok(id) = rest.parse::<u32>() {
+                    if !skip.contains(&id) {
+                        seg_ids.push(id);
+                    }
+                }
+            }
+        }
+    }
+    seg_ids.sort_unstable();
+    Ok(seg_ids)
+}
+
+fn evict_oldest_atomic<V>(map: &mut HashMap<Oid, (Arc<V>, AtomicU64)>, drop_count: usize) {
+    if drop_count == 0 || map.is_empty() {
+        return;
+    }
+    if drop_count >= map.len() {
+        map.clear();
+        return;
+    }
+    let mut ranked: Vec<(Oid, u64)> = map
+        .iter()
+        .map(|(&k, (_, t))| (k, t.load(AtomOrd::Relaxed)))
+        .collect();
+    ranked.select_nth_unstable_by_key(drop_count, |&(_, t)| t);
+    for (k, _) in ranked.into_iter().take(drop_count) {
+        map.remove(&k);
+    }
+}
+
+fn evict_blobs_to(state: &mut BlobCacheState, target_bytes: usize) {
+    if state.bytes <= target_bytes || state.map.is_empty() {
+        return;
+    }
+    let mut ranked: Vec<(Oid, u64)> = state.map.iter().map(|(&k, (_, t))| (k, *t)).collect();
+    ranked.sort_unstable_by_key(|&(_, t)| t);
+    for (k, _) in ranked {
+        if state.bytes <= target_bytes {
+            break;
+        }
+        if let Some((buf, _)) = state.map.remove(&k) {
+            state.bytes = state.bytes.saturating_sub(buf.len());
+        }
+    }
 }
 
 fn unix_now() -> i64 {
@@ -482,8 +591,15 @@ impl ObjectStore {
             None => (None, None),
         };
 
-        // Sweep expired retired segments on writable open; always skip retired segments when loading.
-        let mut retired = read_retired(objects_dir);
+        // Load atomic manifest.json if present (fallback to directory scan + legacy retired.json).
+        let existing_manifest = read_manifest(objects_dir);
+        let mut manifest_gen = existing_manifest.as_ref().map_or(1, |m| m.generation);
+        let mut retired = existing_manifest
+            .as_ref()
+            .map(|m| m.retired.clone())
+            .unwrap_or_else(|| read_legacy_retired(objects_dir));
+        let mut manifest_dirty = existing_manifest.is_none();
+
         if !readonly && !retired.is_empty() {
             let now = unix_now();
             let mut keep_ret = Vec::new();
@@ -491,32 +607,37 @@ impl ObjectStore {
                 if r.retire_after <= now {
                     let _ = fs::remove_file(seg_path(objects_dir, r.seg_id));
                     let _ = fs::remove_file(idx_path(objects_dir, r.seg_id));
+                    manifest_dirty = true;
                 } else {
                     keep_ret.push(r);
                 }
             }
-            let _ = write_retired(objects_dir, &keep_ret);
             retired = keep_ret;
         }
         let retired_ids: HashSet<u32> = retired.iter().map(|r| r.seg_id).collect();
         let max_retired_id = retired_ids.iter().copied().max().unwrap_or(0);
 
-        let mut seg_ids = Vec::new();
-        if objects_dir.exists() {
-            for entry in fs::read_dir(objects_dir)? {
-                let entry = entry?;
-                let name = entry.file_name();
-                let s = name.to_string_lossy();
-                if let Some(rest) = s.strip_prefix("seg-").and_then(|x| x.strip_suffix(".gseg")) {
-                    if let Ok(id) = rest.parse::<u32>() {
-                        if !retired_ids.contains(&id) {
-                            seg_ids.push(id);
-                        }
+        let mut seg_ids = match &existing_manifest {
+            Some(m) => {
+                let mut ids: Vec<u32> = m
+                    .segments
+                    .iter()
+                    .copied()
+                    .filter(|id| !retired_ids.contains(id) && seg_path(objects_dir, *id).exists())
+                    .collect();
+                // Also include any higher segment created right before an unclean crash.
+                let max_listed = ids.iter().copied().max().unwrap_or(0);
+                for disk_id in scan_dir_segments(objects_dir, &retired_ids)? {
+                    if disk_id > max_listed && !ids.contains(&disk_id) {
+                        ids.push(disk_id);
+                        manifest_dirty = true;
                     }
                 }
+                ids.sort_unstable();
+                ids
             }
-        }
-        seg_ids.sort_unstable();
+            None => scan_dir_segments(objects_dir, &retired_ids)?,
+        };
 
         let mut index = HashMap::new();
         let mut segments = HashMap::new();
@@ -547,7 +668,7 @@ impl ObjectStore {
                     let (_, recs) = recover_segment(&sp, seg_id, &mut index)?;
                     let _ = write_idx_file(objects_dir, seg_id, &recs);
                 }
-                active_id = seg_id + 1;
+                active_id = seg_id.max(max_retired_id) + 1;
             } else {
                 let (off, recs) = recover_segment(&sp, seg_id, &mut index)?;
                 if is_last {
@@ -574,6 +695,23 @@ impl ObjectStore {
             segments
                 .entry(active_id)
                 .or_insert_with(|| Arc::new(File::open(&active_path).unwrap()));
+            if !seg_ids.contains(&active_id) {
+                seg_ids.push(active_id);
+                seg_ids.sort_unstable();
+                manifest_dirty = true;
+            }
+            if manifest_dirty {
+                manifest_gen = manifest_gen.max(1);
+                let _ = write_manifest(
+                    objects_dir,
+                    &SegmentManifest {
+                        version: 1,
+                        generation: manifest_gen,
+                        segments: seg_ids.clone(),
+                        retired,
+                    },
+                );
+            }
             Some(ActiveWriter {
                 seg_id: active_id,
                 file: active_file,
@@ -591,12 +729,14 @@ impl ObjectStore {
             index: RwLock::new(index),
             segments: RwLock::new(segments),
             seg_scanned: Mutex::new(seg_scanned),
+            manifest_gen: AtomicU64::new(manifest_gen),
             writer: Mutex::new(writer),
+            cache_clock: AtomicU64::new(1),
             commits: RwLock::new(HashMap::new()),
             trees: RwLock::new(HashMap::new()),
             gitignores: RwLock::new(HashMap::new()),
-            sizes: RwLock::new(HashMap::new()),
-            blobs: Mutex::new((HashMap::new(), 0)),
+            sizes: RwLock::new(SizeCache::default()),
+            blobs: Mutex::new(BlobCacheState::default()),
             large_blob: Mutex::new(None),
             written_objects: AtomicU64::new(0),
             written_bytes: AtomicU64::new(0),
@@ -604,26 +744,72 @@ impl ObjectStore {
     }
 
     /// Incrementally loads newly appended segments/records written by another node/primary givd
-    /// on shared storage (3FS/Weka). Safe for cross-node read-only clients.
+    /// on shared storage (3FS/Weka), and atomically switches to a new generation when primary compacts
+    /// via `objects/manifest.json`. Safe for cross-node read-only clients.
     pub fn refresh(&self) -> io::Result<usize> {
         if !self.objects_dir.exists() {
             return Ok(0);
         }
-        let retired_ids: HashSet<u32> = read_retired(&self.objects_dir).into_iter().map(|r| r.seg_id).collect();
-        let mut seg_ids = Vec::new();
-        for entry in fs::read_dir(&self.objects_dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let s = name.to_string_lossy();
-            if let Some(rest) = s.strip_prefix("seg-").and_then(|x| x.strip_suffix(".gseg")) {
-                if let Ok(id) = rest.parse::<u32>() {
-                    if !retired_ids.contains(&id) {
-                        seg_ids.push(id);
+        let manifest = read_manifest(&self.objects_dir);
+        let prev_gen = self.manifest_gen.load(AtomOrd::Acquire);
+
+        // Atomic generation switch: primary compacted segments; rebuild index cleanly from manifest.segments.
+        if let Some(ref m) = manifest {
+            if m.generation > prev_gen {
+                let mut new_index = HashMap::new();
+                let mut new_segs = HashMap::new();
+                let mut new_scanned = HashMap::new();
+                let mut live_ids = m.segments.clone();
+                live_ids.sort_unstable();
+                for seg_id in live_ids {
+                    let sp = seg_path(&self.objects_dir, seg_id);
+                    let Ok(meta) = fs::metadata(&sp) else { continue };
+                    let cur_len = meta.len();
+                    let ip = idx_path(&self.objects_dir, seg_id);
+                    let off = if ip.exists() && load_idx_file(&ip, seg_id, &mut new_index).is_ok() {
+                        cur_len
+                    } else {
+                        let (off, _) = scan_segment_from(&sp, seg_id, 0, false, &mut new_index)?;
+                        off
+                    };
+                    if let Ok(f) = File::open(&sp) {
+                        new_segs.insert(seg_id, Arc::new(f));
+                        new_scanned.insert(seg_id, off);
                     }
                 }
+                let count = new_index.len();
+                {
+                    let mut scanned = self.seg_scanned.lock().unwrap();
+                    let mut segs = self.segments.write().unwrap();
+                    *segs = new_segs;
+                    *self.index.write().unwrap() = new_index;
+                    *scanned = new_scanned;
+                    self.manifest_gen.store(m.generation, AtomOrd::Release);
+                }
+                return Ok(count);
             }
         }
-        seg_ids.sort_unstable();
+
+        let seg_ids = match &manifest {
+            Some(m) => {
+                let retired_ids: HashSet<u32> = m.retired.iter().map(|r| r.seg_id).collect();
+                let mut ids: Vec<u32> = m
+                    .segments
+                    .iter()
+                    .copied()
+                    .filter(|id| !retired_ids.contains(id))
+                    .collect();
+                ids.sort_unstable();
+                ids
+            }
+            None => {
+                let retired_ids: HashSet<u32> = read_legacy_retired(&self.objects_dir)
+                    .into_iter()
+                    .map(|r| r.seg_id)
+                    .collect();
+                scan_dir_segments(&self.objects_dir, &retired_ids)?
+            }
+        };
         let mut scanned = self.seg_scanned.lock().unwrap();
         let mut added = 0usize;
         for seg_id in seg_ids {
@@ -752,6 +938,18 @@ impl ObjectStore {
             writer.file = next_file;
             writer.offset = 0;
             writer.records.clear();
+            let mut live: Vec<u32> = self.segments.read().unwrap().keys().copied().collect();
+            live.sort_unstable();
+            let retired = read_manifest(&self.objects_dir).map(|m| m.retired).unwrap_or_default();
+            let _ = write_manifest(
+                &self.objects_dir,
+                &SegmentManifest {
+                    version: 1,
+                    generation: self.manifest_gen.load(AtomOrd::Relaxed),
+                    segments: live,
+                    retired,
+                },
+            );
         }
 
         let rec_start = writer.offset;
@@ -797,19 +995,29 @@ impl ObjectStore {
         Ok(())
     }
 
-    /// Unlinks any previously retired segments whose grace period has elapsed.
+    /// Unlinks any previously retired segments whose grace period has elapsed and atomically updates `manifest.json`.
     pub fn sweep_retired(&self) -> io::Result<usize> {
         if self.readonly {
             return Ok(0);
         }
-        let retired = read_retired(&self.objects_dir);
-        if retired.is_empty() {
+        let _writer = self.writer.lock().unwrap();
+        let mut manifest = read_manifest(&self.objects_dir).unwrap_or_else(|| {
+            let mut live: Vec<u32> = self.segments.read().unwrap().keys().copied().collect();
+            live.sort_unstable();
+            SegmentManifest {
+                version: 1,
+                generation: self.manifest_gen.load(AtomOrd::Relaxed),
+                segments: live,
+                retired: read_legacy_retired(&self.objects_dir),
+            }
+        });
+        if manifest.retired.is_empty() {
             return Ok(0);
         }
         let now = unix_now();
         let mut remaining = Vec::new();
         let mut unlinked = 0usize;
-        for r in retired {
+        for r in manifest.retired {
             if r.retire_after <= now {
                 let _ = fs::remove_file(seg_path(&self.objects_dir, r.seg_id));
                 let _ = fs::remove_file(idx_path(&self.objects_dir, r.seg_id));
@@ -818,14 +1026,24 @@ impl ObjectStore {
                 remaining.push(r);
             }
         }
-        write_retired(&self.objects_dir, &remaining)?;
+        if unlinked > 0 {
+            manifest.retired = remaining;
+            write_manifest(&self.objects_dir, &manifest)?;
+        }
         Ok(unlinked)
     }
 
-    /// Rewrites live slab objects into one fresh sealed segment and removes (or defers) superseded segments safely.
+    pub fn segment_count(&self) -> usize {
+        self.segments.read().unwrap().len()
+    }
+
+    pub fn retired_count(&self) -> usize {
+        read_manifest(&self.objects_dir).map_or(0, |m| m.retired.len())
+    }
+
+    /// Rewrites live slab objects into one fresh sealed segment, atomically switches `manifest.json`
+    /// to a new generation, and removes (or defers via `grace_secs`) superseded segments safely.
     /// Zero mmap corruption because all reads go through `pread` on `Arc<File>`.
-    /// When `grace_secs > 0`, old segments are recorded in `retired.json` and kept on disk until
-    /// `now + grace_secs` so remote read-only peers on shared 3FS/Weka never hit ESTALE/ENOENT.
     pub fn compact(&self, keep_only: Option<&HashSet<Oid>>, grace_secs: u64) -> io::Result<CompactReport> {
         if self.readonly {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "cannot compact read-only store"));
@@ -850,7 +1068,9 @@ impl ObjectStore {
         let before_objects = old_index.len();
         let before_segments = old_seg_ids.len();
 
-        let existing_retired = read_retired(&self.objects_dir);
+        let existing_retired = read_manifest(&self.objects_dir)
+            .map(|m| m.retired)
+            .unwrap_or_else(|| read_legacy_retired(&self.objects_dir));
         let max_retired = existing_retired.iter().map(|r| r.seg_id).max().unwrap_or(0);
         let compact_id = old_seg_ids.last().copied().unwrap_or(0).max(max_retired) + 1;
         let compact_path = seg_path(&self.objects_dir, compact_id);
@@ -931,9 +1151,9 @@ impl ObjectStore {
         writer.records.clear();
 
         let mut deferred_segments = 0usize;
+        let mut retired = existing_retired;
         if grace_secs > 0 {
             let retire_after = unix_now().saturating_add(grace_secs as i64);
-            let mut retired = existing_retired;
             for &old_id in &old_seg_ids {
                 if !retired.iter().any(|r| r.seg_id == old_id) {
                     retired.push(RetiredSegment {
@@ -943,8 +1163,19 @@ impl ObjectStore {
                     deferred_segments += 1;
                 }
             }
-            write_retired(&self.objects_dir, &retired)?;
-        } else {
+        }
+        // Atomically publish the new generation manifest BEFORE unlinking any superseded segments!
+        let new_gen = self.manifest_gen.fetch_add(1, AtomOrd::AcqRel) + 1;
+        write_manifest(
+            &self.objects_dir,
+            &SegmentManifest {
+                version: 1,
+                generation: new_gen,
+                segments: vec![compact_id, next_active_id],
+                retired,
+            },
+        )?;
+        if grace_secs == 0 {
             for &old_id in &old_seg_ids {
                 let _ = fs::remove_file(seg_path(&self.objects_dir, old_id));
                 let _ = fs::remove_file(idx_path(&self.objects_dir, old_id));
@@ -961,6 +1192,7 @@ impl ObjectStore {
             after_bytes: offset,
             deferred_segments,
             unlinked_retired_segments,
+            manifest_generation: new_gen,
         })
     }
 
@@ -1026,8 +1258,13 @@ impl ObjectStore {
         Err(io::Error::new(io::ErrorKind::NotFound, format!("object {oid} not found")))
     }
 
+    fn next_tick(&self) -> u64 {
+        self.cache_clock.fetch_add(1, AtomOrd::Relaxed)
+    }
+
     pub fn read_commit(&self, oid: &Oid) -> io::Result<CommitObj> {
-        if let Some(c) = self.commits.read().unwrap().get(oid) {
+        if let Some((c, tick)) = self.commits.read().unwrap().get(oid) {
+            tick.store(self.next_tick(), AtomOrd::Relaxed);
             return Ok((**c).clone());
         }
         let (kind, raw) = self.read_raw(oid)?;
@@ -1038,22 +1275,24 @@ impl ObjectStore {
             ));
         }
         let parsed = CommitObj::parse(&raw)?;
+        let now_t = self.next_tick();
         let mut cache = self.commits.write().unwrap();
-        if cache.len() > 65_536 {
-            cache.clear();
+        if cache.len() >= COMMITS_CAP {
+            evict_oldest_atomic(&mut cache, COMMITS_CAP / 4);
         }
-        cache.insert(*oid, Arc::new(parsed.clone()));
+        cache.insert(*oid, (Arc::new(parsed.clone()), AtomicU64::new(now_t)));
         Ok(parsed)
     }
 
     pub fn write_commit(&self, commit: &CommitObj) -> io::Result<Oid> {
         let raw = commit.encode_git();
         let oid = self.put_object(ObjKind::Commit, &raw)?;
+        let now_t = self.next_tick();
         let mut cache = self.commits.write().unwrap();
-        if cache.len() >= 65_536 {
-            cache.clear();
+        if cache.len() >= COMMITS_CAP {
+            evict_oldest_atomic(&mut cache, COMMITS_CAP / 4);
         }
-        cache.insert(oid, Arc::new(commit.clone()));
+        cache.insert(oid, (Arc::new(commit.clone()), AtomicU64::new(now_t)));
         Ok(oid)
     }
 
@@ -1064,11 +1303,14 @@ impl ObjectStore {
     pub fn write_tree(&self, tree: Tree) -> io::Result<Oid> {
         let raw = tree.encode_git();
         let oid = self.put_object(ObjKind::Tree, &raw)?;
+        let now_t = self.next_tick();
         let mut trees = self.trees.write().unwrap();
         if trees.len() >= TREES_CAP {
-            trees.clear();
+            evict_oldest_atomic(&mut trees, TREES_CAP / 4);
         }
-        trees.entry(oid).or_insert_with(|| Arc::new(tree));
+        trees
+            .entry(oid)
+            .or_insert_with(|| (Arc::new(tree), AtomicU64::new(now_t)));
         Ok(oid)
     }
 
@@ -1077,8 +1319,14 @@ impl ObjectStore {
     }
 
     pub fn blob(&self, oid: &Oid) -> io::Result<Arc<Vec<u8>>> {
-        if let Some(data) = self.blobs.lock().unwrap().0.get(oid) {
-            return Ok(data.clone());
+        {
+            let mut cache = self.blobs.lock().unwrap();
+            cache.clock += 1;
+            let tick = cache.clock;
+            if let Some((data, used)) = cache.map.get_mut(oid) {
+                *used = tick;
+                return Ok(data.clone());
+            }
         }
         if let Some((_, data)) = self.large_blob.lock().unwrap().as_ref().filter(|(k, _)| k == oid) {
             return Ok(data.clone());
@@ -1096,26 +1344,65 @@ impl ObjectStore {
             return Ok(arc);
         }
         let mut cache = self.blobs.lock().unwrap();
-        if cache.1 + arc.len() > BLOB_CACHE_BYTES {
-            cache.0.clear();
-            cache.1 = 0;
+        if cache.bytes + arc.len() > BLOB_CACHE_BYTES {
+            let target = (BLOB_CACHE_BYTES * 3 / 4).saturating_sub(arc.len());
+            evict_blobs_to(&mut cache, target);
         }
-        if cache.0.insert(*oid, arc.clone()).is_none() {
-            cache.1 += arc.len();
+        cache.clock += 1;
+        let tick = cache.clock;
+        let len = arc.len();
+        if cache.map.insert(*oid, (arc.clone(), tick)).is_none() {
+            cache.bytes += len;
         }
         Ok(arc)
     }
 
     pub fn tree(&self, oid: &Oid) -> io::Result<Arc<Tree>> {
-        if let Some(t) = self.trees.read().unwrap().get(oid) {
+        if let Some((t, tick)) = self.trees.read().unwrap().get(oid) {
+            tick.store(self.next_tick(), AtomOrd::Relaxed);
             return Ok(t.clone());
         }
         let decoded = Arc::new(self.decode_tree(oid)?);
+        let now_t = self.next_tick();
         let mut trees = self.trees.write().unwrap();
         if trees.len() >= TREES_CAP {
-            trees.clear();
+            evict_oldest_atomic(&mut trees, TREES_CAP / 4);
         }
-        Ok(trees.entry(*oid).or_insert(decoded).clone())
+        Ok(trees
+            .entry(*oid)
+            .or_insert_with(|| (decoded, AtomicU64::new(now_t)))
+            .0
+            .clone())
+    }
+
+    /// Proactively trims the coldest fraction of in-memory caches when RSS exceeds a configured watermark.
+    pub fn trim_caches(&self, drop_fraction: f64) {
+        let frac = drop_fraction.clamp(0.1, 0.9);
+        {
+            let mut trees = self.trees.write().unwrap();
+            let drop_n = ((trees.len() as f64) * frac).ceil() as usize;
+            evict_oldest_atomic(&mut trees, drop_n);
+        }
+        {
+            let mut commits = self.commits.write().unwrap();
+            let drop_n = ((commits.len() as f64) * frac).ceil() as usize;
+            evict_oldest_atomic(&mut commits, drop_n);
+        }
+        {
+            let mut blobs = self.blobs.lock().unwrap();
+            let target = ((blobs.bytes as f64) * (1.0 - frac)) as usize;
+            evict_blobs_to(&mut blobs, target);
+        }
+        *self.large_blob.lock().unwrap() = None;
+        self.sizes.write().unwrap().prev.clear();
+        {
+            let mut pool = self.base_git_pool.lock().unwrap();
+            pool.truncate(1);
+        }
+        #[cfg(target_env = "gnu")]
+        unsafe {
+            libc::malloc_trim(0);
+        }
     }
 
     /// Path to `<base_git>/info/exclude` if this store layers over a Git repository.
@@ -1203,7 +1490,7 @@ impl ObjectStore {
                 let size = if kind.is_dir() {
                     0
                 } else {
-                    sizes.get(&entry_oid).copied().unwrap_or(u64::MAX)
+                    sizes.get(&entry_oid).unwrap_or(u64::MAX)
                 };
                 entries.push(TreeEntry {
                     name,
@@ -1220,11 +1507,7 @@ impl ObjectStore {
             found_sizes.push((e.oid, sz));
         }
         if !found_sizes.is_empty() {
-            let mut sizes = self.sizes.write().unwrap();
-            if sizes.len() > SIZES_CAP {
-                sizes.clear();
-            }
-            sizes.extend(found_sizes);
+            self.sizes.write().unwrap().extend(found_sizes);
         }
         Ok(Tree::from_entries(entries))
     }
@@ -1466,7 +1749,9 @@ impl ObjectStore {
         let index_len = self.index.read().unwrap().len();
         let segment_count = self.segments.read().unwrap().len();
         let trees_cached = self.trees.read().unwrap().len();
-        let blobs_cached_bytes = self.blobs.lock().unwrap().1;
+        let blobs_cached_bytes = self.blobs.lock().unwrap().bytes;
+        let manifest_generation = self.manifest_gen.load(AtomOrd::Relaxed);
+        let retired_segments = self.retired_count();
         let slab_disk_bytes: u64 = fs::read_dir(&self.objects_dir)
             .into_iter()
             .flatten()
@@ -1476,6 +1761,8 @@ impl ObjectStore {
         StoreStats {
             slab_objects: index_len,
             segment_count,
+            retired_segments,
+            manifest_generation,
             loose_objects: 0,
             slab_disk_bytes,
             trees_cached,
@@ -1495,7 +1782,7 @@ impl ObjectStore {
                 if !keep.insert(oid) {
                     continue;
                 }
-                if let Some(t) = trees.get(&oid) {
+                if let Some((t, _)) = trees.get(&oid) {
                     for e in &t.entries {
                         if e.kind == EntryKind::Dir {
                             stack.push(e.oid);
@@ -1532,12 +1819,15 @@ pub struct CompactReport {
     pub after_bytes: u64,
     pub deferred_segments: usize,
     pub unlinked_retired_segments: usize,
+    pub manifest_generation: u64,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct StoreStats {
     pub slab_objects: usize,
     pub segment_count: usize,
+    pub retired_segments: usize,
+    pub manifest_generation: u64,
     pub loose_objects: usize,
     pub slab_disk_bytes: u64,
     pub trees_cached: usize,
@@ -1686,40 +1976,70 @@ mod tests {
         writer.sync_slab().unwrap();
         assert_eq!(reader.refresh().unwrap(), 2);
 
-        // Compact with a 3600s grace window: seg-000001.gseg remains on disk for active readers.
+        // Compact with a 3600s grace window: seg-000001.gseg remains on disk while manifest.json bumps generation.
         let mut keep = HashSet::new();
         keep.insert(keep_oid);
         let rep = writer.compact(Some(&keep), 3600).unwrap();
         assert_eq!(rep.deferred_segments, 1);
+        assert!(rep.manifest_generation >= 2);
         assert!(seg_path(&tmp, 1).exists());
-        assert!(retired_path(&tmp).exists());
+        assert!(manifest_path(&tmp).exists());
 
-        // Existing readonly reader can still read before refresh, and sees compacted segment after refresh.
+        // Existing readonly reader can still read before refresh, and atomically switches generation on refresh.
         assert_eq!(&*reader.blob(&keep_oid).unwrap(), b"keep during grace\n");
         reader.refresh().unwrap();
+        assert_eq!(reader.stats().manifest_generation, rep.manifest_generation);
         assert_eq!(&*reader.blob(&keep_oid).unwrap(), b"keep during grace\n");
+        assert!(!reader.has_in_slab(&dead_oid));
 
-        // Fresh open during grace period skips retired seg-1, so dead_oid does NOT resurrect!
+        // Fresh open during grace period skips retired seg-1 via manifest.json, so dead_oid does NOT resurrect!
         drop(writer);
         let reopened = ObjectStore::open(&tmp, None).unwrap();
         assert_eq!(reopened.stats().slab_objects, 1);
+        assert_eq!(reopened.stats().retired_segments, 1);
         assert!(!reopened.has_in_slab(&dead_oid));
         assert!(seg_path(&tmp, 1).exists()); // not yet expired
 
-        // Simulate grace expiry by setting retire_after to 0, then sweep!
-        write_retired(
-            &tmp,
-            &[RetiredSegment {
-                seg_id: 1,
-                retire_after: 0,
-            }],
-        )
-        .unwrap();
+        // Simulate grace expiry by setting retire_after to 0 in manifest.json, then sweep!
+        let mut m = read_manifest(&tmp).unwrap();
+        m.retired[0].retire_after = 0;
+        write_manifest(&tmp, &m).unwrap();
         let unlinked = reopened.sweep_retired().unwrap();
         assert_eq!(unlinked, 1);
         assert!(!seg_path(&tmp, 1).exists());
-        assert!(!retired_path(&tmp).exists());
+        assert_eq!(reopened.stats().retired_segments, 0);
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn gradual_lru_eviction_and_trim_caches_preserve_hot_entries() {
+        let tmp = std::env::temp_dir().join(format!("giv-lru-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let store = ObjectStore::open(&tmp, None).unwrap();
+        let mut tree_oids = Vec::new();
+        for i in 0..10u8 {
+            let b = store.write_blob(&[i; 64]).unwrap();
+            let t = store
+                .write_tree(Tree::from_entries(vec![TreeEntry {
+                    name: format!("f{i}").into_bytes().into_boxed_slice(),
+                    kind: EntryKind::File,
+                    oid: b,
+                    size: 64,
+                }]))
+                .unwrap();
+            tree_oids.push(t);
+        }
+        // Touch tree_oids[0] so it becomes the hottest entry even though it was inserted first!
+        let _ = store.tree(&tree_oids[0]).unwrap();
+        store.trim_caches(0.5);
+        let cached = store.trees.read().unwrap();
+        assert!(cached.len() <= 5 && cached.len() >= 4, "len={}", cached.len());
+        assert!(cached.contains_key(&tree_oids[0]), "hottest tree must survive trim_caches");
+        assert!(!cached.contains_key(&tree_oids[1]), "coldest tree should be evicted first");
+        drop(cached);
         let _ = fs::remove_dir_all(&tmp);
     }
 }
