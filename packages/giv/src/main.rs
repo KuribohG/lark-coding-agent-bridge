@@ -31,7 +31,10 @@ usage:
   giv check-git <git-repo> [--ref <ref>]
   giv import-git --repo <giv-repo> --from-git <git-repo> [--ref <ref>] [--as <giv-ref>] [--copy]
   giv export-git --repo <giv-repo> --to-git <git-repo> [--ref <giv-ref>] [--as <git-ref>]
-  giv daemon --repo <giv-repo> --state <dir> --control <socket> [--threads <n>] <mountpoint>
+  giv sync-remote --repo <giv-repo> --remote <url> [--ref <giv-ref>] [--remote-ref <git-ref>]
+  giv materialize --repo <giv-repo> (--snapshot <sid> | --rev <rev>) [--threads <n>] <dest>
+  giv compact --repo <giv-repo> [--gc]
+  giv daemon --repo <giv-repo> --state <dir> --control <socket> [--threads <n>] [--readonly] <mountpoint>
   giv ctl --control <socket> <op> [key=value ...]
   giv git-shim [git args...]
 
@@ -162,6 +165,9 @@ fn main() {
         "check-git" => cmd_check_git(rest),
         "import-git" => cmd_import_git(rest),
         "export-git" => cmd_export_git(rest),
+        "sync-remote" => cmd_sync_remote(rest),
+        "materialize" => cmd_materialize(rest),
+        "compact" => cmd_compact(rest),
         "daemon" => cmd_daemon(rest),
         "ctl" => cmd_ctl(rest),
         "status" => cmd_status(rest),
@@ -289,6 +295,76 @@ fn cmd_export_git(args: &[String]) {
     println!("{}", serde_json::to_string_pretty(&rep).unwrap());
 }
 
+fn cmd_sync_remote(args: &[String]) {
+    let repo_dir = PathBuf::from(get_opt(args, "--repo").unwrap_or_else(|| die("--repo required")));
+    let remote_url = get_opt(args, "--remote").unwrap_or_else(|| die("--remote required"));
+    let src_ref = get_opt(args, "--ref").unwrap_or("refs/heads/main");
+    let remote_ref = get_opt(args, "--remote-ref").unwrap_or("refs/heads/main");
+    let meta = MetaStore::open(&repo_dir).unwrap_or_else(|e| die(e));
+    let base_git = meta.config().base_git_dir;
+    let store = ObjectStore::open(&repo_dir.join("objects"), base_git.as_deref().map(Path::new))
+        .unwrap_or_else(|e| die(e));
+    let real_git = git_shim::find_real_git();
+    let rep = git_bridge::sync_remote(&store, &meta, &repo_dir, remote_url, src_ref, remote_ref, &real_git)
+        .unwrap_or_else(|e| die(e));
+    println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+}
+
+fn cmd_materialize(args: &[String]) {
+    let repo_dir = PathBuf::from(get_opt(args, "--repo").unwrap_or_else(|| die("--repo required")));
+    let snapshot_id = get_opt(args, "--snapshot");
+    let rev = get_opt(args, "--rev");
+    let threads: usize = get_opt(args, "--threads")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(16);
+    let pos = positional(args, &["--repo", "--snapshot", "--rev", "--threads"]);
+    let dest = PathBuf::from(pos.first().unwrap_or_else(|| die("materialize requires <dest>")));
+    let meta = MetaStore::open(&repo_dir).unwrap_or_else(|e| die(e));
+    let base_git = meta.config().base_git_dir;
+    // Strict read-only open: safe on any remote HFAI node sharing 3FS/Weka!
+    let store = ObjectStore::open_readonly(&repo_dir.join("objects"), base_git.as_deref().map(Path::new))
+        .unwrap_or_else(|e| die(e));
+    let tree_oid = if let Some(sid) = snapshot_id {
+        let snap = meta
+            .get_snapshot(sid)
+            .unwrap_or_else(|| die(format!("snapshot `{sid}` not found")));
+        snap.tree_oid
+            .unwrap_or_else(|| die(format!("snapshot `{sid}` has no materialized tree_oid")))
+    } else if let Some(r) = rev {
+        let oid = meta
+            .resolve_named(r)
+            .or_else(|| store.resolve_oid_prefix(r).ok().flatten())
+            .unwrap_or_else(|| die(format!("unknown revision `{r}`")));
+        store.commit_tree(&oid).unwrap_or_else(|e| die(e))
+    } else {
+        die("materialize requires --snapshot <sid> or --rev <rev>")
+    };
+    let count = workspace::materialize_tree(&store, &tree_oid, &dest, threads).unwrap_or_else(|e| die(e));
+    println!("{}", json!({ "dest": dest, "tree_oid": tree_oid, "files": count }));
+}
+
+fn cmd_compact(args: &[String]) {
+    let gc = has_flag(args, "--gc");
+    if let Some(repo) = get_opt(args, "--repo") {
+        let repo_dir = PathBuf::from(repo);
+        let meta = MetaStore::open(&repo_dir).unwrap_or_else(|e| die(e));
+        let base_git = meta.config().base_git_dir;
+        let store = ObjectStore::open(&repo_dir.join("objects"), base_git.as_deref().map(Path::new))
+            .unwrap_or_else(|e| die(e));
+        let rep = if gc {
+            let keep = meta.reachable_slab_oids(&store).unwrap_or_else(|e| die(e));
+            store.compact(Some(&keep)).unwrap_or_else(|e| die(e))
+        } else {
+            store.compact(None).unwrap_or_else(|e| die(e))
+        };
+        println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+        return;
+    }
+    let (sock, _) = discover_ctx(args);
+    let resp = rpc_call(&sock, &json!({ "op": "compact", "gc": gc })).unwrap_or_else(|e| die(e));
+    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+}
+
 fn cmd_daemon(args: &[String]) {
     let _ = log::set_logger(&Logger);
     log::set_max_level(log::LevelFilter::Info);
@@ -298,9 +374,10 @@ fn cmd_daemon(args: &[String]) {
     let threads: usize = get_opt(args, "--threads")
         .and_then(|s| s.parse().ok())
         .unwrap_or(64);
+    let readonly = has_flag(args, "--readonly");
     let pos = positional(args, &["--repo", "--state", "--control", "--threads"]);
     let mount = PathBuf::from(pos.first().unwrap_or_else(|| die("daemon requires <mountpoint>")));
-    if let Err(e) = daemon::run_daemon(repo, state, control, mount, threads) {
+    if let Err(e) = daemon::run_daemon(repo, state, control, mount, threads, readonly) {
         die(e);
     }
 }

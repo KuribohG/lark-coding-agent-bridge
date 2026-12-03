@@ -482,6 +482,107 @@ pub fn export_to_git(
     })
 }
 
+/// Exports an arbitrary commit OID (and any ancestors/trees/blobs missing from `target_git`)
+/// via a single canonical Git packfile (`git index-pack`, 0 loose objects) and updates `dst_git_ref`.
+/// Unlike `export_to_git`, does not rebase or mutate `giv` refs; intended for workflow publishing.
+pub fn export_commit_to_git(
+    store: &ObjectStore,
+    target_git: &Path,
+    commit_oid: Oid,
+    dst_git_ref: &str,
+    real_git: &Path,
+) -> io::Result<ExportReport> {
+    let target_repo = gix::open(target_git).map_err(other)?;
+    let from_oid = resolve_git_ref(target_git, dst_git_ref).ok().map(|(_, oid)| oid);
+
+    // BFS ancestors stopping whenever `target_repo` already holds the commit.
+    let mut queue = VecDeque::new();
+    let mut visited_commits = HashSet::new();
+    let mut visited_objs = HashSet::new();
+    let mut objects: Vec<(ObjKind, Vec<u8>)> = Vec::new();
+    let mut exported_commits = 0usize;
+
+    queue.push_back(commit_oid);
+    visited_commits.insert(commit_oid);
+
+    while let Some(cid) = queue.pop_front() {
+        if target_repo
+            .try_find_header(gix::ObjectId::from(cid))
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            continue;
+        }
+        if !visited_objs.insert(cid) {
+            continue;
+        }
+        let (kind, raw) = store.read_raw(&cid)?;
+        let parsed = CommitObj::parse(&raw)?;
+        objects.push((kind, raw));
+        exported_commits += 1;
+        collect_missing_tree(store, &target_repo, parsed.tree, &mut visited_objs, &mut objects)?;
+        for p in parsed.parents {
+            if visited_commits.insert(p) {
+                queue.push_back(p);
+            }
+        }
+    }
+
+    let exported_objects = objects.len();
+    let mut pack_bytes = 0usize;
+    if !objects.is_empty() {
+        let pack = build_git_packfile_v2(&objects)?;
+        pack_bytes = pack.len();
+        let pack_dir = target_repo.common_dir().join("objects").join("pack");
+        std::fs::create_dir_all(&pack_dir)?;
+        let out_pack = pack_dir.join(format!("giv-export-{}-{}.pack", commit_oid.short(12), std::process::id()));
+        let mut child = Command::new(real_git)
+            .arg("--git-dir")
+            .arg(target_repo.git_dir())
+            .arg("index-pack")
+            .arg("--stdin")
+            .arg(&out_pack)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        child.stdin.as_mut().unwrap().write_all(&pack)?;
+        let output = child.wait_with_output()?;
+        if !output.status.success() {
+            let _ = std::fs::remove_file(&out_pack);
+            return Err(io::Error::other(format!(
+                "git index-pack failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+    }
+
+    let out = Command::new(real_git)
+        .arg("--git-dir")
+        .arg(target_repo.git_dir())
+        .arg("update-ref")
+        .arg(dst_git_ref)
+        .arg(commit_oid.to_hex())
+        .output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(format!(
+            "git update-ref failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )));
+    }
+
+    Ok(ExportReport {
+        ref_name: dst_git_ref.to_string(),
+        from_oid,
+        to_oid: commit_oid,
+        exported_commits,
+        exported_objects,
+        pack_bytes,
+        rebased_on_remote: false,
+    })
+}
+
 fn collect_missing_tree(
     store: &ObjectStore,
     target_repo: &gix::Repository,
@@ -513,4 +614,286 @@ fn collect_missing_tree(
         }
     }
     Ok(())
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct RemoteSyncReport {
+    pub remote_url: String,
+    pub src_ref: String,
+    pub remote_ref: String,
+    pub fetched: bool,
+    pub pushed: bool,
+    pub export: ExportReport,
+}
+
+/// Full bidirectional sync with a remote Git / GitLab URL (`ssh://...` or `file://...`)
+/// via a private bare mirror stored inside `<repo_dir>/git-mirror.git` (never exposed to workers).
+pub fn sync_remote(
+    store: &ObjectStore,
+    meta: &MetaStore,
+    repo_dir: &Path,
+    remote_url: &str,
+    src_ref: &str,
+    remote_ref: &str,
+    real_git: &Path,
+) -> io::Result<RemoteSyncReport> {
+    let mirror = repo_dir.join("git-mirror.git");
+    if !mirror.exists() {
+        let out = Command::new(real_git)
+            .args(["init", "-q", "--bare"])
+            .arg(&mirror)
+            .output()?;
+        if !out.status.success() {
+            return Err(io::Error::other(format!(
+                "git init mirror failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        // If giv fast-links an existing local git repo, share its immutable packs via alternates.
+        if let Some(base_dir) = meta.config().base_git_dir {
+            let base_p = Path::new(&base_dir);
+            let objs = if base_p.join("objects").is_dir() {
+                base_p.join("objects")
+            } else {
+                base_p.join(".git").join("objects")
+            };
+            if objs.is_dir() {
+                let alt_dir = mirror.join("objects").join("info");
+                std::fs::create_dir_all(&alt_dir)?;
+                std::fs::write(alt_dir.join("alternates"), format!("{}\n", objs.display()))?;
+            }
+        }
+    }
+
+    // Fetch remote ref into private mirror (non-fatal if remote branch doesn't exist yet).
+    let fetch_spec = format!("+{remote_ref}:{remote_ref}");
+    let fetch_out = Command::new(real_git)
+        .arg("--git-dir")
+        .arg(&mirror)
+        .args(["fetch", "--no-tags", "-q", remote_url, &fetch_spec])
+        .output()?;
+    let fetched = fetch_out.status.success();
+
+    // Export giv -> mirror (auto-imports remote human commits & rebases in-memory if non-FF!).
+    let export = export_to_git(store, meta, &mirror, src_ref, remote_ref, real_git)?;
+
+    // Push mirror -> remote strictly fast-forward (never --force!).
+    let push_spec = format!("{remote_ref}:{remote_ref}");
+    let push_out = Command::new(real_git)
+        .arg("--git-dir")
+        .arg(&mirror)
+        .args(["push", "-q", remote_url, &push_spec])
+        .output()?;
+    if !push_out.status.success() {
+        return Err(io::Error::other(format!(
+            "git push to {remote_url} failed: {}",
+            String::from_utf8_lossy(&push_out.stderr)
+        )));
+    }
+
+    Ok(RemoteSyncReport {
+        remote_url: remote_url.to_string(),
+        src_ref: src_ref.to_string(),
+        remote_ref: remote_ref.to_string(),
+        fetched,
+        pushed: true,
+        export,
+    })
+}
+
+/// Streams a canonical POSIX ustar tar archive of `root_tree` (optionally filtered by `path_filters`
+/// and prefixed by `prefix`) directly from `ObjectStore` to `out` (powers `git archive` with 0 temp files).
+pub fn write_posix_tar(
+    store: &ObjectStore,
+    root_tree: &Oid,
+    prefix: &str,
+    path_filters: &[String],
+    out: &mut dyn Write,
+) -> io::Result<usize> {
+    let mut files = Vec::new();
+    store.list_files(root_tree, b"", &mut files)?;
+    let mut count = 0usize;
+    for (rel_bytes, entry) in files {
+        let rel = String::from_utf8_lossy(&rel_bytes);
+        if !path_filters.is_empty()
+            && !path_filters.iter().any(|pf| {
+                let c = pf.trim_matches('/');
+                c.is_empty() || c == "." || rel == c || rel.starts_with(&format!("{c}/"))
+            })
+        {
+            continue;
+        }
+        let full_name = if prefix.is_empty() {
+            rel.into_owned()
+        } else {
+            format!("{prefix}{rel}")
+        };
+        let data = store.blob(&entry.oid)?;
+        let mode = if entry.kind == EntryKind::Exec { 0o755 } else { 0o644 };
+        write_tar_entry(out, &full_name, mode, &data)?;
+        count += 1;
+    }
+    // Two 512-byte zero blocks mark end-of-archive.
+    out.write_all(&[0u8; 1024])?;
+    Ok(count)
+}
+
+fn write_tar_entry(out: &mut dyn Write, name: &str, mode: u32, data: &[u8]) -> io::Result<()> {
+    let name_bytes = name.as_bytes();
+    // Use PAX extended header ('x') if path doesn't fit standard ustar name(100)+prefix(155).
+    let (hdr_name, hdr_prefix) = split_ustar_name(name_bytes);
+    if hdr_name.is_none() {
+        let pax_rec = format!("{} path={}\n", 0, name);
+        let len = pax_rec.len() - 1;
+        let total_len = len + len.to_string().len();
+        let final_len = if total_len.to_string().len() > len.to_string().len() {
+            total_len + 1
+        } else {
+            total_len
+        };
+        let pax_payload = format!("{final_len} path={name}\n");
+        let fallback = &name_bytes[..name_bytes.len().min(99)];
+        write_raw_tar_header(out, fallback, b"", 0o644, pax_payload.len() as u64, b'x')?;
+        write_tar_padded(out, pax_payload.as_bytes())?;
+        write_raw_tar_header(out, fallback, b"", mode, data.len() as u64, b'0')?;
+    } else {
+        write_raw_tar_header(
+            out,
+            hdr_name.unwrap(),
+            hdr_prefix.unwrap_or(b""),
+            mode,
+            data.len() as u64,
+            b'0',
+        )?;
+    }
+    write_tar_padded(out, data)?;
+    Ok(())
+}
+
+fn split_ustar_name(name: &[u8]) -> (Option<&[u8]>, Option<&[u8]>) {
+    if name.len() <= 100 {
+        return (Some(name), None);
+    }
+    if name.len() > 256 {
+        return (None, None);
+    }
+    for (i, &b) in name.iter().enumerate() {
+        if b == b'/' && i <= 155 && name.len() - i - 1 <= 100 {
+            return (Some(&name[i + 1..]), Some(&name[..i]));
+        }
+    }
+    (None, None)
+}
+
+fn write_raw_tar_header(
+    out: &mut dyn Write,
+    name: &[u8],
+    prefix: &[u8],
+    mode: u32,
+    size: u64,
+    typeflag: u8,
+) -> io::Result<()> {
+    let mut hdr = [0u8; 512];
+    hdr[..name.len()].copy_from_slice(name);
+    write_octal(&mut hdr[100..108], u64::from(mode));
+    write_octal(&mut hdr[108..116], 0);
+    write_octal(&mut hdr[116..124], 0);
+    write_octal(&mut hdr[124..136], size);
+    write_octal(&mut hdr[136..148], crate::workspace::FILE_TIME);
+    hdr[148..156].fill(b' ');
+    hdr[156] = typeflag;
+    hdr[257..263].copy_from_slice(b"ustar\0");
+    hdr[263..265].copy_from_slice(b"00");
+    hdr[345..345 + prefix.len()].copy_from_slice(prefix);
+
+    let sum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+    let chk = format!("{sum:06o}\0 ");
+    hdr[148..156].copy_from_slice(chk.as_bytes());
+    out.write_all(&hdr)
+}
+
+fn write_octal(slot: &mut [u8], val: u64) {
+    let width = slot.len() - 1;
+    let s = format!("{val:0width$o}");
+    let bytes = s.as_bytes();
+    let start = bytes.len().saturating_sub(width);
+    slot[..width].copy_from_slice(&bytes[start..]);
+    slot[width] = 0;
+}
+
+fn write_tar_padded(out: &mut dyn Write, data: &[u8]) -> io::Result<()> {
+    out.write_all(data)?;
+    let rem = data.len() % 512;
+    if rem != 0 {
+        let pad = [0u8; 512];
+        out.write_all(&pad[..512 - rem])?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{EntryKind, Tree, TreePatch};
+
+    #[test]
+    fn posix_tar_handles_regular_exec_and_long_paths() {
+        let tmp = std::env::temp_dir().join(format!("giv-tar-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let store = ObjectStore::open(&tmp, None).unwrap();
+        let b1 = store.write_blob(b"#!/bin/sh\necho ok\n").unwrap();
+        let b2 = store.write_blob(b"deep file content\n").unwrap();
+        let empty = store.write_tree(Tree::from_entries(vec![])).unwrap();
+        let long_path = format!(
+            "{}/deep_payload.txt",
+            (0..15).map(|i| format!("subdir_{i:02}")).collect::<Vec<_>>().join("/")
+        );
+        assert!(long_path.len() > 120);
+        let root = store
+            .patch_tree(
+                empty,
+                &[
+                    TreePatch::Set {
+                        path: b"bin/run.sh".to_vec(),
+                        kind: EntryKind::Exec,
+                        oid: b1,
+                        size: 18,
+                    },
+                    TreePatch::Set {
+                        path: long_path.as_bytes().to_vec(),
+                        kind: EntryKind::File,
+                        oid: b2,
+                        size: 18,
+                    },
+                ],
+            )
+            .unwrap();
+
+        let mut tar_bytes = Vec::new();
+        let count = write_posix_tar(&store, &root, "pkg/", &[], &mut tar_bytes).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(tar_bytes.len() % 512, 0);
+        // Must end with two 512-byte zero EOF blocks.
+        assert!(tar_bytes[tar_bytes.len() - 1024..].iter().all(|&b| b == 0));
+
+        // Verify with system tar (`tar -tf`) if available.
+        let mut child = Command::new("tar")
+            .arg("-tf")
+            .arg("-")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.as_mut().unwrap().write_all(&tar_bytes).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "tar -tf failed: {}", String::from_utf8_lossy(&out.stderr));
+        let listing = String::from_utf8_lossy(&out.stdout);
+        assert!(listing.contains("pkg/bin/run.sh"));
+        assert!(listing.contains(&format!("pkg/{long_path}")));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

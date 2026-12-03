@@ -5,13 +5,20 @@ GIV="${GIV:?set GIV=/path/to/giv}"
 REAL_GIT="$(command -v git)"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/giv-smoke.XXXXXX")"
 DAEMON_PID=""
+RO_DAEMON_PID=""
 
 cleanup() {
+  if [[ -n "$RO_DAEMON_PID" ]] && kill -0 "$RO_DAEMON_PID" 2>/dev/null; then
+    "$GIV" ctl --control "$TMP/givd-ro.sock" shutdown >/dev/null 2>&1 || true
+    kill -TERM "$RO_DAEMON_PID" 2>/dev/null || true
+    wait "$RO_DAEMON_PID" 2>/dev/null || true
+  fi
   if [[ -n "$DAEMON_PID" ]] && kill -0 "$DAEMON_PID" 2>/dev/null; then
     "$GIV" ctl --control "$TMP/givd.sock" shutdown >/dev/null 2>&1 || true
     kill -TERM "$DAEMON_PID" 2>/dev/null || true
     wait "$DAEMON_PID" 2>/dev/null || true
   fi
+  fusermount3 -u -z "$TMP/mnt-ro" >/dev/null 2>&1 || true
   fusermount3 -u -z "$TMP/mnt" >/dev/null 2>&1 || true
   rm -rf "$TMP"
 }
@@ -77,7 +84,7 @@ for _ in $(seq 1 100); do
   sleep 0.05
 done
 STAT_JSON="$("$GIV" ctl --control "$TMP/givd.sock" stat)"
-assert_eq "$(python3 -c 'import sys,json; print(json.load(sys.stdin)["store"]["loose_objects"])' <<<"$STAT_JSON")" "0" "zero loose objects"
+assert_eq "$(python3 -S -c 'import sys,json; print(json.load(sys.stdin)["store"]["loose_objects"])' <<<"$STAT_JSON")" "0" "zero loose objects"
 ok "givd mounted & serving with 0 loose objects"
 
 echo "=== 4. Create zero-.git workspace, verify hidden marker & file operations ==="
@@ -109,8 +116,8 @@ rm "$WS1/bad_sym"
 
 echo "=== 5. Immutable CitC-style snapshot, readonly mount & materialize ==="
 SNAP_JSON="$(cd "$WS1" && "$GIV" snap --label precheck-1)"
-SNAP_ID="$(python3 -c 'import sys,json; print(json.load(sys.stdin)["snapshot"]["id"])' <<<"$SNAP_JSON")"
-SNAP_TREE="$(python3 -c 'import sys,json; print(json.load(sys.stdin)["snapshot"]["tree_oid"])' <<<"$SNAP_JSON")"
+SNAP_ID="$(python3 -S -c 'import sys,json; print(json.load(sys.stdin)["snapshot"]["id"])' <<<"$SNAP_JSON")"
+SNAP_TREE="$(python3 -S -c 'import sys,json; print(json.load(sys.stdin)["snapshot"]["tree_oid"])' <<<"$SNAP_JSON")"
 # Edit workspace AFTER snap; snapshot must stay immutable!
 printf 'LATER_EDIT\n' > "$WS1/w1.txt"
 
@@ -153,9 +160,34 @@ git -C "$WS1" diff | grep -q '^+LINE1_W1$' || fail "git diff missing +LINE1_W1"
 assert_eq "$(git -C "$WS1" show HEAD:README.md)" "hello world" "git show HEAD:README.md"
 git -C "$WS1" cat-file -e HEAD:src/main.c || fail "git cat-file -e"
 assert_eq "$(git -C "$WS1" ls-files src)" "src/main.c" "git ls-files"
+assert_eq "$(git -C "$WS1" ls-files -- ':(literal)README.md')" "README.md" "git ls-files :(literal)"
+assert_eq "$(git -C "$WS1" ls-files -- ':/src/main.c')" "src/main.c" "git ls-files :/"
 assert_eq "$(git -C "$WS1" rev-list --count HEAD)" "1" "git rev-list --count"
 git -C "$WS1" check-ignore -q build/out.o || fail "git check-ignore"
 ok "git shim read-only commands match Git semantics"
+
+# Newly added dcz-critical read-only git shim commands: archive, count-objects, grep
+TAR_LIST="$(git -C "$WS1" archive --format=tar --prefix=pkg/ HEAD | tar -tf - | sort)"
+grep -qx 'pkg/README.md' <<<"$TAR_LIST" || fail "git archive missing pkg/README.md: $TAR_LIST"
+grep -qx 'pkg/src/main.c' <<<"$TAR_LIST" || fail "git archive missing pkg/src/main.c: $TAR_LIST"
+git -C "$WS1" archive --format=tar -o "$TMP/sub.tar" HEAD src
+assert_eq "$(tar -tf "$TMP/sub.tar")" "src/main.c" "git archive -o path filter"
+ok "git archive streams valid POSIX tar with --prefix, -o, and path filters"
+
+CO_V="$(git -C "$WS1" count-objects -v)"
+grep -qx 'count: 0' <<<"$CO_V" || fail "git count-objects -v missing count: 0: $CO_V"
+grep -q '^in-pack: ' <<<"$CO_V" || fail "git count-objects -v missing in-pack: $CO_V"
+git -C "$WS1" count-objects -vH | grep -q '^size: 0 bytes$' || fail "git count-objects -vH"
+ok "git count-objects -v / -vH reports zero loose objects and pack slab counts"
+
+assert_eq "$(git -C "$WS1" grep -l 'LINE1_W1')" "shared.txt" "git grep -l working tree"
+assert_eq "$(git -C "$WS1" grep -n -i 'line1_w1')" "shared.txt:1:LINE1_W1" "git grep -ni"
+assert_eq "$(git -C "$WS1" grep -c -F 'int main()')" "src/main.c:1" "git grep -cF"
+assert_eq "$(git -C "$WS1" grep 'hello world' HEAD)" "HEAD:README.md:hello world" "git grep against HEAD rev"
+if git -C "$WS1" grep -q 'definitely_not_present_xyz'; then
+  fail "git grep should exit 1 on no match"
+fi
+ok "git grep supports working-tree and rev search with -n/-i/-l/-c/-F/-q"
 
 # Write commands MUST be blocked with exit code 2!
 for badcmd in "config core.bare true" "checkout main" "commit -m x" "push origin main" "reset --hard"; do
@@ -194,13 +226,13 @@ printf 'CONFLICT_W3\nline2\nline3\nline4\nline5\n' > "$WS3/shared.txt"
 C1_JSON="$(cd "$WS1" && "$GIV" commit -m "w1 change")"
 C2_JSON="$(cd "$WS2" && "$GIV" commit -m "w2 change")"
 C3_JSON="$(cd "$WS3" && "$GIV" commit -m "w3 conflicting change")"
-CHG1="$(python3 -c 'import sys,json; print(json.load(sys.stdin)["change_id"])' <<<"$C1_JSON")"
-CHG2="$(python3 -c 'import sys,json; print(json.load(sys.stdin)["change_id"])' <<<"$C2_JSON")"
-CHG3="$(python3 -c 'import sys,json; print(json.load(sys.stdin)["change_id"])' <<<"$C3_JSON")"
+CHG1="$(python3 -S -c 'import sys,json; print(json.load(sys.stdin)["change_id"])' <<<"$C1_JSON")"
+CHG2="$(python3 -S -c 'import sys,json; print(json.load(sys.stdin)["change_id"])' <<<"$C2_JSON")"
+CHG3="$(python3 -S -c 'import sys,json; print(json.load(sys.stdin)["change_id"])' <<<"$C3_JSON")"
 
 LAND_JSON="$("$GIV" land --control "$TMP/givd.sock" "$CHG1" "$CHG2" "$CHG3")"
-LANDED_N="$(python3 -c 'import sys,json; print(len(json.load(sys.stdin)["landed"]))' <<<"$LAND_JSON")"
-CONF_N="$(python3 -c 'import sys,json; print(len(json.load(sys.stdin)["conflicts"]))' <<<"$LAND_JSON")"
+LANDED_N="$(python3 -S -c 'import sys,json; print(len(json.load(sys.stdin)["landed"]))' <<<"$LAND_JSON")"
+CONF_N="$(python3 -S -c 'import sys,json; print(len(json.load(sys.stdin)["conflicts"]))' <<<"$LAND_JSON")"
 assert_eq "$LANDED_N" "2" "w1+w2 must land cleanly via in-process 3-way merge"
 assert_eq "$CONF_N" "1" "w3 must be isolated as conflict"
 ok "batch land: w1 + w2 3-way merged atomically, w3 isolated as conflict"
@@ -215,21 +247,21 @@ ok "ws_sync updated workspace in O(changed) while preserving build/"
 
 # Stable ChangeId check: chg2 has landed_oid != original commit_oid (was rebased), same ChangeId!
 CHG2_SHOW="$("$GIV" ctl --control "$TMP/givd.sock" change_show change="$CHG2")"
-python3 -c 'import sys,json; c=json.load(sys.stdin)["change"]; assert c["status"]=="landed" and len(c["revisions"])==2 and c["landed_oid"]==c["revisions"][-1]["commit_oid"]' <<<"$CHG2_SHOW"
+python3 -S -c 'import sys,json; c=json.load(sys.stdin)["change"]; assert c["status"]=="landed" and len(c["revisions"])==2 and c["landed_oid"]==c["revisions"][-1]["commit_oid"]' <<<"$CHG2_SHOW"
 ok "stable ChangeId tracks rebased revision cleanly"
 
 echo "=== 8. Content-addressed Observation Cache & Revert/Undo ==="
 "$GIV" obs record --control "$TMP/givd.sock" --snapshot "$SNAP_ID" --target unit-tests --status pass --duration-ms 420 >/dev/null
 OBS_Q="$("$GIV" obs query --control "$TMP/givd.sock" --tree "$SNAP_TREE" --target unit-tests)"
-python3 -c 'import sys,json; obs=json.load(sys.stdin)["observations"]; assert len(obs)==1 and obs[0]["status"]=="pass"' <<<"$OBS_Q"
+python3 -S -c 'import sys,json; obs=json.load(sys.stdin)["observations"]; assert len(obs)==1 and obs[0]["status"]=="pass"' <<<"$OBS_Q"
 ok "observation cache hit by content-addressed tree_oid"
 
-MAIN_BEFORE_REV="$("$GIV" ctl --control "$TMP/givd.sock" resolve_rev rev=main | python3 -c 'import sys,json; print(json.load(sys.stdin)["oid"])')"
+MAIN_BEFORE_REV="$("$GIV" ctl --control "$TMP/givd.sock" resolve_rev rev=main | python3 -S -c 'import sys,json; print(json.load(sys.stdin)["oid"])')"
 "$GIV" revert --control "$TMP/givd.sock" "$CHG2" >/dev/null
-MAIN_AFTER_REV="$("$GIV" ctl --control "$TMP/givd.sock" resolve_rev rev=main | python3 -c 'import sys,json; print(json.load(sys.stdin)["oid"])')"
+MAIN_AFTER_REV="$("$GIV" ctl --control "$TMP/givd.sock" resolve_rev rev=main | python3 -S -c 'import sys,json; print(json.load(sys.stdin)["oid"])')"
 [[ "$MAIN_BEFORE_REV" != "$MAIN_AFTER_REV" ]] || fail "revert must advance main"
 "$GIV" undo --control "$TMP/givd.sock" >/dev/null
-MAIN_AFTER_UNDO="$("$GIV" ctl --control "$TMP/givd.sock" resolve_rev rev=main | python3 -c 'import sys,json; print(json.load(sys.stdin)["oid"])')"
+MAIN_AFTER_UNDO="$("$GIV" ctl --control "$TMP/givd.sock" resolve_rev rev=main | python3 -S -c 'import sys,json; print(json.load(sys.stdin)["oid"])')"
 assert_eq "$MAIN_AFTER_UNDO" "$MAIN_BEFORE_REV" "undo restores exact pre-revert main"
 ok "in-process revert + op-log undo verified"
 
@@ -256,11 +288,11 @@ echo "from human on gitlab" > "$TMP/human-clone/human.txt"
 
 echo "from agent in giv" > "$WS1/agent_after.txt"
 C4_JSON="$(cd "$WS1" && "$GIV" commit -m "agent concurrent commit" --new)"
-CHG4="$(python3 -c 'import sys,json; print(json.load(sys.stdin)["change_id"])' <<<"$C4_JSON")"
+CHG4="$(python3 -S -c 'import sys,json; print(json.load(sys.stdin)["change_id"])' <<<"$C4_JSON")"
 "$GIV" land --control "$TMP/givd.sock" "$CHG4" >/dev/null
 
 EXP2="$("$GIV" ctl --control "$TMP/givd.sock" export_git git_path="$TMP/gitlab.git" src_ref=refs/heads/main dst_ref=refs/heads/main)"
-python3 -c 'import sys,json; assert json.load(sys.stdin)["export"]["rebased_on_remote"] is True' <<<"$EXP2"
+python3 -S -c 'import sys,json; assert json.load(sys.stdin)["export"]["rebased_on_remote"] is True' <<<"$EXP2"
 "$REAL_GIT" --git-dir="$TMP/gitlab.git" fsck --full --strict >/dev/null
 "$REAL_GIT" -C "$TMP/human-clone" pull -q --ff-only origin main
 assert_eq "$(cat "$TMP/human-clone/human.txt")" "from human on gitlab" "human commit preserved"
@@ -285,8 +317,80 @@ done
 assert_eq "$(cat "$WS1/unsaved.txt")" "dirty before crash" "dirty file survived kill -9"
 [[ ! -e "$WS1/README.md" ]] || fail "whiteout deletion must survive kill -9"
 ST_AFTER="$("$GIV" ctl --control "$TMP/givd.sock" stat)"
-assert_eq "$(python3 -c 'import sys,json; print(json.load(sys.stdin)["store"]["loose_objects"])' <<<"$ST_AFTER")" "0" "still 0 loose objects after crash recovery"
+assert_eq "$(python3 -S -c 'import sys,json; print(json.load(sys.stdin)["store"]["loose_objects"])' <<<"$ST_AFTER")" "0" "still 0 loose objects after crash recovery"
 ok "kill -9 crash recovery detached dead mount and preserved all workspace edits & slab objects"
+
+echo "=== 11. Remote mirror bidirectional sync (giv sync-remote over file:// URL) ==="
+"$REAL_GIT" init -q --bare -b main "$TMP/remote.git"
+"$GIV" ctl --control "$TMP/givd.sock" sync_remote remote_url="file://$TMP/remote.git" src_ref=refs/heads/main remote_ref=refs/heads/main >/dev/null
+"$REAL_GIT" --git-dir="$TMP/remote.git" fsck --full --strict >/dev/null
+"$REAL_GIT" clone -q "file://$TMP/remote.git" "$TMP/remote-human"
+"$REAL_GIT" -C "$TMP/remote-human" config user.name "Remote Human"
+"$REAL_GIT" -C "$TMP/remote-human" config user.email "rh@example.com"
+echo "remote human line" > "$TMP/remote-human/remote_human.txt"
+"$REAL_GIT" -C "$TMP/remote-human" add remote_human.txt
+"$REAL_GIT" -C "$TMP/remote-human" commit -q -m "remote human commit"
+"$REAL_GIT" -C "$TMP/remote-human" push -q origin main
+
+# Also land a new agent change locally, then run sync_remote -> must auto-fetch, rebase & FF-push!
+echo "agent remote sync" > "$WS2/agent_sync.txt"
+C5_JSON="$(cd "$WS2" && "$GIV" commit -m "agent sync commit" --new)"
+CHG5="$(python3 -S -c 'import sys,json; print(json.load(sys.stdin)["change_id"])' <<<"$C5_JSON")"
+"$GIV" land --control "$TMP/givd.sock" "$CHG5" >/dev/null
+SR2="$("$GIV" ctl --control "$TMP/givd.sock" sync_remote remote_url="file://$TMP/remote.git" src_ref=refs/heads/main remote_ref=refs/heads/main)"
+python3 -S -c 'import sys,json; d=json.load(sys.stdin)["sync"]; assert d["pushed"] is True and d["export"]["rebased_on_remote"] is True' <<<"$SR2"
+"$REAL_GIT" --git-dir="$TMP/remote.git" fsck --full --strict >/dev/null
+"$REAL_GIT" -C "$TMP/remote-human" pull -q --ff-only origin main
+assert_eq "$(cat "$TMP/remote-human/remote_human.txt")" "remote human line" "sync-remote preserved remote human commit"
+assert_eq "$(cat "$TMP/remote-human/agent_sync.txt")" "agent remote sync" "sync-remote pushed rebased agent commit"
+ok "giv sync-remote performed full bidirectional fetch/rebase/FF-push via private bare mirror"
+
+echo "=== 12. Cross-node CitC readonly daemon auto-refresh & standalone materialize ==="
+mkdir -p "$TMP/state-ro" "$TMP/mnt-ro"
+GIV_LATE_TIMES=1 "$GIV" daemon --readonly --repo "$TMP/repo.giv" --state "$TMP/state-ro" --control "$TMP/givd-ro.sock" --threads 8 "$TMP/mnt-ro" >"$TMP/givd-ro.log" 2>&1 &
+RO_DAEMON_PID=$!
+for _ in $(seq 1 100); do
+  if [[ -S "$TMP/givd-ro.sock" ]] && "$GIV" ctl --control "$TMP/givd-ro.sock" stat >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.05
+done
+RO_STAT="$("$GIV" ctl --control "$TMP/givd-ro.sock" stat)"
+python3 -S -c 'import sys,json; d=json.load(sys.stdin); assert d["readonly"] is True and d["late_times"] is True' <<<"$RO_STAT"
+if "$GIV" ctl --control "$TMP/givd-ro.sock" compact >/dev/null 2>&1; then
+  fail "readonly givd must refuse compact"
+fi
+if "$GIV" ctl --control "$TMP/givd-ro.sock" ws_create name=badw base=main readonly=false >/dev/null 2>&1; then
+  fail "readonly givd must refuse writable ws_create"
+fi
+# Create a brand-new snapshot on primary givd AFTER ro daemon already started!
+echo "cross node snap content" > "$WS2/cross_node.txt"
+SNAP2_JSON="$(cd "$WS2" && "$GIV" snap --label cross-node)"
+SNAP2_ID="$(python3 -S -c 'import sys,json; print(json.load(sys.stdin)["snapshot"]["id"])' <<<"$SNAP2_JSON")"
+# Readonly daemon must auto-refresh store + meta and serve the new snapshot read-only!
+"$GIV" ctl --control "$TMP/givd-ro.sock" snap_mount snapshot="$SNAP2_ID" name=ro-xnode >/dev/null
+assert_eq "$(cat "$TMP/mnt-ro/ro-xnode/cross_node.txt")" "cross node snap content" "cross-node readonly daemon auto-refreshed new snapshot"
+if (echo hack > "$TMP/mnt-ro/ro-xnode/cross_node.txt") 2>/dev/null; then
+  fail "cross-node readonly mount must reject writes"
+fi
+# Standalone CLI materialize (zero daemon socket needed!)
+"$GIV" materialize --repo "$TMP/repo.giv" --snapshot "$SNAP2_ID" "$TMP/standalone-mat" >/dev/null
+assert_eq "$(cat "$TMP/standalone-mat/cross_node.txt")" "cross node snap content" "standalone giv materialize content"
+ok "cross-node readonly givd auto-refresh, GIV_LATE_TIMES=1, and standalone giv materialize verified"
+
+echo "=== 13. Pack segment compaction & GC (giv compact --gc) ==="
+# Stop ro daemon first before compacting segments
+"$GIV" ctl --control "$TMP/givd-ro.sock" shutdown >/dev/null 2>&1 || true
+wait "$RO_DAEMON_PID" 2>/dev/null || true
+RO_DAEMON_PID=""
+COMP_JSON="$("$GIV" ctl --control "$TMP/givd.sock" compact gc=true)"
+python3 -S -c 'import sys,json; c=json.load(sys.stdin)["compact"]; assert c["before_segments"] >= 1 and c["after_segments"] == 2 and c["kept_objects"] > 0, c' <<<"$COMP_JSON"
+# Verify main commit and snapshot tree remain completely readable after compaction
+"$GIV" materialize --repo "$TMP/repo.giv" --rev refs/heads/main "$TMP/post-compact" >/dev/null
+assert_eq "$(cat "$TMP/post-compact/agent_sync.txt")" "agent remote sync" "post-compact main readable"
+ST_COMP="$("$GIV" ctl --control "$TMP/givd.sock" stat)"
+assert_eq "$(python3 -S -c 'import sys,json; print(json.load(sys.stdin)["store"]["loose_objects"])' <<<"$ST_COMP")" "0" "0 loose objects after compaction"
+ok "giv compact --gc consolidated pack segments while preserving all reachable objects"
 
 echo ""
 echo "ALL $PASS SMOKE CHECKS PASSED!"

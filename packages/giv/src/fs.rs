@@ -120,6 +120,13 @@ impl Files {
         let _closed = self.open.lock().unwrap().0.remove(&id);
     }
 
+    pub fn sync_if_open(&self, id: u64) {
+        let file = self.open.lock().unwrap().0.get(&id).map(|(f, _, _)| f.clone());
+        if let Some(f) = file {
+            let _ = f.sync_all();
+        }
+    }
+
     pub fn close_slot(&self, slot: u64) {
         let _closed: Vec<_> = {
             let mut open = self.open.lock().unwrap();
@@ -150,6 +157,11 @@ pub struct Shared {
     pub paths: Arc<Paths>,
     pub listed: AtomicU64,
     pub requests: [AtomicU64; 6],
+    /// Whether the state filesystem exhibits delayed mtime settling (e.g. hf3fs); when true,
+    /// written upper files are synced before reporting attributes so incremental builds (ninja) never see mtime jumps.
+    pub late_times: bool,
+    pub dirty_mtime: Mutex<HashSet<u64>>,
+    pub daemon_readonly: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -310,6 +322,9 @@ impl Shared {
                 if ws.readonly {
                     self.directory(id, FILE_TIME + generation, 0o555)
                 } else {
+                    if self.late_times && self.dirty_mtime.lock().unwrap().remove(&id) {
+                        self.files.sync_if_open(id);
+                    }
                     self.upper_attr(id, &fs::symlink_metadata(ws.real(path))?)
                 }
             }
@@ -1070,7 +1085,12 @@ impl Filesystem for Mount {
         let _gate = ws.gate.read().unwrap();
         match self.0.file(&ws, id.0, true) {
             Ok(Data::File(file)) => match file.write_all_at(data, offset) {
-                Ok(()) => reply.written(data.len() as u32),
+                Ok(()) => {
+                    if self.0.late_times {
+                        self.0.dirty_mtime.lock().unwrap().insert(id.0);
+                    }
+                    reply.written(data.len() as u32)
+                }
                 Err(e) => reply.error(e.into()),
             },
             Ok(Data::Blob(_)) => reply.error(Errno::EIO),

@@ -130,6 +130,22 @@ fn validate_ws_name(name: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn detect_late_times(state_dir: &Path) -> bool {
+    if let Ok(v) = std::env::var("GIV_LATE_TIMES") {
+        return v == "1" || v.eq_ignore_ascii_case("true");
+    }
+    let Ok(cpath) = std::ffi::CString::new(state_dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    if unsafe { libc::statfs(cpath.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    let f_type = unsafe { stat.assume_init().f_type } as u64;
+    // FUSE_SUPER_MAGIC (hf3fs mounts as fuseblk/fuse) exhibits delayed mtime settling.
+    f_type == 0x6573_5546
+}
+
 /// Runs `givd` in the foreground, serving both FUSE workspaces and the Unix-socket control channel.
 pub fn run_daemon(
     repo_dir: PathBuf,
@@ -137,6 +153,7 @@ pub fn run_daemon(
     control: PathBuf,
     mountpoint: PathBuf,
     threads: usize,
+    daemon_readonly: bool,
 ) -> io::Result<()> {
     let _lock = lock_start(&control)?;
     let repo_dir = fs::canonicalize(&repo_dir)?;
@@ -162,7 +179,12 @@ pub fn run_daemon(
     let meta = MetaStore::open(&repo_dir)?;
     let cfg = meta.config();
     let base_git = cfg.base_git_dir.as_deref().map(PathBuf::from);
-    let store = ObjectStore::open(&repo_dir.join("objects"), base_git.as_deref())?;
+    let store = if daemon_readonly {
+        ObjectStore::open_readonly(&repo_dir.join("objects"), base_git.as_deref())?
+    } else {
+        ObjectStore::open(&repo_dir.join("objects"), base_git.as_deref())?
+    };
+    let late_times = detect_late_times(&state_dir);
 
     let shared = Arc::new(Shared {
         repo_dir,
@@ -181,6 +203,9 @@ pub fn run_daemon(
         paths: Arc::new(Paths::default()),
         listed: AtomicU64::new(now_unix().max(0) as u64),
         requests: Default::default(),
+        late_times,
+        dirty_mtime: Mutex::new(Default::default()),
+        daemon_readonly,
     });
 
     // Bind socket BEFORE opening workspaces so callers immediately see the daemon and block on `wait_loaded`.
@@ -207,7 +232,9 @@ pub fn run_daemon(
     let stop_shared = shared.clone();
     let stop_control = control.clone();
     let stop_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-        let _ = stop_shared.store.seal_on_shutdown();
+        if !stop_shared.daemon_readonly {
+            let _ = stop_shared.store.seal_on_shutdown();
+        }
         let _ = fs::remove_file(&stop_control);
     });
 
@@ -230,15 +257,19 @@ pub fn run_daemon(
         }
     });
 
-    // Reopen persisted workspaces in parallel, finishing any interrupted syncs.
-    open_all_workspaces(&shared)?;
+    // Reopen persisted workspaces in parallel, finishing any interrupted syncs (primary daemon only).
+    if !shared.daemon_readonly {
+        open_all_workspaces(&shared)?;
+    }
     shared.mark_loaded();
     log::info!(
-        "givd ready: repo={} mount={} control={} threads={}",
+        "givd ready: repo={} mount={} control={} threads={} readonly={} late_times={}",
         shared.repo_dir.display(),
         shared.mount.display(),
         shared.control.display(),
-        shared.threads
+        shared.threads,
+        shared.daemon_readonly,
+        shared.late_times
     );
 
     let res = session.run();
@@ -487,6 +518,27 @@ fn ensure_snapshot_tree(shared: &Shared, snap: &crate::meta::Snapshot) -> io::Re
 }
 
 fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value) -> io::Result<Value> {
+    if shared.daemon_readonly
+        && matches!(
+            op,
+            "ws_snap"
+                | "ws_commit"
+                | "merge_tree"
+                | "land"
+                | "revert"
+                | "obs_record"
+                | "import_git"
+                | "export_git"
+                | "sync_remote"
+                | "compact"
+                | "undo"
+        )
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("op `{op}` is disabled on a --readonly givd instance"),
+        ));
+    }
     match op {
         "ws_create" => op_ws_create(shared, req),
         "ws_remove" => op_ws_remove(shared, req),
@@ -519,6 +571,13 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value) -> io::Result<Value> {
         "refs" => Ok(json!({ "refs": shared.meta.list_refs(), "main_rev": shared.meta.main_rev() })),
         "import_git" => op_import_git(shared, req),
         "export_git" => op_export_git(shared, req),
+        "sync_remote" => op_sync_remote(shared, req),
+        "compact" => op_compact(shared, req),
+        "refresh" => {
+            let new_objs = shared.store.refresh()?;
+            let new_events = shared.meta.refresh()?;
+            Ok(json!({ "new_objects": new_objs, "new_events": new_events }))
+        }
         "op_log" => {
             let limit = req.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
             Ok(json!({ "ops": shared.meta.op_log(limit) }))
@@ -538,20 +597,47 @@ fn op_ws_create(shared: &Arc<Shared>, req: &Value) -> io::Result<Value> {
     let started = Instant::now();
     let name = req_str(req, "name")?;
     validate_ws_name(name)?;
-    let readonly = flag(req, "readonly");
+    if shared.daemon_readonly && req.get("readonly") == Some(&Value::Bool(false)) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cannot create writable workspace on a --readonly givd instance",
+        ));
+    }
+    let readonly = flag(req, "readonly") || shared.daemon_readonly;
     let target_ref = opt_str(req, "target_ref").map(str::to_string);
     let change_id = opt_str(req, "change_id").map(str::to_string);
 
     let (base_commit, root_tree, snapshot_id) = if let Some(sid) = opt_str(req, "snapshot") {
-        let snap = shared
-            .meta
-            .get_snapshot(sid)
+        let mut snap_opt = shared.meta.get_snapshot(sid);
+        if snap_opt.is_none() && shared.daemon_readonly {
+            let _ = shared.meta.refresh();
+            let _ = shared.store.refresh();
+            snap_opt = shared.meta.get_snapshot(sid);
+        }
+        let snap = snap_opt
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("snapshot `{sid}` not found")))?;
-        let tree = ensure_snapshot_tree(shared, &snap)?;
+        let tree = if shared.daemon_readonly {
+            snap.tree_oid.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("snapshot `{sid}` has no materialized tree_oid for readonly mount"),
+                )
+            })?
+        } else {
+            ensure_snapshot_tree(shared, &snap)?
+        };
         (snap.base_commit, tree, Some(snap.id))
     } else {
         let base_spec = opt_str(req, "base").unwrap_or("HEAD");
-        let base_commit = resolve_rev_spec(shared, None, base_spec)?;
+        let base_commit = match resolve_rev_spec(shared, None, base_spec) {
+            Ok(oid) => oid,
+            Err(_) if shared.daemon_readonly => {
+                let _ = shared.meta.refresh();
+                let _ = shared.store.refresh();
+                resolve_rev_spec(shared, None, base_spec)?
+            }
+            Err(e) => return Err(e),
+        };
         let root_tree = shared.store.commit_tree(&base_commit)?;
         (base_commit, root_tree, None)
     };
@@ -668,18 +754,33 @@ fn op_ws_sync(shared: &Arc<Shared>, req: &Value) -> io::Result<Value> {
     let target_commit = resolve_rev_spec(shared, Some(name), target_spec)?;
     let new_root = shared.store.commit_tree(&target_commit)?;
     let mode = opt_str(req, "mode").and_then(SyncMode::parse).unwrap_or(SyncMode::Reset);
+    let clean_untracked = flag(req, "clean_untracked");
 
     match setbase::set_base(shared, &ws, target_commit, new_root, mode, false)? {
-        SyncOutcome::Done(rep) => Ok(json!({
-            "name": name,
-            "base": target_commit,
-            "root": new_root,
-            "dropped": rep.dropped,
-            "kept": rep.kept,
-            "deleted": rep.deleted,
-            "invalidated": rep.told,
-            "ms": rep.held.as_micros() as f64 / 1000.0,
-        })),
+        SyncOutcome::Done(rep) => {
+            let mut cleaned = 0usize;
+            if clean_untracked && !ws.readonly {
+                let entries = ws.status(&shared.store, false)?;
+                for e in entries {
+                    if e.kind == StatusKind::Untracked {
+                        let full = shared.mount.join(name).join(&e.path);
+                        let _ = fs::remove_file(&full).or_else(|_| fs::remove_dir_all(&full));
+                        cleaned += 1;
+                    }
+                }
+            }
+            Ok(json!({
+                "name": name,
+                "base": target_commit,
+                "root": new_root,
+                "dropped": rep.dropped,
+                "kept": rep.kept,
+                "deleted": rep.deleted,
+                "cleaned": cleaned,
+                "invalidated": rep.told,
+                "ms": rep.held.as_micros() as f64 / 1000.0,
+            }))
+        }
         SyncOutcome::Conflicts(paths) => Ok(json!({
             "conflicts": paths,
             "moved": false,
@@ -1205,7 +1306,12 @@ fn op_ls_files(shared: &Shared, req: &Value) -> io::Result<Value> {
             || prefixes
                 .iter()
                 .any(|pref| {
-                    let clean = pref.trim_end_matches('/');
+                    let stripped = if let Some(rest) = pref.strip_prefix(":(") {
+                        rest.split_once(')').map(|(_, t)| t).unwrap_or(pref.as_str())
+                    } else {
+                        pref.strip_prefix(":/").unwrap_or(pref.as_str())
+                    };
+                    let clean = stripped.trim_end_matches('/');
                     clean.is_empty() || clean == "." || p == clean || p.starts_with(&format!("{clean}/"))
                 })
     };
@@ -1656,13 +1762,48 @@ fn op_import_git(shared: &Shared, req: &Value) -> io::Result<Value> {
 
 fn op_export_git(shared: &Shared, req: &Value) -> io::Result<Value> {
     let git_path = PathBuf::from(req_str(req, "git_path")?);
+    let dst_ref = opt_str(req, "dst_ref").unwrap_or("refs/heads/main");
+    let real_git = crate::git_shim::find_real_git();
+    let rep = if let Some(commit_spec) = opt_str(req, "commit") {
+        let oid = resolve_rev_spec(shared, opt_str(req, "workspace"), commit_spec)?;
+        git_bridge::export_commit_to_git(&shared.store, &git_path, oid, dst_ref, &real_git)?
+    } else {
+        let src_ref = opt_str(req, "src_ref")
+            .map(str::to_string)
+            .unwrap_or_else(|| shared.meta.default_ref());
+        git_bridge::export_to_git(&shared.store, &shared.meta, &git_path, &src_ref, dst_ref, &real_git)?
+    };
+    Ok(json!({ "export": rep }))
+}
+
+fn op_sync_remote(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let remote_url = req_str(req, "remote_url")?;
     let src_ref = opt_str(req, "src_ref")
         .map(str::to_string)
         .unwrap_or_else(|| shared.meta.default_ref());
-    let dst_ref = opt_str(req, "dst_ref").unwrap_or("refs/heads/main");
+    let remote_ref = opt_str(req, "remote_ref").unwrap_or("refs/heads/main");
     let real_git = crate::git_shim::find_real_git();
-    let rep = git_bridge::export_to_git(&shared.store, &shared.meta, &git_path, &src_ref, dst_ref, &real_git)?;
-    Ok(json!({ "export": rep }))
+    let rep = git_bridge::sync_remote(
+        &shared.store,
+        &shared.meta,
+        &shared.repo_dir,
+        remote_url,
+        &src_ref,
+        remote_ref,
+        &real_git,
+    )?;
+    Ok(json!({ "sync": rep }))
+}
+
+fn op_compact(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let gc = flag(req, "gc");
+    let rep = if gc {
+        let reachable = shared.meta.reachable_slab_oids(&shared.store)?;
+        shared.store.compact(Some(&reachable))?
+    } else {
+        shared.store.compact(None)?
+    };
+    Ok(json!({ "compact": rep }))
 }
 
 fn op_stat(shared: &Shared) -> io::Result<Value> {
@@ -1686,6 +1827,8 @@ fn op_stat(shared: &Shared) -> io::Result<Value> {
         "workspaces": ws_count,
         "open_files": shared.files.len(),
         "paths_held": shared.paths.len(),
+        "late_times": shared.late_times,
+        "readonly": shared.daemon_readonly,
         "rss_kb": rss_kb,
         "meta": { "refs": refs, "changes": changes, "snapshots": snapshots, "ops": ops },
         "store": store_stats,

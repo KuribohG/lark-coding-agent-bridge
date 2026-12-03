@@ -234,12 +234,14 @@ type BlobCache = HashMap<Oid, Arc<Vec<u8>>>;
 
 pub struct ObjectStore {
     objects_dir: PathBuf,
+    readonly: bool,
     base_git: Option<gix::ThreadSafeRepository>,
     /// Bounded pool of reusable `gix::Repository` handles so ephemeral RPC threads don't bloat RSS.
     base_git_pool: Mutex<Vec<gix::Repository>>,
     index: RwLock<HashMap<Oid, ObjLoc>>,
     segments: RwLock<HashMap<u32, Arc<File>>>,
-    writer: Mutex<ActiveWriter>,
+    seg_scanned: Mutex<HashMap<u32, u64>>,
+    writer: Mutex<Option<ActiveWriter>>,
     commits: RwLock<HashMap<Oid, Arc<CommitObj>>>,
     trees: RwLock<HashMap<Oid, Arc<Tree>>>,
     sizes: RwLock<HashMap<Oid, u64>>,
@@ -327,15 +329,21 @@ fn load_idx_file(path: &Path, seg_id: u32, out: &mut HashMap<Oid, ObjLoc>) -> io
     Ok(count)
 }
 
-/// Scans a `.gseg` WAL file from offset 0, verifying CRC32 and truncating any torn tail record.
-fn recover_segment(
+/// Scans a `.gseg` WAL file from `start_offset`, verifying CRC32. Truncates torn tail only when writable.
+fn scan_segment_from(
     path: &Path,
     seg_id: u32,
+    start_offset: u64,
+    truncate_torn: bool,
     index: &mut HashMap<Oid, ObjLoc>,
 ) -> io::Result<(u64, Vec<(Oid, ObjLoc)>)> {
-    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let mut file = if truncate_torn {
+        OpenOptions::new().read(true).write(true).open(path)?
+    } else {
+        File::open(path)?
+    };
     let file_len = file.metadata()?.len();
-    let mut offset = 0u64;
+    let mut offset = start_offset;
     let mut records = Vec::new();
     let mut hdr = [0u8; RECORD_HEADER_LEN];
     let mut payload = Vec::new();
@@ -346,7 +354,9 @@ fn recover_segment(
             break;
         }
         if hdr[0..4] != RECORD_MAGIC {
-            log::warn!("seg-{seg_id:06}: invalid magic at offset {offset}, truncating tail");
+            if truncate_torn {
+                log::warn!("seg-{seg_id:06}: invalid magic at offset {offset}, truncating tail");
+            }
             break;
         }
         let Ok(kind) = ObjKind::from_u8(hdr[4]) else {
@@ -359,7 +369,9 @@ fn recover_segment(
         let expected_crc = u32::from_le_bytes(hdr[36..40].try_into().unwrap());
         let payload_offset = offset + RECORD_HEADER_LEN as u64;
         if payload_offset + u64::from(stored_len) > file_len {
-            log::warn!("seg-{seg_id:06}: truncated record at offset {offset}, truncating tail");
+            if truncate_torn {
+                log::warn!("seg-{seg_id:06}: truncated record at offset {offset}, truncating tail");
+            }
             break;
         }
         payload.resize(stored_len as usize, 0);
@@ -368,7 +380,9 @@ fn recover_segment(
         }
         let actual_crc = record_crc(kind as u8, flags, &oid, raw_len, stored_len, &payload);
         if actual_crc != expected_crc {
-            log::warn!("seg-{seg_id:06}: CRC mismatch at offset {offset}, truncating tail");
+            if truncate_torn {
+                log::warn!("seg-{seg_id:06}: CRC mismatch at offset {offset}, truncating tail");
+            }
             break;
         }
         let loc = ObjLoc {
@@ -384,16 +398,35 @@ fn recover_segment(
         offset = payload_offset + u64::from(stored_len);
     }
 
-    if offset < file_len {
+    if truncate_torn && offset < file_len {
         file.set_len(offset)?;
         file.sync_all()?;
     }
     Ok((offset, records))
 }
 
+fn recover_segment(
+    path: &Path,
+    seg_id: u32,
+    index: &mut HashMap<Oid, ObjLoc>,
+) -> io::Result<(u64, Vec<(Oid, ObjLoc)>)> {
+    scan_segment_from(path, seg_id, 0, true, index)
+}
+
 impl ObjectStore {
     pub fn open(objects_dir: &Path, base_git_dir: Option<&Path>) -> io::Result<ObjectStore> {
-        fs::create_dir_all(objects_dir)?;
+        Self::open_mode(objects_dir, base_git_dir, false)
+    }
+
+    /// Strict read-only open (for cross-node HFAI runners, `git archive`, `git grep`, and `givd --readonly`).
+    pub fn open_readonly(objects_dir: &Path, base_git_dir: Option<&Path>) -> io::Result<ObjectStore> {
+        Self::open_mode(objects_dir, base_git_dir, true)
+    }
+
+    fn open_mode(objects_dir: &Path, base_git_dir: Option<&Path>, readonly: bool) -> io::Result<ObjectStore> {
+        if !readonly {
+            fs::create_dir_all(objects_dir)?;
+        }
         let base_git = match base_git_dir {
             Some(p) => {
                 let opts = gix::open::Options::default().config_overrides(["core.deltaBaseCacheLimit=0"]);
@@ -403,13 +436,15 @@ impl ObjectStore {
         };
 
         let mut seg_ids = Vec::new();
-        for entry in fs::read_dir(objects_dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let s = name.to_string_lossy();
-            if let Some(rest) = s.strip_prefix("seg-").and_then(|x| x.strip_suffix(".gseg")) {
-                if let Ok(id) = rest.parse::<u32>() {
-                    seg_ids.push(id);
+        if objects_dir.exists() {
+            for entry in fs::read_dir(objects_dir)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let s = name.to_string_lossy();
+                if let Some(rest) = s.strip_prefix("seg-").and_then(|x| x.strip_suffix(".gseg")) {
+                    if let Ok(id) = rest.parse::<u32>() {
+                        seg_ids.push(id);
+                    }
                 }
             }
         }
@@ -417,6 +452,7 @@ impl ObjectStore {
 
         let mut index = HashMap::new();
         let mut segments = HashMap::new();
+        let mut seg_scanned = HashMap::new();
         let mut active_id = 1u32;
         let mut active_offset = 0u64;
         let mut active_records = Vec::new();
@@ -425,13 +461,20 @@ impl ObjectStore {
             let sp = seg_path(objects_dir, seg_id);
             let ip = idx_path(objects_dir, seg_id);
             let is_last = i + 1 == seg_ids.len();
-            if !is_last && ip.exists() {
+            if readonly {
+                if ip.exists() && load_idx_file(&ip, seg_id, &mut index).is_ok() {
+                    let len = fs::metadata(&sp).map_or(0, |m| m.len());
+                    seg_scanned.insert(seg_id, len);
+                } else {
+                    let (off, _) = scan_segment_from(&sp, seg_id, 0, false, &mut index)?;
+                    seg_scanned.insert(seg_id, off);
+                }
+            } else if !is_last && ip.exists() {
                 if load_idx_file(&ip, seg_id, &mut index).is_err() {
                     let (_, recs) = recover_segment(&sp, seg_id, &mut index)?;
                     let _ = write_idx_file(objects_dir, seg_id, &recs);
                 }
             } else if ip.exists() && is_last {
-                // Sealed last segment; we'll open a fresh active segment after it.
                 if load_idx_file(&ip, seg_id, &mut index).is_err() {
                     let (_, recs) = recover_segment(&sp, seg_id, &mut index)?;
                     let _ = write_idx_file(objects_dir, seg_id, &recs);
@@ -450,29 +493,36 @@ impl ObjectStore {
             segments.insert(seg_id, Arc::new(File::open(&sp)?));
         }
 
-        let active_path = seg_path(objects_dir, active_id);
-        let mut active_file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(&active_path)?;
-        active_file.seek(SeekFrom::Start(active_offset))?;
-        segments
-            .entry(active_id)
-            .or_insert_with(|| Arc::new(File::open(&active_path).unwrap()));
-
-        Ok(ObjectStore {
-            objects_dir: objects_dir.to_path_buf(),
-            base_git,
-            base_git_pool: Mutex::new(Vec::new()),
-            index: RwLock::new(index),
-            segments: RwLock::new(segments),
-            writer: Mutex::new(ActiveWriter {
+        let writer = if readonly {
+            None
+        } else {
+            let active_path = seg_path(objects_dir, active_id);
+            let mut active_file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(&active_path)?;
+            active_file.seek(SeekFrom::Start(active_offset))?;
+            segments
+                .entry(active_id)
+                .or_insert_with(|| Arc::new(File::open(&active_path).unwrap()));
+            Some(ActiveWriter {
                 seg_id: active_id,
                 file: active_file,
                 offset: active_offset,
                 records: active_records,
-            }),
+            })
+        };
+
+        Ok(ObjectStore {
+            objects_dir: objects_dir.to_path_buf(),
+            readonly,
+            base_git,
+            base_git_pool: Mutex::new(Vec::new()),
+            index: RwLock::new(index),
+            segments: RwLock::new(segments),
+            seg_scanned: Mutex::new(seg_scanned),
+            writer: Mutex::new(writer),
             commits: RwLock::new(HashMap::new()),
             trees: RwLock::new(HashMap::new()),
             sizes: RwLock::new(HashMap::new()),
@@ -481,6 +531,56 @@ impl ObjectStore {
             written_objects: AtomicU64::new(0),
             written_bytes: AtomicU64::new(0),
         })
+    }
+
+    /// Incrementally loads newly appended segments/records written by another node/primary givd
+    /// on shared storage (3FS/Weka). Safe for cross-node read-only clients.
+    pub fn refresh(&self) -> io::Result<usize> {
+        if !self.objects_dir.exists() {
+            return Ok(0);
+        }
+        let mut seg_ids = Vec::new();
+        for entry in fs::read_dir(&self.objects_dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if let Some(rest) = s.strip_prefix("seg-").and_then(|x| x.strip_suffix(".gseg")) {
+                if let Ok(id) = rest.parse::<u32>() {
+                    seg_ids.push(id);
+                }
+            }
+        }
+        seg_ids.sort_unstable();
+        let mut scanned = self.seg_scanned.lock().unwrap();
+        let mut added = 0usize;
+        for seg_id in seg_ids {
+            let sp = seg_path(&self.objects_dir, seg_id);
+            let Ok(meta) = fs::metadata(&sp) else { continue };
+            let cur_len = meta.len();
+            let prev_off = scanned.get(&seg_id).copied().unwrap_or(0);
+            if cur_len <= prev_off && self.segments.read().unwrap().contains_key(&seg_id) {
+                continue;
+            }
+            let ip = idx_path(&self.objects_dir, seg_id);
+            let mut batch = HashMap::new();
+            let new_off = if prev_off == 0 && ip.exists() && load_idx_file(&ip, seg_id, &mut batch).is_ok() {
+                cur_len
+            } else {
+                let (off, _) = scan_segment_from(&sp, seg_id, prev_off, false, &mut batch)?;
+                off
+            };
+            if !self.segments.read().unwrap().contains_key(&seg_id) {
+                if let Ok(f) = File::open(&sp) {
+                    self.segments.write().unwrap().insert(seg_id, Arc::new(f));
+                }
+            }
+            if !batch.is_empty() {
+                added += batch.len();
+                self.index.write().unwrap().extend(batch);
+            }
+            scanned.insert(seg_id, new_off);
+        }
+        Ok(added)
     }
 
     fn with_base_git<R>(&self, f: impl FnOnce(&gix::Repository) -> R) -> Option<R> {
@@ -552,7 +652,10 @@ impl ObjectStore {
         hdr[32..36].copy_from_slice(&stored_len.to_le_bytes());
         hdr[36..40].copy_from_slice(&crc.to_le_bytes());
 
-        let mut writer = self.writer.lock().unwrap();
+        let mut writer_guard = self.writer.lock().unwrap();
+        let writer = writer_guard
+            .as_mut()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "object store is read-only"))?;
         // Re-check under writer lock to avoid duplicate writes.
         if self.index.read().unwrap().contains_key(&oid) {
             return Ok(());
@@ -604,16 +707,140 @@ impl ObjectStore {
 
     pub fn sync_slab(&self) -> io::Result<()> {
         let writer = self.writer.lock().unwrap();
-        writer.file.sync_data()
+        if let Some(w) = writer.as_ref() {
+            w.file.sync_data()?;
+        }
+        Ok(())
     }
 
     pub fn seal_on_shutdown(&self) -> io::Result<()> {
         let writer = self.writer.lock().unwrap();
-        writer.file.sync_all()?;
-        if !writer.records.is_empty() {
-            write_idx_file(&self.objects_dir, writer.seg_id, &writer.records)?;
+        if let Some(w) = writer.as_ref() {
+            w.file.sync_all()?;
+            if !w.records.is_empty() {
+                write_idx_file(&self.objects_dir, w.seg_id, &w.records)?;
+            }
         }
         Ok(())
+    }
+
+    /// Rewrites live slab objects into one fresh sealed segment and removes superseded segments safely.
+    /// Zero mmap corruption because all reads go through `pread` on `Arc<File>`.
+    pub fn compact(&self, keep_only: Option<&HashSet<Oid>>) -> io::Result<CompactReport> {
+        if self.readonly {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "cannot compact read-only store"));
+        }
+        let mut writer_guard = self.writer.lock().unwrap();
+        let writer = writer_guard
+            .as_mut()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "object store is read-only"))?;
+        writer.file.sync_all()?;
+
+        let old_index: HashMap<Oid, ObjLoc> = self.index.read().unwrap().clone();
+        let old_seg_ids: Vec<u32> = {
+            let mut ids: Vec<u32> = self.segments.read().unwrap().keys().copied().collect();
+            ids.sort_unstable();
+            ids
+        };
+        let before_bytes: u64 = old_seg_ids
+            .iter()
+            .filter_map(|&id| fs::metadata(seg_path(&self.objects_dir, id)).ok().map(|m| m.len()))
+            .sum();
+        let before_objects = old_index.len();
+        let before_segments = old_seg_ids.len();
+
+        let compact_id = old_seg_ids.last().copied().unwrap_or(0) + 1;
+        let compact_path = seg_path(&self.objects_dir, compact_id);
+        let mut compact_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&compact_path)?;
+
+        let mut new_index = HashMap::new();
+        let mut new_records = Vec::new();
+        let mut offset = 0u64;
+        let mut reclaimed = 0usize;
+
+        for (oid, loc) in &old_index {
+            if let Some(keep) = keep_only {
+                if !keep.contains(oid) {
+                    reclaimed += 1;
+                    continue;
+                }
+            }
+            let sf = {
+                let segs = self.segments.read().unwrap();
+                segs.get(&loc.seg_id).cloned()
+            };
+            let Some(sf) = sf else { continue };
+            let mut stored = vec![0u8; loc.stored_len as usize];
+            sf.read_exact_at(&mut stored, loc.payload_offset)?;
+            let crc = record_crc(loc.kind as u8, loc.flags, oid, loc.raw_len, loc.stored_len, &stored);
+            let mut hdr = [0u8; RECORD_HEADER_LEN];
+            hdr[0..4].copy_from_slice(&RECORD_MAGIC);
+            hdr[4] = loc.kind as u8;
+            hdr[5] = loc.flags;
+            hdr[8..28].copy_from_slice(oid.as_bytes());
+            hdr[28..32].copy_from_slice(&loc.raw_len.to_le_bytes());
+            hdr[32..36].copy_from_slice(&loc.stored_len.to_le_bytes());
+            hdr[36..40].copy_from_slice(&crc.to_le_bytes());
+
+            let payload_offset = offset + RECORD_HEADER_LEN as u64;
+            compact_file.write_all(&hdr)?;
+            compact_file.write_all(&stored)?;
+            let new_loc = ObjLoc {
+                seg_id: compact_id,
+                payload_offset,
+                stored_len: loc.stored_len,
+                raw_len: loc.raw_len,
+                kind: loc.kind,
+                flags: loc.flags,
+            };
+            new_index.insert(*oid, new_loc);
+            new_records.push((*oid, new_loc));
+            offset = payload_offset + u64::from(loc.stored_len);
+        }
+        compact_file.sync_all()?;
+        write_idx_file(&self.objects_dir, compact_id, &new_records)?;
+
+        let next_active_id = compact_id + 1;
+        let next_active_path = seg_path(&self.objects_dir, next_active_id);
+        let next_active_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&next_active_path)?;
+
+        {
+            let mut segs = self.segments.write().unwrap();
+            segs.insert(compact_id, Arc::new(File::open(&compact_path)?));
+            segs.insert(next_active_id, Arc::new(File::open(&next_active_path)?));
+            *self.index.write().unwrap() = new_index;
+            for &old_id in &old_seg_ids {
+                segs.remove(&old_id);
+            }
+        }
+        writer.seg_id = next_active_id;
+        writer.file = next_active_file;
+        writer.offset = 0;
+        writer.records.clear();
+
+        for &old_id in &old_seg_ids {
+            let _ = fs::remove_file(seg_path(&self.objects_dir, old_id));
+            let _ = fs::remove_file(idx_path(&self.objects_dir, old_id));
+        }
+
+        Ok(CompactReport {
+            before_segments,
+            after_segments: 2,
+            before_objects,
+            kept_objects: new_records.len(),
+            reclaimed_objects: reclaimed,
+            before_bytes,
+            after_bytes: offset,
+        })
     }
 
     pub fn read_raw(&self, oid: &Oid) -> io::Result<(ObjKind, Vec<u8>)> {
@@ -1109,6 +1336,17 @@ impl ObjectStore {
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
+pub struct CompactReport {
+    pub before_segments: usize,
+    pub after_segments: usize,
+    pub before_objects: usize,
+    pub kept_objects: usize,
+    pub reclaimed_objects: usize,
+    pub before_bytes: u64,
+    pub after_bytes: u64,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct StoreStats {
     pub slab_objects: usize,
     pub segment_count: usize,
@@ -1201,5 +1439,48 @@ mod tests {
         // Git sorts "foo-bar" (file) BEFORE "foo" (dir) because '-' (0x2d) < '/' (0x2f).
         assert_eq!(git_tree_cmp(b"foo-bar", false, b"foo", true), Ordering::Less);
         assert_eq!(git_tree_cmp(b"foo", true, b"foo0", false), Ordering::Less);
+    }
+
+    #[test]
+    fn readonly_refresh_and_compact_gc() {
+        let tmp = std::env::temp_dir().join(format!("giv-compact-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let writer = ObjectStore::open(&tmp, None).unwrap();
+        let reader = ObjectStore::open_readonly(&tmp, None).unwrap();
+
+        let keep_oid = writer.write_blob(b"reachable payload\n").unwrap();
+        let dead_oid = writer.write_blob(b"orphan unreachable blob\n").unwrap();
+        writer.sync_slab().unwrap();
+
+        // Cross-node readonly reader discovers newly appended objects incrementally.
+        assert!(!reader.has_in_slab(&keep_oid));
+        let added = reader.refresh().unwrap();
+        assert_eq!(added, 2);
+        assert_eq!(&*reader.blob(&keep_oid).unwrap(), b"reachable payload\n");
+        assert_eq!(reader.refresh().unwrap(), 0);
+
+        // Compact with GC keeping only `keep_oid`.
+        let mut keep = HashSet::new();
+        keep.insert(keep_oid);
+        let report = writer.compact(Some(&keep)).unwrap();
+        assert_eq!(report.kept_objects, 1);
+        assert_eq!(report.reclaimed_objects, 1);
+        assert_eq!(report.after_segments, 2);
+        assert!(report.after_bytes < report.before_bytes);
+        assert!(writer.has_in_slab(&keep_oid));
+        assert!(!writer.has_in_slab(&dead_oid));
+        assert_eq!(&*writer.blob(&keep_oid).unwrap(), b"reachable payload\n");
+
+        // Fresh open after compaction sees only kept objects.
+        drop(writer);
+        drop(reader);
+        let reopened = ObjectStore::open(&tmp, None).unwrap();
+        assert_eq!(reopened.stats().slab_objects, 1);
+        assert_eq!(&*reopened.blob(&keep_oid).unwrap(), b"reachable payload\n");
+        assert!(!reopened.has_in_slab(&dead_oid));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

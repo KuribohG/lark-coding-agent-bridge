@@ -192,6 +192,9 @@ pub fn run_git_shim(args: &[String]) -> ! {
         "branch" => handle_branch(&marker, rest),
         "show-ref" => handle_show_ref(&marker),
         "config" => handle_config(rest),
+        "archive" => handle_archive(&marker, rest),
+        "count-objects" => handle_count_objects(&marker, rest),
+        "grep" => handle_grep(&ws_root, &rel_prefix, &marker, rest),
         // Mutating commands cleanly blocked with actionable giv guidance!
         "add" => block_write("add", "giv tracks edits automatically via FUSE; use `giv status`, `giv snap`, or `giv commit -m \"...\"`"),
         "commit" => block_write("commit", "use `giv commit -m \"...\"` (or harness submit_work) so changes get a stable ChangeId and 0 loose objects"),
@@ -226,9 +229,19 @@ fn call(marker: &WorkspaceMarker, req: Value) -> Result<Value, String> {
     rpc_call(Path::new(&marker.socket), &req).map_err(|e| e.to_string())
 }
 
+fn strip_pathspec_magic(p: &str) -> &str {
+    if let Some(rest) = p.strip_prefix(":(") {
+        if let Some((_, tail)) = rest.split_once(')') {
+            return tail;
+        }
+    }
+    p.strip_prefix(":/").unwrap_or(p)
+}
+
 fn qualify_path(prefix: &str, p: &str) -> String {
-    let p = p.trim_start_matches("./");
-    if prefix.is_empty() || p == "." || p.is_empty() {
+    let is_top = p.starts_with(":/") || p.starts_with(":(top");
+    let p = strip_pathspec_magic(p).trim_start_matches("./");
+    if is_top || prefix.is_empty() || p == "." || p.is_empty() {
         if p == "." {
             prefix.to_string()
         } else {
@@ -237,6 +250,25 @@ fn qualify_path(prefix: &str, p: &str) -> String {
     } else {
         format!("{prefix}/{p}")
     }
+}
+
+fn resolve_git_common_dir(marker: &WorkspaceMarker) -> String {
+    let cfg_path = Path::new(&marker.repo).join("config.json");
+    if let Ok(text) = std::fs::read_to_string(&cfg_path) {
+        if let Ok(v) = serde_json::from_str::<Value>(&text) {
+            if let Some(base) = v.get("base_git_dir").and_then(Value::as_str) {
+                let p = Path::new(base);
+                let dotgit = p.join(".git");
+                if dotgit.is_dir() {
+                    return dotgit.to_string_lossy().into_owned();
+                }
+                if p.exists() {
+                    return base.to_string();
+                }
+            }
+        }
+    }
+    marker.repo.clone()
 }
 
 fn handle_rev_parse(ws_root: &Path, rel_prefix: &str, marker: &WorkspaceMarker, args: &[String]) -> i32 {
@@ -259,7 +291,7 @@ fn handle_rev_parse(ws_root: &Path, rel_prefix: &str, marker: &WorkspaceMarker, 
             "--is-inside-work-tree" => outputs.push("true".into()),
             "--is-bare-repository" => outputs.push("false".into()),
             "--git-dir" | "--absolute-git-dir" => outputs.push(ws_root.join(".giv-ws").to_string_lossy().into_owned()),
-            "--git-common-dir" => outputs.push(marker.repo.clone()),
+            "--git-common-dir" => outputs.push(resolve_git_common_dir(marker)),
             "--path-format=absolute" | "--end-of-options" | "--" => {}
             _ if a.starts_with('-') => {}
             rev => revs.push(rev.to_string()),
@@ -1059,4 +1091,376 @@ fn handle_config(args: &[String]) -> i32 {
         }
     }
     block_write("config", "writing shared .git/config is blocked in giv (prevents core.bare/user.name corruption)");
+}
+
+fn open_marker_store(marker: &WorkspaceMarker) -> Result<crate::store::ObjectStore, String> {
+    let repo_dir = Path::new(&marker.repo);
+    let meta = crate::meta::MetaStore::open(repo_dir).map_err(|e| e.to_string())?;
+    let base_git = meta.config().base_git_dir;
+    crate::store::ObjectStore::open_readonly(
+        &repo_dir.join("objects"),
+        base_git.as_deref().map(Path::new),
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn handle_archive(marker: &WorkspaceMarker, args: &[String]) -> i32 {
+    let mut prefix = String::new();
+    let mut output_file: Option<String> = None;
+    let mut positional = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--format=tar" | "--" => {}
+            "--format" => {
+                i += 1;
+            }
+            "--prefix" => {
+                if let Some(p) = args.get(i + 1) {
+                    prefix = p.clone();
+                    i += 1;
+                }
+            }
+            _ if a.starts_with("--prefix=") => prefix = a["--prefix=".len()..].to_string(),
+            "-o" | "--output" => {
+                if let Some(p) = args.get(i + 1) {
+                    output_file = Some(p.clone());
+                    i += 1;
+                }
+            }
+            _ if a.starts_with("--output=") => output_file = Some(a["--output=".len()..].to_string()),
+            _ if a.starts_with('-') => {}
+            v => positional.push(v.to_string()),
+        }
+        i += 1;
+    }
+    let rev = positional.first().map(String::as_str).unwrap_or("HEAD");
+    let path_filters: Vec<String> = positional.iter().skip(1).cloned().collect();
+    let resp = match call(
+        marker,
+        json!({ "op": "resolve_rev", "workspace": marker.workspace, "rev": format!("{rev}^{{tree}}") }),
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("fatal: {e}");
+            return 128;
+        }
+    };
+    let Ok(tree_oid) = crate::oid::Oid::from_hex(resp["oid"].as_str().unwrap_or("")) else {
+        eprintln!("fatal: invalid tree oid");
+        return 128;
+    };
+    let store = match open_marker_store(marker) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("fatal: {e}");
+            return 128;
+        }
+    };
+    let res = if let Some(out_path) = output_file {
+        match fs::File::create(&out_path) {
+            Ok(mut f) => crate::git_bridge::write_posix_tar(&store, &tree_oid, &prefix, &path_filters, &mut f),
+            Err(e) => Err(e),
+        }
+    } else {
+        let mut stdout = io::stdout().lock();
+        crate::git_bridge::write_posix_tar(&store, &tree_oid, &prefix, &path_filters, &mut stdout)
+    };
+    match res {
+        Ok(_) => 0,
+        Err(e) => {
+            eprintln!("fatal: git archive failed: {e}");
+            128
+        }
+    }
+}
+
+fn human_bytes(bytes: u64) -> String {
+    if bytes >= (1 << 30) {
+        format!("{:.2} GiB", bytes as f64 / (1u64 << 30) as f64)
+    } else if bytes >= (1 << 20) {
+        format!("{:.2} MiB", bytes as f64 / (1u64 << 20) as f64)
+    } else if bytes >= (1 << 10) {
+        format!("{:.2} KiB", bytes as f64 / (1u64 << 10) as f64)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
+fn handle_count_objects(marker: &WorkspaceMarker, args: &[String]) -> i32 {
+    let verbose = args.iter().any(|a| a.contains('v') && a.starts_with('-')) || args.iter().any(|a| a == "--verbose");
+    let human = args.iter().any(|a| a.contains('H') && a.starts_with('-')) || args.iter().any(|a| a == "--human-readable");
+    let resp = match call(marker, json!({ "op": "stat" })) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("fatal: {e}");
+            return 128;
+        }
+    };
+    let st = &resp["store"];
+    let in_pack = st["slab_objects"].as_u64().unwrap_or(0);
+    let packs = st["segment_count"].as_u64().unwrap_or(0);
+    let pack_bytes = st["slab_disk_bytes"].as_u64().unwrap_or(0);
+    if !verbose {
+        println!("0 objects, 0 kilobytes");
+        return 0;
+    }
+    println!("count: 0");
+    println!("size: {}", if human { "0 bytes" } else { "0" });
+    println!("in-pack: {in_pack}");
+    println!("packs: {packs}");
+    println!(
+        "size-pack: {}",
+        if human {
+            human_bytes(pack_bytes)
+        } else {
+            (pack_bytes / 1024).to_string()
+        }
+    );
+    println!("prune-packable: 0");
+    println!("garbage: 0");
+    println!("size-garbage: {}", if human { "0 bytes" } else { "0" });
+    0
+}
+
+fn handle_grep(ws_root: &Path, rel_prefix: &str, marker: &WorkspaceMarker, args: &[String]) -> i32 {
+    let mut line_numbers = false;
+    let mut ignore_case = false;
+    let mut files_only = false;
+    let mut count_only = false;
+    let mut quiet = false;
+    let mut fixed = false;
+    let mut no_filename = false;
+    let mut patterns: Vec<String> = Vec::new();
+    let mut pos: Vec<String> = Vec::new();
+    let mut pathspecs: Vec<String> = Vec::new();
+    let mut after_dd = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if after_dd {
+            pathspecs.push(qualify_path(rel_prefix, a));
+            i += 1;
+            continue;
+        }
+        match a {
+            "--" => after_dd = true,
+            "-n" | "--line-number" => line_numbers = true,
+            "-i" | "--ignore-case" => ignore_case = true,
+            "-l" | "--files-with-matches" | "--name-only" => files_only = true,
+            "-c" | "--count" => count_only = true,
+            "-q" | "--quiet" => quiet = true,
+            "-F" | "--fixed-strings" => fixed = true,
+            "-E" | "--extended-regexp" | "-G" | "--basic-regexp" | "-I" => {}
+            "-h" => no_filename = true,
+            "-e" => {
+                if let Some(p) = args.get(i + 1) {
+                    patterns.push(p.clone());
+                    i += 1;
+                }
+            }
+            _ if a.starts_with('-') && a.len() > 2 && !a.starts_with("--") => {
+                // Combined short flags like -ni, -nE, -hE
+                for ch in a[1..].chars() {
+                    match ch {
+                        'n' => line_numbers = true,
+                        'i' => ignore_case = true,
+                        'l' => files_only = true,
+                        'c' => count_only = true,
+                        'q' => quiet = true,
+                        'F' => fixed = true,
+                        'h' => no_filename = true,
+                        _ => {}
+                    }
+                }
+            }
+            _ if a.starts_with('-') => {}
+            tok => pos.push(tok.to_string()),
+        }
+        i += 1;
+    }
+
+    let mut pos_iter = pos.into_iter();
+    if patterns.is_empty() {
+        let Some(p) = pos_iter.next() else {
+            eprintln!("fatal: git grep requires a pattern");
+            return 128;
+        };
+        patterns.push(p);
+    }
+
+    // Remaining positional args before `--`: optional `<rev>` (if resolvable), else pathspecs.
+    let mut rev: Option<String> = None;
+    for tok in pos_iter {
+        if rev.is_none() && pathspecs.is_empty() {
+            if call(
+                marker,
+                json!({ "op": "resolve_rev", "workspace": marker.workspace, "rev": tok }),
+            )
+            .is_ok()
+            {
+                rev = Some(tok);
+                continue;
+            }
+        }
+        pathspecs.push(qualify_path(rel_prefix, &tok));
+    }
+    if pathspecs.is_empty() && !rel_prefix.is_empty() {
+        pathspecs.push(rel_prefix.to_string());
+    }
+
+    let combined = patterns
+        .iter()
+        .map(|p| if fixed { regex::escape(p) } else { p.clone() })
+        .collect::<Vec<_>>()
+        .join("|");
+    let re = match regex::RegexBuilder::new(&combined).case_insensitive(ignore_case).build() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("fatal: invalid grep pattern: {e}");
+            return 128;
+        }
+    };
+
+    let matches_path = |p: &str| {
+        pathspecs.is_empty()
+            || pathspecs.iter().any(|ps| {
+                let c = ps.trim_end_matches('/');
+                c.is_empty() || c == "." || p == c || p.starts_with(&format!("{c}/"))
+            })
+    };
+
+    let mut any_match = false;
+    let mut out = io::stdout().lock();
+
+    if let Some(ref rev_spec) = rev {
+        let resp = match call(
+            marker,
+            json!({ "op": "resolve_rev", "workspace": marker.workspace, "rev": format!("{rev_spec}^{{tree}}") }),
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("fatal: {e}");
+                return 128;
+            }
+        };
+        let Ok(tree_oid) = crate::oid::Oid::from_hex(resp["oid"].as_str().unwrap_or("")) else {
+            return 128;
+        };
+        let Ok(store) = open_marker_store(marker) else {
+            return 128;
+        };
+        let mut files = Vec::new();
+        if store.list_files(&tree_oid, b"", &mut files).is_err() {
+            return 128;
+        }
+        for (p_bytes, entry) in files {
+            let p = String::from_utf8_lossy(&p_bytes);
+            if !matches_path(&p) {
+                continue;
+            }
+            let Ok(data) = store.blob(&entry.oid) else { continue };
+            if data.iter().take(4096).any(|&b| b == 0) {
+                continue;
+            }
+            let display = if no_filename {
+                String::new()
+            } else {
+                format!("{rev_spec}:{p}")
+            };
+            if grep_blob(&re, &data, &display, line_numbers, files_only, count_only, quiet, &mut out) {
+                any_match = true;
+                if quiet {
+                    return 0;
+                }
+            }
+        }
+    } else {
+        // Working tree grep: list tracked files from givd and read live bytes through FUSE mount!
+        let resp = match call(
+            marker,
+            json!({ "op": "ls_files", "workspace": marker.workspace, "paths": pathspecs }),
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("fatal: {e}");
+                return 128;
+            }
+        };
+        if let Some(files) = resp["files"].as_array() {
+            for f in files {
+                let p = f.as_str().unwrap_or("");
+                let Ok(data) = fs::read(ws_root.join(p)) else { continue };
+                if data.iter().take(4096).any(|&b| b == 0) {
+                    continue;
+                }
+                let disp = if no_filename {
+                    String::new()
+                } else if !rel_prefix.is_empty() {
+                    p.strip_prefix(&format!("{rel_prefix}/")).unwrap_or(p).to_string()
+                } else {
+                    p.to_string()
+                };
+                if grep_blob(&re, &data, &disp, line_numbers, files_only, count_only, quiet, &mut out) {
+                    any_match = true;
+                    if quiet {
+                        return 0;
+                    }
+                }
+            }
+        }
+    }
+    if any_match { 0 } else { 1 }
+}
+
+fn grep_blob(
+    re: &regex::Regex,
+    data: &[u8],
+    label: &str,
+    line_numbers: bool,
+    files_only: bool,
+    count_only: bool,
+    quiet: bool,
+    out: &mut dyn Write,
+) -> bool {
+    let text = String::from_utf8_lossy(data);
+    let mut hits = 0usize;
+    for (idx, line) in text.lines().enumerate() {
+        if re.is_match(line) {
+            hits += 1;
+            if quiet {
+                return true;
+            }
+            if files_only {
+                let _ = writeln!(out, "{label}");
+                return true;
+            }
+            if !count_only {
+                match (label.is_empty(), line_numbers) {
+                    (true, true) => {
+                        let _ = writeln!(out, "{}:{line}", idx + 1);
+                    }
+                    (true, false) => {
+                        let _ = writeln!(out, "{line}");
+                    }
+                    (false, true) => {
+                        let _ = writeln!(out, "{label}:{}:{line}", idx + 1);
+                    }
+                    (false, false) => {
+                        let _ = writeln!(out, "{label}:{line}");
+                    }
+                }
+            }
+        }
+    }
+    if count_only && hits > 0 && !quiet {
+        if label.is_empty() {
+            let _ = writeln!(out, "{hits}");
+        } else {
+            let _ = writeln!(out, "{label}:{hits}");
+        }
+    }
+    hits > 0
 }

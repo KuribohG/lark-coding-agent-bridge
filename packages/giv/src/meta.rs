@@ -156,6 +156,8 @@ struct State {
     ops: Vec<OpRecord>,
     /// Keyed by `(tree_oid, target)` -> latest observations.
     obs_by_tree: HashMap<Oid, Vec<Observation>>,
+    events_offset: u64,
+    ops_offset: u64,
 }
 
 pub struct MetaStore {
@@ -164,13 +166,14 @@ pub struct MetaStore {
     state: RwLock<State>,
 }
 
-fn append_jsonl<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+fn append_jsonl<T: Serialize>(path: &Path, value: &T) -> io::Result<u64> {
     let mut line = serde_json::to_string(value).map_err(io::Error::other)?;
     line.push('\n');
+    let bytes = line.as_bytes();
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    file.write_all(line.as_bytes())?;
+    file.write_all(bytes)?;
     file.sync_data()?;
-    Ok(())
+    Ok(bytes.len() as u64)
 }
 
 fn write_atomic_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
@@ -195,7 +198,9 @@ impl MetaStore {
 
     pub fn open(repo_dir: &Path) -> io::Result<MetaStore> {
         let meta_dir = repo_dir.join("meta");
-        fs::create_dir_all(&meta_dir)?;
+        if !meta_dir.exists() {
+            fs::create_dir_all(&meta_dir)?;
+        }
         let cfg_path = repo_dir.join("config.json");
         let config: RepoConfig = if cfg_path.exists() {
             serde_json::from_slice(&fs::read(&cfg_path)?).map_err(io::Error::other)?
@@ -211,31 +216,53 @@ impl MetaStore {
         let events_path = meta_dir.join("events.jsonl");
         if events_path.exists() {
             let file = fs::File::open(&events_path)?;
-            for line in BufReader::new(file).lines() {
-                let line = line?;
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let Ok(ev) = serde_json::from_str::<MetaEvent>(&line) else {
-                    log::warn!("ignoring torn tail line in meta/events.jsonl");
+            let mut reader = BufReader::new(file);
+            let mut pos = 0u64;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line)?;
+                if n == 0 {
                     break;
-                };
-                apply_event(&mut st, ev);
+                }
+                if !line.ends_with('\n') {
+                    break;
+                }
+                if !line.trim().is_empty() {
+                    let Ok(ev) = serde_json::from_str::<MetaEvent>(&line) else {
+                        log::warn!("ignoring torn tail line in meta/events.jsonl");
+                        break;
+                    };
+                    apply_event(&mut st, ev);
+                }
+                pos += n as u64;
             }
+            st.events_offset = pos;
         }
 
         let ops_path = meta_dir.join("ops.jsonl");
         if ops_path.exists() {
             let file = fs::File::open(&ops_path)?;
-            for line in BufReader::new(file).lines() {
-                let line = line?;
-                if line.trim().is_empty() {
-                    continue;
+            let mut reader = BufReader::new(file);
+            let mut pos = 0u64;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line)?;
+                if n == 0 {
+                    break;
                 }
-                if let Ok(op) = serde_json::from_str::<OpRecord>(&line) {
-                    st.ops.push(op);
+                if !line.ends_with('\n') {
+                    break;
                 }
+                if !line.trim().is_empty() {
+                    if let Ok(op) = serde_json::from_str::<OpRecord>(&line) {
+                        st.ops.push(op);
+                    }
+                }
+                pos += n as u64;
             }
+            st.ops_offset = pos;
         }
 
         Ok(MetaStore {
@@ -243,6 +270,143 @@ impl MetaStore {
             meta_dir,
             state: RwLock::new(st),
         })
+    }
+
+    /// Incrementally loads newly appended events/ops written by the primary givd on shared storage.
+    pub fn refresh(&self) -> io::Result<usize> {
+        use std::io::Seek;
+        let mut st = self.state.write().unwrap();
+        let mut loaded = 0usize;
+        let events_path = self.meta_dir.join("events.jsonl");
+        if events_path.exists() {
+            let mut file = fs::File::open(&events_path)?;
+            let len = file.metadata()?.len();
+            if len > st.events_offset {
+                file.seek(io::SeekFrom::Start(st.events_offset))?;
+                let mut reader = BufReader::new(file);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    let n = reader.read_line(&mut line)?;
+                    if n == 0 || !line.ends_with('\n') {
+                        break;
+                    }
+                    if !line.trim().is_empty() {
+                        if let Ok(ev) = serde_json::from_str::<MetaEvent>(&line) {
+                            apply_event(&mut st, ev);
+                            loaded += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    st.events_offset += n as u64;
+                }
+            }
+        }
+        let ops_path = self.meta_dir.join("ops.jsonl");
+        if ops_path.exists() {
+            let mut file = fs::File::open(&ops_path)?;
+            let len = file.metadata()?.len();
+            if len > st.ops_offset {
+                file.seek(io::SeekFrom::Start(st.ops_offset))?;
+                let mut reader = BufReader::new(file);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    let n = reader.read_line(&mut line)?;
+                    if n == 0 || !line.ends_with('\n') {
+                        break;
+                    }
+                    if !line.trim().is_empty() {
+                        if let Ok(op) = serde_json::from_str::<OpRecord>(&line) {
+                            st.ops.push(op);
+                        }
+                    }
+                    st.ops_offset += n as u64;
+                }
+            }
+        }
+        Ok(loaded)
+    }
+
+    /// Collects all root commit/tree/blob OIDs referenced by refs, changes, and snapshots (for compaction GC).
+    pub fn reachable_slab_oids(&self, store: &crate::store::ObjectStore) -> io::Result<std::collections::HashSet<Oid>> {
+        use std::collections::{HashSet, VecDeque};
+        let mut keep = HashSet::new();
+        let mut commit_q = VecDeque::new();
+        let mut tree_q = VecDeque::new();
+        {
+            let st = self.state.read().unwrap();
+            for &oid in st.refs.values().chain(st.rev_to_oid.values()) {
+                if store.has_in_slab(&oid) {
+                    commit_q.push_back(oid);
+                }
+            }
+            for ch in st.changes.values() {
+                if let Some(oid) = ch.landed_oid {
+                    if store.has_in_slab(&oid) {
+                        commit_q.push_back(oid);
+                    }
+                }
+                for r in &ch.revisions {
+                    if store.has_in_slab(&r.commit_oid) {
+                        commit_q.push_back(r.commit_oid);
+                    }
+                    if store.has_in_slab(&r.tree_oid) {
+                        tree_q.push_back(r.tree_oid);
+                    }
+                }
+            }
+            for s in st.snapshots.values() {
+                if store.has_in_slab(&s.base_commit) {
+                    commit_q.push_back(s.base_commit);
+                }
+                if let Some(t) = s.tree_oid {
+                    if store.has_in_slab(&t) {
+                        tree_q.push_back(t);
+                    }
+                }
+                for d in &s.changes {
+                    if let SnapshotDelta::Set { oid, .. } = d {
+                        if store.has_in_slab(oid) {
+                            keep.insert(*oid);
+                        }
+                    }
+                }
+            }
+        }
+        while let Some(cid) = commit_q.pop_front() {
+            if !keep.insert(cid) {
+                continue;
+            }
+            if let Ok(c) = store.read_commit(&cid) {
+                if store.has_in_slab(&c.tree) {
+                    tree_q.push_back(c.tree);
+                }
+                for p in c.parents {
+                    if store.has_in_slab(&p) && !keep.contains(&p) {
+                        commit_q.push_back(p);
+                    }
+                }
+            }
+        }
+        while let Some(tid) = tree_q.pop_front() {
+            if !keep.insert(tid) {
+                continue;
+            }
+            if let Ok(t) = store.tree(&tid) {
+                for e in &t.entries {
+                    if e.kind == crate::store::EntryKind::Dir {
+                        if store.has_in_slab(&e.oid) && !keep.contains(&e.oid) {
+                            tree_q.push_back(e.oid);
+                        }
+                    } else if store.has_in_slab(&e.oid) {
+                        keep.insert(e.oid);
+                    }
+                }
+            }
+        }
+        Ok(keep)
     }
 
     pub fn config(&self) -> RepoConfig {
@@ -319,7 +483,7 @@ impl MetaStore {
             oid: new_oid,
             main_rev: if is_default { Some(next_rev) } else { None },
         };
-        append_jsonl(&self.meta_dir.join("events.jsonl"), &ev)?;
+        st.events_offset += append_jsonl(&self.meta_dir.join("events.jsonl"), &ev)?;
         apply_event(&mut st, ev);
 
         let op_id = st.ops.last().map_or(1, |o| o.op_id + 1);
@@ -334,7 +498,7 @@ impl MetaStore {
             main_rev: st.main_rev,
             details,
         };
-        append_jsonl(&self.meta_dir.join("ops.jsonl"), &op)?;
+        st.ops_offset += append_jsonl(&self.meta_dir.join("ops.jsonl"), &op)?;
         st.ops.push(op);
         Ok((op_id, st.main_rev))
     }
@@ -361,7 +525,7 @@ impl MetaStore {
             main_rev: st.main_rev,
             details,
         };
-        append_jsonl(&self.meta_dir.join("ops.jsonl"), &op)?;
+        st.ops_offset += append_jsonl(&self.meta_dir.join("ops.jsonl"), &op)?;
         st.ops.push(op);
         Ok(op_id)
     }
@@ -381,7 +545,7 @@ impl MetaStore {
         }
         let mut st = self.state.write().unwrap();
         let ev = MetaEvent::PutSnapshot { snapshot: snap.clone() };
-        append_jsonl(&self.meta_dir.join("events.jsonl"), &ev)?;
+        st.events_offset += append_jsonl(&self.meta_dir.join("events.jsonl"), &ev)?;
         apply_event(&mut st, ev);
         Ok(snap)
     }
@@ -392,7 +556,7 @@ impl MetaStore {
             id: id.to_string(),
             tree_oid,
         };
-        append_jsonl(&self.meta_dir.join("events.jsonl"), &ev)?;
+        st.events_offset += append_jsonl(&self.meta_dir.join("events.jsonl"), &ev)?;
         apply_event(&mut st, ev);
         Ok(())
     }
@@ -412,7 +576,7 @@ impl MetaStore {
         let ev = MetaEvent::UpsertChange {
             change: change.clone(),
         };
-        append_jsonl(&self.meta_dir.join("events.jsonl"), &ev)?;
+        st.events_offset += append_jsonl(&self.meta_dir.join("events.jsonl"), &ev)?;
         apply_event(&mut st, ev);
         Ok(change)
     }
@@ -435,7 +599,7 @@ impl MetaStore {
     pub fn record_observation(&self, obs: Observation) -> io::Result<Observation> {
         let mut st = self.state.write().unwrap();
         let ev = MetaEvent::RecordObs { obs: obs.clone() };
-        append_jsonl(&self.meta_dir.join("events.jsonl"), &ev)?;
+        st.events_offset += append_jsonl(&self.meta_dir.join("events.jsonl"), &ev)?;
         apply_event(&mut st, ev);
         Ok(obs)
     }
@@ -458,7 +622,7 @@ impl MetaStore {
     pub fn set_last_exported(&self, oid: Oid) -> io::Result<()> {
         let mut st = self.state.write().unwrap();
         let ev = MetaEvent::SetExported { oid };
-        append_jsonl(&self.meta_dir.join("events.jsonl"), &ev)?;
+        st.events_offset += append_jsonl(&self.meta_dir.join("events.jsonl"), &ev)?;
         apply_event(&mut st, ev);
         write_atomic_json(&self.repo_dir.join("config.json"), &st.config)?;
         Ok(())
@@ -536,5 +700,38 @@ fn apply_event(st: &mut State, ev: MetaEvent) {
         MetaEvent::SetExported { oid } => {
             st.config.last_exported_oid = Some(oid);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meta_refresh_tails_without_duplicating_self_writes() {
+        let tmp = std::env::temp_dir().join(format!("giv-meta-refresh-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let primary = MetaStore::init(&tmp, RepoConfig::default()).unwrap();
+        let ro = MetaStore::open(&tmp).unwrap();
+
+        let oid1 = Oid::from_hex("1111111111111111111111111111111111111111").unwrap();
+        primary
+            .set_ref_cas("refs/heads/main", None, oid1, "tester", "init", serde_json::json!({}))
+            .unwrap();
+
+        // Calling refresh on primary must NOT duplicate its own ops/events.
+        assert_eq!(primary.refresh().unwrap(), 0);
+        assert_eq!(primary.counts().3, 1);
+
+        // Readonly peer discovers the new event and op incrementally.
+        assert!(ro.main_oid().is_none());
+        assert_eq!(ro.refresh().unwrap(), 1);
+        assert_eq!(ro.main_oid(), Some(oid1));
+        assert_eq!(ro.counts().3, 1);
+        assert_eq!(ro.refresh().unwrap(), 0);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
