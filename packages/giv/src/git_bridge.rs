@@ -49,10 +49,27 @@ fn other(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
 
+fn open_git_repo(git_path: &Path) -> io::Result<gix::Repository> {
+    let opts = gix::open::Options::default()
+        .config_overrides(["core.deltaBaseCacheLimit=0"])
+        .object_store_slots(gix::odb::store::init::Slots::AsNeededByDiskState {
+            multiplier: 1.5,
+            minimum: 256,
+        });
+    gix::open_opts(git_path, opts).map_err(other)
+}
+
+fn unique_pack_name(tip: &Oid) -> String {
+    let seq = PACK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    format!("giv-export-{}-{}-{seq}-{nanos:x}.pack", tip.short(12), std::process::id())
+}
+
 /// Resolves a ref or commit hex in a Git repo via `gix`.
 pub fn resolve_git_ref(git_path: &Path, ref_spec: &str) -> io::Result<(gix::Repository, Oid)> {
-    let opts = gix::open::Options::default().config_overrides(["core.deltaBaseCacheLimit=0"]);
-    let repo = gix::open_opts(git_path, opts).map_err(other)?;
+    let repo = open_git_repo(git_path)?;
     if let Ok(oid) = Oid::from_hex(ref_spec) {
         return Ok((repo, oid));
     }
@@ -394,7 +411,7 @@ pub fn export_to_git(
     }
 
     // Determine which objects are missing in `target_git`.
-    let target_repo = gix::open(target_git).map_err(other)?;
+    let target_repo = open_git_repo(target_git)?;
     let commits = merge::rev_walk(store, &giv_tip, target_tip.as_ref(), 100_000)?;
     let mut objects: Vec<(ObjKind, Vec<u8>)> = Vec::new();
     let mut visited: HashSet<Oid> = HashSet::new();
@@ -419,8 +436,7 @@ pub fn export_to_git(
         pack_bytes = pack.len();
         let pack_dir = target_repo.common_dir().join("objects").join("pack");
         std::fs::create_dir_all(&pack_dir)?;
-        let seq = PACK_SEQ.fetch_add(1, Ordering::Relaxed);
-        let out_pack = pack_dir.join(format!("giv-export-{}-{}-{seq}.pack", giv_tip.short(12), std::process::id()));
+        let out_pack = pack_dir.join(unique_pack_name(&giv_tip));
         let mut child = Command::new(real_git)
             .arg("--git-dir")
             .arg(target_repo.git_dir())
@@ -497,7 +513,7 @@ pub fn export_commit_to_git(
     dst_git_ref: Option<&str>,
     real_git: &Path,
 ) -> io::Result<ExportReport> {
-    let target_repo = gix::open(target_git).map_err(other)?;
+    let target_repo = open_git_repo(target_git)?;
     let from_oid = dst_git_ref.and_then(|r| resolve_git_ref(target_git, r).ok().map(|(_, oid)| oid));
 
     // BFS ancestors stopping whenever `target_repo` already holds the commit.
@@ -541,8 +557,7 @@ pub fn export_commit_to_git(
         pack_bytes = pack.len();
         let pack_dir = target_repo.common_dir().join("objects").join("pack");
         std::fs::create_dir_all(&pack_dir)?;
-        let seq = PACK_SEQ.fetch_add(1, Ordering::Relaxed);
-        let out_pack = pack_dir.join(format!("giv-export-{}-{}-{seq}.pack", commit_oid.short(12), std::process::id()));
+        let out_pack = pack_dir.join(unique_pack_name(&commit_oid));
         let mut child = Command::new(real_git)
             .arg("--git-dir")
             .arg(target_repo.git_dir())

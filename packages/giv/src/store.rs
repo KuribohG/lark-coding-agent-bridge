@@ -19,7 +19,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering as AtomOrd};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomOrd};
 use std::sync::{Arc, Mutex, RwLock};
 
 const RECORD_MAGIC: [u8; 4] = *b"GIVO";
@@ -34,6 +34,12 @@ const SIZES_GEN_CAP: usize = 250_000;
 const TREES_CAP: usize = 250_000;
 const COMMITS_CAP: usize = 65_536;
 const GITIGNORE_CACHE_CAP: usize = 4_096;
+/// Minimum ODB index slots for layered `base_git` (~128 KiB in gix-odb).
+const DEFAULT_MIN_ODB_SLOTS: usize = 4096;
+/// Hard cap enforced by gix-odb (`PackId::max_indices()`).
+const MAX_ODB_SLOTS: usize = (1 << 15) - 1;
+
+static STORE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EntryKind {
@@ -274,18 +280,207 @@ impl SizeCache {
     }
 }
 
+struct BaseGitState {
+    epoch: u64,
+    min_slots: usize,
+    repo: gix::ThreadSafeRepository,
+}
+
+/// Self-healing wrapper around a layered Git ODB (`base_git`).
+///
+/// Opens with generous `AsNeededByDiskState` index slot headroom and transparently reopens if the
+/// underlying Git repository grows past its fixed gix-odb slot count (e.g. after repeated exports or
+/// loose-object packing). Keeps a separate `refresh_never()` handle pool for `put_object` dedup so
+/// normal writes do not trigger `read_dir` disk consolidations on every miss.
+struct BaseGit {
+    path: PathBuf,
+    epoch: AtomicU64,
+    state: RwLock<BaseGitState>,
+    reopen_lock: Mutex<()>,
+    pool: Mutex<(u64, Vec<gix::Repository>)>,
+    dedup_pool: Mutex<(u64, Vec<gix::Repository>)>,
+}
+
+fn is_odb_capacity_error(e: &impl std::fmt::Display) -> bool {
+    let msg = e.to_string();
+    msg.contains("too few index slots") || msg.contains("Cannot advance the object database generation")
+}
+
+fn slots_for_min(min_slots: usize) -> gix::odb::store::init::Slots {
+    if min_slots >= MAX_ODB_SLOTS {
+        gix::odb::store::init::Slots::Given(MAX_ODB_SLOTS as u16)
+    } else {
+        gix::odb::store::init::Slots::AsNeededByDiskState {
+            multiplier: 2.0,
+            minimum: min_slots.max(1),
+        }
+    }
+}
+
+fn open_gix_repo(path: &Path, slots: gix::odb::store::init::Slots) -> io::Result<gix::Repository> {
+    let opts = gix::open::Options::default()
+        .config_overrides(["core.deltaBaseCacheLimit=0"])
+        .object_store_slots(slots);
+    gix::open_opts(path, opts).map_err(other)
+}
+
+impl BaseGit {
+    fn open(path: &Path, slots: gix::odb::store::init::Slots, min_slots: usize) -> io::Result<(Self, PathBuf)> {
+        let repo = open_gix_repo(path, slots)?;
+        let excl = repo.git_dir().join("info/exclude");
+        let sync = repo.into_sync();
+        Ok((
+            BaseGit {
+                path: path.to_path_buf(),
+                epoch: AtomicU64::new(1),
+                state: RwLock::new(BaseGitState {
+                    epoch: 1,
+                    min_slots,
+                    repo: sync,
+                }),
+                reopen_lock: Mutex::new(()),
+                pool: Mutex::new((1, Vec::new())),
+                dedup_pool: Mutex::new((1, Vec::new())),
+            },
+            excl,
+        ))
+    }
+
+    fn checkout(&self, no_refresh: bool) -> (u64, gix::Repository) {
+        let cur_epoch = self.epoch.load(AtomOrd::Acquire);
+        let pool_lock = if no_refresh { &self.dedup_pool } else { &self.pool };
+        {
+            let mut pool = pool_lock.lock().unwrap();
+            if pool.0 != cur_epoch {
+                pool.1.clear();
+                pool.0 = cur_epoch;
+            }
+            if let Some(repo) = pool.1.pop() {
+                return (pool.0, repo);
+            }
+        }
+        let st = self.state.read().unwrap();
+        let mut r = st.repo.to_thread_local();
+        r.object_cache_size(0);
+        if no_refresh {
+            r.objects.refresh_never();
+        }
+        (st.epoch, r)
+    }
+
+    fn checkin(&self, epoch: u64, repo: gix::Repository, no_refresh: bool) {
+        if self.epoch.load(AtomOrd::Acquire) != epoch {
+            return;
+        }
+        let pool_lock = if no_refresh { &self.dedup_pool } else { &self.pool };
+        let mut pool = pool_lock.lock().unwrap();
+        if pool.0 != epoch {
+            return;
+        }
+        if pool.1.len() < 8 {
+            pool.1.push(repo);
+        }
+    }
+
+    fn reopen(&self, failed_epoch: u64) -> io::Result<()> {
+        let _guard = self.reopen_lock.lock().unwrap();
+        if self.epoch.load(AtomOrd::Acquire) != failed_epoch {
+            return Ok(());
+        }
+        let prev_slots = self.state.read().unwrap().min_slots;
+        let next_slots = prev_slots
+            .saturating_mul(2)
+            .clamp(DEFAULT_MIN_ODB_SLOTS, MAX_ODB_SLOTS);
+        let new_repo = open_gix_repo(&self.path, slots_for_min(next_slots))?.into_sync();
+        let new_epoch = failed_epoch + 1;
+        {
+            let mut st = self.state.write().unwrap();
+            st.repo = new_repo;
+            st.min_slots = next_slots;
+            st.epoch = new_epoch;
+        }
+        self.epoch.store(new_epoch, AtomOrd::Release);
+        {
+            let mut pool = self.pool.lock().unwrap();
+            pool.1.clear();
+            pool.0 = new_epoch;
+        }
+        {
+            let mut dpool = self.dedup_pool.lock().unwrap();
+            dpool.1.clear();
+            dpool.0 = new_epoch;
+        }
+        log::warn!(
+            "reopened base_git ODB for {} after index slot exhaustion (epoch={}, min_slots={})",
+            self.path.display(),
+            new_epoch,
+            next_slots
+        );
+        Ok(())
+    }
+
+    fn with_repo_retry<T>(&self, mut f: impl FnMut(&gix::Repository) -> io::Result<T>) -> io::Result<T> {
+        let (ep, repo) = self.checkout(false);
+        let res = f(&repo);
+        match res {
+            Ok(v) => {
+                self.checkin(ep, repo, false);
+                Ok(v)
+            }
+            Err(e) if is_odb_capacity_error(&e) => {
+                drop(repo);
+                self.reopen(ep)?;
+                let (ep2, repo2) = self.checkout(false);
+                let res2 = f(&repo2);
+                self.checkin(ep2, repo2, false);
+                res2
+            }
+            Err(e) => {
+                self.checkin(ep, repo, false);
+                Err(e)
+            }
+        }
+    }
+
+    fn with_dedup_repo<R>(&self, f: impl FnOnce(&gix::Repository) -> R) -> R {
+        let (ep, repo) = self.checkout(true);
+        let res = f(&repo);
+        self.checkin(ep, repo, true);
+        res
+    }
+
+    fn trim_pools(&self) {
+        self.pool.lock().unwrap().1.truncate(1);
+        self.dedup_pool.lock().unwrap().1.truncate(1);
+    }
+}
+
+/// RAII guard pinning objects written during a GC reachability scan so concurrent writers cannot lose
+/// freshly written objects to a racing `compact_guarded` pass.
+pub struct GcScanGuard<'a> {
+    store: &'a ObjectStore,
+}
+
+impl Drop for GcScanGuard<'_> {
+    fn drop(&mut self) {
+        if self.store.gc_scans.fetch_sub(1, AtomOrd::AcqRel) == 1 {
+            self.store.gc_inflight.lock().unwrap().clear();
+        }
+    }
+}
+
 pub struct ObjectStore {
     objects_dir: PathBuf,
     readonly: bool,
-    base_git: Option<gix::ThreadSafeRepository>,
+    base_git: Option<BaseGit>,
     base_git_exclude: Option<PathBuf>,
-    /// Bounded pool of reusable `gix::Repository` handles so ephemeral RPC threads don't bloat RSS.
-    base_git_pool: Mutex<Vec<gix::Repository>>,
     index: RwLock<HashMap<Oid, ObjLoc>>,
     segments: RwLock<HashMap<u32, Arc<File>>>,
     seg_scanned: Mutex<HashMap<u32, u64>>,
     manifest_gen: AtomicU64,
     writer: Mutex<Option<ActiveWriter>>,
+    gc_scans: AtomicUsize,
+    gc_inflight: Mutex<Vec<Oid>>,
     cache_clock: AtomicU64,
     commits: RwLock<HashMap<Oid, (Arc<CommitObj>, AtomicU64)>>,
     trees: RwLock<HashMap<Oid, (Arc<Tree>, AtomicU64)>>,
@@ -342,7 +537,8 @@ fn read_legacy_retired(dir: &Path) -> Vec<RetiredSegment> {
 
 fn write_manifest(dir: &Path, manifest: &SegmentManifest) -> io::Result<()> {
     let data = serde_json::to_vec_pretty(manifest).map_err(io::Error::other)?;
-    let tmp = dir.join(format!(".manifest.json.tmp.{}", std::process::id()));
+    let seq = STORE_TMP_SEQ.fetch_add(1, AtomOrd::Relaxed);
+    let tmp = dir.join(format!(".manifest.json.tmp.{}.{seq}", std::process::id()));
     {
         let mut f = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp)?;
         f.write_all(&data)?;
@@ -440,7 +636,8 @@ fn write_idx_file(dir: &Path, seg_id: u32, records: &[(Oid, ObjLoc)]) -> io::Res
         buf.push(loc.flags);
         buf.extend_from_slice(&[0u8; 2]);
     }
-    let tmp = dir.join(format!(".seg-{seg_id:06}.gidx.tmp.{}", std::process::id()));
+    let seq = STORE_TMP_SEQ.fetch_add(1, AtomOrd::Relaxed);
+    let tmp = dir.join(format!(".seg-{seg_id:06}.gidx.tmp.{}.{seq}", std::process::id()));
     {
         let mut f = File::create(&tmp)?;
         f.write_all(&buf)?;
@@ -578,15 +775,29 @@ impl ObjectStore {
     }
 
     fn open_mode(objects_dir: &Path, base_git_dir: Option<&Path>, readonly: bool) -> io::Result<ObjectStore> {
+        Self::open_mode_with_slots(
+            objects_dir,
+            base_git_dir,
+            readonly,
+            slots_for_min(DEFAULT_MIN_ODB_SLOTS),
+            DEFAULT_MIN_ODB_SLOTS,
+        )
+    }
+
+    fn open_mode_with_slots(
+        objects_dir: &Path,
+        base_git_dir: Option<&Path>,
+        readonly: bool,
+        base_slots: gix::odb::store::init::Slots,
+        base_min_slots: usize,
+    ) -> io::Result<ObjectStore> {
         if !readonly {
             fs::create_dir_all(objects_dir)?;
         }
         let (base_git, base_git_exclude) = match base_git_dir {
             Some(p) => {
-                let opts = gix::open::Options::default().config_overrides(["core.deltaBaseCacheLimit=0"]);
-                let repo = gix::open_opts(p, opts).map_err(other)?;
-                let excl = repo.git_dir().join("info/exclude");
-                (Some(repo.into_sync()), Some(excl))
+                let (bg, excl) = BaseGit::open(p, base_slots, base_min_slots)?;
+                (Some(bg), Some(excl))
             }
             None => (None, None),
         };
@@ -725,12 +936,13 @@ impl ObjectStore {
             readonly,
             base_git,
             base_git_exclude,
-            base_git_pool: Mutex::new(Vec::new()),
             index: RwLock::new(index),
             segments: RwLock::new(segments),
             seg_scanned: Mutex::new(seg_scanned),
             manifest_gen: AtomicU64::new(manifest_gen),
             writer: Mutex::new(writer),
+            gc_scans: AtomicUsize::new(0),
+            gc_inflight: Mutex::new(Vec::new()),
             cache_clock: AtomicU64::new(1),
             commits: RwLock::new(HashMap::new()),
             trees: RwLock::new(HashMap::new()),
@@ -842,19 +1054,21 @@ impl ObjectStore {
         Ok(added)
     }
 
-    fn with_base_git<R>(&self, f: impl FnOnce(&gix::Repository) -> R) -> Option<R> {
+    fn with_base_git_retry<T>(
+        &self,
+        f: impl FnMut(&gix::Repository) -> io::Result<T>,
+    ) -> Option<io::Result<T>> {
         let base = self.base_git.as_ref()?;
-        let repo = self.base_git_pool.lock().unwrap().pop().unwrap_or_else(|| {
-            let mut r = base.to_thread_local();
-            r.object_cache_size(0);
-            r
-        });
-        let res = f(&repo);
-        let mut pool = self.base_git_pool.lock().unwrap();
-        if pool.len() < 8 {
-            pool.push(repo);
-        }
-        Some(res)
+        Some(base.with_repo_retry(f))
+    }
+
+    /// Fast read-only membership check against already-loaded `base_git` pack indices (no disk refresh).
+    /// Used by `put_object` to deduplicate against baseline packs without triggering `read_dir` on every miss.
+    fn has_in_base_git_cached(&self, oid: &Oid) -> bool {
+        let Some(base) = self.base_git.as_ref() else {
+            return false;
+        };
+        base.with_dedup_repo(|repo| repo.try_find_header(gix::ObjectId::from(*oid)).ok().flatten().is_some())
     }
 
     pub fn has_in_slab(&self, oid: &Oid) -> bool {
@@ -865,14 +1079,20 @@ impl ObjectStore {
         if self.index.read().unwrap().contains_key(oid) {
             return true;
         }
-        self.with_base_git(|repo| repo.try_find_header(gix::ObjectId::from(*oid)).ok().flatten().is_some())
-            .unwrap_or(false)
+        self.with_base_git_retry(|repo| {
+            Ok(repo
+                .try_find_header(gix::ObjectId::from(*oid))
+                .map_err(other)?
+                .is_some())
+        })
+        .and_then(Result::ok)
+        .unwrap_or(false)
     }
 
     /// Writes a canonical Git object into the append-only pack segment (deduplicated, 0 loose files).
     pub fn put_object(&self, kind: ObjKind, raw: &[u8]) -> io::Result<Oid> {
         let oid = Oid::hash_git_object(kind, raw);
-        if self.has_object(&oid) {
+        if self.has_in_slab(&oid) || self.has_in_base_git_cached(&oid) {
             return Ok(oid);
         }
         self.put_object_with_oid(kind, oid, raw)?;
@@ -970,6 +1190,9 @@ impl ObjectStore {
         };
         writer.records.push((oid, loc));
         self.index.write().unwrap().insert(oid, loc);
+        if self.gc_scans.load(AtomOrd::Acquire) > 0 {
+            self.gc_inflight.lock().unwrap().push(oid);
+        }
         self.sizes.write().unwrap().insert(oid, u64::from(raw_len));
         self.written_objects.fetch_add(1, AtomOrd::Relaxed);
         self.written_bytes.fetch_add(frame.len() as u64, AtomOrd::Relaxed);
@@ -1041,6 +1264,32 @@ impl ObjectStore {
         read_manifest(&self.objects_dir).map_or(0, |m| m.retired.len())
     }
 
+    /// Marks the start of a GC reachability scan. Every slab object written while the returned guard is
+    /// alive is recorded and merged into the kept set by [`Self::compact_guarded`].
+    pub fn begin_gc_scan(&self) -> GcScanGuard<'_> {
+        self.gc_scans.fetch_add(1, AtomOrd::AcqRel);
+        GcScanGuard { store: self }
+    }
+
+    /// Compacts the slab keeping `keep` plus any objects written concurrently since `guard` was created.
+    pub fn compact_guarded(
+        &self,
+        mut keep: HashSet<Oid>,
+        _guard: GcScanGuard<'_>,
+        grace_secs: u64,
+    ) -> io::Result<CompactReport> {
+        if self.readonly {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "cannot compact read-only store"));
+        }
+        let unlinked_retired_segments = self.sweep_retired()?;
+        let mut writer_guard = self.writer.lock().unwrap();
+        {
+            let inflight = self.gc_inflight.lock().unwrap();
+            keep.extend(inflight.iter().copied());
+        }
+        self.compact_locked(Some(&keep), grace_secs, unlinked_retired_segments, &mut writer_guard)
+    }
+
     /// Rewrites live slab objects into one fresh sealed segment, atomically switches `manifest.json`
     /// to a new generation, and removes (or defers via `grace_secs`) superseded segments safely.
     /// Zero mmap corruption because all reads go through `pread` on `Arc<File>`.
@@ -1050,6 +1299,16 @@ impl ObjectStore {
         }
         let unlinked_retired_segments = self.sweep_retired()?;
         let mut writer_guard = self.writer.lock().unwrap();
+        self.compact_locked(keep_only, grace_secs, unlinked_retired_segments, &mut writer_guard)
+    }
+
+    fn compact_locked(
+        &self,
+        keep_only: Option<&HashSet<Oid>>,
+        grace_secs: u64,
+        unlinked_retired_segments: usize,
+        writer_guard: &mut Option<ActiveWriter>,
+    ) -> io::Result<CompactReport> {
         let writer = writer_guard
             .as_mut()
             .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "object store is read-only"))?;
@@ -1197,15 +1456,16 @@ impl ObjectStore {
     }
 
     pub fn read_raw(&self, oid: &Oid) -> io::Result<(ObjKind, Vec<u8>)> {
-        let loc = self.index.read().unwrap().get(oid).copied();
-        if let Some(loc) = loc {
-            let file = self
-                .segments
-                .read()
-                .unwrap()
-                .get(&loc.seg_id)
-                .cloned()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("missing segment {}", loc.seg_id)))?;
+        // Acquire `segments` before `index` (matching `compact` and `refresh` lock order) so a racing
+        // compaction cannot remove the segment between the index lookup and the file-handle lookup.
+        let slab_hit = {
+            let segs = self.segments.read().unwrap();
+            let idx = self.index.read().unwrap();
+            idx.get(oid)
+                .copied()
+                .and_then(|loc| segs.get(&loc.seg_id).cloned().map(|file| (loc, file)))
+        };
+        if let Some((loc, file)) = slab_hit {
             let mut stored = vec![0u8; loc.stored_len as usize];
             file.read_exact_at(&mut stored, loc.payload_offset)?;
             if loc.flags & FLAG_ZLIB != 0 {
@@ -1217,7 +1477,7 @@ impl ObjectStore {
             return Ok((loc.kind, stored));
         }
 
-        if let Some(res) = self.with_base_git(|repo| -> io::Result<(ObjKind, Vec<u8>)> {
+        if let Some(res) = self.with_base_git_retry(|repo| -> io::Result<(ObjKind, Vec<u8>)> {
             let obj = repo
                 .try_find_object(gix::ObjectId::from(*oid))
                 .map_err(other)?
@@ -1240,7 +1500,7 @@ impl ObjectStore {
         if let Some(loc) = self.index.read().unwrap().get(oid).copied() {
             return Ok((loc.kind, u64::from(loc.raw_len)));
         }
-        if let Some(res) = self.with_base_git(|repo| -> io::Result<(ObjKind, u64)> {
+        if let Some(res) = self.with_base_git_retry(|repo| -> io::Result<(ObjKind, u64)> {
             let hdr = repo
                 .try_find_header(gix::ObjectId::from(*oid))
                 .map_err(other)?
@@ -1395,9 +1655,8 @@ impl ObjectStore {
         }
         *self.large_blob.lock().unwrap() = None;
         self.sizes.write().unwrap().prev.clear();
-        {
-            let mut pool = self.base_git_pool.lock().unwrap();
-            pool.truncate(1);
+        if let Some(base) = &self.base_git {
+            base.trim_pools();
         }
         #[cfg(target_env = "gnu")]
         unsafe {
@@ -1621,10 +1880,17 @@ impl ObjectStore {
             if path.is_empty() {
                 continue;
             }
+            let is_set = matches!(patch, TreePatch::Set { .. });
             let mut cur = &mut root_node;
             for part in path.split(|&b| b == b'/') {
                 if part.is_empty() {
                     continue;
+                }
+                if is_set {
+                    // Creating a child beneath an ancestor replaces any prior delete/file marker on that ancestor
+                    // (e.g. `rm foo && mkdir foo && touch foo/bar.txt` emits Delete("foo") before Set("foo/bar.txt")).
+                    cur.delete = false;
+                    cur.set = None;
                 }
                 cur = cur.children.entry(part.to_vec()).or_default();
             }
@@ -1728,15 +1994,20 @@ impl ObjectStore {
         if found.is_some() {
             return Ok(found);
         }
-        if let Some(Ok(Some(oid))) = self.with_base_git(|repo| -> io::Result<Option<Oid>> {
-            if let Ok(p) = gix::hash::Prefix::from_hex(&lower) {
-                if let Ok(Some(Ok(id))) = repo.objects.lookup_prefix(p, None) {
-                    return Ok(Some(Oid::from(id)));
-                }
+        if let Some(res) = self.with_base_git_retry(|repo| -> io::Result<Option<Oid>> {
+            let Ok(p) = gix::hash::Prefix::from_hex(&lower) else {
+                return Ok(None);
+            };
+            match repo.objects.lookup_prefix(p, None).map_err(other)? {
+                Some(Ok(id)) => Ok(Some(Oid::from(id))),
+                Some(Err(())) => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("ambiguous object prefix {prefix}"),
+                )),
+                None => Ok(None),
             }
-            Ok(None)
         }) {
-            return Ok(Some(oid));
+            return res;
         }
         Ok(None)
     }
@@ -2040,6 +2311,215 @@ mod tests {
         assert!(cached.contains_key(&tree_oids[0]), "hottest tree must survive trim_caches");
         assert!(!cached.contains_key(&tree_oids[1]), "coldest tree should be evicted first");
         drop(cached);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn base_git_reopens_odb_when_packs_exceed_initial_slots() {
+        use std::process::Command;
+
+        let run_git = |dir: &Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "giv")
+                .env("GIT_AUTHOR_EMAIL", "giv@test")
+                .env("GIT_COMMITTER_NAME", "giv")
+                .env("GIT_COMMITTER_EMAIL", "giv@test")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+
+        let tmp = std::env::temp_dir().join(format!("giv-base-slots-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let git_dir = tmp.join("base");
+        let slab_dir = tmp.join("objects");
+        fs::create_dir_all(&git_dir).unwrap();
+        run_git(&git_dir, &["init", "-q", "-b", "main", "."]);
+        fs::write(git_dir.join("seed.txt"), "seed\n").unwrap();
+        run_git(&git_dir, &["add", "-A"]);
+        run_git(&git_dir, &["commit", "-q", "-m", "seed"]);
+        run_git(&git_dir, &["repack", "-q", "-d"]);
+
+        // Open with only 2 fixed slots on base_git so incremental packs force slot exhaustion.
+        let store = ObjectStore::open_mode_with_slots(
+            &slab_dir,
+            Some(&git_dir),
+            false,
+            gix::odb::store::init::Slots::Given(2),
+            2,
+        )
+        .unwrap();
+
+        let seed_oid = Oid::from_hex(run_git(&git_dir, &["rev-parse", "HEAD"]).trim()).unwrap();
+        assert!(store.has_object(&seed_oid));
+
+        // Add 8 incremental packs to base_git (simulating repeated exports / loose-objects maintenance).
+        let mut latest = seed_oid;
+        for i in 0..8 {
+            fs::write(git_dir.join(format!("p{i}.txt")), format!("base-pack-{i}\n")).unwrap();
+            run_git(&git_dir, &["add", "-A"]);
+            run_git(&git_dir, &["commit", "-q", "-m", &format!("c{i}")]);
+            run_git(&git_dir, &["maintenance", "run", "--quiet", "--task=loose-objects"]);
+            run_git(&git_dir, &["prune-packed", "--quiet"]);
+            latest = Oid::from_hex(run_git(&git_dir, &["rev-parse", "HEAD"]).trim()).unwrap();
+        }
+
+        // Writing new slab objects must not fail or break dedup even before reopen.
+        let new_blob = store.write_blob(b"slab-only-payload\n").unwrap();
+        assert_eq!(&*store.blob(&new_blob).unwrap(), b"slab-only-payload\n");
+
+        // Reading the latest commit from pack #9 in base_git must transparently reopen base_git.
+        assert!(store.has_object(&latest));
+        let tree = store.commit_tree(&latest).unwrap();
+        let entry = store.lookup_path(&tree, b"p7.txt").unwrap().unwrap();
+        assert_eq!(&*store.blob(&entry.oid).unwrap(), b"base-pack-7\n");
+        assert!(store.base_git.as_ref().unwrap().epoch.load(AtomOrd::Acquire) >= 2);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn patch_tree_handles_file_to_dir_and_dir_to_file_replacement() {
+        let tmp = std::env::temp_dir().join(format!("giv-patch-replace-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let store = ObjectStore::open(&tmp, None).unwrap();
+
+        let f_oid = store.write_blob(b"file-body\n").unwrap();
+        let c_oid = store.write_blob(b"child-body\n").unwrap();
+        let empty = store.empty_tree_oid().unwrap();
+
+        // Start with regular file `foo`.
+        let t1 = store
+            .patch_tree(
+                empty,
+                &[TreePatch::Set {
+                    path: b"foo".to_vec(),
+                    kind: EntryKind::File,
+                    oid: f_oid,
+                    size: 10,
+                }],
+            )
+            .unwrap();
+
+        // Replace file `foo` with directory `foo/bar.txt` (BTreeMap order: Delete("foo") then Set("foo/bar.txt")).
+        let t2 = store
+            .patch_tree(
+                t1,
+                &[
+                    TreePatch::Delete { path: b"foo".to_vec() },
+                    TreePatch::Set {
+                        path: b"foo/bar.txt".to_vec(),
+                        kind: EntryKind::File,
+                        oid: c_oid,
+                        size: 11,
+                    },
+                ],
+            )
+            .unwrap();
+        let found = store.lookup_path(&t2, b"foo/bar.txt").unwrap().unwrap();
+        assert_eq!(found.oid, c_oid);
+
+        // Replace directory `foo/bar.txt` back with regular file `foo` (Set("foo") then Delete("foo/bar.txt")).
+        let t3 = store
+            .patch_tree(
+                t2,
+                &[
+                    TreePatch::Set {
+                        path: b"foo".to_vec(),
+                        kind: EntryKind::File,
+                        oid: f_oid,
+                        size: 10,
+                    },
+                    TreePatch::Delete {
+                        path: b"foo/bar.txt".to_vec(),
+                    },
+                ],
+            )
+            .unwrap();
+        let found_f = store.lookup_path(&t3, b"foo").unwrap().unwrap();
+        assert_eq!(found_f.kind, EntryKind::File);
+        assert_eq!(found_f.oid, f_oid);
+        assert!(store.lookup_path(&t3, b"foo/bar.txt").unwrap().is_none());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn compact_guarded_preserves_inflight_writes() {
+        let tmp = std::env::temp_dir().join(format!("giv-gc-guard-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let store = ObjectStore::open(&tmp, None).unwrap();
+
+        let keep_oid = store.write_blob(b"already-reachable\n").unwrap();
+        let dead_oid = store.write_blob(b"unreachable-garbage\n").unwrap();
+
+        // Start a GC scan; simulate a concurrent writer persisting a brand-new blob after the scan began.
+        let guard = store.begin_gc_scan();
+        let mut keep = HashSet::new();
+        keep.insert(keep_oid);
+        let inflight_oid = store.write_blob(b"written-during-gc-scan\n").unwrap();
+
+        let rep = store.compact_guarded(keep, guard, 0).unwrap();
+        assert_eq!(rep.reclaimed_objects, 1);
+        assert!(store.has_in_slab(&keep_oid));
+        assert!(store.has_in_slab(&inflight_oid));
+        assert!(!store.has_in_slab(&dead_oid));
+        assert_eq!(&*store.blob(&inflight_oid).unwrap(), b"written-during-gc-scan\n");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn concurrent_read_raw_survives_compaction() {
+        let tmp = std::env::temp_dir().join(format!("giv-compact-race-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let store = Arc::new(ObjectStore::open(&tmp, None).unwrap());
+        let mut live_oids = Vec::new();
+        for i in 0..32u32 {
+            let oid = store.write_blob(format!("live-payload-{i:04}\n").as_bytes()).unwrap();
+            live_oids.push((oid, format!("live-payload-{i:04}\n")));
+        }
+        let keep: HashSet<Oid> = live_oids.iter().map(|(o, _)| *o).collect();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let s = store.clone();
+                let items = live_oids.clone();
+                let done = stop.clone();
+                std::thread::spawn(move || {
+                    while !done.load(AtomOrd::Relaxed) {
+                        for (oid, expected) in &items {
+                            let (kind, data) = s.read_raw(oid).expect("read_raw must not fail during compact");
+                            assert_eq!(kind, ObjKind::Blob);
+                            assert_eq!(data, expected.as_bytes());
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        for i in 0..20 {
+            let _ = store.write_blob(format!("ephemeral-garbage-{i}\n").as_bytes()).unwrap();
+            store.compact(Some(&keep), 0).unwrap();
+        }
+        stop.store(true, AtomOrd::Relaxed);
+        for h in readers {
+            h.join().unwrap();
+        }
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

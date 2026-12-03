@@ -210,6 +210,7 @@ pub fn run_daemon(
         dirty_mtime: Mutex::new(Default::default()),
         daemon_readonly,
         maintenance,
+        ephemeral_roots: Mutex::new(Default::default()),
         gc_runs: AtomicU64::new(0),
         last_gc_at: AtomicU64::new(0),
         rss_trims: AtomicU64::new(0),
@@ -915,17 +916,11 @@ fn op_ws_sync(shared: &Arc<Shared>, req: &Value) -> io::Result<Value> {
 
     match setbase::set_base(shared, &ws, target_commit, new_root, mode, false)? {
         SyncOutcome::Done(rep) => {
-            let mut cleaned = 0usize;
-            if clean_untracked && !ws.readonly {
-                let entries = ws.status(&shared.store, false)?;
-                for e in entries {
-                    if e.kind == StatusKind::Untracked {
-                        let full = shared.mount.join(name).join(&e.path);
-                        let _ = fs::remove_file(&full).or_else(|_| fs::remove_dir_all(&full));
-                        cleaned += 1;
-                    }
-                }
-            }
+            let cleaned = if clean_untracked && !ws.readonly {
+                setbase::clean_untracked(shared, &ws)?
+            } else {
+                0
+            };
             Ok(json!({
                 "name": name,
                 "base": target_commit,
@@ -1195,6 +1190,7 @@ fn op_merge_tree(shared: &Shared, req: &Value) -> io::Result<Value> {
     let theirs = resolve_tree("theirs")?;
     let res = merge::merge_trees(&shared.store, Some(base), Some(ours), Some(theirs))?;
     shared.store.sync_slab()?;
+    pin_ephemeral_root(shared, res.tree_oid, false);
     Ok(json!({
         "tree_oid": res.tree_oid,
         "clean": res.conflicts.is_empty(),
@@ -1291,6 +1287,7 @@ fn op_graft(shared: &Shared, req: &Value) -> io::Result<Value> {
     }
     if replayed > 0 {
         shared.store.sync_slab()?;
+        pin_ephemeral_root(shared, tip, true);
     }
 
     Ok(json!({
@@ -2128,6 +2125,18 @@ fn proc_rss_kb() -> u64 {
         .unwrap_or(0)
 }
 
+const EPHEMERAL_ROOT_TTL_SECS: i64 = 3_600;
+const EPHEMERAL_ROOT_MAX: usize = 4_096;
+
+fn pin_ephemeral_root(shared: &Shared, oid: Oid, is_commit: bool) {
+    let now = now_unix();
+    let mut roots = shared.ephemeral_roots.lock().unwrap();
+    while roots.len() >= EPHEMERAL_ROOT_MAX {
+        roots.pop_front();
+    }
+    roots.push_back((now, oid, is_commit));
+}
+
 fn reachable_with_workspaces(shared: &Shared) -> io::Result<std::collections::HashSet<Oid>> {
     let mut ws_commits = Vec::new();
     let mut ws_trees = Vec::new();
@@ -2137,6 +2146,18 @@ fn reachable_with_workspaces(shared: &Shared) -> io::Result<std::collections::Ha
             let v = ws.view.read().unwrap();
             ws_commits.push(v.base);
             ws_trees.push(v.root);
+        }
+    }
+    {
+        let cutoff = now_unix().saturating_sub(EPHEMERAL_ROOT_TTL_SECS);
+        let mut eph = shared.ephemeral_roots.lock().unwrap();
+        eph.retain(|&(ts, _, _)| ts >= cutoff);
+        for &(_, oid, is_commit) in eph.iter() {
+            if is_commit {
+                ws_commits.push(oid);
+            } else {
+                ws_trees.push(oid);
+            }
         }
     }
     shared
@@ -2198,8 +2219,9 @@ fn run_maintenance_loop(shared: Arc<Shared>, stop: Arc<(Mutex<bool>, Condvar)>) 
 
             // 3. Compact slab segments with grace window when segment count reaches threshold.
             if maint.auto_compact_segments > 0 && shared.store.segment_count() >= maint.auto_compact_segments {
+                let gc_guard = shared.store.begin_gc_scan();
                 match reachable_with_workspaces(&shared)
-                    .and_then(|keep| shared.store.compact(Some(&keep), maint.compact_grace_secs))
+                    .and_then(|keep| shared.store.compact_guarded(keep, gc_guard, maint.compact_grace_secs))
                 {
                     Ok(rep) => {
                         log::info!(
@@ -2253,8 +2275,9 @@ fn op_compact(shared: &Shared, req: &Value) -> io::Result<Value> {
     };
 
     let rep = if gc {
+        let gc_guard = shared.store.begin_gc_scan();
         let reachable = reachable_with_workspaces(shared)?;
-        shared.store.compact(Some(&reachable), grace_secs)?
+        shared.store.compact_guarded(reachable, gc_guard, grace_secs)?
     } else {
         shared.store.compact(None, grace_secs)?
     };

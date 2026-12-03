@@ -10,8 +10,19 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static META_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn tmp_suffix() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let seq = META_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{}.{}.{:x}", std::process::id(), seq, nanos)
+}
 
 pub fn now_unix() -> i64 {
     SystemTime::now()
@@ -189,7 +200,7 @@ fn append_jsonl<T: Serialize>(path: &Path, value: &T) -> io::Result<u64> {
 
 fn write_atomic_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     let data = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let tmp = path.with_extension(format!("tmp.{}", tmp_suffix()));
     {
         let mut f = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp)?;
         f.write_all(&data)?;
@@ -658,7 +669,7 @@ impl MetaStore {
         let dir = self.obs_dir_for_tree(&obs.tree_oid);
         fs::create_dir_all(&dir)?;
         let final_path = dir.join(format!("{}.json", obs.id));
-        let tmp_path = dir.join(format!("{}.tmp.{}", obs.id, std::process::id()));
+        let tmp_path = dir.join(format!("{}.tmp.{}", obs.id, tmp_suffix()));
         let data = serde_json::to_vec_pretty(&obs).map_err(io::Error::other)?;
         {
             let mut f = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp_path)?;
@@ -863,7 +874,7 @@ impl MetaStore {
             push_ev(&MetaEvent::SetExported { oid })?;
         }
 
-        let tmp = self.meta_dir.join(format!("events.jsonl.tmp.{}", std::process::id()));
+        let tmp = self.meta_dir.join(format!("events.jsonl.tmp.{}", tmp_suffix()));
         {
             let mut f = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp)?;
             f.write_all(out.as_bytes())?;

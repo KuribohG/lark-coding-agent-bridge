@@ -444,3 +444,84 @@ pub fn set_base(
         held,
     }))
 }
+
+/// Removes non-ignored untracked upper files directly inside `ws` (no FUSE re-entry through the mountpoint)
+/// and invalidates their kernel dentries.
+pub fn clean_untracked(shared: &Shared, ws: &Workspace) -> io::Result<usize> {
+    if ws.readonly {
+        return Ok(0);
+    }
+    let gate = ws.gate.write().unwrap();
+    if ws.gone.load(Ordering::Relaxed) {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let mut view = ws.view.write().unwrap();
+    let ig = crate::ignore::IgnoreRules::load_view(&shared.store, &view, Some(&ws.upper_dir))?;
+    let mut removed = Vec::new();
+    for (path, is_dir) in view.uppers() {
+        if is_dir {
+            continue;
+        }
+        if lookup_hit(&shared.store, &view.root, &path)? != Hit::None {
+            continue;
+        }
+        let rel = String::from_utf8_lossy(&path);
+        if ig.is_ignored(&rel, false) {
+            continue;
+        }
+        removed.push(path);
+    }
+    if removed.is_empty() {
+        return Ok(0);
+    }
+
+    let mut changes = InvalChanges::default();
+    let mut emptied: BTreeMap<usize, HashSet<Vec<u8>>> = BTreeMap::new();
+    let depth = |dir: &[u8]| dir.iter().filter(|&&b| b == b'/').count() + 1;
+    let mut cleaned = 0usize;
+    for path in &removed {
+        let real = ws.real(path);
+        if fs::remove_file(&real).is_ok() || !real.exists() {
+            cleaned += 1;
+        }
+        view.remove_upper(path);
+        let closed_id = {
+            let mut nodes = ws.nodes.lock().unwrap();
+            let id = nodes.peek(path);
+            nodes.orphan(path, crate::workspace::Orphan::Gone);
+            id
+        };
+        if let Some(id) = closed_id {
+            shared.files.close(id);
+        }
+        changes.name(path, false);
+        let dir = split(path).0;
+        if !dir.is_empty() {
+            emptied.entry(depth(dir)).or_default().insert(dir.to_vec());
+        }
+    }
+
+    while let Some((_, level)) = emptied.pop_last() {
+        for dir in level {
+            if view.has_dir(&dir) && view.upper_is_empty(&dir) && ws.remove_dir(&dir).is_ok() {
+                view.remove_upper(&dir);
+                let above = split(&dir).0;
+                if !above.is_empty() {
+                    emptied.entry(depth(above)).or_default().insert(above.to_vec());
+                }
+                match lookup_hit(&shared.store, &view.root, &dir)? {
+                    Hit::Entry(low) if low.kind.is_dir() => changes.content(&dir),
+                    _ => {
+                        ws.nodes.lock().unwrap().orphan(&dir, crate::workspace::Orphan::Gone);
+                        changes.name(&dir, false);
+                    }
+                }
+            }
+        }
+    }
+
+    drop(view);
+    drop(gate);
+    let _ = tell_kernel(shared, ws, &changes);
+    Ok(cleaned)
+}

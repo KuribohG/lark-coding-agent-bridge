@@ -7,6 +7,7 @@
 //! - First-class read-only snapshot mounts (zero upper dir, EROFS on writes)
 
 use crate::meta::MetaStore;
+use crate::oid::Oid;
 use crate::store::{EntryKind, ObjectStore};
 use crate::workspace::{
     join, natural, orphan_beside, split, Found, Low, Orphan, Paths, Workspace, FILE_NANOS, FILE_TIME, HASH_BITS,
@@ -18,7 +19,7 @@ use fuser::{
     ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow, WriteFlags,
 };
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::{CString, OsStr};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io;
@@ -197,6 +198,10 @@ pub struct Shared {
     pub dirty_mtime: Mutex<HashSet<u64>>,
     pub daemon_readonly: bool,
     pub maintenance: MaintenanceConfig,
+    /// Recently produced ephemeral commits/trees (e.g. `op_graft` trial stacks, `op_merge_tree` outputs)
+    /// pinned for a grace window so background auto-GC cannot reclaim them before a ref/workspace attaches.
+    /// Entries are `(recorded_unix_secs, oid, is_commit)`.
+    pub ephemeral_roots: Mutex<VecDeque<(i64, Oid, bool)>>,
     pub gc_runs: AtomicU64,
     pub last_gc_at: AtomicU64,
     pub rss_trims: AtomicU64,
