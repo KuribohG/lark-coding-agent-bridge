@@ -424,6 +424,85 @@ describe('ClaudeAdapter process contract', () => {
     } finally { await run.stop(); }
   });
 
+  it('emits interim answers for streaming Monitor events, folded steers, and scheduled turns', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'claude-monitor-test-'));
+    cleanup.push(dir);
+    const binary = join(dir, 'fake-claude.mjs');
+    await writeFile(binary, `#!/usr/bin/env node
+      import { createInterface } from 'node:readline';
+      const emit = event => console.log(JSON.stringify(event));
+      const tasks = list => emit({ type: 'system', subtype: 'background_tasks_changed', tasks: list });
+      let inputs = 0;
+      createInterface({ input: process.stdin }).on('line', line => {
+        const input = JSON.parse(line);
+        if (++inputs === 1) {
+          emit({ type: 'system', subtype: 'init', session_id: 'mon-session', user_message_uuids: [input.uuid] });
+          emit({ type: 'assistant', message: { id: 'm1', content: [{ type: 'tool_use', id: 'mon', name: 'Monitor', input: { command: 'watch' } }] } });
+          tasks([{ task_id: 'bmon1', run_id: 'mon-run', task_type: 'local_bash', description: 'watch trains' }]);
+          emit({ type: 'system', subtype: 'task_started', task_id: 'bmon1', run_id: 'mon-run', task_type: 'local_bash', is_backgrounded: true });
+          emit({ type: 'assistant', message: { id: 'm2', content: [{ type: 'text', text: 'monitor armed' }] } });
+          emit({ type: 'result', session_id: 'mon-session', result: 'monitor armed', user_message_uuids: [input.uuid] });
+          setTimeout(() => {
+            emit({ type: 'system', subtype: 'init', session_id: 'mon-session' });
+            emit({ type: 'assistant', message: { id: 'm3', content: [{ type: 'text', text: 'tick 1 landed' }] } });
+            emit({ type: 'result', session_id: 'mon-session', result: 'tick 1 landed', origin: { kind: 'task-notification', producer: 'session-task' } });
+          }, 30);
+        } else {
+          // User follow-up folded into an in-flight Monitor event turn (no origin.runId).
+          emit({ type: 'command_lifecycle', state: 'queued', command_uuid: input.uuid });
+          emit({ type: 'system', subtype: 'init', session_id: 'mon-session' });
+          emit({ type: 'user', uuid: input.uuid, isReplay: true, message: input.message });
+          emit({ type: 'assistant', message: { id: 'm4', content: [{ type: 'text', text: 'status ok' }] } });
+          emit({ type: 'result', session_id: 'mon-session', result: 'status ok', user_message_uuids: [input.uuid],
+            origin: { kind: 'task-notification', producer: 'session-task' } });
+          setTimeout(() => {
+            // Subsequent scheduled turn (CronCreate: no origin, no user_message_uuids).
+            emit({ type: 'system', subtype: 'init', session_id: 'mon-session' });
+            emit({ type: 'assistant', message: { id: 'm5', content: [{ type: 'text', text: 'cron check' }] } });
+            emit({ type: 'result', session_id: 'mon-session', result: 'cron check' });
+          }, 30);
+          setTimeout(() => {
+            // Monitor completes with origin.runId and clears live tasks.
+            emit({ type: 'system', subtype: 'task_notification', task_id: 'bmon1', run_id: 'mon-run', status: 'completed' });
+            tasks([]);
+            emit({ type: 'system', subtype: 'init', session_id: 'mon-session' });
+            emit({ type: 'assistant', message: { id: 'm6', content: [{ type: 'text', text: 'monitor finished' }] } });
+            emit({ type: 'result', session_id: 'mon-session', result: 'monitor finished',
+              origin: { kind: 'task-notification', producer: 'session-task', runId: 'mon-run' } });
+          }, 60);
+        }
+      });
+      process.stdin.on('end', () => process.exit(0));
+    `, { mode: 0o700 });
+    const run = (await new ClaudeAdapter({ binary, backgroundWaitMs: 60_000, backgroundDrainGraceMs: 100 })
+      .prepareRun({ runId: 'monitor', prompt: 'watch it', cwd: dir, stopGraceMs: 100, answerIncludesInterimText: true })).start();
+    const events: AgentEvent[] = [];
+    let delivery: Promise<unknown> | undefined;
+    try {
+      for await (const event of run.events) {
+        events.push(event);
+        if (event.type === 'interim_answer' && event.content === 'tick 1 landed') {
+          delivery = run.sendInput!({ text: 'status?', messageId: 'im-2' });
+        }
+      }
+      expect(await delivery).toMatchObject({ status: 'accepted' });
+      expect(events.filter(event => event.type === 'interim_answer')).toEqual([
+        { type: 'interim_answer', content: 'monitor armed' },
+        { type: 'interim_answer', content: 'tick 1 landed' },
+        { type: 'interim_answer', content: 'status ok' },
+        { type: 'interim_answer', content: 'cron check' },
+      ]);
+      expect(events.filter(event => event.type === 'final_text')).toEqual([
+        { type: 'final_text', content: 'monitor finished' },
+      ]);
+      expect(events.filter(event => event.type === 'error')).toEqual([]);
+      expect(events.filter(event => event.type === 'done')).toEqual([
+        { type: 'done', sessionId: 'mon-session', terminationReason: 'normal' },
+      ]);
+      expect(await run.waitForExit(1000)).toBe(true);
+    } finally { await run.stop(); }
+  });
+
   it('includes stderr when the process exits non-zero', async () => {
     const fake = await createFakeClaude({
       lines: [{ type: 'assistant', message: { content: [{ type: 'text', text: 'before failure' }] } }],

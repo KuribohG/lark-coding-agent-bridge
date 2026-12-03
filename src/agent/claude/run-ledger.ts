@@ -31,6 +31,8 @@ export class ClaudeRunLedger {
   readonly tasks = new ClaudeBackgroundTasks();
   private readonly unanswered = new Set<string>();
   private initialId: string | undefined;
+  /** True once this process has reported user_message_uuid(s), ruling out legacy CLIs that omit them. */
+  private reportsCorrelation = false;
 
   /** An input was written to the process; the first one is the prompt, later ones supplements. */
   sent(uuid: string): void {
@@ -57,7 +59,11 @@ export class ClaudeRunLedger {
   receive(raw: unknown): ResultVerdict | undefined {
     this.tasks.receive(raw);
     const result = object(raw);
-    if (result.type !== 'result' || result.parent_tool_use_id) return undefined;
+    if (result.parent_tool_use_id) return undefined;
+    if (result.type !== 'result') {
+      if (coveredInputs(result)) this.reportsCorrelation = true;
+      return undefined;
+    }
     const notification = isTaskNotificationResult(result);
     // A resumed session replays notification turns for tasks of earlier processes.
     if (notification && !this.tasks.launchedHere(result)) return { kind: 'hidden' };
@@ -65,13 +71,16 @@ export class ClaudeRunLedger {
     // Whatever started the turn, it answers the inputs it names: Claude folds a supplement
     // that arrives while it waits on a task into that task's notification turn.
     const covered = coveredInputs(result);
+    if (covered) this.reportsCorrelation = true;
     for (const uuid of covered ?? []) {
       if (typeof uuid === 'string') this.unanswered.delete(uuid);
     }
     if (!notification) {
       // Replay/queued receipts confirm intake, not which generation consumed an input.
       const supplements = this.hasUnansweredSupplement;
-      if (failed(result) || (!covered && supplements)) {
+      // On a CLI that reports correlation IDs, a non-error result without user_message_uuids
+      // is an internal scheduled turn (e.g. CronCreate), not a legacy CLI dropping IDs.
+      if (failed(result) || (!covered && !this.reportsCorrelation && supplements)) {
         if (!supplements) return { kind: 'final', result };
         return { kind: 'final', result: { ...result, is_error: true, errors: [
           ...(Array.isArray(result.errors) ? result.errors
@@ -80,7 +89,7 @@ export class ClaudeRunLedger {
         ] } };
       }
       // Older CLIs can still complete a single prompt without correlation fields.
-      if (!covered && this.initialId) this.unanswered.delete(this.initialId);
+      if (!covered && !this.reportsCorrelation && this.initialId) this.unanswered.delete(this.initialId);
     }
     if (this.unanswered.size > 0) return { kind: 'hidden' };
     return this.tasks.outstanding && !failed(result) ? { kind: 'held', result } : { kind: 'final', result };

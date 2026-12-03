@@ -81,7 +81,61 @@ describe('Claude run ledger', () => {
     const l = ledger();
     expect(l.receive(notification('elsewhere', 'prompt'))).toEqual(hidden);
     expect(l.receive({ type: 'result', origin: { kind: 'task-notification' } })).toEqual(hidden);
+    expect(l.receive({ type: 'result', origin: { kind: 'task-notification', producer: 'session-task' } })).toEqual(hidden);
     expect(l.awaitingResult).toBe(true);
+  });
+
+  it('holds streaming Monitor event turns without origin.runId and clears absorbed supplements', () => {
+    const l = ledger();
+    launch(l, 'monitor-run');
+    expect(l.receive(result('prompt'))).toEqual(held(result('prompt')));
+
+    const tick = { type: 'result', origin: { kind: 'task-notification', producer: 'session-task' }, result: 'tick 1' };
+    expect(l.receive(tick)).toEqual(held(tick));
+
+    // A supplement folded into a Monitor event turn clears unanswered and releases as held.
+    l.sent('more');
+    const absorbed = {
+      type: 'result',
+      origin: { kind: 'task-notification', producer: 'session-task' },
+      user_message_uuids: ['more'],
+      result: 'tick 2 + answer',
+    };
+    expect(l.receive(absorbed)).toEqual(held(absorbed));
+    expect(l.awaitingResult).toBe(false);
+
+    // An orphaned replay lacking producer is still ignored even after launching tasks here.
+    expect(l.receive({ type: 'result', origin: { kind: 'task-notification' } })).toEqual(hidden);
+
+    // Monitor exit carries runId and ends the run once live tasks clear.
+    l.receive({ type: 'system', subtype: 'task_notification', run_id: 'monitor-run' });
+    l.receive({ type: 'system', subtype: 'background_tasks_changed', tasks: [] });
+    expect(l.receive(notification('monitor-run'))).toEqual(final(notification('monitor-run')));
+  });
+
+  it('waits past internal scheduled turns without failing when correlation IDs are supported', () => {
+    const l = ledger();
+    launch(l, 'monitor-run');
+    expect(l.receive(result('prompt'))).toEqual(held(result('prompt')));
+
+    // Standalone scheduled turn (e.g. CronCreate) has no origin and no user_message_uuids.
+    const cron = { type: 'result', result: 'periodic check' };
+    expect(l.receive(cron)).toEqual(held(cron));
+
+    // If a supplement is pending when a scheduled turn finishes, wait for the supplement instead of failing.
+    l.sent('more');
+    expect(l.receive(cron)).toEqual(hidden);
+    expect(l.awaitingResult).toBe(true);
+    expect(l.receive(result('more'))).toEqual(held(result('more')));
+    expect(l.awaitingResult).toBe(false);
+  });
+
+  it('does not let an uncorrelated scheduled result clear the initial prompt once init reported correlation IDs', () => {
+    const l = ledger();
+    l.receive({ type: 'system', subtype: 'init', user_message_uuids: ['prompt'] });
+    expect(l.receive({ type: 'result', result: 'scheduled' })).toEqual(hidden);
+    expect(l.awaitingResult).toBe(true);
+    expect(l.receive(result('prompt'))).toEqual(final(result('prompt')));
   });
 
   it('ends on a failed result instead of holding it', () => {

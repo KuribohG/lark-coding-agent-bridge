@@ -65,8 +65,11 @@ export class ClaudeBackgroundTasks {
 
   /** A resumed session replays notifications for tasks of earlier processes; only ours continue the run. */
   launchedHere(raw: unknown): boolean {
-    const runId = object(object(raw).origin).runId;
-    return typeof runId === 'string' && this.launched.has(runId);
+    const origin = object(object(raw).origin);
+    if (typeof origin.runId === 'string') return this.launched.has(origin.runId);
+    // Streaming Monitor events carry producer: 'session-task' without origin.runId,
+    // while orphaned replays from earlier processes have neither runId nor producer.
+    return origin.producer === 'session-task' && (this.backgrounded.size > 0 || this.live.length > 0);
   }
 
   describe(): string {
