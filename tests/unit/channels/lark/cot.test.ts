@@ -345,7 +345,7 @@ describe('COT event mapping', () => {
     expect(client.completed).toEqual(['done']);
   });
 
-  it('bounds COT text fields by UTF-8 bytes', async () => {
+  it('bounds COT query by UTF-8 bytes and splits long text deltas without truncation', async () => {
     const client = new FakeCotClient();
     const query = '中'.repeat(1000);
     const publisher = new CotPublisher({
@@ -363,18 +363,287 @@ describe('COT event mapping', () => {
     ]), publisher, { detail: 'brief' });
 
     const started = client.events.find(event => event.event_type === 'RUN_STARTED');
-    const text = client.events.find(event => event.event_type === 'TEXT_MESSAGE_CONTENT');
+    const textEvents = client.events.filter(event => event.event_type === 'TEXT_MESSAGE_CONTENT');
     const boundedQuery = JSON.parse(started?.content ?? '{}').input.query as string;
-    const boundedText = JSON.parse(text?.content ?? '{}').delta as string;
     expect(Buffer.byteLength(boundedQuery, 'utf8')).toBeLessThanOrEqual(1000);
-    expect(Buffer.byteLength(boundedText, 'utf8')).toBeLessThanOrEqual(1000);
     expect(boundedQuery.endsWith('...')).toBe(true);
-    expect(boundedText.endsWith('...')).toBe(true);
+    expect(textEvents.length).toBeGreaterThan(1);
+    for (const event of textEvents) {
+      expect(Buffer.byteLength(event.content, 'utf8')).toBeLessThanOrEqual(1000);
+      expect(Buffer.byteLength(JSON.parse(event.content).delta as string, 'utf8')).toBeLessThanOrEqual(1000);
+    }
+    expect(textEvents.map(event => JSON.parse(event.content).delta as string).join('')).toBe(query);
+  });
+
+  it('splits long thinking, status, and detailed tool args without breaking surrogate pairs or newlines', async () => {
+    const client = new FakeCotClient();
+    const longThinking = `${'🧠思考内容\n'.repeat(160)}结尾`;
+    const longStatus = `${'状态提醒"\\"\n'.repeat(120)}完成`;
+    const longInput = { payload: '参数内容'.repeat(250) };
+    const publisher = new CotPublisher({
+      client,
+      chatId: 'oc_chat',
+      originMessageId: 'om_origin',
+      runId: 'run-chunks',
+      scope: 'oc_chat',
+      inputPreview: 'chunk test',
+    });
+    await publisher.start();
+    await consumeCotEvents(iterate([
+      { type: 'thinking', delta: longThinking },
+      { type: 'status', code: 'warn', content: longStatus },
+      { type: 'tool_use', id: 'tool-1', name: 'custom_tool', input: longInput },
+      { type: 'tool_result', id: 'tool-1', output: 'ok', isError: false },
+      { type: 'done', terminationReason: 'normal' },
+    ]), publisher, { detail: 'detailed' });
+
+    const reasoningEvents = client.events.filter(e => e.event_type === 'REASONING_MESSAGE_CONTENT');
+    const statusEvents = client.events.filter(e => e.event_type === 'TEXT_MESSAGE_CONTENT');
+    const argEvents = client.events.filter(e => e.event_type === 'TOOL_CALL_ARGS');
+
+    expect(reasoningEvents.length).toBeGreaterThan(1);
+    expect(statusEvents.length).toBeGreaterThan(1);
+    expect(argEvents.length).toBeGreaterThan(1);
+    for (const event of [...reasoningEvents, ...statusEvents, ...argEvents]) {
+      expect(Buffer.byteLength(event.content, 'utf8')).toBeLessThanOrEqual(1000);
+    }
+    expect(reasoningEvents.map(e => JSON.parse(e.content).delta as string).join('')).toBe(longThinking);
+    expect(statusEvents.map(e => JSON.parse(e.content).delta as string).join('')).toBe(longStatus);
+    expect(argEvents.map(e => JSON.parse(e.content).delta as string).join('')).toBe(JSON.stringify(longInput));
+  });
+
+  it('coalesces bursty tiny deltas within a flush window while preserving exact content', async () => {
+    const client = new FakeCotClient();
+    const publisher = new CotPublisher({
+      client,
+      chatId: 'oc_chat',
+      originMessageId: 'om_origin',
+      runId: 'run-coalesce',
+      scope: 'oc_chat',
+      inputPreview: 'coalesce',
+    });
+    await publisher.start();
+    const pieces = Array.from({ length: 80 }, (_, i) => `字${i}`);
+    await consumeCotEvents(iterate([
+      ...pieces.map(delta => ({ type: 'thinking' as const, delta })),
+      { type: 'done', terminationReason: 'normal' },
+    ]), publisher, { detail: 'brief' });
+
+    const reasoningEvents = client.events.filter(e => e.event_type === 'REASONING_MESSAGE_CONTENT');
+    expect(reasoningEvents.length).toBeLessThan(10);
+    expect(reasoningEvents.map(e => JSON.parse(e.content).delta as string).join('')).toBe(pieces.join(''));
+  });
+
+  it('assigns distinct incrementing reasoningMessageIds across thinking rounds', async () => {
+    const client = new FakeCotClient();
+    const publisher = new CotPublisher({
+      client,
+      chatId: 'oc_chat',
+      originMessageId: 'om_origin',
+      runId: 'run-multi-think',
+      scope: 'oc_chat',
+      inputPreview: 'multi',
+    });
+    await publisher.start();
+    await consumeCotEvents(iterate([
+      { type: 'thinking', delta: '第一轮思考' },
+      { type: 'tool_use', id: 'tool-1', name: 'read_file', input: { Path: '/a.ts' } },
+      { type: 'tool_result', id: 'tool-1', output: 'ok', isError: false },
+      { type: 'thinking', delta: '第二轮思考' },
+      { type: 'text', delta: '中间文本' },
+      { type: 'thinking', delta: '第三轮思考' },
+      { type: 'done', terminationReason: 'normal' },
+    ]), publisher, { detail: 'brief' });
+
+    const startIds = client.events
+      .filter(e => e.event_type === 'REASONING_START')
+      .map(e => JSON.parse(e.content).messageId as string);
+    const endIds = client.events
+      .filter(e => e.event_type === 'REASONING_END')
+      .map(e => JSON.parse(e.content).messageId as string);
+    const msgIds = client.events
+      .filter(e => e.event_type === 'REASONING_MESSAGE_CONTENT')
+      .map(e => JSON.parse(e.content).messageId as string);
+
+    expect(startIds).toEqual([
+      'reasoning-run-multi-think-1',
+      'reasoning-run-multi-think-2',
+      'reasoning-run-multi-think-3',
+    ]);
+    expect(endIds).toEqual(startIds);
+    expect(msgIds).toEqual(startIds);
+  });
+
+  it('rolls over to a new CoT bubble when cumulative bytes exceed the bubble budget', async () => {
+    const client = new FakeCotClient();
+    const longThinking = '思'.repeat(700); // 2100 UTF-8 bytes -> 3 chunks
+    const longText = '文'.repeat(700); // 2100 UTF-8 bytes -> 3 chunks
+    const publisher = new CotPublisher({
+      client,
+      chatId: 'oc_chat',
+      originMessageId: 'om_in_topic',
+      runId: 'run-rollover-bytes',
+      scope: 'oc_chat:omt_topic',
+      inputPreview: 'big task',
+      maxBytesPerBubble: 1600,
+    });
+    await publisher.start();
+    await consumeCotEvents(iterate([
+      { type: 'thinking', delta: longThinking },
+      { type: 'text', delta: longText },
+      { type: 'done', terminationReason: 'normal' },
+    ]), publisher, { detail: 'brief' });
+
+    expect(client.createCalls.length).toBeGreaterThanOrEqual(3);
+    expect(client.createCalls.every(call => call.chatId === 'oc_chat' && call.originMessageId === 'om_in_topic')).toBe(true);
+    expect(client.completed).toHaveLength(client.createCalls.length);
+    expect(client.completed.every(reason => reason === 'done')).toBe(true);
+
+    // Every rolled-over bubble has clean RUN_STARTED + STEP_STARTED + RUN_FINISHED
+    for (const [cotId, bubbleEvents] of client.eventsByCot.entries()) {
+      expect(bubbleEvents[0]?.event_type, `${cotId} should start with RUN_STARTED`).toBe('RUN_STARTED');
+      expect(bubbleEvents[1]?.event_type, `${cotId} should open a step`).toBe('STEP_STARTED');
+      expect(bubbleEvents[bubbleEvents.length - 1]?.event_type, `${cotId} should end with RUN_FINISHED`).toBe('RUN_FINISHED');
+    }
+    const secondBubbleEvents = client.eventsByCot.get('cot_fake_2') ?? [];
+    expect(JSON.parse(secondBubbleEvents[1]?.content ?? '{}').stepName).toContain('第 2 段');
+
+    // Zero text or thinking lost across bubbles
+    const allThinking = client.events
+      .filter(e => e.event_type === 'REASONING_MESSAGE_CONTENT')
+      .map(e => JSON.parse(e.content).delta as string)
+      .join('');
+    const allText = client.events
+      .filter(e => e.event_type === 'TEXT_MESSAGE_CONTENT')
+      .map(e => JSON.parse(e.content).delta as string)
+      .join('');
+    expect(allThinking).toBe(longThinking);
+    expect(allText).toBe(longText);
+  });
+
+  it('rolls over on event count and re-anchors in-flight tool_result in the new bubble', async () => {
+    const client = new FakeCotClient();
+    const publisher = new CotPublisher({
+      client,
+      chatId: 'oc_chat',
+      originMessageId: 'om_origin',
+      runId: 'run-rollover-tools',
+      scope: 'oc_chat',
+      inputPreview: 'tools',
+      maxEventsPerBubble: 8,
+    });
+    await publisher.start();
+    await consumeCotEvents(iterate([
+      { type: 'tool_use', id: 'tool-slow', name: 'run_command', input: { CommandLine: 'long-cmd' } },
+      { type: 'tool_use', id: 'tool-2', name: 'read_file', input: { Path: '/b.ts' } },
+      { type: 'tool_result', id: 'tool-2', output: 'ok', isError: false },
+      { type: 'tool_use', id: 'tool-3', name: 'read_file', input: { Path: '/c.ts' } },
+      { type: 'tool_result', id: 'tool-3', output: 'ok', isError: false },
+      { type: 'tool_result', id: 'tool-slow', output: 'slow-done', isError: false },
+      { type: 'done', terminationReason: 'normal' },
+    ]), publisher, { detail: 'brief' });
+
+    expect(client.createCalls.length).toBeGreaterThanOrEqual(2);
+    // Find the bubble that received tool-slow's TOOL_CALL_RESULT and verify it also has TOOL_CALL_START
+    let resultBubbleEvents: Array<{ event_type: string; content: string; timestamp: number }> | undefined;
+    for (const bubbleEvents of client.eventsByCot.values()) {
+      if (bubbleEvents.some(e => e.event_type === 'TOOL_CALL_RESULT' && JSON.parse(e.content).toolCallId === 'tool-slow')) {
+        resultBubbleEvents = bubbleEvents;
+        break;
+      }
+    }
+    expect(resultBubbleEvents).toBeDefined();
+    expect(resultBubbleEvents!.some(e => e.event_type === 'TOOL_CALL_START' && JSON.parse(e.content).toolCallId === 'tool-slow')).toBe(true);
+    expect(resultBubbleEvents!.some(e => e.event_type === 'TOOL_CALL_END' && JSON.parse(e.content).toolCallId === 'tool-slow')).toBe(true);
+  });
+
+  it('rolls over when update fails with a server-side bubble exhausted error', async () => {
+    vi.useFakeTimers();
+    try {
+      const client = new FakeCotClient();
+      const publisher = new CotPublisher({
+        client,
+        chatId: 'oc_chat',
+        originMessageId: 'om_origin',
+        runId: 'run-exhausted',
+        scope: 'oc_chat',
+        inputPreview: 'exhausted',
+      });
+      await publisher.start();
+      client.failUpdateOnce = new Error('COT API failed: code=10001 msg=invalid, ext=AppendCOTEvents: already in terminal status');
+
+      async function* stream(): AsyncIterable<AgentEvent> {
+        yield { type: 'text', delta: 'before' };
+        await vi.advanceTimersByTimeAsync(600);
+        yield { type: 'text', delta: 'after' };
+        yield { type: 'done', terminationReason: 'normal' };
+      }
+
+      await consumeCotEvents(stream(), publisher, { detail: 'brief' });
+      expect(client.createCalls).toHaveLength(2);
+      const secondBubble = client.eventsByCot.get('cot_fake_2') ?? [];
+      expect(secondBubble.some(e => e.event_type === 'TEXT_MESSAGE_CONTENT' && JSON.parse(e.content).delta === 'after')).toBe(true);
+      expect(client.completed).toEqual(['done', 'done']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('disables CoT cleanly if rollover bubble creation fails without throwing', async () => {
+    const client = new FakeCotClient();
+    client.failCreateAfter = 1;
+    const publisher = new CotPublisher({
+      client,
+      chatId: 'oc_chat',
+      originMessageId: 'om_origin',
+      runId: 'run-rollover-fail',
+      scope: 'oc_chat',
+      inputPreview: 'fail rollover',
+      maxBytesPerBubble: 800,
+    });
+    await publisher.start();
+    await consumeCotEvents(iterate([
+      { type: 'text', delta: '文'.repeat(700) },
+      { type: 'done', terminationReason: 'normal' },
+    ]), publisher, { detail: 'brief' });
+
+    expect(client.createCalls).toHaveLength(2);
+    expect(client.completed).toEqual(['done']);
+    expect(publisher.disabled).toBe(true);
+  });
+
+  it('stops creating new bubbles at maxBubbles cap with a single notice and closes cleanly', async () => {
+    const client = new FakeCotClient();
+    const publisher = new CotPublisher({
+      client,
+      chatId: 'oc_chat',
+      originMessageId: 'om_origin',
+      runId: 'run-cap',
+      scope: 'oc_chat',
+      inputPreview: 'cap',
+      maxBytesPerBubble: 900,
+      maxBubbles: 2,
+    });
+    await publisher.start();
+    await consumeCotEvents(iterate([
+      { type: 'text', delta: '文'.repeat(2000) },
+      { type: 'done', terminationReason: 'normal' },
+    ]), publisher, { detail: 'brief' });
+
+    expect(client.createCalls).toHaveLength(2);
+    expect(client.completed).toEqual(['done', 'done']);
+    const notices = client.events
+      .filter(e => e.event_type === 'TEXT_MESSAGE_CONTENT')
+      .map(e => JSON.parse(e.content).delta as string)
+      .filter(d => d.includes('分段上限'));
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toContain('2 段');
   });
 });
 
 class FakeCotClient {
   events: Array<{ event_type: string; content: string; timestamp: number }> = [];
+  eventsByCot = new Map<string, Array<{ event_type: string; content: string; timestamp: number }>>();
   completed: string[] = [];
   updateCalls = 0;
   batchSizes: number[] = [];
@@ -382,15 +651,23 @@ class FakeCotClient {
   failUpdate: Error | undefined;
   failUpdateOnce: Error | undefined;
   failCreate: Error | undefined;
+  failCreateAfter: number | undefined;
   createResult: Record<string, unknown> | undefined;
 
   async create(chatId: string, originMessageId?: string): Promise<Record<string, unknown>> {
     this.createCalls.push({ chatId, originMessageId });
     if (this.failCreate) throw this.failCreate;
-    return this.createResult ?? { cot_id: 'cot_fake', message_id: 'om_cot_fake' };
+    if (this.failCreateAfter !== undefined && this.createCalls.length > this.failCreateAfter) {
+      throw new Error('COT HTTP 500');
+    }
+    const index = this.createCalls.length;
+    return this.createResult ?? {
+      cot_id: index === 1 ? 'cot_fake' : `cot_fake_${index}`,
+      message_id: index === 1 ? 'om_cot_fake' : `om_cot_fake_${index}`,
+    };
   }
 
-  async update(_ref: unknown, events: readonly { event_type: string; content: string; timestamp: number }[]): Promise<void> {
+  async update(ref: { cotId: string; messageId: string }, events: readonly { event_type: string; content: string; timestamp: number }[]): Promise<void> {
     this.updateCalls++;
     this.batchSizes.push(events.length);
     if (this.failUpdateOnce) {
@@ -400,6 +677,9 @@ class FakeCotClient {
     }
     if (this.failUpdate) throw this.failUpdate;
     this.events.push(...events);
+    const bucket = this.eventsByCot.get(ref.cotId) ?? [];
+    bucket.push(...events);
+    this.eventsByCot.set(ref.cotId, bucket);
   }
 
   async complete(_ref: unknown, reason: string): Promise<void> {
