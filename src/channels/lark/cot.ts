@@ -20,6 +20,20 @@ const COT_MAX_EVENTS_PER_UPDATE = 40;
 // every individual text field below this conservative bound avoids an
 // otherwise valid Chinese response being rejected as "content too long".
 const COT_CONTENT_MAX_BYTES = 1000;
+// Streaming delta events (`REASONING_MESSAGE_CONTENT`, `TEXT_MESSAGE_CONTENT`,
+// `TOOL_CALL_ARGS`) are split into chunks under this JSON-escaped UTF-8 bound
+// so wrapper keys (`messageId`, `delta`, newline/quote escaping) still leave
+// the serialized event safely below Feishu's per-event limit.
+const COT_DELTA_CHUNK_MAX_BYTES = 800;
+// Detailed tool args can be very large (e.g. writing an entire file); chunk up
+// to this ceiling so normal arguments stay readable without burning through
+// multiple CoT bubbles for a single tool call.
+const COT_TOOL_ARGS_MAX_BYTES = 4000;
+// Roll over to a new CoT bubble before a single bubble grows past Feishu's
+// client display or server-side capacity limits.
+const COT_MAX_BYTES_PER_BUBBLE = 16_000;
+const COT_MAX_EVENTS_PER_BUBBLE = 200;
+const COT_MAX_BUBBLES_PER_RUN = 20;
 // Bounds every CoT HTTP call. Without it a hung message_cot endpoint pins
 // start() — which runs before any agent event is drained and before the
 // plain-reply fallback — to undici's ~300s default.
@@ -125,8 +139,21 @@ interface CotEvent {
   timestamp: number;
 }
 
+interface BufferedCotEvent {
+  event: CotEvent;
+  contentBytes: number;
+  coalescable?: {
+    eventType: 'REASONING_MESSAGE_CONTENT';
+    messageId: string;
+    delta: string;
+  };
+}
+
 export class CotPublisher {
   private readonly client: Pick<CotClient, 'create' | 'update' | 'complete'>;
+  private readonly maxBytesPerBubble: number;
+  private readonly maxEventsPerBubble: number;
+  private readonly maxBubbles: number;
   readonly chatId: string;
   readonly originMessageId: string;
   runId: string;
@@ -134,13 +161,18 @@ export class CotPublisher {
   inputPreview: string;
   ref: CotRef | undefined;
   disabled = false;
-  private buffer: CotEvent[] = [];
+  private buffer: BufferedCotEvent[] = [];
   private flushing: Promise<void> | undefined;
   private timer: NodeJS.Timeout | undefined;
   private preparation: Promise<void> | undefined;
   private started = false;
   private finishing: Promise<void> | undefined;
   private updateFailureCount = 0;
+  private bubbleBytes = 0;
+  private bubbleEvents = 0;
+  private bubbleBodyEvents = 0;
+  private segment = 1;
+  private bubbleExhausted = false;
 
   constructor(opts: {
     client: Pick<CotClient, 'create' | 'update' | 'complete'>;
@@ -149,6 +181,9 @@ export class CotPublisher {
     runId?: string;
     scope?: string;
     inputPreview?: string;
+    maxBytesPerBubble?: number;
+    maxEventsPerBubble?: number;
+    maxBubbles?: number;
   }) {
     this.client = opts.client;
     this.chatId = opts.chatId;
@@ -156,6 +191,27 @@ export class CotPublisher {
     this.runId = opts.runId ?? '';
     this.scope = opts.scope ?? '';
     this.inputPreview = opts.inputPreview ?? '';
+    this.maxBytesPerBubble = opts.maxBytesPerBubble ?? COT_MAX_BYTES_PER_BUBBLE;
+    this.maxEventsPerBubble = opts.maxEventsPerBubble ?? COT_MAX_EVENTS_PER_BUBBLE;
+    this.maxBubbles = opts.maxBubbles ?? COT_MAX_BUBBLES_PER_RUN;
+  }
+
+  get segmentNumber(): number {
+    return this.segment;
+  }
+
+  get segmentRunId(): string {
+    return this.segment === 1 ? this.runId : `${this.runId}-part-${this.segment}`;
+  }
+
+  get openingStepId(): string {
+    return this.segment === 1
+      ? `step-understand-${this.runId}`
+      : `step-continue-${this.runId}-${this.segment}`;
+  }
+
+  get openingStepName(): string {
+    return this.segment === 1 ? '理解用户问题' : `继续执行（第 ${this.segment} 段）`;
   }
 
   bind(input: { runId: string; scope: string; inputPreview: string }): void {
@@ -202,25 +258,215 @@ export class CotPublisher {
     await this.prepare();
     if (this.disabled || !this.ref || this.started) return;
     this.started = true;
-    this.enqueue('RUN_STARTED', {
-      threadId: this.scope,
-      runId: this.runId,
-      input: { query: truncateCot(this.inputPreview, COT_CONTENT_MAX_BYTES) },
-    });
-    this.enqueue('STEP_STARTED', {
-      stepId: `step-understand-${this.runId}`,
-      stepName: '理解用户问题',
-    });
+    this.enqueueInternal(
+      'RUN_STARTED',
+      {
+        threadId: this.scope,
+        runId: this.segmentRunId,
+        input: { query: truncateCot(this.inputPreview, COT_CONTENT_MAX_BYTES) },
+      },
+      { header: true },
+    );
+    this.enqueueInternal(
+      'STEP_STARTED',
+      {
+        stepId: this.openingStepId,
+        stepName: this.openingStepName,
+      },
+      { header: true },
+    );
   }
 
   enqueue(eventType: string, content: unknown): void {
-    if (this.disabled || !this.ref) return;
+    this.enqueueInternal(eventType, content, { header: false });
+  }
+
+  private enqueueInternal(
+    eventType: string,
+    content: unknown,
+    opts: { header: boolean; coalescable?: BufferedCotEvent['coalescable'] },
+  ): void {
+    if (this.disabled || !this.ref || this.bubbleExhausted) return;
+    const serialized = JSON.stringify(content);
+    const contentBytes = Buffer.byteLength(serialized, 'utf8');
     this.buffer.push({
-      event_type: eventType,
-      content: JSON.stringify(content),
-      timestamp: Date.now(),
+      event: {
+        event_type: eventType,
+        content: serialized,
+        timestamp: Date.now(),
+      },
+      contentBytes,
+      coalescable: opts.coalescable,
     });
+    this.bubbleBytes += contentBytes;
+    this.bubbleEvents += 1;
+    if (!opts.header) this.bubbleBodyEvents += 1;
     this.scheduleFlush();
+  }
+
+  appendReasoningDelta(messageId: string, delta: string): void {
+    if (this.disabled || !this.ref || this.bubbleExhausted || !delta) return;
+    const last = this.buffer[this.buffer.length - 1];
+    if (
+      last?.coalescable &&
+      last.coalescable.eventType === 'REASONING_MESSAGE_CONTENT' &&
+      last.coalescable.messageId === messageId
+    ) {
+      const merged = last.coalescable.delta + delta;
+      if (cotEscapedBytes(merged) <= COT_DELTA_CHUNK_MAX_BYTES) {
+        const serialized = JSON.stringify({ messageId, delta: merged });
+        const contentBytes = Buffer.byteLength(serialized, 'utf8');
+        this.bubbleBytes += contentBytes - last.contentBytes;
+        last.event.content = serialized;
+        last.event.timestamp = Date.now();
+        last.contentBytes = contentBytes;
+        last.coalescable.delta = merged;
+        return;
+      }
+    }
+    this.enqueueInternal(
+      'REASONING_MESSAGE_CONTENT',
+      { messageId, delta },
+      {
+        header: false,
+        coalescable: { eventType: 'REASONING_MESSAGE_CONTENT', messageId, delta },
+      },
+    );
+  }
+
+  shouldRolloverFor(extraBytes = 0, extraEvents = 1): boolean {
+    if (this.disabled || !this.ref || this.finishing) return false;
+    if (this.bubbleExhausted) return true;
+    if (this.bubbleBodyEvents === 0) return false;
+    return (
+      this.bubbleBytes + extraBytes > this.maxBytesPerBubble ||
+      this.bubbleEvents + extraEvents > this.maxEventsPerBubble
+    );
+  }
+
+  shouldRolloverForReasoningDelta(messageId: string, delta: string): boolean {
+    const deltaBytes = cotEscapedBytes(delta);
+    const last = this.buffer[this.buffer.length - 1];
+    if (
+      last?.coalescable &&
+      last.coalescable.eventType === 'REASONING_MESSAGE_CONTENT' &&
+      last.coalescable.messageId === messageId &&
+      cotEscapedBytes(last.coalescable.delta + delta) <= COT_DELTA_CHUNK_MAX_BYTES
+    ) {
+      return this.shouldRolloverFor(deltaBytes, 0);
+    }
+    return this.shouldRolloverFor(deltaBytes + messageId.length + 32, 1);
+  }
+
+  canRollover(): boolean {
+    return !this.disabled && Boolean(this.ref) && !this.finishing && this.segment < this.maxBubbles;
+  }
+
+  async rollover(): Promise<boolean> {
+    if (!this.canRollover() || !this.ref) return false;
+    const previousRef = this.ref;
+    const previousSegment = this.segment;
+    const previousBytes = this.bubbleBytes;
+    const previousEvents = this.bubbleEvents;
+    const wasExhausted = this.bubbleExhausted;
+
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    if (!wasExhausted) {
+      await this.flush();
+    } else if (this.flushing) {
+      await this.flushing;
+    }
+
+    try {
+      await this.client.complete(previousRef, 'done');
+      log.info('cot', 'completed', {
+        cotId: previousRef.cotId,
+        reason: 'done',
+        segment: previousSegment,
+        rollover: true,
+      });
+    } catch (err) {
+      log.warn('cot', 'complete-failed', {
+        cotId: previousRef.cotId,
+        segment: previousSegment,
+        rollover: true,
+        err: err instanceof Error ? err.message : String(err),
+      });
+    }
+
+    if (this.finishing) {
+      this.ref = undefined;
+      return false;
+    }
+
+    this.ref = undefined;
+    this.buffer = [];
+    this.bubbleBytes = 0;
+    this.bubbleEvents = 0;
+    this.bubbleBodyEvents = 0;
+    this.bubbleExhausted = false;
+    this.updateFailureCount = 0;
+    this.segment += 1;
+
+    let created: Record<string, unknown>;
+    try {
+      created = await this.client.create(this.chatId, this.originMessageId);
+    } catch (err) {
+      this.disabled = true;
+      log.warn('cot', 'rollover-create-failed', {
+        segment: this.segment,
+        err: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    }
+
+    const cotId = stringValue(created.cot_id ?? created.cotId);
+    const messageId = stringValue(created.message_id ?? created.messageId);
+    if (!cotId || !messageId) {
+      this.disabled = true;
+      log.warn('cot', 'rollover-create-failed', {
+        segment: this.segment,
+        err: `CreateCOT missing ids: ${JSON.stringify(created).slice(0, 200)}`,
+      });
+      return false;
+    }
+
+    this.ref = { cotId, messageId };
+    log.info('cot', 'rolled-over', {
+      previousCotId: previousRef.cotId,
+      cotId,
+      messageId,
+      segment: this.segment,
+      previousBytes,
+      previousEvents,
+    });
+
+    this.enqueueInternal(
+      'RUN_STARTED',
+      {
+        threadId: this.scope,
+        runId: this.segmentRunId,
+        input: {
+          query: truncateCot(
+            `（续第 ${this.segment} 段）${this.inputPreview}`,
+            COT_CONTENT_MAX_BYTES,
+          ),
+        },
+      },
+      { header: true },
+    );
+    this.enqueueInternal(
+      'STEP_STARTED',
+      {
+        stepId: this.openingStepId,
+        stepName: this.openingStepName,
+      },
+      { header: true },
+    );
+    return true;
   }
 
   async finish(reason: string): Promise<void> {
@@ -239,7 +485,7 @@ export class CotPublisher {
     if (this.disabled || !this.ref) return;
     try {
       await this.client.complete(this.ref, reason);
-      log.info('cot', 'completed', { cotId: this.ref.cotId, reason });
+      log.info('cot', 'completed', { cotId: this.ref.cotId, reason, segment: this.segment });
     } catch (err) {
       log.warn('cot', 'complete-failed', { err: err instanceof Error ? err.message : String(err) });
     }
@@ -258,13 +504,15 @@ export class CotPublisher {
     if (this.disabled || !ref) return;
     if (this.flushing) {
       await this.flushing;
-      if (this.buffer.length > 0 && !this.disabled) await this.flush();
+      if (this.buffer.length > 0 && !this.disabled && this.ref === ref && !this.bubbleExhausted) {
+        await this.flush();
+      }
       return;
     }
     if (this.buffer.length === 0) return;
     this.flushing = (async () => {
-      while (this.buffer.length > 0 && !this.disabled) {
-        const events = this.buffer.splice(0, COT_MAX_EVENTS_PER_UPDATE);
+      while (this.buffer.length > 0 && !this.disabled && this.ref === ref && !this.bubbleExhausted) {
+        const events = this.buffer.splice(0, COT_MAX_EVENTS_PER_UPDATE).map((item) => item.event);
         try {
           await this.client.update(ref, events);
           if (this.updateFailureCount > 0) {
@@ -273,6 +521,10 @@ export class CotPublisher {
           this.updateFailureCount = 0;
         } catch (err) {
           this.updateFailureCount++;
+          if (isBubbleExhaustedError(err)) {
+            this.bubbleExhausted = true;
+            this.buffer = [];
+          }
           // Progress updates are best effort and the API has no replay
           // idempotency key. Drop this failed batch rather than risk appending
           // it twice after an ambiguous timeout; future progress can still
@@ -282,13 +534,16 @@ export class CotPublisher {
               err: err instanceof Error ? err.message : String(err),
               consecutiveFailures: this.updateFailureCount,
               droppedEvents: events.length,
+              bubbleExhausted: this.bubbleExhausted || undefined,
             });
           }
         }
       }
     })().finally(() => {
       this.flushing = undefined;
-      if (this.buffer.length > 0 && !this.disabled) this.scheduleFlush();
+      if (this.buffer.length > 0 && !this.disabled && this.ref === ref && !this.bubbleExhausted) {
+        this.scheduleFlush();
+      }
     });
     await this.flushing;
   }
@@ -311,112 +566,197 @@ export async function consumeCotEvents(
   opts: { detail: CotMessagesMode },
 ): Promise<void> {
   let reasoningOpen = false;
+  let reasoningMessageIndex = 0;
+  let reasoningMessageId: string | undefined;
   let textStepOpen = false;
   let textMessageOpen = false;
   let textMessageIndex = 0;
   let retryMessageIndex = 0;
   let textMessageId: string | undefined;
+  let statusMessageId: string | undefined;
+  let bubbleCapNotified = false;
   const toolBrief = new Map<string, { name: string; input: unknown }>();
-  const reasoningMessageId = `reasoning-${publisher.runId}`;
-  const finalStepId = `step-process-${publisher.runId}`;
+  const activeBubbleTools = new Set<string>();
 
   try {
     for await (const evt of events) {
       if (evt.type === 'system' || evt.type === 'usage') continue;
       if (evt.type === 'retry') {
+        const statusText = retryStatus(evt);
+        const chunks = splitCotChunks(statusText, COT_DELTA_CHUNK_MAX_BYTES);
+        if (chunks.length === 0) continue;
+        const ok = await ensureBubbleCapacity(() =>
+          publisher.shouldRolloverFor(cotEscapedBytes(statusText) + 128, chunks.length + 2),
+        );
+        if (!ok) continue;
         closeReasoningIfNeeded();
         closeTextIfNeeded();
         const messageId = `retry-${publisher.runId}-${++retryMessageIndex}`;
         publisher.enqueue('TEXT_MESSAGE_START', { messageId, role: 'assistant' });
-        publisher.enqueue('TEXT_MESSAGE_CONTENT', { messageId, delta: retryStatus(evt) });
+        for (const chunk of chunks) {
+          publisher.enqueue('TEXT_MESSAGE_CONTENT', { messageId, delta: chunk });
+        }
         publisher.enqueue('TEXT_MESSAGE_END', { messageId });
         continue;
       }
       if (evt.type === 'status') {
+        const chunks = splitCotChunks(evt.content, COT_DELTA_CHUNK_MAX_BYTES);
+        if (chunks.length === 0) continue;
         closeReasoningIfNeeded();
         closeTextIfNeeded();
-        const messageId = `status-${publisher.runId}-${++textMessageIndex}`;
-        publisher.enqueue('TEXT_MESSAGE_START', { messageId, role: 'assistant' });
-        publisher.enqueue('TEXT_MESSAGE_CONTENT', { messageId, delta: evt.content });
-        publisher.enqueue('TEXT_MESSAGE_END', { messageId });
+        for (const chunk of chunks) {
+          const ok = await ensureBubbleCapacity(() =>
+            publisher.shouldRolloverFor(cotEscapedBytes(chunk) + 128, statusMessageId ? 1 : 3),
+          );
+          if (!ok) break;
+          if (!statusMessageId) {
+            statusMessageId = `status-${publisher.runId}-${++textMessageIndex}`;
+            publisher.enqueue('TEXT_MESSAGE_START', { messageId: statusMessageId, role: 'assistant' });
+          }
+          publisher.enqueue('TEXT_MESSAGE_CONTENT', { messageId: statusMessageId, delta: chunk });
+        }
+        closeStatusIfNeeded();
         continue;
       }
       if (evt.type === 'thinking') {
+        const chunks = splitCotChunks(evt.delta, COT_DELTA_CHUNK_MAX_BYTES);
+        if (chunks.length === 0) continue;
         closeTextIfNeeded();
-        if (!reasoningOpen) {
-          reasoningOpen = true;
-          publisher.enqueue('REASONING_START', { messageId: reasoningMessageId });
-          publisher.enqueue('REASONING_MESSAGE_START', {
-            messageId: reasoningMessageId,
-            role: 'reasoning',
-          });
+        for (const chunk of chunks) {
+          const ok = await ensureBubbleCapacity(() =>
+            reasoningOpen && reasoningMessageId
+              ? publisher.shouldRolloverForReasoningDelta(reasoningMessageId, chunk)
+              : publisher.shouldRolloverFor(cotEscapedBytes(chunk) + 160, 3),
+          );
+          if (!ok) break;
+          if (!reasoningOpen) {
+            reasoningOpen = true;
+            reasoningMessageId = `reasoning-${publisher.runId}-${++reasoningMessageIndex}`;
+            publisher.enqueue('REASONING_START', { messageId: reasoningMessageId });
+            publisher.enqueue('REASONING_MESSAGE_START', {
+              messageId: reasoningMessageId,
+              role: 'reasoning',
+            });
+          }
+          publisher.appendReasoningDelta(reasoningMessageId!, chunk);
         }
-        publisher.enqueue('REASONING_MESSAGE_CONTENT', {
-          messageId: reasoningMessageId,
-          delta: truncateCot(evt.delta, COT_CONTENT_MAX_BYTES),
-        });
         continue;
       }
       if (evt.type === 'tool_use') {
-        closeReasoningIfNeeded();
-        closeTextIfNeeded();
         const toolCallId = evt.id;
         const detailed = opts.detail === 'detailed';
         const showSummary = opts.detail === 'brief' || detailed;
-        const title = showSummary ? cotBriefToolTitle(evt.name, evt.input, 'running') : '正在调用工具';
+        const title = truncateCot(
+          showSummary ? cotBriefToolTitle(evt.name, evt.input, 'running') : '正在调用工具',
+          COT_CONTENT_MAX_BYTES,
+        );
+        const toolCallName = truncateCot(showSummary ? evt.name : 'tool', COT_CONTENT_MAX_BYTES);
+        const argsChunks =
+          detailed && evt.input !== undefined
+            ? splitCotChunks(
+                truncateCot(JSON.stringify(evt.input), COT_TOOL_ARGS_MAX_BYTES),
+                COT_DELTA_CHUNK_MAX_BYTES,
+              )
+            : [];
         toolBrief.set(toolCallId, { name: evt.name, input: evt.input });
+        const estimatedBytes =
+          cotEscapedBytes(title) +
+          cotEscapedBytes(toolCallName) +
+          argsChunks.reduce((sum, chunk) => sum + cotEscapedBytes(chunk) + 48, 0) +
+          160;
+        const ok = await ensureBubbleCapacity(() =>
+          publisher.shouldRolloverFor(estimatedBytes, 2 + argsChunks.length),
+        );
+        if (!ok) continue;
+        closeReasoningIfNeeded();
+        closeTextIfNeeded();
         publisher.enqueue('TOOL_CALL_START', {
           toolCallId,
           icon: showSummary ? cotToolIcon(evt.name) : 'default',
-          title: truncateCot(title, COT_CONTENT_MAX_BYTES),
-          toolCallName: truncateCot(showSummary ? evt.name : 'tool', COT_CONTENT_MAX_BYTES),
+          title,
+          toolCallName,
         });
-        if (detailed && evt.input !== undefined) {
+        for (const chunk of argsChunks) {
           publisher.enqueue('TOOL_CALL_ARGS', {
             toolCallId,
-            delta: truncateCot(JSON.stringify(evt.input), COT_CONTENT_MAX_BYTES),
+            delta: chunk,
           });
         }
         publisher.enqueue('TOOL_CALL_END', { toolCallId });
+        activeBubbleTools.add(toolCallId);
         continue;
       }
       if (evt.type === 'tool_result') {
         const detailed = opts.detail === 'detailed';
+        const showSummary = opts.detail === 'brief' || detailed;
         const brief = toolBrief.get(evt.id);
+        toolBrief.delete(evt.id);
+        const resultContent = detailed
+          ? truncateCot(evt.output ?? '', COT_CONTENT_MAX_BYTES)
+          : brief
+            ? truncateCot(
+                cotBriefToolTitle(brief.name, brief.input, evt.isError ? 'error' : 'done'),
+                COT_CONTENT_MAX_BYTES,
+              )
+            : '工具调用已完成';
+        const extraEvents = activeBubbleTools.has(evt.id) ? 1 : 3;
+        const ok = await ensureBubbleCapacity(() =>
+          publisher.shouldRolloverFor(cotEscapedBytes(resultContent) + 160, extraEvents),
+        );
+        if (!ok) continue;
+        if (!activeBubbleTools.has(evt.id)) {
+          closeReasoningIfNeeded();
+          closeTextIfNeeded();
+          const title = truncateCot(
+            showSummary && brief
+              ? cotBriefToolTitle(brief.name, brief.input, evt.isError ? 'error' : 'done')
+              : '工具调用已完成',
+            COT_CONTENT_MAX_BYTES,
+          );
+          publisher.enqueue('TOOL_CALL_START', {
+            toolCallId: evt.id,
+            icon: showSummary && brief ? cotToolIcon(brief.name) : 'default',
+            title,
+            toolCallName: truncateCot(showSummary && brief ? brief.name : 'tool', COT_CONTENT_MAX_BYTES),
+          });
+          publisher.enqueue('TOOL_CALL_END', { toolCallId: evt.id });
+          activeBubbleTools.add(evt.id);
+        }
         publisher.enqueue('TOOL_CALL_RESULT', {
           messageId: `tool-result-${evt.id}`,
           toolCallId: evt.id,
           role: 'tool',
-          content: detailed
-            ? truncateCot(evt.output ?? '', COT_CONTENT_MAX_BYTES)
-            : brief
-              ? truncateCot(
-                  cotBriefToolTitle(brief.name, brief.input, evt.isError ? 'error' : 'done'),
-                  COT_CONTENT_MAX_BYTES,
-                )
-              : '工具调用已完成',
+          content: resultContent,
         });
-        toolBrief.delete(evt.id);
+        activeBubbleTools.delete(evt.id);
         continue;
       }
       if (evt.type === 'text') {
+        const chunks = splitCotChunks(evt.delta, COT_DELTA_CHUNK_MAX_BYTES);
+        if (chunks.length === 0) continue;
         closeReasoningIfNeeded();
-        if (!textStepOpen) {
-          textStepOpen = true;
-          publisher.enqueue('STEP_STARTED', {
-            stepId: finalStepId,
-            stepName: '输出过程',
-          });
+        for (const chunk of chunks) {
+          const ok = await ensureBubbleCapacity(() =>
+            publisher.shouldRolloverFor(
+              cotEscapedBytes(chunk) + 160,
+              textMessageOpen ? 1 : textStepOpen ? 2 : 3,
+            ),
+          );
+          if (!ok) break;
+          if (!textStepOpen) {
+            textStepOpen = true;
+            publisher.enqueue('STEP_STARTED', {
+              stepId: currentTextStepId(),
+              stepName: currentTextStepName(),
+            });
+          }
+          if (!textMessageOpen) {
+            textMessageOpen = true;
+            textMessageId = `text-${publisher.runId}-${++textMessageIndex}`;
+            publisher.enqueue('TEXT_MESSAGE_START', { messageId: textMessageId, role: 'assistant' });
+          }
+          publisher.enqueue('TEXT_MESSAGE_CONTENT', { messageId: textMessageId, delta: chunk });
         }
-        if (!textMessageOpen) {
-          textMessageOpen = true;
-          textMessageId = `text-${publisher.runId}-${++textMessageIndex}`;
-          publisher.enqueue('TEXT_MESSAGE_START', { messageId: textMessageId, role: 'assistant' });
-        }
-        publisher.enqueue('TEXT_MESSAGE_CONTENT', {
-          messageId: textMessageId,
-          delta: truncateCot(evt.delta, COT_CONTENT_MAX_BYTES),
-        });
         continue;
       }
       if (evt.type === 'final_text') continue;
@@ -425,9 +765,10 @@ export async function consumeCotEvents(
         closeTextIfNeeded();
         if (textStepOpen) {
           publisher.enqueue('STEP_FINISHED', {
-            stepId: finalStepId,
-            stepName: '输出过程',
+            stepId: currentTextStepId(),
+            stepName: currentTextStepName(),
           });
+          textStepOpen = false;
         }
         if (evt.type === 'error') {
           publisher.enqueue('RUN_ERROR', {
@@ -439,7 +780,7 @@ export async function consumeCotEvents(
           const status = evt.terminationReason === 'normal' ? 'done' : evt.terminationReason ?? 'done';
           publisher.enqueue('RUN_FINISHED', {
             threadId: publisher.scope,
-            runId: publisher.runId,
+            runId: publisher.segmentRunId,
             status,
           });
           await publisher.finish(status === 'done' ? 'done' : 'error');
@@ -455,18 +796,81 @@ export async function consumeCotEvents(
     await publisher.finish('error');
   }
 
+  function currentTextStepId(): string {
+    return publisher.segmentNumber === 1
+      ? `step-process-${publisher.runId}`
+      : `step-process-${publisher.runId}-${publisher.segmentNumber}`;
+  }
+
+  function currentTextStepName(): string {
+    return publisher.segmentNumber === 1
+      ? '输出过程'
+      : `输出过程（第 ${publisher.segmentNumber} 段）`;
+  }
+
+  async function ensureBubbleCapacity(needsRollover: () => boolean): Promise<boolean> {
+    if (publisher.disabled) return false;
+    if (bubbleCapNotified) return false;
+    if (!needsRollover()) return true;
+    if (!publisher.canRollover()) {
+      bubbleCapNotified = true;
+      closeReasoningIfNeeded();
+      closeTextIfNeeded();
+      closeStatusIfNeeded();
+      const messageId = `cap-${publisher.runId}`;
+      publisher.enqueue('TEXT_MESSAGE_START', { messageId, role: 'assistant' });
+      publisher.enqueue('TEXT_MESSAGE_CONTENT', {
+        messageId,
+        delta: `过程输出已达折叠消息分段上限（${publisher.segmentNumber} 段），后续过程请等待最终答复或查看日志。`,
+      });
+      publisher.enqueue('TEXT_MESSAGE_END', { messageId });
+      return false;
+    }
+    closeReasoningIfNeeded();
+    closeTextIfNeeded();
+    closeStatusIfNeeded();
+    if (textStepOpen) {
+      publisher.enqueue('STEP_FINISHED', {
+        stepId: currentTextStepId(),
+        stepName: currentTextStepName(),
+      });
+      textStepOpen = false;
+    }
+    publisher.enqueue('STEP_FINISHED', {
+      stepId: publisher.openingStepId,
+      stepName: publisher.openingStepName,
+    });
+    publisher.enqueue('RUN_FINISHED', {
+      threadId: publisher.scope,
+      runId: publisher.segmentRunId,
+      status: 'done',
+    });
+    activeBubbleTools.clear();
+    return publisher.rollover();
+  }
+
   function closeReasoningIfNeeded(): void {
-    if (!reasoningOpen) return;
+    if (!reasoningOpen || !reasoningMessageId) return;
+    const messageId = reasoningMessageId;
     reasoningOpen = false;
-    publisher.enqueue('REASONING_MESSAGE_END', { messageId: reasoningMessageId });
-    publisher.enqueue('REASONING_END', { messageId: reasoningMessageId });
+    reasoningMessageId = undefined;
+    publisher.enqueue('REASONING_MESSAGE_END', { messageId });
+    publisher.enqueue('REASONING_END', { messageId });
   }
 
   function closeTextIfNeeded(): void {
     if (!textMessageOpen || !textMessageId) return;
-    publisher.enqueue('TEXT_MESSAGE_END', { messageId: textMessageId });
+    const messageId = textMessageId;
     textMessageOpen = false;
     textMessageId = undefined;
+    publisher.enqueue('TEXT_MESSAGE_END', { messageId });
+  }
+
+  function closeStatusIfNeeded(): void {
+    if (!statusMessageId) return;
+    const messageId = statusMessageId;
+    statusMessageId = undefined;
+    publisher.enqueue('TEXT_MESSAGE_END', { messageId });
   }
 }
 
@@ -490,15 +894,61 @@ function cotToolIcon(name: string): string {
   return 'default';
 }
 
+function cotEscapedBytes(text: string): number {
+  return Buffer.byteLength(JSON.stringify(text), 'utf8') - 2;
+}
+
+function charJsonUtf8Bytes(ch: string): number {
+  const cp = ch.codePointAt(0)!;
+  if (cp === 0x22 || cp === 0x5c || (cp >= 0x08 && cp <= 0x0d && cp !== 0x0b)) return 2;
+  if (cp < 0x20 || (cp >= 0xd800 && cp <= 0xdfff)) return 6;
+  if (cp <= 0x7f) return 1;
+  if (cp <= 0x7ff) return 2;
+  if (cp <= 0xffff) return 3;
+  return 4;
+}
+
+function splitCotChunks(value: unknown, maxBytes: number): string[] {
+  const text = String(value ?? '');
+  if (!text) return [];
+  if (cotEscapedBytes(text) <= maxBytes) return [text];
+  const chunks: string[] = [];
+  let current = '';
+  let currentBytes = 0;
+  for (const ch of text) {
+    const chBytes = charJsonUtf8Bytes(ch);
+    if (current && currentBytes + chBytes > maxBytes) {
+      chunks.push(current);
+      current = ch;
+      currentBytes = chBytes;
+    } else {
+      current += ch;
+      currentBytes += chBytes;
+    }
+  }
+  if (current) chunks.push(current);
+  return chunks;
+}
+
 function truncateCot(value: unknown, maxBytes: number): string {
   const text = String(value ?? '');
   if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
   const suffix = '...';
-  let end = Math.min(text.length, Math.max(0, maxBytes - suffix.length));
-  while (end > 0 && Buffer.byteLength(`${text.slice(0, end)}${suffix}`, 'utf8') > maxBytes) {
-    end--;
+  const budget = Math.max(0, maxBytes - suffix.length);
+  let out = '';
+  let bytes = 0;
+  for (const ch of text) {
+    const chBytes = Buffer.byteLength(ch, 'utf8');
+    if (bytes + chBytes > budget) break;
+    out += ch;
+    bytes += chBytes;
   }
-  return `${text.slice(0, end)}${suffix}`;
+  return `${out}${suffix}`;
+}
+
+function isBubbleExhaustedError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /already in terminal status|exceed.*(?:event|size|length|limit)|too many events|cot.*full/i.test(msg);
 }
 
 function stringValue(value: unknown): string | undefined {
