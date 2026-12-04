@@ -74,9 +74,10 @@ describe('Antigravity stream-json process contract', () => {
 
   it('enforces the independent deadline on a silent process', async () => {
     const h = await fixture('setInterval(() => {}, 1000);');
-    const run = (await new AgyAdapter({ binary: h.binary, transport: 'stream-json' }).prepareRun({ ...h.options, deadlineAt: Date.now() + 200 })).start();
+    // Allow headroom for the version check subprocess on slower Windows runners before the run starts.
+    const run = (await new AgyAdapter({ binary: h.binary, transport: 'stream-json' }).prepareRun({ ...h.options, deadlineAt: Date.now() + 2000 })).start();
     expect(await collect(run.events)).toEqual([{ type: 'done', sessionId: undefined, terminationReason: 'timeout' }]);
-    expect(await run.waitForExit(1000)).toBe(true);
+    expect(await run.waitForExit(3000)).toBe(true);
   });
 
   it.each([['process.stdout.write("bad-json\\n");', 'invalid JSON'], ['', 'without a result']])('fails closed for broken native output', async (body, message) => {

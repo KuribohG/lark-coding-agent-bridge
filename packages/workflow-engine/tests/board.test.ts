@@ -636,15 +636,29 @@ describe('swarm', () => {
 
   it('puts at most four into a turn at once, waits before the next, stops at sixteen in one turn, and leaves the rest for the next turn', async () => {
     const ahead = clock();
-    const dev = gate();
+    const dev = gate(), senders = gate();
     const heard: string[] = [];
-    const asks = (who: string) => Array.from({ length: 8 }, (_, n): [string, Record<string, unknown>] => ['ask', { to: 'dev', text: `${who} question ${n + 1}` }]);
     const h = await play('return await swarm("Ship the parser", {key:"ship", maxTurns: 4, members:[{name:"dev"},{name:"qa"},{name:"ops"}]});', {
-      dev: [{ hold: dev.hold, heard }, {}], qa: [{ calls: asks('qa') }], ops: [{ calls: asks('ops') }],
+      dev: [{ hold: dev.hold, heard }, {}], qa: [{ hold: senders.hold }], ops: [{ hold: senders.hold }],
     });
-    await h.until(() => expect(h.state().board?.asks ?? []).toHaveLength(16));
+    await h.until(() => expect(h.state().tasks.filter(task => task.status === 'running')).toHaveLength(3));
+    const askAs = async (who: string) => {
+      const state = h.state();
+      const agent = state.agents!.find(item => item.key === who)!;
+      const task = state.tasks.find(item => item.taskId === agent.activeTurnId)!;
+      for (let n = 1; n <= 8; n++) {
+        await h.runtime.kernel.call(
+          { kind: 'worker', scopeId: h.root.scopeId, workflowId: state.workflowId, taskId: task.taskId, attemptId: task.attempts.at(-1)!.attemptId },
+          'ask', { operationId: `${who}-ask-${n}`, to: 'dev', text: `${who} question ${n}` },
+        );
+      }
+    };
+    // Queue all 18 asks before any scheduler pass runs so the first batch cannot fire while asks are still trickling in.
+    await askAs('qa');
+    await askAs('ops');
     await h.asMain('ask', { to: 'dev', text: 'main question 1' });
     await h.asMain('ask', { to: 'dev', text: 'main question 2' });
+    senders.release();
     for (let round = 1; round <= 4; round++) {
       await h.until(() => expect(heard).toHaveLength(round));
       expect(heard[round - 1]!.match(/^\[Ask \d+ from /gm)).toHaveLength(4);

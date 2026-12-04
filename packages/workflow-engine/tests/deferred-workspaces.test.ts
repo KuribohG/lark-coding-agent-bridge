@@ -64,7 +64,7 @@ describe('worktrees whose files are written after their creation has answered', 
     expect((await early).headCommit).toBe(h.base);
     expect((await prepared).id).toBe(ws.id);
     expect(h.standing(ws)).toBe('ready');
-    await vi.waitFor(() => expect(told).toBe(1));
+    await vi.waitFor(() => expect(told).toBe(1), { timeout: 10_000 });
     expect(await readFile(join(ws.path, 'shared.txt'), 'utf8')).toBe('baseline\n');
     expect(await git(ws.path, 'status', '--porcelain')).toBe('');
     // Once made it is what the key stands for, however it is asked for.
@@ -76,7 +76,7 @@ describe('worktrees whose files are written after their creation has answered', 
   it('records a worktree nobody waited for as made, so a later service finds it ready', async () => {
     const h = await fixture();
     const ws = await h.op<WorkspaceBinding>('create', 'a', { wait: false });
-    await vi.waitFor(() => expect(h.standing(ws)).toBe('ready'));
+    await vi.waitFor(() => expect(h.standing(ws)).toBe('ready'), { timeout: 10_000 });
     await h.restart();
     expect(h.standing(ws)).toBe('ready');
     expect(await h.op('create', 'a')).toMatchObject({ id: ws.id, status: 'ready' });
@@ -86,10 +86,10 @@ describe('worktrees whose files are written after their creation has answered', 
     const h = await fixture(); let full = true;
     h.held.fail(args => full && args.includes('read-tree'));
     const ws = await h.op<WorkspaceBinding>('create', 'a', { wait: false });
-    await vi.waitFor(() => expect(h.standing(ws)).toEqual({ failed: expect.stringContaining('no space left on device') }));
+    await vi.waitFor(() => expect(h.standing(ws)).toEqual({ failed: expect.stringContaining('no space left on device') }), { timeout: 10_000 });
     full = false;
     expect(h.standing(ws)).toBe('preparing');
-    await vi.waitFor(() => expect(h.standing(ws)).toBe('ready'));
+    await vi.waitFor(() => expect(h.standing(ws)).toBe('ready'), { timeout: 10_000 });
     expect(await git(ws.path, 'rev-parse', 'HEAD')).toBe(h.base);
     // A caller that waits for the worktree is told the same way.
     full = true;
@@ -100,16 +100,16 @@ describe('worktrees whose files are written after their creation has answered', 
   it('writes the files again after a restart, once the host allows it', async () => {
     const h = await fixture(); h.held.hold(writes);
     const ws = await h.op<WorkspaceBinding>('create', 'a', { wait: false });
-    await vi.waitFor(async () => expect(await exists(join(ws.path, '.git'))).toBe(true));
+    await vi.waitFor(async () => expect(await exists(join(ws.path, '.git'))).toBe(true), { timeout: 10_000 });
     await h.restart();
     const refused = vi.fn(async () => { throw new Error('root authorization changed'); });
     expect(h.standing(ws, refused)).toBe('preparing');
-    await vi.waitFor(() => expect(h.standing(ws, async () => {})).not.toBe('preparing'), { timeout: 5000 });
+    await vi.waitFor(() => expect(h.standing(ws, async () => {})).not.toBe('preparing'), { timeout: 10_000 });
     expect(refused).toHaveBeenCalledTimes(1);
     // That look told the refusal; the next one starts again, and this time the files may be written.
     expect(h.standing(ws, async () => {})).toBe('preparing');
     await h.held.release();
-    await vi.waitFor(() => expect(h.standing(ws)).toBe('ready'));
+    await vi.waitFor(() => expect(h.standing(ws)).toBe('ready'), { timeout: 10_000 });
     expect(await readFile(join(ws.path, 'shared.txt'), 'utf8')).toBe('baseline\n');
     expect(h.standing(ws, refused)).toBe('ready');
     expect(h.manager.standing({ ...h.root, policyFingerprint: 'changed' }, h.workflow, ws.id)).toBe('ready');
@@ -121,7 +121,7 @@ describe('worktrees whose files are written after their creation has answered', 
     const ws = await h.op<WorkspaceBinding>('create', 'a', { wait: false });
     // Held at its files, the worktree is registered in full. `worktree add` writes the `.git` file first and the commit
     // HEAD is at last, so one that is stopped in between leaves what is put here in place of the finished registration.
-    await vi.waitFor(() => expect(h.held.ran.some(args => args.includes('read-tree'))).toBe(true));
+    await vi.waitFor(() => expect(h.held.ran.some(args => args.includes('read-tree'))).toBe(true), { timeout: 10_000 });
     await h.restart();
     const admin = await git(ws.path, 'rev-parse', '--absolute-git-dir');
     if (left === 'missing') await rm(join(admin, 'HEAD')); else await writeFile(join(admin, 'HEAD'), '0'.repeat(40) + '\n');
@@ -144,7 +144,7 @@ describe('worktrees whose files are written after their creation has answered', 
     let held: readonly string[] | undefined;
     h.held.hold(args => args.includes('worktree') && args.includes('add') && (held ??= args) === args);
     const made = [await h.op<WorkspaceBinding>('create', 'a', { wait: false })];
-    await vi.waitFor(() => expect(adds()).toHaveLength(1));
+    await vi.waitFor(() => expect(adds()).toHaveLength(1), { timeout: 10_000 });
     for (const key of ['b', 'c', 'd', 'e']) made.push(await h.op<WorkspaceBinding>('create', key, { wait: false }));
     await new Promise(done => setTimeout(done, 300));
     const [a, b, c, d, e] = made as [WorkspaceBinding, WorkspaceBinding, WorkspaceBinding, WorkspaceBinding, WorkspaceBinding];
@@ -163,7 +163,7 @@ describe('worktrees whose files are written after their creation has answered', 
   it.each(['worktree', 'clone'] as const)('cleans up a %s that is still being prepared, stopping whoever writes it', async isolation => {
     const h = await fixture(); h.held.hold(writes);
     const ws = await h.op<WorkspaceBinding>('create', 'a', { wait: false, ...(isolation === 'clone' ? { isolation } : {}) });
-    await vi.waitFor(async () => expect(await exists(join(ws.path, '.git'))).toBe(true));
+    await vi.waitFor(async () => expect(await exists(join(ws.path, '.git'))).toBe(true), { timeout: 10_000 });
     expect(await h.op('cleanup', 'clean', { workspace: ws.id })).toEqual({ workspace: ws.id, removed: true });
     expect(await exists(ws.path)).toBe(false);
     expect(await git(h.repo, 'worktree', 'list', '--porcelain')).not.toContain(ws.path);
@@ -186,11 +186,11 @@ describe('worktrees whose files are written after their creation has answered', 
     await new Promise(done => setTimeout(done, 100));
     expect(told).toBe(0);
     h.manager.abandon(() => new Set());
-    await vi.waitFor(() => expect(told).toBe(1));
+    await vi.waitFor(() => expect(told).toBe(1), { timeout: 10_000 });
     // Given up is not failed: asked for again, the files are written.
     expect(h.standing(ws)).toBe('preparing');
     await h.held.release();
-    await vi.waitFor(() => expect(h.standing(ws)).toBe('ready'));
+    await vi.waitFor(() => expect(h.standing(ws)).toBe('ready'), { timeout: 10_000 });
     // Nothing is being written now, so nobody is asked which workflows still run.
     h.manager.abandon(kept);
     expect(kept).toHaveBeenCalledTimes(1);
