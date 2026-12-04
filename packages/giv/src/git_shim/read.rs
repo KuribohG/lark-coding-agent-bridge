@@ -1,7 +1,8 @@
 //! Read-only `git` shim subcommands (shared by both agent and human workspaces).
 
 use super::{
-    block_write, call, detect_git_author, qualify_path, resolve_git_common_dir, write, WorkspaceMarker,
+    block_write, call, detect_git_author, qualify_path, read_repo_config, resolve_git_common_dir, write,
+    WorkspaceMarker,
 };
 use crate::daemon::hex_decode;
 use serde_json::{json, Value};
@@ -86,6 +87,29 @@ pub(super) fn handle_rev_parse(
     0
 }
 
+fn status_xy(e: &Value) -> (char, char) {
+    if e["conflicted"].as_bool() == Some(true) {
+        return ('U', 'U');
+    }
+    if e["ignored"].as_bool() == Some(true) {
+        return ('!', '!');
+    }
+    let x = e["index_status"].as_str().and_then(|s| s.chars().next());
+    let y = e["worktree_status"].as_str().and_then(|s| s.chars().next());
+    if x.is_some() || y.is_some() {
+        return (x.unwrap_or(' '), y.unwrap_or(' '));
+    }
+    let staged = e["staged"].as_bool() == Some(true);
+    match e["kind"].as_str().unwrap_or("") {
+        "modified" => if staged { ('M', ' ') } else { (' ', 'M') },
+        "added" => ('A', ' '),
+        "deleted" => if staged { ('D', ' ') } else { (' ', 'D') },
+        "untracked" => if staged { ('A', ' ') } else { ('?', '?') },
+        "submodule_modified" => (' ', 'M'),
+        _ => (' ', ' '),
+    }
+}
+
 pub(super) fn handle_status(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i32 {
     let mut porcelain = false;
     let mut show_branch = false;
@@ -138,8 +162,8 @@ pub(super) fn handle_status(marker: &WorkspaceMarker, rel_prefix: &str, args: &[
     let filtered: Vec<&Value> = entries
         .iter()
         .filter(|e| {
-            let kind = e["kind"].as_str().unwrap_or("");
-            if !include_untracked && kind == "untracked" {
+            let (x, y) = status_xy(e);
+            if !include_untracked && x == '?' && y == '?' {
                 return false;
             }
             let p = e["path"].as_str().unwrap_or("");
@@ -165,33 +189,25 @@ pub(super) fn handle_status(marker: &WorkspaceMarker, rel_prefix: &str, args: &[
             }
         }
         for e in filtered {
-            let code = if e["conflicted"].as_bool() == Some(true) {
-                "UU"
-            } else if e["ignored"].as_bool() == Some(true) {
-                "!!"
-            } else {
-                let staged = e["staged"].as_bool() == Some(true);
-                match e["kind"].as_str().unwrap_or("") {
-                    "modified" => if staged { "M " } else { " M" },
-                    "added" => "A ",
-                    "deleted" => if staged { "D " } else { " D" },
-                    "untracked" => if staged { "A " } else { "??" },
-                    "submodule_modified" => " M",
-                    _ => "  ",
-                }
-            };
+            let (x, y) = status_xy(e);
             let p = e["path"].as_str().unwrap_or("");
             if nul {
-                let _ = write!(out, "{code} {p}\0");
+                let _ = write!(out, "{x}{y} {p}\0");
             } else {
-                let _ = writeln!(out, "{code} {p}");
+                let _ = writeln!(out, "{x}{y} {p}");
             }
         }
         return 0;
     }
 
     let base = resp["base"].as_str().unwrap_or("");
-    if let Some(b) = branch_short {
+    if let Some(onto) = resp["rebasing"].as_str() {
+        println!(
+            "rebase in progress; onto {} (HEAD at {})",
+            &onto[..onto.len().min(10)],
+            &base[..base.len().min(10)]
+        );
+    } else if let Some(b) = branch_short {
         println!("On branch {b} ({})", &base[..base.len().min(12)]);
     } else {
         println!("HEAD detached at {}", &base[..base.len().min(12)]);
@@ -202,41 +218,63 @@ pub(super) fn handle_status(marker: &WorkspaceMarker, rel_prefix: &str, args: &[
         let mut conflicted = Vec::new();
         let mut staged = Vec::new();
         let mut unstaged = Vec::new();
+        let mut untracked = Vec::new();
+        let mut ignored = Vec::new();
         for e in filtered {
-            if e["conflicted"].as_bool() == Some(true) {
-                conflicted.push(e);
-            } else if e["staged"].as_bool() == Some(true) {
-                staged.push(e);
+            let (x, y) = status_xy(e);
+            let p = e["path"].as_str().unwrap_or("");
+            if x == 'U' || y == 'U' {
+                conflicted.push(p);
+            } else if x == '!' && y == '!' {
+                ignored.push(p);
+            } else if x == '?' && y == '?' {
+                untracked.push(p);
             } else {
-                unstaged.push(e);
+                if matches!(x, 'M' | 'A' | 'D') {
+                    let lbl = match x {
+                        'A' => "new file:",
+                        'D' => "deleted:",
+                        _ => "modified:",
+                    };
+                    staged.push((lbl, p));
+                }
+                if matches!(y, 'M' | 'D') {
+                    let lbl = match y {
+                        'D' => "deleted:",
+                        _ => "modified:",
+                    };
+                    unstaged.push((lbl, p));
+                }
             }
         }
         if !conflicted.is_empty() {
-            println!("Unmerged paths (fix conflicts and run `giv resolve` / `git add`):");
-            for e in &conflicted {
-                println!("\tboth modified:   {}", e["path"].as_str().unwrap_or(""));
+            println!("Unmerged paths (fix conflicts and run `git add <file>` / `giv resolve`):");
+            for p in &conflicted {
+                println!("\tboth modified:   {p}");
             }
         }
         if !staged.is_empty() {
             println!("Changes to be committed:");
-            for e in &staged {
-                println!(
-                    "\t{:12} {}",
-                    e["kind"].as_str().unwrap_or(""),
-                    e["path"].as_str().unwrap_or("")
-                );
+            for (lbl, p) in &staged {
+                println!("\t{lbl:12} {p}");
             }
         }
         if !unstaged.is_empty() {
-            if !staged.is_empty() || !conflicted.is_empty() {
-                println!("Changes not staged for commit:");
+            println!("Changes not staged for commit:");
+            for (lbl, p) in &unstaged {
+                println!("\t{lbl:12} {p}");
             }
-            for e in unstaged {
-                println!(
-                    "\t{:12} {}",
-                    e["kind"].as_str().unwrap_or(""),
-                    e["path"].as_str().unwrap_or("")
-                );
+        }
+        if !untracked.is_empty() {
+            println!("Untracked files:");
+            for p in &untracked {
+                println!("\t{p}");
+            }
+        }
+        if !ignored.is_empty() {
+            println!("Ignored files:");
+            for p in &ignored {
+                println!("\t{p}");
             }
         }
     }
@@ -2013,4 +2051,71 @@ fn grep_blob(
         }
     }
     hits > 0
+}
+
+pub(super) fn handle_remote(marker: &WorkspaceMarker, args: &[String]) -> i32 {
+    let cfg = read_repo_config(marker);
+    let url = cfg
+        .as_ref()
+        .and_then(|v| {
+            v.get("git_remote")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    v.get("base_git_dir")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                })
+        })
+        .map(str::to_string);
+
+    let verbose = args.iter().any(|a| a == "-v" || a == "--verbose");
+    let first_pos = args.iter().find(|a| !a.starts_with('-')).map(String::as_str);
+
+    match first_pos {
+        None => {
+            if let Some(u) = url {
+                if verbose {
+                    println!("origin\t{u} (fetch)");
+                    println!("origin\t{u} (push)");
+                } else {
+                    println!("origin");
+                }
+            }
+            0
+        }
+        Some("get-url") => {
+            let name = args
+                .iter()
+                .filter(|a| !a.starts_with('-'))
+                .nth(1)
+                .map(String::as_str)
+                .unwrap_or("origin");
+            if name == "origin" {
+                if let Some(u) = url {
+                    println!("{u}");
+                    return 0;
+                }
+            }
+            eprintln!("error: No such remote '{name}'");
+            2
+        }
+        Some("show") => {
+            if let Some(u) = url {
+                println!("* remote origin");
+                println!("  Fetch URL: {u}");
+                println!("  Push  URL: {u}");
+                0
+            } else {
+                eprintln!("fatal: no remote configured for this giv repo");
+                128
+            }
+        }
+        Some(other) => {
+            block_write(
+                &format!("remote {other}"),
+                "remotes are configured on the backing git repository or giv repo config.json",
+            );
+        }
+    }
 }

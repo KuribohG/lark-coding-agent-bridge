@@ -208,6 +208,35 @@ fn detect_git_branch(git_repo: &Path) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+fn ensure_git_shim_symlink() -> Option<PathBuf> {
+    let exe = env::current_exe().ok().and_then(|p| fs::canonicalize(p).ok())?;
+    let shim_dir = giv_home().join("shim");
+    let _ = make_dir(&shim_dir, true);
+    let link = shim_dir.join("git");
+    let up_to_date = fs::canonicalize(&link).ok().as_ref() == Some(&exe);
+    if !up_to_date {
+        let _ = fs::remove_file(&link);
+        let _ = std::os::unix::fs::symlink(&exe, &link);
+    }
+    Some(shim_dir)
+}
+
+fn is_git_shim_first_on_path() -> bool {
+    let Ok(me) = env::current_exe().and_then(fs::canonicalize) else {
+        return false;
+    };
+    let Ok(path_var) = env::var("PATH") else {
+        return false;
+    };
+    for dir in env::split_paths(&path_var) {
+        let cand = dir.join("git");
+        if cand.is_file() {
+            return fs::canonicalize(&cand).ok().as_ref() == Some(&me);
+        }
+    }
+    false
+}
+
 pub(crate) fn cmd_open(args: &[String]) {
     let src_ref = get_opt(args, "--ref").unwrap_or("HEAD");
     let explicit_branch = get_opt(args, "--branch").map(str::to_string);
@@ -330,6 +359,7 @@ pub(crate) fn cmd_open(args: &[String]) {
         .unwrap_or_else(|e| die(e));
     }
 
+    let shim_dir = ensure_git_shim_symlink();
     let ws_path = entry.mount.join(ws_name);
     if as_json {
         println!(
@@ -342,11 +372,20 @@ pub(crate) fn cmd_open(args: &[String]) {
                 "control": entry.control,
                 "repo": entry.repo_dir,
                 "branch": branch_ref,
+                "shim_dir": shim_dir,
                 "daemon_started": started,
             }))
             .unwrap()
         );
     } else {
+        if let Some(ref sd) = shim_dir {
+            if !is_git_shim_first_on_path() {
+                eprintln!(
+                    "giv: tip — run `export PATH=\"{}:$PATH\"` to use standard `git` commands directly inside this workspace",
+                    sd.display()
+                );
+            }
+        }
         println!("{}", ws_path.display());
     }
 }
@@ -684,14 +723,35 @@ pub(crate) fn cmd_switch(args: &[String]) {
 pub(crate) fn cmd_stage(args: &[String]) {
     let ctx = discover_ctx(args);
     let ws = ctx.ws.clone().unwrap_or_else(|| die("workspace not detected"));
-    let all = has_flag(args, "-a") || has_flag(args, "--all") || has_flag(args, "-A");
-    let pos = positional(args, &["--control", "--ws", "--token"]);
-    if !all && pos.is_empty() {
-        die("usage: giv stage [-a|--all] <path...>");
+    let mut all = has_flag(args, "-a") || has_flag(args, "--all") || has_flag(args, "-A");
+    let update = has_flag(args, "-u") || has_flag(args, "--update");
+    let mut pos = positional(args, &["--control", "--ws", "--token"]);
+    if pos.iter().any(|p| p == ".") {
+        if !update {
+            all = true;
+        }
+        pos.retain(|p| p != ".");
+    }
+    if !all && !update && pos.is_empty() {
+        die("usage: giv add [-A|--all] [-u|--update] <path...>");
+    }
+    if let Ok(st) = rpc_call_ctx(&ctx, json!({ "op": "ws_status", "name": ws })) {
+        if st["conflicts"].as_array().is_some_and(|a| !a.is_empty()) {
+            rpc_call_ctx(
+                &ctx,
+                json!({
+                    "op": "ws_resolve",
+                    "name": ws,
+                    "all": all || (update && pos.is_empty()),
+                    "paths": pos,
+                }),
+            )
+            .unwrap_or_else(|e| die(e));
+        }
     }
     let resp = rpc_call_ctx(
         &ctx,
-        json!({ "op": "ws_stage", "name": ws, "all": all, "paths": pos }),
+        json!({ "op": "ws_stage", "name": ws, "all": all, "update": update, "paths": pos }),
     )
     .unwrap_or_else(|e| die(e));
     println!("{}", serde_json::to_string_pretty(&resp).unwrap());
@@ -705,6 +765,144 @@ pub(crate) fn cmd_unstage(args: &[String]) {
     let resp = rpc_call_ctx(
         &ctx,
         json!({ "op": "ws_unstage", "name": ws, "all": all || pos.is_empty(), "paths": pos }),
+    )
+    .unwrap_or_else(|e| die(e));
+    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+}
+
+pub(crate) fn cmd_reset(args: &[String]) {
+    let ctx = discover_ctx(args);
+    let ws = ctx.ws.clone().unwrap_or_else(|| die("workspace not detected"));
+    let hard = has_flag(args, "--hard");
+    let soft = has_flag(args, "--soft");
+    let mixed = has_flag(args, "--mixed");
+    let has_dd = args.iter().any(|a| a == "--");
+    let pos = positional(args, &["--control", "--ws", "--token"]);
+
+    if has_dd && !pos.is_empty() {
+        let resp = rpc_call_ctx(&ctx, json!({ "op": "ws_unstage", "name": ws, "paths": pos }))
+            .unwrap_or_else(|e| die(e));
+        println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+        return;
+    }
+    if !hard && !soft && pos.is_empty() {
+        let resp = rpc_call_ctx(&ctx, json!({ "op": "ws_unstage", "name": ws, "all": true }))
+            .unwrap_or_else(|e| die(e));
+        println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+        return;
+    }
+    if !hard && !soft && !mixed && pos.len() == 1 {
+        if rpc_call_ctx(&ctx, json!({ "op": "resolve_rev", "workspace": ws, "rev": pos[0] })).is_err() {
+            let resp = rpc_call_ctx(&ctx, json!({ "op": "ws_unstage", "name": ws, "paths": pos }))
+                .unwrap_or_else(|e| die(e));
+            println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            return;
+        }
+    }
+
+    let target = pos.first().map(String::as_str).unwrap_or("HEAD");
+    let resolved = rpc_call_ctx(&ctx, json!({ "op": "resolve_rev", "workspace": ws, "rev": target }))
+        .unwrap_or_else(|e| die(e));
+    let oid = resolved["oid"].as_str().unwrap_or("").to_string();
+    let attached_ref = rpc_call_ctx(&ctx, json!({ "op": "resolve_rev", "workspace": ws, "rev": "HEAD" }))
+        .ok()
+        .and_then(|v| v["target_ref"].as_str().map(str::to_string));
+
+    let sync_mode = if hard { "reset" } else { "keep" };
+    let resp = rpc_call_ctx(
+        &ctx,
+        json!({ "op": "ws_sync", "name": ws, "target": oid, "mode": sync_mode }),
+    )
+    .unwrap_or_else(|e| die(e));
+    if !soft {
+        let _ = rpc_call_ctx(&ctx, json!({ "op": "ws_unstage", "name": ws, "all": true }));
+    }
+    if let Some(tr) = attached_ref {
+        rpc_call_ctx(&ctx, json!({ "op": "ref_set", "name": tr, "oid": oid }))
+            .unwrap_or_else(|e| die(e));
+    }
+    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+}
+
+pub(crate) fn cmd_rebase(args: &[String]) {
+    let ctx = discover_ctx(args);
+    let ws = ctx.ws.clone().unwrap_or_else(|| die("workspace not detected"));
+    let action = if has_flag(args, "--continue") {
+        "continue"
+    } else if has_flag(args, "--skip") {
+        "skip"
+    } else if has_flag(args, "--abort") {
+        "abort"
+    } else {
+        "start"
+    };
+    let onto_opt = get_opt(args, "--onto").map(str::to_string);
+    let author = get_opt(args, "--author")
+        .map(str::to_string)
+        .unwrap_or_else(git_shim::detect_git_author);
+    let pos = positional(args, &["--control", "--ws", "--token", "--onto", "--author"]);
+    let (onto, upstream) = if action == "start" {
+        if let Some(o) = onto_opt {
+            let up = pos.first().cloned().unwrap_or_else(|| o.clone());
+            (Some(o), Some(up))
+        } else if let Some(u) = pos.first() {
+            (Some(u.clone()), Some(u.clone()))
+        } else {
+            die("usage: giv rebase [--onto <newbase>] <upstream> | --continue | --skip | --abort");
+        }
+    } else {
+        (None, None)
+    };
+    let resp = rpc_call_ctx(
+        &ctx,
+        json!({
+            "op": "ws_rebase",
+            "name": ws,
+            "action": action,
+            "onto": onto,
+            "upstream": upstream,
+            "author": author,
+        }),
+    )
+    .unwrap_or_else(|e| die(e));
+    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+    if resp["status"].as_str() == Some("conflicts") {
+        std::process::exit(1);
+    }
+}
+
+pub(crate) fn cmd_clean(args: &[String]) {
+    let ctx = discover_ctx(args);
+    let ws = ctx.ws.clone().unwrap_or_else(|| die("workspace not detected"));
+    let mut force = has_flag(args, "-f") || has_flag(args, "--force");
+    let mut dry_run = has_flag(args, "-n") || has_flag(args, "--dry-run");
+    let mut dirs = has_flag(args, "-d");
+    let mut ignored = has_flag(args, "-x");
+    for a in args {
+        if a.starts_with('-') && !a.starts_with("--") && a.len() > 2 {
+            for ch in a[1..].chars() {
+                match ch {
+                    'f' => force = true,
+                    'n' => dry_run = true,
+                    'd' => dirs = true,
+                    'x' => ignored = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    let pos = positional(args, &["--control", "--ws", "--token"]);
+    let resp = rpc_call_ctx(
+        &ctx,
+        json!({
+            "op": "ws_clean",
+            "name": ws,
+            "force": force,
+            "dry_run": dry_run,
+            "dirs": dirs,
+            "ignored": ignored,
+            "paths": pos,
+        }),
     )
     .unwrap_or_else(|e| die(e));
     println!("{}", serde_json::to_string_pretty(&resp).unwrap());

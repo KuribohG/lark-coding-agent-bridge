@@ -438,11 +438,19 @@ W1_SOCK="$(python3 -S -c 'import sys,json; print(json.load(sys.stdin)["socket"])
 W1_TOK="$(python3 -S -c 'import sys,json; print(json.load(sys.stdin)["token"])' <<<"$W1_MARKER")"
 assert_eq "$W1_SOCK" "$TMP/givd-worker.sock" ".giv-ws points to scoped worker socket (not admin)"
 [[ "$W1_TOK" == ws_* ]] || fail "expected ws_* capability token, got '$W1_TOK'"
-# Worker socket must REJECT admin ops even with valid token
-for BAD_OP in shutdown ws_list ws_create ws_remove ws_sync compact land revert undo; do
+# Worker socket must REJECT admin & human-only ops even with valid token
+for BAD_OP in shutdown ws_list ws_create ws_remove ws_sync ws_rebase ws_revert ws_clean compact land revert undo; do
   if "$GIV" ctl --control "$W1_SOCK" "$BAD_OP" name=w1 token="$W1_TOK" >/dev/null 2>&1; then
-    fail "worker socket must reject admin op $BAD_OP"
+    fail "worker socket must reject admin/human op $BAD_OP"
   fi
+done
+# Agent workspace git shim must strictly block mutating commands (including new rebase/revert/clean) with exit 2
+for BLOCKED_CMD in "add README.md" "commit -m nope" "rebase main" "revert HEAD" "clean -fd"; do
+  set +e
+  (cd "$WS1" && PATH="$TMP/shim:$PATH" GIV_REAL_GIT="$REAL_GIT" git $BLOCKED_CMD >/dev/null 2>&1)
+  RC=$?
+  set -e
+  assert_eq "$RC" "2" "agent git shim must block \`git $BLOCKED_CMD\` with exit 2"
 done
 # Worker socket must REJECT requests with missing or wrong-workspace token
 if "$GIV" ctl --control "$W1_SOCK" ws_status name=w1 >/dev/null 2>&1; then
@@ -615,13 +623,19 @@ cp -a "$TMP/seed" "$TMP/human-repo"
 "$REAL_GIT" -C "$TMP/human-repo" tag v1.0.0
 H_WS="$(GIV_HOME="$HUMAN_HOME" GIV_MOUNT_ROOT="$HUMAN_MNT_DIR" GIV_SOCK_ROOT="$HUMAN_CTL_DIR" "$GIV" open "$TMP/human-repo" dev)"
 [[ -d "$H_WS" && -f "$H_WS/README.md" ]] || fail "giv open failed to mount workspace: $H_WS"
+[[ -L "$HUMAN_HOME/shim/git" ]] || fail "giv open did not auto-create $HUMAN_HOME/shim/git symlink"
 GIV_HOME="$HUMAN_HOME" GIV_MOUNT_ROOT="$HUMAN_MNT_DIR" GIV_SOCK_ROOT="$HUMAN_CTL_DIR" "$GIV" daemon status | grep -q 'running' || fail "giv daemon status did not report running"
-ok "giv open auto-initialized repo, imported tags, started daemon, and mounted human workspace"
+ok "giv open auto-initialized repo, imported tags, created shim symlink, started daemon, and mounted human workspace"
 
-# Partial commit + staging + --amend
+H_SHIM="$HUMAN_HOME/shim"
+
+# Strict human commit + content-addressed staging (MM / AM / AD) + separated diffs + restore from index + --amend
 printf 'part A\n' > "$H_WS/part_a.txt"
 printf 'part B\n' > "$H_WS/part_b.txt"
-(cd "$H_WS" && "$GIV" stage part_a.txt >/dev/null)
+if (cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git commit -m "should fail unstaged" >/dev/null 2>&1); then
+  fail "human workspace git commit without staged files must be refused"
+fi
+(cd "$H_WS" && "$GIV" add part_a.txt >/dev/null)
 STAGED_DIFF="$(cd "$H_WS" && "$GIV" diff --staged --name-only)"
 assert_eq "$STAGED_DIFF" "part_a.txt" "giv diff --staged shows only staged file"
 (cd "$H_WS" && "$GIV" commit -m "add part A" >/dev/null)
@@ -629,7 +643,64 @@ assert_eq "$STAGED_DIFF" "part_a.txt" "giv diff --staged shows only staged file"
 assert_eq "$(cd "$H_WS" && "$GIV" status --json | python3 -S -c 'import sys,json; print(",".join(e["path"] for e in json.load(sys.stdin)["entries"]))')" "part_b.txt" "partial commit kept unstaged part_b.txt"
 (cd "$H_WS" && "$GIV" commit --amend -m "add part A (amended)" >/dev/null)
 assert_eq "$(cd "$H_WS" && "$GIV" log -n 1 | sed 's/^[^ ]* //')" "add part A (amended)" "giv commit --amend updated HEAD message"
-ok "staging, partial commit, and --amend verified"
+
+# Content-addressed staging: stage v1 -> edit to v2 -> verify MM status, separated diffs, restore-from-index, commit v1 keeps v2!
+printf 'version 1\n' > "$H_WS/part_a.txt"
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git add part_a.txt)
+printf 'version 2\n' > "$H_WS/part_a.txt"
+assert_eq "$(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git status --porcelain part_a.txt)" "MM part_a.txt" "stage v1 then edit v2 shows MM"
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git diff --cached part_a.txt | grep -q '+version 1') || fail "git diff --cached must show staged v1"
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git diff --cached part_a.txt | grep -qv '+version 2') || fail "git diff --cached must NOT show unstaged v2"
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git diff part_a.txt | grep -q '^-version 1$') || fail "git diff must diff against staged v1"
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git diff part_a.txt | grep -q '^+version 2$') || fail "git diff must show unstaged v2"
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git restore part_a.txt)
+assert_eq "$(cat "$H_WS/part_a.txt")" "version 1" "git restore without --source restores from staged v1"
+printf 'version 2\n' > "$H_WS/part_a.txt"
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git commit -m "commit staged v1 only" >/dev/null)
+assert_eq "$(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git show HEAD:part_a.txt)" "version 1" "HEAD committed exact staged v1 blob"
+assert_eq "$(cat "$H_WS/part_a.txt")" "version 2" "post-add edit v2 survived commit intact in worktree"
+assert_eq "$(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git status --porcelain part_a.txt)" " M part_a.txt" "v2 remains unstaged M after committing v1"
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git restore part_a.txt)
+
+# AD edge case: stage new file then delete in worktree -> commit adds file to HEAD while keeping it deleted ( D) in worktree
+printf 'ephemeral\n' > "$H_WS/ad_file.txt"
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git add ad_file.txt)
+rm "$H_WS/ad_file.txt"
+assert_eq "$(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git status --porcelain ad_file.txt)" "AD ad_file.txt" "staged new file deleted in worktree shows AD"
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git commit -m "commit AD file" >/dev/null)
+assert_eq "$(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git show HEAD:ad_file.txt)" "ephemeral" "AD commit persisted staged blob in HEAD"
+[[ ! -e "$H_WS/ad_file.txt" ]] || fail "AD file must remain deleted in worktree after commit"
+assert_eq "$(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git status --porcelain ad_file.txt)" " D ad_file.txt" "AD file shows D after commit"
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git restore ad_file.txt)
+ok "strict human commit, content-addressed MM/AD staging, separated diffs, restore-from-index, and --amend verified"
+
+# Interactive $GIT_EDITOR commit & amend + empty message abort
+printf 'editor payload\n' > "$H_WS/editor_file.txt"
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git add editor_file.txt)
+cat > "$TMP/fake-editor.sh" <<'EOF'
+#!/usr/bin/env bash
+printf 'commit from GIT_EDITOR\n# comment line should be stripped\n' > "$1"
+EOF
+chmod +x "$TMP/fake-editor.sh"
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" GIT_EDITOR="$TMP/fake-editor.sh" git commit >/dev/null)
+assert_eq "$(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git log -n 1 --format=%s)" "commit from GIT_EDITOR" "GIT_EDITOR commit subject applied and comments stripped"
+cat > "$TMP/fake-amend-editor.sh" <<'EOF'
+#!/usr/bin/env bash
+grep -q 'commit from GIT_EDITOR' "$1" || exit 9
+printf 'amended from GIT_EDITOR\n# comment\n' > "$1"
+EOF
+chmod +x "$TMP/fake-amend-editor.sh"
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" GIT_EDITOR="$TMP/fake-amend-editor.sh" git commit --amend >/dev/null)
+assert_eq "$(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git log -n 1 --format=%s)" "amended from GIT_EDITOR" "GIT_EDITOR --amend pre-populated and updated message"
+cat > "$TMP/fake-empty-editor.sh" <<'EOF'
+#!/usr/bin/env bash
+printf '# only comments\n\n' > "$1"
+EOF
+chmod +x "$TMP/fake-empty-editor.sh"
+if (cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" GIT_EDITOR="$TMP/fake-empty-editor.sh" git commit --allow-empty >/dev/null 2>&1); then
+  fail "empty commit message from editor must abort commit"
+fi
+ok "interactive GIT_EDITOR commit, --amend pre-population, comment stripping, and empty-message abort verified"
 
 # Stash push / list / pop
 (cd "$H_WS" && "$GIV" stash push -m "wip part b" >/dev/null)
@@ -644,12 +715,12 @@ ok "giv stash push/list/pop and giv restore verified"
 # Branch, switch, interactive merge with conflict markers, resolve, and 2-parent merge commit
 (cd "$H_WS" && "$GIV" switch -c feat-x >/dev/null)
 printf 'line1\nFEAT_X_LINE2\nline3\nline4\nline5\n' > "$H_WS/shared.txt"
-(cd "$H_WS" && "$GIV" commit -m "feat-x edit" >/dev/null)
-FEAT_OID="$(cd "$H_WS" && PATH="$TMP/shim:$PATH" GIV_REAL_GIT="$REAL_GIT" git rev-parse HEAD)"
+(cd "$H_WS" && "$GIV" commit -a -m "feat-x edit" >/dev/null)
+FEAT_OID="$(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git rev-parse HEAD)"
 
 (cd "$H_WS" && "$GIV" switch main >/dev/null)
 printf 'line1\nMAIN_LINE2\nline3\nline4\nline5\n' > "$H_WS/shared.txt"
-(cd "$H_WS" && "$GIV" commit -m "main edit" >/dev/null)
+(cd "$H_WS" && "$GIV" commit -a -m "main edit" >/dev/null)
 
 set +e
 (cd "$H_WS" && "$GIV" merge feat-x >/dev/null 2>&1)
@@ -671,17 +742,96 @@ PARENT_CNT="$(cd "$H_WS" && "$GIV" log -n 1 --json | python3 -S -c 'import sys,j
 assert_eq "$PARENT_CNT" "2" "resolved merge commit must have 2 parents"
 ok "interactive 3-way conflict markers, guarded resolve, and 2-parent merge commit verified"
 
-# Blame, describe, cherry-pick, and human-mode git shim writes + push back to real Git repo
+# Blame, describe, rebase (clean + conflict + abort + continue), revert, clean, remote, and human git shim push back to real Git repo
 assert_eq "$(cd "$H_WS" && "$GIV" describe --abbrev 0)" "v1.0.0" "giv describe --abbrev 0"
 (cd "$H_WS" && "$GIV" describe --long | grep -q '^v1\.0\.0-[0-9]\+-g[0-9a-f]\+$') || fail "giv describe --long format"
 (cd "$H_WS" && "$GIV" blame shared.txt | grep -q 'RESOLVED_LINE2') || fail "giv blame output"
-(cd "$H_WS" && PATH="$TMP/shim:$PATH" GIV_REAL_GIT="$REAL_GIT" git describe --tags --abbrev=0 | grep -qx 'v1.0.0') || fail "git shim describe"
-(cd "$H_WS" && PATH="$TMP/shim:$PATH" GIV_REAL_GIT="$REAL_GIT" git branch --show-current | grep -qx 'main') || fail "git shim branch --show-current"
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git describe --tags --abbrev=0 | grep -qx 'v1.0.0') || fail "git shim describe"
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git branch --show-current | grep -qx 'main') || fail "git shim branch --show-current"
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git remote -v | grep -q '^origin	.* (fetch)$') || fail "git remote -v output"
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git remote get-url origin | grep -q "$TMP/human-repo") || fail "git remote get-url origin"
+
+# git rebase: clean replay + conflict pause + abort + resolve/continue
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git switch -c rb-clean >/dev/null)
+printf 'rb1\n' > "$H_WS/rb1.txt"
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git add rb1.txt && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git commit -m "rb commit 1" >/dev/null)
+printf 'rb2\n' > "$H_WS/rb2.txt"
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git add rb2.txt && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git commit -m "rb commit 2" >/dev/null)
+
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git switch main >/dev/null)
+printf 'main advance\n' > "$H_WS/main_adv.txt"
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git add main_adv.txt && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git commit -m "main advance" >/dev/null)
+MAIN_ADV_OID="$(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git rev-parse HEAD)"
+
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git switch rb-clean >/dev/null)
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git rebase main >/dev/null)
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git merge-base --is-ancestor "$MAIN_ADV_OID" HEAD) || fail "rebased branch must have main as ancestor"
+assert_eq "$(cat "$H_WS/rb1.txt")" "rb1" "rebased rb1.txt preserved"
+assert_eq "$(cat "$H_WS/rb2.txt")" "rb2" "rebased rb2.txt preserved"
+assert_eq "$(cat "$H_WS/main_adv.txt")" "main advance" "rebased main_adv.txt present"
+
+# Conflicting rebase: pause -> abort -> retry -> resolve -> git add -> rebase --continue
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git switch -c rb-conflict main >/dev/null)
+printf 'line1\nRB_CONFLICT_LINE\nline3\nline4\nline5\n' > "$H_WS/shared.txt"
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git commit -a -m "rb conflict edit" >/dev/null)
+RB_ORIG_OID="$(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git rev-parse HEAD)"
+
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git switch main >/dev/null)
+printf 'line1\nMAIN_CONFLICT_LINE\nline3\nline4\nline5\n' > "$H_WS/shared.txt"
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git commit -a -m "main conflict edit" >/dev/null)
+MAIN_CONF_OID="$(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git rev-parse HEAD)"
+
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git switch rb-conflict >/dev/null)
+set +e
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git rebase main >/dev/null 2>&1)
+RB_RC=$?
+set -e
+[[ "$RB_RC" -ne 0 ]] || fail "conflicting git rebase must exit non-zero"
+grep -q '^<<<<<<< HEAD$' "$H_WS/shared.txt" || fail "rebase conflict missing marker"
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git status | grep -q 'rebase in progress') || fail "git status must show rebase in progress"
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git rebase --abort >/dev/null)
+assert_eq "$(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git rev-parse HEAD)" "$RB_ORIG_OID" "git rebase --abort restored original HEAD"
+
+set +e
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git rebase main >/dev/null 2>&1)
+set -e
+printf 'line1\nREBASED_RESOLVED\nline3\nline4\nline5\n' > "$H_WS/shared.txt"
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git add shared.txt)
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git rebase --continue >/dev/null)
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git merge-base --is-ancestor "$MAIN_CONF_OID" HEAD) || fail "continued rebase must have main as ancestor"
+assert_eq "$(cat "$H_WS/shared.txt")" "$(printf 'line1\nREBASED_RESOLVED\nline3\nline4\nline5')" "resolved rebase content preserved"
+ok "git rebase (clean replay, conflict markers, --abort, and resolve + --continue) verified"
+
+# Workspace-scoped git revert + git clean (-nd / -fd protecting staged files)
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git switch main >/dev/null)
+printf 'to be reverted\n' > "$H_WS/revert_me.txt"
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git add revert_me.txt && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git commit -m "add revert_me" >/dev/null)
+REV_TARGET="$(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git rev-parse HEAD)"
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git revert "$REV_TARGET" >/dev/null)
+[[ ! -e "$H_WS/revert_me.txt" ]] || fail "git revert must remove file added by reverted commit"
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git log -n 1 --format=%s | grep -q 'Revert "add revert_me"') || fail "git revert commit subject"
+
+mkdir -p "$H_WS/junk_dir"
+printf 'junk file\n' > "$H_WS/junk.tmp"
+printf 'nested junk\n' > "$H_WS/junk_dir/a.txt"
+printf 'staged keep\n' > "$H_WS/keep_staged.txt"
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git add keep_staged.txt)
+CLEAN_DRY="$(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git clean -nd)"
+echo "$CLEAN_DRY" | grep -q 'Would remove junk.tmp' || fail "git clean -nd missing junk.tmp"
+echo "$CLEAN_DRY" | grep -q 'Would remove junk_dir/a.txt' || fail "git clean -nd missing junk_dir/a.txt"
+echo "$CLEAN_DRY" | grep -qv 'keep_staged.txt' || fail "git clean -nd must not list staged file"
+[[ -f "$H_WS/junk.tmp" ]] || fail "git clean -nd must not delete files"
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git clean -fd >/dev/null)
+[[ ! -e "$H_WS/junk.tmp" && ! -e "$H_WS/junk_dir" ]] || fail "git clean -fd must remove untracked files and dirs"
+[[ -f "$H_WS/keep_staged.txt" ]] || fail "git clean -fd must preserve staged file"
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git reset keep_staged.txt >/dev/null && rm "$H_WS/keep_staged.txt")
+ok "git revert, git clean (-nd/-fd with staged protection), and git remote verified"
+
 printf 'human git shim edit\n' > "$H_WS/from_shim.txt"
-(cd "$H_WS" && PATH="$TMP/shim:$PATH" GIV_REAL_GIT="$REAL_GIT" git add from_shim.txt)
-(cd "$H_WS" && PATH="$TMP/shim:$PATH" GIV_REAL_GIT="$REAL_GIT" git status -sb --porcelain | grep -q '^A  from_shim.txt$') || fail "git shim staged status"
-(cd "$H_WS" && PATH="$TMP/shim:$PATH" GIV_REAL_GIT="$REAL_GIT" git commit -m "commit via human git shim" >/dev/null)
-(cd "$H_WS" && PATH="$TMP/shim:$PATH" GIV_REAL_GIT="$REAL_GIT" git push origin main:refs/heads/giv-exported >/dev/null)
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git add from_shim.txt)
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git status -sb --porcelain | grep -q '^A  from_shim.txt$') || fail "git shim staged status"
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git commit -m "commit via human git shim" >/dev/null)
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git push origin main:refs/heads/giv-exported >/dev/null)
 "$REAL_GIT" -C "$TMP/human-repo" fsck --full --strict >/dev/null
 assert_eq "$("$REAL_GIT" -C "$TMP/human-repo" show refs/heads/giv-exported:from_shim.txt)" "human git shim edit" "exported human git shim commit readable in real git"
 ok "blame, describe, human git shim write ops (add/commit/status/branch/describe/push), and git fsck verified"
@@ -745,7 +895,7 @@ NEW_LFS_BODY="PAR1_UPDATED_PARQUET_PAYLOAD_9876543210_PAR1"
 NEW_LFS_SHA="$(printf '%s' "$NEW_LFS_BODY" | sha256sum | awk '{print $1}')"
 printf '%s' "$NEW_LFS_BODY" > "$P2_WS/data/sample.parquet"
 
-(cd "$P2_WS" && "$GIV" commit -m "update symlink and LFS payload" >/dev/null)
+(cd "$P2_WS" && "$GIV" add -A >/dev/null && "$GIV" commit -m "update symlink and LFS payload" >/dev/null)
 # Verify ws_sync --mode reset preserves submodule build output!
 (cd "$P2_WS" && "$GIV" sync HEAD --mode reset >/dev/null)
 assert_eq "$(cat "$P2_WS/third_party/mylib/target/out.o")" "cargo artifact" "build artifact inside submodule survives ws_sync reset"

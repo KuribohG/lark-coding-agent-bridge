@@ -1061,6 +1061,9 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
                 | "ws_restore"
                 | "ws_merge"
                 | "ws_cherry_pick"
+                | "ws_rebase"
+                | "ws_revert"
+                | "ws_clean"
                 | "ws_resolve"
                 | "ws_stash_push"
                 | "ws_stash_apply"
@@ -1098,6 +1101,9 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
         "ws_restore" => ws_ops::op_ws_restore(shared, req),
         "ws_merge" => ws_ops::op_ws_merge(shared, req),
         "ws_cherry_pick" => ws_ops::op_ws_cherry_pick(shared, req),
+        "ws_rebase" => ws_ops::op_ws_rebase(shared, req),
+        "ws_revert" => ws_ops::op_ws_revert(shared, req),
+        "ws_clean" => ws_ops::op_ws_clean(shared, req),
         "ws_resolve" => ws_ops::op_ws_resolve(shared, req),
         "ws_stash_push" => ws_ops::op_ws_stash_push(shared, req),
         "ws_stash_list" => ws_ops::op_ws_stash_list(shared, req),
@@ -1183,12 +1189,52 @@ pub(crate) fn pin_ephemeral_root(shared: &Shared, oid: Oid, is_commit: bool) {
 pub(crate) fn reachable_with_workspaces(shared: &Shared) -> io::Result<std::collections::HashSet<Oid>> {
     let mut ws_commits = Vec::new();
     let mut ws_trees = Vec::new();
+    let mut staged_blobs = Vec::new();
     {
         let tbl = shared.table.read().unwrap();
         for ws in tbl.by_slot.values() {
             let v = ws.view.read().unwrap();
             ws_commits.push(v.base);
             ws_trees.push(v.root);
+            let staged = ws.staged.read().unwrap();
+            for se in staged.values() {
+                if let crate::workspace::StagedEntry::Set { oid, .. } = se {
+                    staged_blobs.push(*oid);
+                }
+            }
+            let conflicts = ws.conflicts.read().unwrap();
+            for ce in conflicts.values() {
+                if let Some(o) = ce.base {
+                    staged_blobs.push(o);
+                }
+                if let Some(o) = ce.ours {
+                    staged_blobs.push(o);
+                }
+                if let Some(o) = ce.theirs {
+                    staged_blobs.push(o);
+                }
+            }
+            if let Ok(raw) = fs::read_to_string(ws.dir.join("rebase_state.json")) {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    for key in ["orig_head", "onto", "current_base", "current_commit"] {
+                        if let Some(oid) = v.get(key).and_then(Value::as_str).and_then(|s| Oid::from_hex(s).ok()) {
+                            ws_commits.push(oid);
+                        }
+                    }
+                    if let Some(t) = v.get("current_tree").and_then(Value::as_str).and_then(|s| Oid::from_hex(s).ok()) {
+                        ws_trees.push(t);
+                    }
+                    for key in ["todo", "replayed"] {
+                        if let Some(arr) = v.get(key).and_then(Value::as_array) {
+                            for item in arr {
+                                if let Some(oid) = item.as_str().and_then(|s| Oid::from_hex(s).ok()) {
+                                    ws_commits.push(oid);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     {
@@ -1203,9 +1249,11 @@ pub(crate) fn reachable_with_workspaces(shared: &Shared) -> io::Result<std::coll
             }
         }
     }
-    shared
+    let mut keep = shared
         .meta
-        .reachable_slab_oids_with_extras(&shared.store, &ws_commits, &ws_trees)
+        .reachable_slab_oids_with_extras(&shared.store, &ws_commits, &ws_trees)?;
+    keep.extend(staged_blobs);
+    Ok(keep)
 }
 
 fn run_maintenance_loop(shared: Arc<Shared>, stop: Arc<(Mutex<bool>, Condvar)>) {

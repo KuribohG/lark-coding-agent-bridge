@@ -3,11 +3,97 @@
 
 use super::{call, detect_git_author, qualify_path, read_repo_config, WorkspaceMarker};
 use serde_json::json;
-use std::fs;
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Launches the user's configured commit editor (`$GIT_EDITOR` -> `$VISUAL` -> `$EDITOR` -> `vi`)
+/// on a private 0600 temp file, strips `#` comment lines, and returns the trimmed message.
+pub fn edit_commit_message(
+    initial: &str,
+    branch: &str,
+    status_lines: &[String],
+) -> Result<String, String> {
+    let editor = env::var("GIT_EDITOR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| env::var("VISUAL").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| env::var("EDITOR").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| "vi".into());
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp_path = env::temp_dir().join(format!("giv-commit-edit-{}-{nanos}.txt", std::process::id()));
+
+    let mut content = String::new();
+    if !initial.trim().is_empty() {
+        content.push_str(initial.trim_end());
+        content.push('\n');
+    }
+    content.push('\n');
+    content.push_str("# Please enter the commit message for your changes. Lines starting\n");
+    content.push_str("# with '#' will be ignored, and an empty message aborts the commit.\n");
+    content.push_str("#\n");
+    content.push_str(&format!("# On branch {branch}\n"));
+    if !status_lines.is_empty() {
+        content.push_str("# Changes:\n");
+        for line in status_lines.iter().take(64) {
+            content.push_str(&format!("#\t{line}\n"));
+        }
+        if status_lines.len() > 64 {
+            content.push_str(&format!("#\t... and {} more\n", status_lines.len() - 64));
+        }
+    }
+
+    {
+        let mut f = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .map_err(|e| format!("failed to create commit message file: {e}"))?;
+        f.write_all(content.as_bytes())
+            .map_err(|e| format!("failed to write commit message file: {e}"))?;
+    }
+
+    let status = Command::new("sh")
+        .arg("-c")
+        .arg(format!("{editor} \"$1\""))
+        .arg("--")
+        .arg(&tmp_path)
+        .status();
+
+    let raw = fs::read_to_string(&tmp_path);
+    let _ = fs::remove_file(&tmp_path);
+
+    let exit_st = status.map_err(|e| format!("failed to launch editor `{editor}`: {e}"))?;
+    if !exit_st.success() {
+        return Err(format!(
+            "There was a problem with the editor '{editor}' (exit {}). Aborting commit.",
+            exit_st.code().unwrap_or(1)
+        ));
+    }
+
+    let text = raw.map_err(|e| format!("failed to read edited commit message: {e}"))?;
+    let cleaned_lines: Vec<&str> = text
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .collect();
+    let msg = cleaned_lines.join("\n").trim().to_string();
+    if msg.is_empty() {
+        return Err("Aborting commit due to empty commit message.".into());
+    }
+    Ok(msg)
+}
 
 pub(super) fn handle_add(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i32 {
     let mut all = false;
+    let mut update_only = false;
     let mut paths = Vec::new();
     let mut after_dd = false;
     for a in args {
@@ -17,19 +103,22 @@ pub(super) fn handle_add(marker: &WorkspaceMarker, rel_prefix: &str, args: &[Str
         }
         match a.as_str() {
             "--" => after_dd = true,
-            "-A" | "--all" | "-u" | "--update" => all = true,
+            "-A" | "--all" => all = true,
+            "-u" | "--update" => update_only = true,
             _ if a.starts_with('-') => {}
             p => {
                 let qp = qualify_path(rel_prefix, p);
                 if qp.is_empty() || qp == "." {
-                    all = true;
+                    if !update_only {
+                        all = true;
+                    }
                 } else {
                     paths.push(qp);
                 }
             }
         }
     }
-    if !all && paths.is_empty() {
+    if !all && !update_only && paths.is_empty() {
         eprintln!("Nothing specified, nothing added.");
         return 0;
     }
@@ -42,7 +131,7 @@ pub(super) fn handle_add(marker: &WorkspaceMarker, rel_prefix: &str, args: &[Str
                 json!({
                     "op": "ws_resolve",
                     "name": marker.workspace,
-                    "all": all,
+                    "all": all || (update_only && paths.is_empty()),
                     "paths": paths,
                 }),
             );
@@ -59,6 +148,7 @@ pub(super) fn handle_add(marker: &WorkspaceMarker, rel_prefix: &str, args: &[Str
             "op": "ws_stage",
             "name": marker.workspace,
             "all": all,
+            "update": update_only,
             "paths": paths,
         }),
     ) {
@@ -74,6 +164,7 @@ pub(super) fn handle_commit(marker: &WorkspaceMarker, rel_prefix: &str, args: &[
     let mut messages: Vec<String> = Vec::new();
     let mut all = false;
     let mut amend = false;
+    let mut no_edit = false;
     let mut allow_empty = false;
     let mut author: Option<String> = None;
     let mut paths: Vec<String> = Vec::new();
@@ -95,6 +186,28 @@ pub(super) fn handle_commit(marker: &WorkspaceMarker, rel_prefix: &str, args: &[
                     i += 1;
                 }
             }
+            "-F" | "--file" => {
+                if let Some(f) = args.get(i + 1) {
+                    match fs::read_to_string(f) {
+                        Ok(txt) => messages.push(txt),
+                        Err(e) => {
+                            eprintln!("fatal: could not read commit message file '{f}': {e}");
+                            return 128;
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            _ if a.starts_with("--file=") => {
+                let f = &a["--file=".len()..];
+                match fs::read_to_string(f) {
+                    Ok(txt) => messages.push(txt),
+                    Err(e) => {
+                        eprintln!("fatal: could not read commit message file '{f}': {e}");
+                        return 128;
+                    }
+                }
+            }
             _ if a.starts_with("-m") && a.len() > 2 => messages.push(a[2..].to_string()),
             _ if a.starts_with("--message=") => messages.push(a["--message=".len()..].to_string()),
             "-a" | "--all" => all = true,
@@ -106,8 +219,9 @@ pub(super) fn handle_commit(marker: &WorkspaceMarker, rel_prefix: &str, args: &[
                 }
             }
             "--amend" => amend = true,
+            "--no-edit" => no_edit = true,
             "--allow-empty" => allow_empty = true,
-            "--no-edit" | "-s" | "--signoff" | "--no-verify" | "-q" | "--quiet" => {}
+            "-s" | "--signoff" | "--no-verify" | "-q" | "--quiet" => {}
             "--author" => {
                 if let Some(au) = args.get(i + 1) {
                     author = Some(au.clone());
@@ -121,14 +235,67 @@ pub(super) fn handle_commit(marker: &WorkspaceMarker, rel_prefix: &str, args: &[
         i += 1;
     }
 
-    let msg = if messages.is_empty() {
+    let mut msg = if messages.is_empty() {
         None
     } else {
         Some(messages.join("\n\n"))
     };
-    if msg.is_none() && !amend {
-        eprintln!("fatal: git commit in giv requires -m <message> (or --amend)");
-        return 1;
+
+    if msg.is_none() && !(amend && no_edit) {
+        let st = call(marker, json!({ "op": "ws_status", "name": marker.workspace })).ok();
+        if let Some(ref s) = st {
+            if s["conflicts"].as_array().is_some_and(|a| !a.is_empty()) {
+                eprintln!("error: cannot commit with unresolved conflicts; fix conflicts and run `git add` first");
+                return 1;
+            }
+            let has_staged = s["staged"].as_array().is_some_and(|a| !a.is_empty());
+            if !has_staged && !all && !amend && !allow_empty && paths.is_empty() {
+                // Let merge commits with clean index proceed if merge_head exists; otherwise fail before opening editor.
+                let has_entries = s["entries"].as_array().is_some_and(|a| !a.is_empty());
+                if has_entries {
+                    eprintln!("error: nothing staged to commit (use `git add <file>`, or pass `-a` to commit tracked changes)");
+                    return 1;
+                }
+            }
+        }
+        let branch = st
+            .as_ref()
+            .and_then(|s| s["target_ref"].as_str())
+            .map(|r| r.strip_prefix("refs/heads/").unwrap_or(r))
+            .unwrap_or("HEAD (detached)");
+        let mut status_lines = Vec::new();
+        if let Some(arr) = st.as_ref().and_then(|s| s["entries"].as_array()) {
+            for e in arr {
+                let x = e["index_status"].as_str().unwrap_or(" ");
+                let y = e["worktree_status"].as_str().unwrap_or(" ");
+                let p = e["path"].as_str().unwrap_or("");
+                status_lines.push(format!("{x}{y} {p}"));
+            }
+        }
+        let initial = if amend {
+            call(
+                marker,
+                json!({ "op": "log", "workspace": marker.workspace, "rev": "HEAD", "limit": 1 }),
+            )
+            .ok()
+            .and_then(|v| {
+                v["commits"]
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|c| c["message"].as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        match edit_commit_message(&initial, branch, &status_lines) {
+            Ok(edited) => msg = Some(edited),
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+        }
     }
 
     let author_str = author.unwrap_or_else(detect_git_author);
@@ -1017,19 +1184,15 @@ pub(super) fn handle_mv(
         eprintln!("fatal: mv failed: {e}");
         return 128;
     }
-    // If workspace uses explicit staging, stage both sides.
-    if let Ok(st) = call(marker, json!({ "op": "ws_status", "name": marker.workspace })) {
-        if st["staged"].as_array().is_some_and(|a| !a.is_empty()) {
-            let final_rel = final_dst
-                .strip_prefix(ws_root)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or(dst_rel);
-            let _ = call(
-                marker,
-                json!({ "op": "ws_stage", "name": marker.workspace, "paths": [src_rel, final_rel] }),
-            );
-        }
-    }
+    // Stage both sides of the move (matches real `git mv`).
+    let final_rel = final_dst
+        .strip_prefix(ws_root)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or(dst_rel);
+    let _ = call(
+        marker,
+        json!({ "op": "ws_stage", "name": marker.workspace, "paths": [src_rel, final_rel] }),
+    );
     0
 }
 
@@ -1069,13 +1232,239 @@ pub(super) fn handle_rm(
             return 128;
         }
     }
-    if let Ok(st) = call(marker, json!({ "op": "ws_status", "name": marker.workspace })) {
-        if st["staged"].as_array().is_some_and(|a| !a.is_empty()) {
-            let _ = call(
-                marker,
-                json!({ "op": "ws_stage", "name": marker.workspace, "paths": pos }),
-            );
+    // Always stage deletions (matches real `git rm`).
+    let _ = call(
+        marker,
+        json!({ "op": "ws_stage", "name": marker.workspace, "paths": pos }),
+    );
+    0
+}
+
+pub(super) fn handle_rebase(marker: &WorkspaceMarker, args: &[String]) -> i32 {
+    let mut action = "start";
+    let mut onto: Option<String> = None;
+    let mut pos = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--continue" => action = "continue",
+            "--skip" => action = "skip",
+            "--abort" => action = "abort",
+            "--onto" => {
+                if let Some(v) = args.get(i + 1) {
+                    onto = Some(v.clone());
+                    i += 1;
+                }
+            }
+            _ if a.starts_with("--onto=") => onto = Some(a["--onto=".len()..].to_string()),
+            "-i" | "--interactive" => {
+                eprintln!("error: interactive rebase (`-i`) is not supported in giv; pass `<onto>` directly or use `--continue`/`--skip`/`--abort`");
+                return 2;
+            }
+            _ if a.starts_with('-') => {}
+            v => pos.push(v.to_string()),
+        }
+        i += 1;
+    }
+
+    let (onto_rev, upstream_rev) = if action == "start" {
+        if let Some(o) = onto {
+            let up = pos.first().cloned().unwrap_or_else(|| o.clone());
+            (Some(o), Some(up))
+        } else if let Some(u) = pos.first() {
+            (Some(u.clone()), Some(u.clone()))
+        } else {
+            eprintln!("usage: git rebase [--onto <newbase>] <upstream> | --continue | --skip | --abort");
+            return 128;
+        }
+    } else {
+        (None, None)
+    };
+
+    let author = detect_git_author();
+    match call(
+        marker,
+        json!({
+            "op": "ws_rebase",
+            "name": marker.workspace,
+            "action": action,
+            "onto": onto_rev,
+            "upstream": upstream_rev,
+            "author": author,
+        }),
+    ) {
+        Ok(v) => {
+            let status = v["status"].as_str().unwrap_or("");
+            if status == "conflicts" {
+                let stopped = v["stopped_at"].as_str().unwrap_or("");
+                eprintln!(
+                    "CONFLICT during rebase at {}; fix conflicts, run `git add <file>`, then `git rebase --continue` (or `--skip`/`--abort`).",
+                    &stopped[..stopped.len().min(10)]
+                );
+                if let Some(arr) = v["conflicts"].as_array() {
+                    for c in arr {
+                        eprintln!(
+                            "  CONFLICT ({}): {}",
+                            c["reason"].as_str().unwrap_or(""),
+                            c["path"].as_str().unwrap_or("")
+                        );
+                    }
+                }
+                return 1;
+            }
+            let oid = v["commit_oid"].as_str().unwrap_or("");
+            let n = v["replayed"].as_array().map_or(0, Vec::len);
+            match status {
+                "up_to_date" => println!("Current branch is up to date."),
+                "fast_forward" => println!("Fast-forwarded to {}.", &oid[..oid.len().min(10)]),
+                "aborted" => println!("Rebase aborted; HEAD restored to {}.", &oid[..oid.len().min(10)]),
+                _ => println!(
+                    "Successfully rebased ({n} commit(s) replayed) -> {}.",
+                    &oid[..oid.len().min(10)]
+                ),
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
+pub(super) fn handle_revert(marker: &WorkspaceMarker, args: &[String]) -> i32 {
+    let mut no_commit = false;
+    let mut message: Option<String> = None;
+    let mut revs = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-n" | "--no-commit" => no_commit = true,
+            "-m" | "--message" => {
+                if let Some(m) = args.get(i + 1) {
+                    message = Some(m.clone());
+                    i += 1;
+                }
+            }
+            "--no-edit" | "--edit" => {}
+            _ if a.starts_with('-') => {}
+            v => revs.push(v.to_string()),
+        }
+        i += 1;
+    }
+    if revs.is_empty() {
+        eprintln!("fatal: revert requires a commit");
+        return 128;
+    }
+    let author = detect_git_author();
+    for rev in revs {
+        match call(
+            marker,
+            json!({
+                "op": "ws_revert",
+                "name": marker.workspace,
+                "rev": rev,
+                "no_commit": no_commit,
+                "message": message,
+                "author": author,
+            }),
+        ) {
+            Ok(v) => {
+                if v["reverted"].as_bool() != Some(true) {
+                    eprintln!("CONFLICT reverting `{rev}`; fix conflicts, run `git add`, then commit.");
+                    if let Some(arr) = v["conflicts"].as_array() {
+                        for c in arr {
+                            eprintln!(
+                                "  CONFLICT ({}): {}",
+                                c["reason"].as_str().unwrap_or(""),
+                                c["path"].as_str().unwrap_or("")
+                            );
+                        }
+                    }
+                    return 1;
+                }
+                if let Some(oid) = v["commit_oid"].as_str() {
+                    println!("Reverted {rev} -> {}", &oid[..oid.len().min(10)]);
+                } else {
+                    println!("Reverted {rev} (staged, not committed)");
+                }
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
+            }
         }
     }
     0
+}
+
+pub(super) fn handle_clean(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i32 {
+    let mut force = false;
+    let mut dry_run = false;
+    let mut dirs = false;
+    let mut ignored = false;
+    let mut paths = Vec::new();
+    let mut after_dd = false;
+
+    for a in args {
+        if after_dd {
+            paths.push(qualify_path(rel_prefix, a));
+            continue;
+        }
+        match a.as_str() {
+            "--" => after_dd = true,
+            "-f" | "--force" => force = true,
+            "-n" | "--dry-run" => dry_run = true,
+            "-d" => dirs = true,
+            "-x" => ignored = true,
+            "-q" | "--quiet" => {}
+            _ if a.starts_with('-') && !a.starts_with("--") && a.len() > 2 => {
+                for ch in a[1..].chars() {
+                    match ch {
+                        'f' => force = true,
+                        'n' => dry_run = true,
+                        'd' => dirs = true,
+                        'x' => ignored = true,
+                        _ => {}
+                    }
+                }
+            }
+            _ if a.starts_with('-') => {}
+            p => paths.push(qualify_path(rel_prefix, p)),
+        }
+    }
+    if !dry_run && !force {
+        eprintln!("fatal: clean requires -f (--force) or -n (--dry-run)");
+        return 128;
+    }
+    match call(
+        marker,
+        json!({
+            "op": "ws_clean",
+            "name": marker.workspace,
+            "force": force,
+            "dry_run": dry_run,
+            "dirs": dirs,
+            "ignored": ignored,
+            "paths": paths,
+        }),
+    ) {
+        Ok(v) => {
+            let verb = if dry_run { "Would remove" } else { "Removing" };
+            if let Some(arr) = v["removed"].as_array() {
+                for item in arr {
+                    if let Some(p) = item.as_str() {
+                        println!("{verb} {p}");
+                    }
+                }
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
 }

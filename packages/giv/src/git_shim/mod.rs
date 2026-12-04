@@ -17,6 +17,8 @@
 mod read;
 mod write;
 
+pub use write::edit_commit_message;
+
 use crate::daemon::rpc_call;
 use serde::Deserialize;
 use serde_json::Value;
@@ -292,6 +294,7 @@ pub fn run_git_shim(args: &[String]) -> ! {
         "archive" => read::handle_archive(&marker, rest),
         "count-objects" => read::handle_count_objects(&marker, rest),
         "grep" => read::handle_grep(&ws_root, &rel_prefix, &marker, rest),
+        "remote" => read::handle_remote(&marker, rest),
 
         // Mutating commands: translated in human workspaces, strictly blocked (exit 2) in agent workspaces!
         "add" if allow_writes => write::handle_add(&marker, &rel_prefix, rest),
@@ -303,6 +306,9 @@ pub fn run_git_shim(args: &[String]) -> ! {
         "stash" if allow_writes => write::handle_stash(&marker, &rel_prefix, rest),
         "cherry-pick" if allow_writes => write::handle_cherry_pick(&marker, rest),
         "merge" if allow_writes => write::handle_merge(&marker, rest),
+        "rebase" if allow_writes => write::handle_rebase(&marker, rest),
+        "revert" if allow_writes => write::handle_revert(&marker, rest),
+        "clean" if allow_writes => write::handle_clean(&marker, &rel_prefix, rest),
         "push" if allow_writes => write::handle_push(&marker, rest),
         "pull" if allow_writes => write::handle_pull(&marker, rest),
         "fetch" if allow_writes => write::handle_fetch(&marker, rest),
@@ -323,7 +329,7 @@ pub fn run_git_shim(args: &[String]) -> ! {
         ),
         "restore" => block_write("restore", "use `giv restore` in a human workspace or `giv sync --mode reset`"),
         "reset" => block_write("reset", "use `giv sync --mode reset <target>`"),
-        "rebase" | "cherry-pick" | "merge" => block_write(
+        "rebase" | "cherry-pick" | "merge" | "revert" => block_write(
             sub,
             "use `giv sync` / `giv land` (in-process 3-way merge in givd)",
         ),

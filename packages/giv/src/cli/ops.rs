@@ -396,20 +396,28 @@ pub(crate) fn cmd_status(args: &[String]) {
         resp["base"].as_str().unwrap_or("").get(..12).unwrap_or(""),
         resp["change_id"].as_str().unwrap_or("-")
     );
+    if let Some(onto) = resp["rebasing"].as_str() {
+        println!(
+            "  [REBASING onto {}] run `giv rebase --continue` / `--skip` / `--abort`",
+            &onto[..onto.len().min(10)]
+        );
+    }
     if let Some(arr) = resp["entries"].as_array() {
         if arr.is_empty() {
             println!("clean");
         } else {
             for e in arr {
-                let tag = if e["conflicted"].as_bool() == Some(true) {
-                    "[CONFLICT]"
-                } else if e["staged"].as_bool() == Some(true) {
-                    "[staged]  "
+                let xy = if e["conflicted"].as_bool() == Some(true) {
+                    "UU".to_string()
+                } else if e["ignored"].as_bool() == Some(true) {
+                    "!!".to_string()
                 } else {
-                    "          "
+                    let x = e["index_status"].as_str().unwrap_or(" ");
+                    let y = e["worktree_status"].as_str().unwrap_or(" ");
+                    format!("{x}{y}")
                 };
                 println!(
-                    "  {tag} {:18} {}",
+                    "  {xy} {:18} {}",
                     e["kind"].as_str().unwrap_or(""),
                     e["path"].as_str().unwrap_or("")
                 );
@@ -555,9 +563,48 @@ pub(crate) fn cmd_commit(args: &[String]) {
     let ctx = discover_ctx(args);
     let ws = ctx.ws.clone().unwrap_or_else(|| die("workspace not detected"));
     let amend = has_flag(args, "--amend");
-    let msg = get_opt(args, "-m").or_else(|| get_opt(args, "--message"));
-    if msg.is_none() && !amend {
-        die("commit requires -m <message> (or --amend)");
+    let no_edit = has_flag(args, "--no-edit");
+    let mut msg = get_opt(args, "-m")
+        .or_else(|| get_opt(args, "--message"))
+        .map(str::to_string);
+    if msg.is_none() && !(amend && no_edit) {
+        if ctx.human {
+            let st = rpc_call_ctx(&ctx, json!({ "op": "ws_status", "name": ws })).ok();
+            let branch = st
+                .as_ref()
+                .and_then(|s| s["target_ref"].as_str())
+                .map(|r| r.strip_prefix("refs/heads/").unwrap_or(r))
+                .unwrap_or("HEAD (detached)");
+            let mut status_lines = Vec::new();
+            if let Some(arr) = st.as_ref().and_then(|s| s["entries"].as_array()) {
+                for e in arr {
+                    let x = e["index_status"].as_str().unwrap_or(" ");
+                    let y = e["worktree_status"].as_str().unwrap_or(" ");
+                    let p = e["path"].as_str().unwrap_or("");
+                    status_lines.push(format!("{x}{y} {p}"));
+                }
+            }
+            let initial = if amend {
+                rpc_call_ctx(&ctx, json!({ "op": "log", "workspace": ws, "rev": "HEAD", "limit": 1 }))
+                    .ok()
+                    .and_then(|v| {
+                        v["commits"]
+                            .as_array()
+                            .and_then(|a| a.first())
+                            .and_then(|c| c["message"].as_str())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            msg = Some(
+                git_shim::edit_commit_message(&initial, branch, &status_lines)
+                    .unwrap_or_else(|e| die(e)),
+            );
+        } else if !amend {
+            die("commit requires -m <message> (or --amend)");
+        }
     }
     let author = get_opt(args, "--author").map(str::to_string).or_else(|| {
         if ctx.human {
@@ -621,8 +668,35 @@ pub(crate) fn cmd_land(args: &[String]) {
 
 pub(crate) fn cmd_revert(args: &[String]) {
     let ctx = discover_ctx(args);
-    let pos = positional(args, &["--control", "--ws", "--token", "--target"]);
+    let pos = positional(
+        args,
+        &["--control", "--ws", "--token", "--target", "-m", "--message", "--author"],
+    );
     let rev = pos.first().unwrap_or_else(|| die("revert requires <rev>"));
+    if ctx.human && get_opt(args, "--target").is_none() {
+        if let Some(ref ws) = ctx.ws {
+            let author = get_opt(args, "--author")
+                .map(str::to_string)
+                .unwrap_or_else(git_shim::detect_git_author);
+            let resp = rpc_call_ctx(
+                &ctx,
+                json!({
+                    "op": "ws_revert",
+                    "name": ws,
+                    "rev": rev,
+                    "no_commit": has_flag(args, "-n") || has_flag(args, "--no-commit"),
+                    "message": get_opt(args, "-m").or_else(|| get_opt(args, "--message")),
+                    "author": author,
+                }),
+            )
+            .unwrap_or_else(|e| die(e));
+            println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            if resp["reverted"].as_bool() != Some(true) {
+                exit(1);
+            }
+            return;
+        }
+    }
     let resp = rpc_call_ctx(
         &ctx,
         json!({ "op": "revert", "rev": rev, "target": get_opt(args, "--target") }),

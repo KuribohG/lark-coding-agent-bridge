@@ -12,7 +12,7 @@ use std::process::exit;
 
 pub(crate) const USAGE: &str = "\
 usage:
-  human daily commands:
+  human daily commands (or use standard `git` directly via ~/.local/share/giv/shim on PATH):
     giv open <git-repo> [ws-name] [--ref <ref>] [--branch <branch>] [--mount <dir>] [--state <dir>] [--copy] [--json]
     giv daemon status|ensure|stop [<slug-or-repo>]
     giv ws create <name> [--branch <b>] [--rev <r>] [--readonly] [--agent]
@@ -21,12 +21,14 @@ usage:
     giv ws path <name>
     giv branch [<name> [<start>] | -d|-D <name>]
     giv switch [-c|-C <branch>] [-m|--merge] [-f|--force] [--detach] <target>
-    giv stage [-a|--all] [<path...>]
-    giv unstage [-a|--all] [<path...>]
+    giv add|stage [-A|--all] [-u|--update] [<path...>]
+    giv reset [--hard|--soft|--mixed] [<rev>] | giv reset|unstage [<path...>]
     giv restore [--staged] [--source <rev>] <path...>
     giv stash [push [-m <msg>] [<path...>] | list | pop [<ref>] | apply [<ref>] | drop [<ref>]]
     giv merge <rev> [--no-commit] [--ff-only] [-m <msg>]
+    giv rebase [--onto <newbase>] <upstream> | --continue | --skip | --abort
     giv cherry-pick <rev> [--no-commit]
+    giv clean [-f|--force] [-d] [-x] [-n|--dry-run] [<path...>]
     giv resolve [--list] [--ours|--theirs] [--all] [--force] [<path...>]
     giv blame [-L <start>,<end>] [--rev <r>] <path>
     giv describe [--abbrev <n>] [--long] [--always] [--dirty] [<rev>]
@@ -38,10 +40,10 @@ usage:
     giv diff [<revA> [<revB>]] [--staged] [--name-only|--name-status|--stat]
     giv snap [--label <label>] [--no-tree]
     giv snap show|list [--repo <giv-repo>|--control <sock>] [<snap_id>]
-    giv commit [-m <msg>] [--author <author>] [--amend] [--all] [--new] [--ignore-submodules] [<path...>]
+    giv commit [-m <msg>] [--author <author>] [--amend [--no-edit]] [-a|--all] [--new] [--ignore-submodules] [<path...>]
     giv sync [<target>] [--mode reset|keep|merge]
     giv land <change_id...> [--target <ref>] [--dry-run]
-    giv revert <rev> [--target <ref>]
+    giv revert <rev> [-n|--no-commit] [--target <ref>]
     giv changes [--status open|landed]
     giv log [-n <N>] [<rev>]
     giv obs record|query [--repo <giv-repo>|--control <sock>] ...
@@ -203,12 +205,15 @@ pub fn run(args: &[String]) {
         "ws" => user::cmd_ws(rest),
         "branch" => user::cmd_branch(rest),
         "switch" => user::cmd_switch(rest),
-        "stage" => user::cmd_stage(rest),
+        "add" | "stage" => user::cmd_stage(rest),
+        "reset" => user::cmd_reset(rest),
         "unstage" => user::cmd_unstage(rest),
         "restore" => user::cmd_restore(rest),
         "stash" => user::cmd_stash(rest),
         "merge" => user::cmd_merge(rest),
+        "rebase" => user::cmd_rebase(rest),
         "cherry-pick" => user::cmd_cherry_pick(rest),
+        "clean" => user::cmd_clean(rest),
         "resolve" => user::cmd_resolve(rest),
         "blame" => user::cmd_blame(rest),
         "describe" => user::cmd_describe(rest),

@@ -875,6 +875,39 @@ pub struct WorkspaceMeta {
     pub token: Option<String>,
 }
 
+/// Persisted content-addressed staging entry (`staged.json`), O(staged) with zero loose objects.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum StagedEntry {
+    Set {
+        oid: Oid,
+        size: u64,
+        executable: bool,
+        #[serde(default)]
+        symlink: bool,
+    },
+    Delete,
+}
+
+impl StagedEntry {
+    pub fn kind(&self) -> Option<EntryKind> {
+        match self {
+            StagedEntry::Delete => None,
+            StagedEntry::Set {
+                executable,
+                symlink,
+                ..
+            } => Some(if *symlink {
+                EntryKind::Link
+            } else if *executable {
+                EntryKind::Exec
+            } else {
+                EntryKind::File
+            }),
+        }
+    }
+}
+
 /// Persisted conflict record for interactive human conflict resolution (`conflicts.json`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ConflictEntry {
@@ -931,7 +964,7 @@ pub struct Workspace {
     pub change_id: RwLock<Option<String>>,
     pub snapshot_id: RwLock<Option<String>>,
     pub target_ref: RwLock<Option<String>>,
-    pub staged: RwLock<BTreeSet<String>>,
+    pub staged: RwLock<BTreeMap<String, StagedEntry>>,
     pub conflicts: RwLock<BTreeMap<String, ConflictEntry>>,
     pub gate: RwLock<()>,
     pub copy: Mutex<()>,
@@ -960,6 +993,12 @@ pub struct StatusEntry {
     pub staged: bool,
     #[serde(default)]
     pub conflicted: bool,
+    /// Git two-column porcelain X (HEAD vs index): `'M'`, `'A'`, `'D'`, `'U'`, `'?'`, or `None` (`' '`).
+    #[serde(default)]
+    pub index_status: Option<char>,
+    /// Git two-column porcelain Y (index vs worktree): `'M'`, `'D'`, `'U'`, `'?'`, or `None` (`' '`).
+    #[serde(default)]
+    pub worktree_status: Option<char>,
 }
 
 impl Workspace {
@@ -1007,7 +1046,7 @@ impl Workspace {
             change_id: RwLock::new(change_id),
             snapshot_id: RwLock::new(snapshot_id),
             target_ref: RwLock::new(target_ref),
-            staged: RwLock::new(BTreeSet::new()),
+            staged: RwLock::new(BTreeMap::new()),
             conflicts: RwLock::new(BTreeMap::new()),
             gate: RwLock::new(()),
             copy: Mutex::new(()),
@@ -1096,7 +1135,7 @@ impl Workspace {
             .flatten()
             .and_then(|b| serde_json::from_slice(&b).ok());
 
-        let staged: BTreeSet<String> = fs::read(dir.join("staged.json"))
+        let staged: BTreeMap<String, StagedEntry> = fs::read(dir.join("staged.json"))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
@@ -1409,7 +1448,7 @@ impl Workspace {
         let store = ctx.store;
         let ig = IgnoreRules::load_view(store, &view, Some(&self.upper_dir))?;
         let lfs_rules = ctx.lfs.rules_for_tree(store, &view.root)?;
-        let staged_set = self.staged.read().unwrap();
+        let staged_map = self.staged.read().unwrap();
         let conflict_map = self.conflicts.read().unwrap();
         let mut entries: BTreeMap<String, StatusEntry> = BTreeMap::new();
 
@@ -1431,6 +1470,8 @@ impl Workspace {
                                     ignored: false,
                                     staged: false,
                                     conflicted: false,
+                                    index_status: None,
+                                    worktree_status: Some('M'),
                                 });
                             }
                         }
@@ -1446,29 +1487,35 @@ impl Workspace {
                 store.list_files(&base_entry.oid, &wp, &mut sub)?;
                 for (fp, _) in sub {
                     let s = String::from_utf8_lossy(&fp).into_owned();
+                    let conflicted = conflict_map.contains_key(&s);
                     entries.insert(
                         s.clone(),
                         StatusEntry {
-                            staged: staged_set.contains(&s),
-                            conflicted: conflict_map.contains_key(&s),
+                            staged: false,
+                            conflicted,
                             path: s,
                             kind: StatusKind::Deleted,
                             executable: false,
                             ignored: false,
+                            index_status: if conflicted { Some('U') } else { None },
+                            worktree_status: Some(if conflicted { 'U' } else { 'D' }),
                         },
                     );
                 }
             } else {
                 let s = String::from_utf8_lossy(&wp).into_owned();
+                let conflicted = conflict_map.contains_key(&s);
                 entries.insert(
                     s.clone(),
                     StatusEntry {
-                        staged: staged_set.contains(&s),
-                        conflicted: conflict_map.contains_key(&s),
+                        staged: false,
+                        conflicted,
                         path: s,
                         kind: StatusKind::Deleted,
                         executable: false,
                         ignored: false,
+                        index_status: if conflicted { Some('U') } else { None },
+                        worktree_status: Some(if conflicted { 'U' } else { 'D' }),
                     },
                 );
             }
@@ -1501,6 +1548,8 @@ impl Workspace {
                                         ignored: false,
                                         staged: false,
                                         conflicted: false,
+                                        index_status: None,
+                                        worktree_status: Some('M'),
                                     });
                                 }
                             }
@@ -1512,13 +1561,14 @@ impl Workspace {
             }
             let base_entry = store.lookup_path(&view.root, &up_path)?;
             let tracked = base_entry.is_some();
-            let is_ignored = !tracked && ig.is_ignored(&rel, false);
+            let is_ignored = !tracked && !staged_map.contains_key(&rel) && ig.is_ignored(&rel, false);
             if is_ignored && !include_ignored {
                 continue;
             }
+            let conflicted = conflict_map.contains_key(&rel);
             if meta.file_type().is_symlink() {
                 if let Some(base_e) = &base_entry {
-                    if same_blob_content(store, &real, &meta, base_e.kind, &base_e.oid, base_e.size)? {
+                    if !conflicted && same_blob_content(store, &real, &meta, base_e.kind, &base_e.oid, base_e.size)? {
                         entries.remove(&rel);
                         continue;
                     }
@@ -1526,8 +1576,8 @@ impl Workspace {
                 entries.insert(
                     rel.clone(),
                     StatusEntry {
-                        staged: staged_set.contains(&rel),
-                        conflicted: conflict_map.contains_key(&rel),
+                        staged: false,
+                        conflicted,
                         path: rel,
                         kind: if tracked {
                             StatusKind::Modified
@@ -1536,6 +1586,20 @@ impl Workspace {
                         },
                         executable: false,
                         ignored: is_ignored,
+                        index_status: if conflicted {
+                            Some('U')
+                        } else if !tracked {
+                            Some('?')
+                        } else {
+                            None
+                        },
+                        worktree_status: Some(if conflicted {
+                            'U'
+                        } else if tracked {
+                            'M'
+                        } else {
+                            '?'
+                        }),
                     },
                 );
                 continue;
@@ -1546,46 +1610,387 @@ impl Workspace {
             let executable = (meta.mode() & 0o100) != 0;
             if let Some(base_e) = base_entry {
                 let is_lfs = lfs_rules.matches(&up_path);
-                if same_blob_content_with_lfs(
-                    store,
-                    &real,
-                    &meta,
-                    base_e.kind,
-                    &base_e.oid,
-                    base_e.size,
-                    is_lfs,
-                )? {
-                    // Content reverted to base -> clean.
+                if !conflicted
+                    && same_blob_content_with_lfs(
+                        store,
+                        &real,
+                        &meta,
+                        base_e.kind,
+                        &base_e.oid,
+                        base_e.size,
+                        is_lfs,
+                    )?
+                {
                     entries.remove(&rel);
                     continue;
                 }
                 entries.insert(
                     rel.clone(),
                     StatusEntry {
-                        staged: staged_set.contains(&rel),
-                        conflicted: conflict_map.contains_key(&rel),
+                        staged: false,
+                        conflicted,
                         path: rel,
                         kind: StatusKind::Modified,
                         executable,
                         ignored: false,
+                        index_status: if conflicted { Some('U') } else { None },
+                        worktree_status: Some(if conflicted { 'U' } else { 'M' }),
                     },
                 );
             } else {
                 entries.insert(
                     rel.clone(),
                     StatusEntry {
-                        staged: staged_set.contains(&rel),
-                        conflicted: conflict_map.contains_key(&rel),
+                        staged: false,
+                        conflicted,
                         path: rel,
                         kind: StatusKind::Untracked,
                         executable,
                         ignored: is_ignored,
+                        index_status: if conflicted { Some('U') } else { Some('?') },
+                        worktree_status: Some(if conflicted { 'U' } else { '?' }),
+                    },
+                );
+            }
+        }
+
+        // 3. Reconcile content-addressed staged entries (O(staged), zero cost when empty).
+        if !staged_map.is_empty() {
+            for (rel, se) in staged_map.iter() {
+                let pb = rel.as_bytes();
+                let base_e = store.lookup_path(&view.root, pb)?;
+                let mut idx_ch = match se {
+                    StagedEntry::Delete => base_e.as_ref().map(|_| 'D'),
+                    StagedEntry::Set { oid, .. } => {
+                        let sk = se.kind().unwrap_or(EntryKind::File);
+                        match &base_e {
+                            None => Some('A'),
+                            Some(b) if b.kind != sk || b.oid != *oid => Some('M'),
+                            _ => None,
+                        }
+                    }
+                };
+
+                let (mut wt_ch, executable) = match view.find(ctx, pb)? {
+                    None | Some(Found::GivMarker) | Some(Found::Upper { dir: true, .. }) => match se {
+                        StagedEntry::Delete => (None, false),
+                        StagedEntry::Set { executable, .. } => (Some('D'), *executable),
+                    },
+                    Some(Found::Upper { dir: false, .. }) => {
+                        let real = self.real(pb);
+                        if let Ok(meta) = fs::symlink_metadata(&real) {
+                            let exec = meta.is_file() && (meta.mode() & 0o100) != 0;
+                            match se {
+                                StagedEntry::Delete => (Some('?'), exec),
+                                StagedEntry::Set { oid, size, .. } => {
+                                    let sk = se.kind().unwrap_or(EntryKind::File);
+                                    let is_lfs = lfs_rules.matches(pb);
+                                    let same = same_blob_content_with_lfs(
+                                        store, &real, &meta, sk, oid, *size, is_lfs,
+                                    )?;
+                                    (if same { None } else { Some('M') }, exec)
+                                }
+                            }
+                        } else {
+                            (None, false)
+                        }
+                    }
+                    Some(Found::Lower(low)) => {
+                        let exec = low.kind == EntryKind::Exec;
+                        match se {
+                            StagedEntry::Delete => (Some('?'), exec),
+                            StagedEntry::Set { oid, .. } => {
+                                let sk = se.kind().unwrap_or(EntryKind::File);
+                                if low.kind == sk && low.oid == *oid {
+                                    (None, exec)
+                                } else {
+                                    (Some('M'), exec)
+                                }
+                            }
+                        }
+                    }
+                };
+
+                let conflicted = conflict_map.contains_key(rel);
+                if conflicted {
+                    idx_ch = Some('U');
+                    wt_ch = Some('U');
+                }
+                if idx_ch.is_none() && wt_ch.is_none() {
+                    entries.remove(rel);
+                    continue;
+                }
+                let kind = match (idx_ch, wt_ch) {
+                    (Some('A'), _) => StatusKind::Added,
+                    (Some('D'), None) | (None, Some('D')) => StatusKind::Deleted,
+                    (None, Some('?')) | (Some('?'), Some('?')) => StatusKind::Untracked,
+                    _ => StatusKind::Modified,
+                };
+                entries.insert(
+                    rel.clone(),
+                    StatusEntry {
+                        path: rel.clone(),
+                        kind,
+                        executable,
+                        ignored: false,
+                        staged: idx_ch.is_some(),
+                        conflicted,
+                        index_status: idx_ch,
+                        worktree_status: wt_ch,
                     },
                 );
             }
         }
 
         Ok(entries.into_values().collect())
+    }
+
+    /// Stages content-addressed snapshots of matching worktree paths into `self.staged` (O(changed),
+    /// zero loose objects). Callers must hold an active `ctx.store.begin_write_tx()`.
+    pub fn stage_paths_in_tx(
+        &self,
+        ctx: &ReadCtx<'_>,
+        all: bool,
+        update_only: bool,
+        paths: &[String],
+    ) -> io::Result<Vec<String>> {
+        if self.readonly {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
+        }
+        let _gate = self.gate.read().unwrap();
+        let status_entries = self.status_locked(ctx, false)?;
+        let view = self.view.read().unwrap();
+        let store = ctx.store;
+        let lfs_rules = ctx.lfs.rules_for_tree(store, &view.root)?;
+
+        let matches_path = |p: &str| {
+            paths.is_empty()
+                || paths.iter().any(|spec| {
+                    let c = spec.trim_matches('/');
+                    c.is_empty() || c == "." || p == c || p.starts_with(&format!("{c}/"))
+                })
+        };
+
+        let mut candidates: BTreeSet<String> = BTreeSet::new();
+        for e in &status_entries {
+            if e.kind == StatusKind::SubmoduleModified {
+                continue;
+            }
+            if update_only {
+                if e.kind == StatusKind::Untracked && !e.staged {
+                    continue;
+                }
+                if !paths.is_empty() && !matches_path(&e.path) {
+                    continue;
+                }
+                candidates.insert(e.path.clone());
+            } else if all || matches_path(&e.path) {
+                candidates.insert(e.path.clone());
+            }
+        }
+        // Also allow explicitly naming a path (e.g. a reverted file that is still staged) or an ignored explicit file.
+        if !all && !update_only {
+            let cur_staged = self.staged.read().unwrap();
+            for p in cur_staged.keys() {
+                if matches_path(p) {
+                    candidates.insert(p.clone());
+                }
+            }
+            drop(cur_staged);
+            for raw in paths {
+                let clean = raw.trim_matches('/');
+                if clean.is_empty() || clean == "." {
+                    continue;
+                }
+                if view.find(ctx, clean.as_bytes())?.is_some() {
+                    if let Some(Found::Upper { dir: false, .. }) = view.find(ctx, clean.as_bytes())? {
+                        candidates.insert(clean.to_string());
+                    }
+                }
+            }
+        }
+
+        let mut touched = Vec::new();
+        let mut staged = self.staged.write().unwrap();
+        for rel in candidates {
+            let pb = rel.as_bytes();
+            if let Some((mod_path, _)) = ctx.submodules.find_enclosing_module(store, &view.root, pb)? {
+                if pb.len() > mod_path.len() {
+                    continue;
+                }
+            }
+            let base_e = store.lookup_path(&view.root, pb)?;
+            match view.find(ctx, pb)? {
+                None | Some(Found::GivMarker) => {
+                    if base_e.is_some() {
+                        staged.insert(rel.clone(), StagedEntry::Delete);
+                        touched.push(rel);
+                    } else if staged.remove(&rel).is_some() {
+                        touched.push(rel);
+                    }
+                }
+                Some(Found::Lower(_)) => {
+                    // Matches HEAD cleanly -> remove any stale staged entry.
+                    if staged.remove(&rel).is_some() {
+                        touched.push(rel);
+                    }
+                }
+                Some(Found::Upper { dir: true, .. }) => {}
+                Some(Found::Upper { dir: false, .. }) => {
+                    let real = self.real(pb);
+                    let Ok(meta) = fs::symlink_metadata(&real) else {
+                        continue;
+                    };
+                    if meta.file_type().is_symlink() {
+                        if let Some(ref b) = base_e {
+                            if same_blob_content(store, &real, &meta, b.kind, &b.oid, b.size)? {
+                                staged.remove(&rel);
+                                touched.push(rel);
+                                continue;
+                            }
+                        }
+                        let target = fs::read_link(&real)?;
+                        let tb = target.as_os_str().as_bytes();
+                        let oid = store.write_blob(tb)?;
+                        staged.insert(
+                            rel.clone(),
+                            StagedEntry::Set {
+                                oid,
+                                size: tb.len() as u64,
+                                executable: false,
+                                symlink: true,
+                            },
+                        );
+                        touched.push(rel);
+                        continue;
+                    }
+                    if !meta.is_file() {
+                        continue;
+                    }
+                    let executable = (meta.mode() & 0o100) != 0;
+                    let is_lfs = lfs_rules.matches(pb);
+                    if let Some(ref b) = base_e {
+                        if same_blob_content_with_lfs(store, &real, &meta, b.kind, &b.oid, b.size, is_lfs)? {
+                            staged.remove(&rel);
+                            touched.push(rel);
+                            continue;
+                        }
+                    }
+                    let (oid, size) = if is_lfs {
+                        let ptr = ctx.lfs.store_file(&real)?;
+                        let ptr_bytes = lfs::format_pointer(&ptr.sha256, ptr.size);
+                        let oid = store.write_blob(&ptr_bytes)?;
+                        (oid, ptr_bytes.len() as u64)
+                    } else {
+                        let mut f = OpenOptions::new()
+                            .read(true)
+                            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                            .open(&real)?;
+                        if !f.metadata()?.file_type().is_file() {
+                            continue;
+                        }
+                        let mut bytes = Vec::with_capacity(meta.len() as usize);
+                        f.read_to_end(&mut bytes)?;
+                        if pb.ends_with(b"/.gitattributes") || pb == b".gitattributes" {
+                            let violations = admission::check_attributes_bytes(&rel, &bytes);
+                            if !violations.is_empty() {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    format!("admission rejected: {}: {}", violations[0].path, violations[0].reason),
+                                ));
+                            }
+                        }
+                        let oid = store.write_blob(&bytes)?;
+                        (oid, bytes.len() as u64)
+                    };
+                    staged.insert(
+                        rel.clone(),
+                        StagedEntry::Set {
+                            oid,
+                            size,
+                            executable,
+                            symlink: false,
+                        },
+                    );
+                    touched.push(rel);
+                }
+            }
+        }
+        drop(staged);
+        store.sync_slab()?;
+        self.save_staged()?;
+        Ok(touched)
+    }
+
+    /// Builds an immutable `Snapshot` strictly from `HEAD` patched with `self.staged` content blobs,
+    /// leaving any newer unstaged edits in `upper/` completely untouched.
+    pub fn snapshot_staged_in_tx(
+        &self,
+        ctx: &ReadCtx<'_>,
+        meta_store: &MetaStore,
+        label: Option<String>,
+    ) -> io::Result<Snapshot> {
+        let _gate = self.gate.read().unwrap();
+        let view = self.view.read().unwrap();
+        let base_commit = view.base;
+        let base_tree = view.root;
+        let store = ctx.store;
+        let staged = self.staged.read().unwrap();
+
+        let mut changes = Vec::new();
+        let mut patches = Vec::new();
+        for (rel, se) in staged.iter() {
+            let pb = rel.as_bytes();
+            let base_e = store.lookup_path(&base_tree, pb)?;
+            match se {
+                StagedEntry::Delete => {
+                    if base_e.is_some() {
+                        changes.push(SnapshotDelta::Delete { path: rel.clone() });
+                        patches.push(TreePatch::Delete { path: pb.to_vec() });
+                    }
+                }
+                StagedEntry::Set {
+                    oid,
+                    size,
+                    executable,
+                    symlink,
+                } => {
+                    let kind = se.kind().unwrap_or(EntryKind::File);
+                    if base_e.as_ref().is_some_and(|b| b.kind == kind && b.oid == *oid) {
+                        continue;
+                    }
+                    changes.push(SnapshotDelta::Set {
+                        path: rel.clone(),
+                        executable: *executable,
+                        symlink: *symlink,
+                        oid: *oid,
+                        size: *size,
+                    });
+                    patches.push(TreePatch::Set {
+                        path: pb.to_vec(),
+                        kind,
+                        oid: *oid,
+                        size: *size,
+                    });
+                }
+            }
+        }
+        let tree_oid = if patches.is_empty() {
+            base_tree
+        } else {
+            store.patch_tree(base_tree, &patches)?
+        };
+        store.sync_slab()?;
+        meta_store.put_snapshot(Snapshot {
+            id: String::new(),
+            base_commit,
+            base_tree,
+            tree_oid: Some(tree_oid),
+            changes,
+            workspace: self.name.clone(),
+            label,
+            created_at: now_unix(),
+        })
     }
 
     /// Creates an immutable CitC-style `Snapshot` from the workspace's O(changed) overlay.

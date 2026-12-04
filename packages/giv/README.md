@@ -66,14 +66,17 @@ packages/giv/src/
    - In-process `giv blame` and `giv describe` (using batch-imported `refs/tags/*`) require zero real `.git` directory.
 
 5. **Tier-2 `git` Compatibility Shim (`src/git_shim/`)**:
-   - Multi-call binary (`git -> giv` on `PATH`): transparently `execvp`s real `/usr/bin/git` outside giv workspaces or inside nested `git init` test repos.
-   - Read-only commands (`rev-parse`, `status`, `diff`, `ls-files`, `log`, `show`, `cat-file`, `ls-tree`, `merge-base`, `rev-list`, `check-ignore`, `symbolic-ref`, `branch`, `show-ref`, `for-each-ref`, `tag`, `describe`, `blame`, `config`, `archive`, `count-objects`, `grep`) work in milliseconds in all workspaces.
-   - **Agent workspaces** (`human: false`): mutating `git` commands remain strictly blocked with exit code 2.
-   - **Human workspaces** (`human: true` or `GIV_GIT_SHIM_MODE=human`): mutating `git` commands (`add`, `commit`, `switch`, `checkout`, `restore`, `reset`, `branch`, `tag`, `stash`, `cherry-pick`, `merge`, `push`, `pull`, `fetch`, `mv`, `rm`) translate cleanly to `givd` RPCs.
+   - Multi-call binary (`git -> giv` on `PATH`, auto-maintained by `giv open` at `~/.local/share/giv/shim/git`): transparently `execvp`s real `/usr/bin/git` outside giv workspaces or inside nested `git init` test repos.
+   - Read-only commands (`rev-parse`, `status`, `diff`, `ls-files`, `log`, `show`, `cat-file`, `ls-tree`, `merge-base`, `rev-list`, `check-ignore`, `symbolic-ref`, `branch`, `show-ref`, `for-each-ref`, `tag`, `describe`, `blame`, `config`, `archive`, `count-objects`, `grep`, `remote`) work in milliseconds in all workspaces.
+   - **Agent workspaces** (`human: false`): keep one-shot `giv commit -m "..."` without staging, and mutating `git` commands remain strictly blocked with exit code 2.
+   - **Human workspaces** (`human: true` or `GIV_GIT_SHIM_MODE=human`): full Git-aligned content-addressed staging (`MM`/`AM`/`AD` two-column status, separated `diff --cached` vs `diff`, strict staging on commit unless `-a` or paths given, interactive `$GIT_EDITOR`/`$VISUAL`/`$EDITOR` when `-m` omitted) and full mutating `git` commands (`add`, `commit`, `switch`, `checkout`, `restore`, `reset`, `branch`, `tag`, `stash`, `cherry-pick`, `merge`, `rebase`, `revert`, `clean`, `push`, `pull`, `fetch`, `mv`, `rm`) translated cleanly to `givd` RPCs.
 
 ## Human Daily-Coding Quickstart
 
 ```bash
+# Put giv's git shim ahead of /usr/bin/git (created automatically by `giv open`):
+export PATH="$HOME/.local/share/giv/shim:$PATH"
+
 # Open any local Git repo (including 3fs-vnext with submodules & LFS):
 # auto-initializes repo metadata, imports tags, starts/reuses a background givd,
 # and prints the mounted human workspace path (defaults to /tmp/giv-mnt-$UID/...).
@@ -84,18 +87,20 @@ giv daemon status
 giv ws create feat-ec --branch feat-ec
 cd "$(giv ws path feat-ec)"
 
-# Daily coding with either `giv` or standard `git` commands (via bin/giv-shim on PATH):
-giv status
-giv stage src/foo.cc
-giv diff --staged
-giv commit -m "fix foo"
-giv commit --amend -m "fix foo cleanly"
-giv stash push -m "wip" && giv stash pop
-giv merge main                 # writes <<<<<<< markers on conflict
-giv resolve src/foo.cc         # verifies markers cleared (or --ours / --theirs)
-giv blame -L 1,20 CMakeLists.txt
-giv describe --tags --long
-giv push --as refs/heads/feat-ec
+# Daily coding with standard `git` commands (or equivalent `giv` subcommands):
+git status
+git add src/foo.cc             # content-addressed O(changed) staging
+git diff --cached              # HEAD vs staged blobs
+git diff                       # staged index vs live working tree
+git commit                     # launches $GIT_EDITOR / $VISUAL / $EDITOR / vi (or -m / -a)
+git commit --amend             # edits message or amends with staged changes
+git stash push -m "wip" && git stash pop
+git rebase main                # clean replay or conflict markers -> git add -> --continue / --abort
+git merge other                # writes <<<<<<< markers on conflict -> git add -> git commit
+git revert HEAD~1              # workspace-scoped revert (or -n)
+git clean -nd && git clean -fd # dry-run / clean untracked (protects staged files)
+git remote -v
+git push origin HEAD:refs/heads/feat-ec
 ```
 
 Environment overrides for human daemon paths:

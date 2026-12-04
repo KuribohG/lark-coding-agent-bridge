@@ -199,28 +199,29 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
         return format_diff_response(&shared.store, &entries, None, mode);
     }
 
-    // Case 2: working tree (or staged subset) vs `rev_a` (or workspace base when `rev_a` is None).
+    // Case 2: working tree vs index / `rev_a`, or staged index vs `rev_a` (default HEAD).
     let wn = ws_name.ok_or_else(|| bad("workspace is required for working-tree diff"))?;
     let ws = find_ws(shared, wn)?;
     let _gate = ws.gate.read().unwrap();
-    let staged_set = ws.staged.read().unwrap().clone();
-    if staged_only && staged_set.is_empty() {
-        return Ok(json!({ "changed": false, "entries": [], "text": "" }));
-    }
+    let staged_map = ws.staged.read().unwrap().clone();
+    let ws_root = ws.view.read().unwrap().root;
 
     let base_tree = match rev_a {
         Some(a) => {
             let oid = resolve_rev_spec(shared, Some(wn), a)?;
             shared.store.commit_tree(&oid)?
         }
-        None => ws.view.read().unwrap().root,
+        None => ws_root,
     };
 
-    let ws_root = ws.view.read().unwrap().root;
+    if staged_only && base_tree == ws_root && staged_map.is_empty() {
+        return Ok(json!({ "changed": false, "entries": [], "text": "" }));
+    }
+
     let mut entries_map: BTreeMap<String, (String, Option<Oid>, Option<u32>, Option<u32>, Option<Vec<u8>>)> =
         BTreeMap::new();
 
-    if !staged_only && base_tree != ws_root {
+    if base_tree != ws_root {
         for d in merge::diff_trees(&shared.store, Some(&base_tree), Some(&ws_root))? {
             let new_bytes = match d.new_oid {
                 Some(oid) => Some(shared.store.blob(&oid)?.to_vec()),
@@ -230,21 +231,97 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
         }
     }
 
-    let ctx = shared.read_ctx();
-    for st in ws.status_locked(&ctx, false)? {
-        if st.kind == StatusKind::SubmoduleModified {
-            continue;
+    if staged_only {
+        // Diff `base_tree` (rev_a or HEAD) against content-addressed staged index snapshots.
+        for (path, se) in &staged_map {
+            let base_e = shared.store.lookup_path(&base_tree, path.as_bytes())?;
+            match se {
+                crate::workspace::StagedEntry::Delete => {
+                    if let Some(be) = base_e {
+                        entries_map.insert(
+                            path.clone(),
+                            ("D".into(), Some(be.oid), Some(be.kind.git_mode()), None, None),
+                        );
+                    } else {
+                        entries_map.remove(path);
+                    }
+                }
+                crate::workspace::StagedEntry::Set { oid, .. } => {
+                    let kind = se.kind().unwrap_or(EntryKind::File);
+                    let bytes = shared.store.blob(oid)?.to_vec();
+                    let status = if base_e.is_some() { "M" } else { "A" };
+                    entries_map.insert(
+                        path.clone(),
+                        (
+                            status.into(),
+                            base_e.as_ref().map(|e| e.oid),
+                            base_e.as_ref().map(|e| e.kind.git_mode()),
+                            Some(kind.git_mode()),
+                            Some(bytes),
+                        ),
+                    );
+                }
+            }
         }
-        if staged_only {
-            if !staged_set.contains(&st.path) {
+    } else if rev_a.is_none() {
+        // Unstaged `git diff` (no rev_a): compare index (`staged_map` overriding HEAD) vs live worktree.
+        let ctx = shared.read_ctx();
+        for st in ws.status_locked(&ctx, false)? {
+            if st.kind == StatusKind::SubmoduleModified {
                 continue;
             }
-        } else if st.kind == StatusKind::Untracked {
-            continue;
+            let Some(wt_ch) = st.worktree_status else {
+                // Worktree matches index cleanly -> not part of unstaged diff!
+                continue;
+            };
+            if wt_ch == '?' {
+                continue;
+            }
+            let pb = st.path.as_bytes();
+            let (idx_oid, idx_mode) = match staged_map.get(&st.path) {
+                Some(crate::workspace::StagedEntry::Delete) => continue,
+                Some(se @ crate::workspace::StagedEntry::Set { oid, .. }) => {
+                    (Some(*oid), Some(se.kind().unwrap_or(EntryKind::File).git_mode()))
+                }
+                None => match shared.store.lookup_path(&ws_root, pb)? {
+                    Some(be) => (Some(be.oid), Some(be.kind.git_mode())),
+                    None => continue,
+                },
+            };
+            if wt_ch == 'D' {
+                entries_map.insert(st.path, ("D".into(), idx_oid, idx_mode, None, None));
+                continue;
+            }
+            let live = match read_upper_diff_bytes(&ws.real(pb))? {
+                Some(pair) => Some(pair),
+                None => shared
+                    .store
+                    .lookup_path(&ws_root, pb)?
+                    .and_then(|be| shared.store.blob(&be.oid).ok().map(|b| (b.to_vec(), be.kind))),
+            };
+            let Some((bytes, kind)) = live else {
+                continue;
+            };
+            entries_map.insert(
+                st.path,
+                ("M".into(), idx_oid, idx_mode, Some(kind.git_mode()), Some(bytes)),
+            );
         }
-        let base_e = shared.store.lookup_path(&base_tree, st.path.as_bytes())?;
-        match st.kind {
-            StatusKind::Deleted => {
+    } else {
+        // Explicit `git diff <rev_a>` (e.g. `git diff HEAD`): compare `<rev_a>` directly vs live worktree.
+        let ctx = shared.read_ctx();
+        for st in ws.status_locked(&ctx, false)? {
+            if st.kind == StatusKind::SubmoduleModified {
+                continue;
+            }
+            if st.index_status == Some('?') && st.worktree_status == Some('?') {
+                continue;
+            }
+            let pb = st.path.as_bytes();
+            let base_e = shared.store.lookup_path(&base_tree, pb)?;
+            let wt_deleted = st.worktree_status == Some('D')
+                || (st.worktree_status.is_none() && st.index_status == Some('D'));
+            if wt_deleted {
                 if let Some(be) = base_e {
                     entries_map.insert(
                         st.path,
@@ -253,24 +330,29 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
                 } else {
                     entries_map.remove(&st.path);
                 }
+                continue;
             }
-            StatusKind::Modified | StatusKind::Added | StatusKind::Untracked => {
-                let Some((bytes, kind)) = read_upper_diff_bytes(&ws.real(st.path.as_bytes()))? else {
-                    continue;
-                };
-                let status = if base_e.is_some() { "M" } else { "A" };
-                entries_map.insert(
-                    st.path,
-                    (
-                        status.into(),
-                        base_e.as_ref().map(|e| e.oid),
-                        base_e.as_ref().map(|e| e.kind.git_mode()),
-                        Some(kind.git_mode()),
-                        Some(bytes),
-                    ),
-                );
-            }
-            StatusKind::SubmoduleModified => {}
+            let live = match read_upper_diff_bytes(&ws.real(pb))? {
+                Some(pair) => Some(pair),
+                None => shared
+                    .store
+                    .lookup_path(&ws_root, pb)?
+                    .and_then(|be| shared.store.blob(&be.oid).ok().map(|b| (b.to_vec(), be.kind))),
+            };
+            let Some((bytes, kind)) = live else {
+                continue;
+            };
+            let status = if base_e.is_some() { "M" } else { "A" };
+            entries_map.insert(
+                st.path,
+                (
+                    status.into(),
+                    base_e.as_ref().map(|e| e.oid),
+                    base_e.as_ref().map(|e| e.kind.git_mode()),
+                    Some(kind.git_mode()),
+                    Some(bytes),
+                ),
+            );
         }
     }
 

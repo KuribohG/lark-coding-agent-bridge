@@ -603,6 +603,156 @@ pub fn clean_untracked(shared: &Shared, ws: &Workspace) -> io::Result<usize> {
     Ok(cleaned)
 }
 
+pub struct CleanOpts {
+    pub dry_run: bool,
+    pub dirs: bool,
+    pub include_ignored: bool,
+    pub paths: Vec<String>,
+}
+
+/// Workspace-scoped `git clean` / `giv clean`: lists (`dry_run=true`) or deletes untracked upper
+/// files (and optionally untracked directories with `dirs=true`, ignored files with `include_ignored=true`),
+/// never deleting files currently staged in `ws.staged`.
+pub fn clean_workspace(shared: &Shared, ws: &Workspace, opts: &CleanOpts) -> io::Result<Vec<String>> {
+    if ws.readonly {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
+    }
+    let gate = ws.gate.write().unwrap();
+    if ws.gone.load(Ordering::Relaxed) {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let mut view = ws.view.write().unwrap();
+    let ig = crate::ignore::IgnoreRules::load_view(&shared.store, &view, Some(&ws.upper_dir))?;
+    let staged_keys: HashSet<String> = ws.staged.read().unwrap().keys().cloned().collect();
+
+    let matches_filter = |rel: &str| -> bool {
+        opts.paths.is_empty()
+            || opts.paths.iter().any(|p| {
+                let c = p.trim_matches('/');
+                c.is_empty() || c == "." || rel == c || rel.starts_with(&format!("{c}/"))
+            })
+    };
+
+    let mut removed_files: Vec<Vec<u8>> = Vec::new();
+    let mut upper_dirs: Vec<Vec<u8>> = Vec::new();
+    for (path, is_dir) in view.uppers() {
+        if is_dir {
+            upper_dirs.push(path);
+            continue;
+        }
+        if lookup_hit(&shared.store, &view.root, &path)? != Hit::None {
+            continue;
+        }
+        let rel = String::from_utf8_lossy(&path);
+        if staged_keys.contains(rel.as_ref()) {
+            continue;
+        }
+        if !opts.include_ignored && ig.is_ignored(&rel, false) {
+            continue;
+        }
+        if !matches_filter(&rel) {
+            continue;
+        }
+        if !opts.dirs {
+            let parent = split(&path).0;
+            if !parent.is_empty()
+                && !matches!(lookup_hit(&shared.store, &view.root, parent)?, Hit::Entry(low) if low.kind.is_dir())
+            {
+                continue;
+            }
+        }
+        removed_files.push(path);
+    }
+
+    // Track originally-empty untracked directories when `-d` is passed.
+    let mut empty_untracked_dirs: Vec<Vec<u8>> = Vec::new();
+    if opts.dirs {
+        for dir in &upper_dirs {
+            if lookup_hit(&shared.store, &view.root, dir)? != Hit::None {
+                continue;
+            }
+            if !view.upper_is_empty(dir) {
+                continue;
+            }
+            let rel = String::from_utf8_lossy(dir);
+            if !opts.include_ignored && ig.is_ignored(&rel, true) {
+                continue;
+            }
+            if !matches_filter(&rel) {
+                continue;
+            }
+            empty_untracked_dirs.push(dir.clone());
+        }
+    }
+
+    removed_files.sort();
+    empty_untracked_dirs.sort();
+
+    let mut reported: Vec<String> = removed_files
+        .iter()
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect();
+    for d in &empty_untracked_dirs {
+        reported.push(format!("{}/", String::from_utf8_lossy(d)));
+    }
+    reported.sort();
+
+    if opts.dry_run || (removed_files.is_empty() && empty_untracked_dirs.is_empty()) {
+        return Ok(reported);
+    }
+
+    let mut changes = InvalChanges::default();
+    let mut emptied: BTreeMap<usize, HashSet<Vec<u8>>> = BTreeMap::new();
+    let depth = |dir: &[u8]| dir.iter().filter(|&&b| b == b'/').count() + 1;
+
+    for path in &removed_files {
+        let real = ws.real(path);
+        let _ = fs::remove_file(&real);
+        view.remove_upper(path);
+        let closed_id = {
+            let mut nodes = ws.nodes.lock().unwrap();
+            let id = nodes.peek(path);
+            nodes.orphan(path, crate::workspace::Orphan::Gone);
+            id
+        };
+        if let Some(id) = closed_id {
+            shared.files.close(id);
+        }
+        changes.name(path, false);
+        let dir = split(path).0;
+        if !dir.is_empty() {
+            emptied.entry(depth(dir)).or_default().insert(dir.to_vec());
+        }
+    }
+    for dir in &empty_untracked_dirs {
+        emptied.entry(depth(dir)).or_default().insert(dir.clone());
+    }
+
+    while let Some((_, level)) = emptied.pop_last() {
+        for dir in level {
+            if view.has_dir(&dir) && view.upper_is_empty(&dir) && ws.remove_dir(&dir).is_ok() {
+                view.remove_upper(&dir);
+                let above = split(&dir).0;
+                if !above.is_empty() {
+                    emptied.entry(depth(above)).or_default().insert(above.to_vec());
+                }
+                match lookup_hit(&shared.store, &view.root, &dir)? {
+                    Hit::Entry(low) if low.kind.is_dir() => changes.content(&dir),
+                    _ => {
+                        ws.nodes.lock().unwrap().orphan(&dir, crate::workspace::Orphan::Gone);
+                        changes.name(&dir, false);
+                    }
+                }
+            }
+        }
+    }
+
+    drop(view);
+    drop(gate);
+    let _ = tell_kernel(shared, ws, &changes, &[]);
+    Ok(reported)
+}
+
 /// Direct overlay mutation applied under `ws.gate.write()` with surgical FUSE cache invalidation.
 pub enum OverlayOp {
     Write { path: Vec<u8>, kind: EntryKind, data: Vec<u8> },
