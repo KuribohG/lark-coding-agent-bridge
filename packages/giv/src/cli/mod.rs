@@ -43,15 +43,17 @@ usage:
     giv diff [<revA> [<revB>]] [--staged] [--name-only|--name-status|--stat]
     giv snap [--label <label>] [--no-tree]
     giv snap show|list [--repo <giv-repo>|--control <sock>] [<snap_id>]
-    giv commit [-m <msg>] [--author <author>] [--amend [--no-edit]] [-a|--all] [--new] [--ignore-submodules] [<path...>]
+    giv commit [-m <msg>] [--author <author>] [--amend [--no-edit]] [-a|--all] [--new] [--parent <chg_id>] [--ignore-submodules] [<path...>]
     giv sync [<target>] [--mode reset|keep|merge]
-    giv land <change_id...> [--target <ref>] [--dry-run]
+    giv land [--stack] <change_id...> [--target <ref>] [--dry-run]
+    giv stack [show [<chg_id>] | sync <chg_id> [--onto <rev>] | reparent <chg_id> <parent_id|none>]
     giv revert <rev> [-n|--no-commit] [--target <ref>]
     giv changes [--status open|landed]
     giv log [-n <N>] [<rev>]
-    giv obs record|query [--repo <giv-repo>|--control <sock>] ...
+    giv index-history [<rev>] [-n <N>]
+    giv obs record|query [--repo <giv-repo>|--control <sock>] [--inputs <p1,p2,...>] ...
     giv op-log [-n <N>]
-    giv undo [<op_id>]
+    giv undo [--workspace] [<op_id>]
     giv stat
 
   repository & daemon plumbing:
@@ -248,9 +250,11 @@ pub fn run(args: &[String]) {
         "commit" => ops::cmd_commit(rest),
         "sync" => ops::cmd_sync(rest),
         "land" => ops::cmd_land(rest),
+        "stack" => ops::cmd_stack(rest),
         "revert" => ops::cmd_revert(rest),
         "changes" => ops::cmd_changes(rest),
         "log" => ops::cmd_log(rest),
+        "index-history" => ops::cmd_index_history(rest),
         "obs" => ops::cmd_obs(rest),
         "op-log" => ops::cmd_op_log(rest),
         "undo" => ops::cmd_undo(rest),

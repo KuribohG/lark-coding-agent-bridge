@@ -736,7 +736,7 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
         } else {
             CommitSource::FullWorkspace
         }
-    } else if amend && !staged_was_nonempty {
+    } else if amend && !staged_was_nonempty && require_staged {
         CommitSource::MessageOnlyAmend
     } else if staged_was_nonempty {
         CommitSource::StagedIndex
@@ -887,18 +887,38 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
     shared.store.sync_slab()?;
     let _ = shared.path_index.index_commit(&shared.store, &commit_oid);
 
+    let parent_change_req = opt_str(req, "parent_change").map(str::to_string);
+    if let Some(ref pc) = parent_change_req {
+        if shared.meta.get_change(pc).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("parent change `{pc}` not found"),
+            ));
+        }
+    }
     let mut change = shared.meta.get_change(&change_id).unwrap_or(Change {
         id: change_id.clone(),
         status: ChangeStatus::Open,
         workspace: Some(name.to_string()),
+        parent_change_id: parent_change_req.clone(),
         landed_oid: None,
         landed_rev: None,
         revisions: Vec::new(),
     });
+    if let Some(pc) = parent_change_req {
+        if pc != change.id && !shared.meta.has_change_ancestor(&pc, &change.id) {
+            change.parent_change_id = Some(pc);
+        }
+    }
+    let rev_base_commit = if amend {
+        head_commit.parents.first().copied().unwrap_or(base_commit)
+    } else {
+        base_commit
+    };
     let rev_no = change.revisions.len() as u32 + 1;
     change.revisions.push(ChangeRevision {
         rev: rev_no,
-        base_commit,
+        base_commit: rev_base_commit,
         commit_oid,
         tree_oid,
         snapshot_id: snap_id.clone(),

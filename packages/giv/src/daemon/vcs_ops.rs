@@ -57,6 +57,280 @@ pub(crate) fn op_change_close(shared: &Shared, req: &Value) -> io::Result<Value>
     Ok(json!({ "change": ch, "closed": 1 }))
 }
 
+/// Sets or clears `parent_change_id` on a CL (with cycle detection) for stacked changes.
+pub(crate) fn op_change_reparent(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let cid = req_str(req, "change")?;
+    let mut ch = shared
+        .meta
+        .get_change(cid)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("change `{cid}` not found")))?;
+    let parent_opt = opt_str(req, "parent").filter(|p| !p.is_empty() && *p != "none" && *p != "null");
+    if let Some(pid) = parent_opt {
+        if pid == cid {
+            return Err(bad("a change cannot be its own parent"));
+        }
+        if shared.meta.get_change(pid).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("parent change `{pid}` not found"),
+            ));
+        }
+        if shared.meta.has_change_ancestor(pid, cid) {
+            return Err(bad(format!("reparenting `{cid}` onto `{pid}` would create a cycle")));
+        }
+        ch.parent_change_id = Some(pid.to_string());
+    } else {
+        ch.parent_change_id = None;
+    }
+    shared.meta.upsert_change(ch.clone())?;
+    Ok(json!({ "change": ch }))
+}
+
+fn expected_parent_tip(shared: &Shared, ch: &Change) -> Option<Oid> {
+    let pid = ch.parent_change_id.as_deref()?;
+    let parent = shared.meta.get_change(pid)?;
+    match parent.status {
+        ChangeStatus::Landed => parent.landed_oid.or_else(|| parent.latest().map(|r| r.commit_oid)),
+        ChangeStatus::Open => parent.latest().map(|r| r.commit_oid),
+        ChangeStatus::Abandoned => None,
+    }
+}
+
+/// Returns stacked-CL topology and `needs_rebase` status for one stack or all open stacks.
+pub(crate) fn op_stack_show(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let focus = opt_str(req, "change");
+    let all = shared.meta.list_changes(None);
+    let by_id: std::collections::HashMap<String, Change> =
+        all.iter().map(|c| (c.id.clone(), c.clone())).collect();
+
+    // Find roots: either ancestor root of `focus`, or all open changes without an open parent.
+    let mut roots: Vec<String> = Vec::new();
+    if let Some(fid) = focus {
+        if !by_id.contains_key(fid) {
+            return Err(io::Error::new(io::ErrorKind::NotFound, format!("change `{fid}` not found")));
+        }
+        let mut cur = fid.to_string();
+        let mut seen = std::collections::HashSet::new();
+        while seen.insert(cur.clone()) {
+            match by_id.get(&cur).and_then(|c| c.parent_change_id.as_ref()) {
+                Some(p) if by_id.contains_key(p) => cur = p.clone(),
+                _ => break,
+            }
+        }
+        roots.push(cur);
+    } else {
+        for c in &all {
+            let has_parent_in_map = c
+                .parent_change_id
+                .as_ref()
+                .is_some_and(|p| by_id.contains_key(p));
+            if !has_parent_in_map && (c.status == ChangeStatus::Open || !shared.meta.change_children(&c.id).is_empty()) {
+                roots.push(c.id.clone());
+            }
+        }
+        roots.sort();
+    }
+
+    let mut stacks = Vec::new();
+    for root_id in roots {
+        let mut nodes = Vec::new();
+        let mut queue = std::collections::VecDeque::new();
+        let mut visited = std::collections::HashSet::new();
+        queue.push_back((root_id, 0usize));
+        while let Some((id, depth)) = queue.pop_front() {
+            if !visited.insert(id.clone()) {
+                continue;
+            }
+            let Some(ch) = by_id.get(&id) else {
+                continue;
+            };
+            let latest = ch.latest();
+            let parent_tip = expected_parent_tip(shared, ch);
+            let needs_rebase = ch.status == ChangeStatus::Open
+                && parent_tip.is_some()
+                && latest.is_some_and(|r| Some(r.base_commit) != parent_tip);
+            nodes.push(json!({
+                "id": ch.id,
+                "parent_change_id": ch.parent_change_id,
+                "depth": depth,
+                "status": ch.status,
+                "workspace": ch.workspace,
+                "rev": latest.map(|r| r.rev),
+                "base_commit": latest.map(|r| r.base_commit),
+                "commit_oid": latest.map(|r| r.commit_oid),
+                "expected_parent_tip": parent_tip,
+                "needs_rebase": needs_rebase,
+                "subject": latest.map(|r| r.message.lines().next().unwrap_or("")),
+            }));
+            let mut kids = shared.meta.change_children(&ch.id);
+            kids.sort_by(|a, b| a.id.cmp(&b.id));
+            for kid in kids {
+                queue.push_back((kid.id, depth + 1));
+            }
+        }
+        if !nodes.is_empty() {
+            stacks.push(nodes);
+        }
+    }
+
+    Ok(json!({ "stacks": stacks }))
+}
+
+/// Cascade-rebases all open descendant CLs in topological order purely in memory using rename-aware
+/// 3-way merge, preserving stable `ChangeId`s and optionally syncing attached clean workspaces.
+pub(crate) fn op_stack_sync(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let started = Instant::now();
+    let _tx = shared.store.begin_write_tx();
+    let root_cid = req_str(req, "change")?;
+    let sync_workspaces = req.get("sync_workspaces").and_then(Value::as_bool).unwrap_or(true);
+    let onto_override = match opt_str(req, "onto") {
+        Some(spec) => Some(resolve_rev_spec(shared, None, spec)?),
+        None => None,
+    };
+
+    if shared.meta.get_change(root_cid).is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("change `{root_cid}` not found"),
+        ));
+    }
+
+    let mut rebased = Vec::new();
+    let mut up_to_date = Vec::new();
+    let mut conflicts = Vec::new();
+    let mut blocked: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // BFS from root_cid down all descendants.
+    let mut queue = std::collections::VecDeque::new();
+    let mut seen = std::collections::HashSet::new();
+    queue.push_back((root_cid.to_string(), onto_override));
+
+    while let Some((cid, explicit_onto)) = queue.pop_front() {
+        if !seen.insert(cid.clone()) {
+            continue;
+        }
+        let Some(mut ch) = shared.meta.get_change(&cid) else {
+            continue;
+        };
+        if ch.parent_change_id.as_ref().is_some_and(|p| blocked.contains(p)) {
+            blocked.insert(cid.clone());
+            conflicts.push(json!({
+                "id": cid,
+                "reason": "blocked by conflicted parent change",
+            }));
+            for kid in shared.meta.change_children(&cid) {
+                queue.push_back((kid.id, None));
+            }
+            continue;
+        }
+
+        if ch.status == ChangeStatus::Open {
+            let target_base = explicit_onto.or_else(|| expected_parent_tip(shared, &ch));
+            if let (Some(new_base), Some(latest)) = (target_base, ch.latest().cloned()) {
+                if latest.base_commit == new_base {
+                    up_to_date.push(cid.clone());
+                } else {
+                    let old_base_tree = shared.store.commit_tree(&latest.base_commit)?;
+                    let new_base_tree = shared.store.commit_tree(&new_base)?;
+                    let merged = merge::merge_trees(
+                        &shared.store,
+                        Some(old_base_tree),
+                        Some(new_base_tree),
+                        Some(latest.tree_oid),
+                    )?;
+                    if !merged.conflicts.is_empty() {
+                        blocked.insert(cid.clone());
+                        conflicts.push(json!({
+                            "id": cid,
+                            "onto": new_base,
+                            "conflicts": merged.conflicts,
+                        }));
+                    } else {
+                        let orig_c = shared.store.read_commit(&latest.commit_oid)?;
+                        let new_c = CommitObj {
+                            tree: merged.tree_oid,
+                            parents: vec![new_base],
+                            author: orig_c.author,
+                            committer: orig_c.committer,
+                            message: orig_c.message,
+                            extra_headers: strip_invalid_rewritten_headers(orig_c.extra_headers),
+                        };
+                        let new_commit_oid = shared.store.write_commit(&new_c)?;
+                        let _ = shared.path_index.index_commit(&shared.store, &new_commit_oid);
+                        let next_rev = ch.revisions.len() as u32 + 1;
+                        ch.revisions.push(ChangeRevision {
+                            rev: next_rev,
+                            base_commit: new_base,
+                            commit_oid: new_commit_oid,
+                            tree_oid: merged.tree_oid,
+                            snapshot_id: latest.snapshot_id,
+                            changed_paths: latest.changed_paths,
+                            message: latest.message,
+                            author: latest.author,
+                            created_at: now_unix(),
+                        });
+                        shared.meta.upsert_change(ch.clone())?;
+
+                        // If an attached clean workspace points at the old commit, move it forward seamlessly.
+                        let mut synced_ws = false;
+                        if sync_workspaces {
+                            if let Some(ref wn) = ch.workspace {
+                                if let Ok(ws) = super::find_ws(shared, wn) {
+                                    let ws_base = ws.view.read().unwrap().base;
+                                    if ws_base == latest.commit_oid && !ws.readonly {
+                                        if let Ok(crate::setbase::SyncOutcome::Done(_)) = crate::setbase::set_base(
+                                            shared,
+                                            &ws,
+                                            new_commit_oid,
+                                            merged.tree_oid,
+                                            crate::setbase::SyncMode::Keep,
+                                            false,
+                                        ) {
+                                            if let Some(tr) = ws.target_ref.read().unwrap().clone() {
+                                                let _ = shared.meta.set_ref_cas(
+                                                    &tr,
+                                                    Some(latest.commit_oid),
+                                                    new_commit_oid,
+                                                    wn,
+                                                    "stack_sync",
+                                                    json!({ "change_id": cid }),
+                                                );
+                                            }
+                                            synced_ws = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        rebased.push(json!({
+                            "id": cid,
+                            "rev": next_rev,
+                            "old_commit": latest.commit_oid,
+                            "new_commit": new_commit_oid,
+                            "onto": new_base,
+                            "synced_workspace": synced_ws,
+                        }));
+                    }
+                }
+            }
+        }
+
+        for kid in shared.meta.change_children(&cid) {
+            queue.push_back((kid.id, None));
+        }
+    }
+
+    shared.store.sync_slab()?;
+    Ok(json!({
+        "root": root_cid,
+        "rebased": rebased,
+        "up_to_date": up_to_date,
+        "conflicts": conflicts,
+        "ms": ms(started),
+    }))
+}
+
 pub(crate) fn op_merge_tree(shared: &Shared, req: &Value) -> io::Result<Value> {
     let started = Instant::now();
     let _tx = shared.store.begin_write_tx();
@@ -211,16 +485,54 @@ pub(crate) fn op_land(shared: &Shared, req: &Value) -> io::Result<Value> {
         .map(str::to_string)
         .unwrap_or_else(|| shared.meta.default_ref());
     let dry_run = flag(req, "dry_run");
-    let items: Vec<String> = req
+    let expand_stack = flag(req, "stack");
+    let raw_items: Vec<String> = req
         .get("changes")
         .and_then(Value::as_array)
         .ok_or_else(|| bad("changes array is required"))?
         .iter()
         .filter_map(|v| v.as_str().map(str::to_string))
         .collect();
-    if items.is_empty() {
+    if raw_items.is_empty() {
         return Err(bad("changes must not be empty"));
     }
+
+    // When `stack=true`, expand each requested ChangeId to include its open ancestor CL chain
+    // in strict bottom-up topological order (parent before child).
+    let items: Vec<String> = if expand_stack {
+        let mut ordered = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for spec in &raw_items {
+            let mut chain = Vec::new();
+            let mut cur = Some(spec.clone());
+            let mut visited = std::collections::HashSet::new();
+            while let Some(id) = cur {
+                if !visited.insert(id.clone()) {
+                    break;
+                }
+                if let Some(ch) = shared.meta.get_change(&id) {
+                    if ch.status == ChangeStatus::Open {
+                        chain.push(id.clone());
+                        cur = ch.parent_change_id.clone();
+                    } else {
+                        break;
+                    }
+                } else {
+                    chain.push(id);
+                    break;
+                }
+            }
+            chain.reverse();
+            for id in chain {
+                if seen.insert(id.clone()) {
+                    ordered.push(id);
+                }
+            }
+        }
+        ordered
+    } else {
+        raw_items
+    };
 
     let orig_tip = shared
         .meta

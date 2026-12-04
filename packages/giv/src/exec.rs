@@ -97,6 +97,7 @@ pub struct ExecOptions {
     pub daemon_socket: Option<PathBuf>,
     pub writable: bool,
     pub cache_target: Option<String>,
+    pub input_paths: Vec<String>,
     pub skip_if_cached: bool,
     pub record_obs: bool,
     pub json_output: bool,
@@ -271,10 +272,19 @@ pub fn run_exec(opts: ExecOptions) -> io::Result<i32> {
         (cid, tree, None)
     };
 
-    // 1. Content-addressed observation cache lookup.
+    // 1. Content-addressed observation cache lookup (input-subset digest when `--inputs` supplied, else full `tree_oid`).
+    let (input_digest, norm_inputs) = if !opts.input_paths.is_empty() {
+        let (d, norm) = crate::meta::compute_inputs_digest(&store, &tree_oid, &opts.input_paths)?;
+        (Some(d), norm)
+    } else {
+        (None, Vec::new())
+    };
     if opts.skip_if_cached {
         if let Some(target) = opts.cache_target.as_deref() {
-            let obs_list = meta.query_observations(&tree_oid, Some(target));
+            let obs_list = match &input_digest {
+                Some(d) => meta.query_observations_by_inputs(d, Some(target)),
+                None => meta.query_observations(&tree_oid, Some(target)),
+            };
             if let Some(hit) = obs_list.last().filter(|o| o.status == "pass") {
                 if opts.json_output {
                     println!(
@@ -286,6 +296,8 @@ pub fn run_exec(opts: ExecOptions) -> io::Result<i32> {
                             "snapshot_id": snapshot_id,
                             "commit_oid": commit_oid,
                             "tree_oid": tree_oid,
+                            "input_digest": input_digest,
+                            "input_paths": norm_inputs,
                             "target": target,
                             "status": "pass",
                             "exit_code": 0,
@@ -296,8 +308,8 @@ pub fn run_exec(opts: ExecOptions) -> io::Result<i32> {
                     );
                 } else {
                     eprintln!(
-                        "giv exec: cache HIT for target={target} tree={} (obs={} recorded_at={})",
-                        tree_oid.short(12),
+                        "giv exec: cache HIT for target={target} key={} (obs={} recorded_at={})",
+                        input_digest.unwrap_or(tree_oid).short(12),
                         hit.id,
                         hit.recorded_at
                     );
@@ -523,6 +535,8 @@ pub fn run_exec(opts: ExecOptions) -> io::Result<i32> {
         let obs = Observation {
             id: crate::meta::make_obs_id(&tree_oid, &target),
             tree_oid,
+            input_digest,
+            input_paths: norm_inputs.clone(),
             snapshot_id: snapshot_id.clone(),
             change_id: None,
             target,
@@ -553,6 +567,8 @@ pub fn run_exec(opts: ExecOptions) -> io::Result<i32> {
                 "snapshot_id": snapshot_id,
                 "commit_oid": commit_oid,
                 "tree_oid": tree_oid,
+                "input_digest": input_digest,
+                "input_paths": norm_inputs,
                 "target": opts.cache_target,
                 "status": status_str,
                 "exit_code": exit_code,

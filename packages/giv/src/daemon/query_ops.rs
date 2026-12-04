@@ -64,11 +64,24 @@ pub(crate) fn op_obs_record(shared: &Shared, req: &Value, is_worker: bool) -> io
     } else {
         return Err(bad("tree, snapshot, or rev is required"));
     };
+    let raw_inputs: Vec<String> = req
+        .get("inputs")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    let (input_digest, input_paths) = if !raw_inputs.is_empty() {
+        let (d, norm) = crate::meta::compute_inputs_digest(&shared.store, &tree_oid, &raw_inputs)?;
+        (Some(d), norm)
+    } else {
+        (None, Vec::new())
+    };
     let ts = now_unix();
     let ts_ms = crate::meta::now_unix_ms();
     let obs = Observation {
         id: crate::meta::make_obs_id(&tree_oid, &target),
         tree_oid,
+        input_digest,
+        input_paths,
         snapshot_id,
         change_id,
         target,
@@ -93,6 +106,21 @@ pub(crate) fn op_obs_query(shared: &Shared, req: &Value) -> io::Result<Value> {
         shared.store.commit_tree(&oid)?
     };
     let target = opt_str(req, "target");
+    let raw_inputs: Vec<String> = req
+        .get("inputs")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    if !raw_inputs.is_empty() {
+        let (input_digest, norm) = crate::meta::compute_inputs_digest(&shared.store, &tree_oid, &raw_inputs)?;
+        let list = shared.meta.query_observations_by_inputs(&input_digest, target);
+        return Ok(json!({
+            "tree_oid": tree_oid,
+            "input_digest": input_digest,
+            "input_paths": norm,
+            "observations": list,
+        }));
+    }
     let list = shared.meta.query_observations(&tree_oid, target);
     Ok(json!({ "tree_oid": tree_oid, "observations": list }))
 }

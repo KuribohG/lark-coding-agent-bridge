@@ -1089,6 +1089,7 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
                 | "ws_stash_push"
                 | "ws_stash_apply"
                 | "ws_stash_drop"
+                | "ws_rewind"
                 | "merge_tree"
                 | "graft"
                 | "land"
@@ -1101,6 +1102,8 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
                 | "compact"
                 | "undo"
                 | "change_close"
+                | "change_reparent"
+                | "stack_sync"
         )
     {
         return Err(io::Error::new(
@@ -1142,6 +1145,9 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
         "change_list" => vcs_ops::op_change_list(shared, req),
         "change_show" => vcs_ops::op_change_show(shared, req),
         "change_close" => vcs_ops::op_change_close(shared, req),
+        "change_reparent" => vcs_ops::op_change_reparent(shared, req),
+        "stack_show" => vcs_ops::op_stack_show(shared, req),
+        "stack_sync" => vcs_ops::op_stack_sync(shared, req),
         "merge_tree" => vcs_ops::op_merge_tree(shared, req),
         "graft" => vcs_ops::op_graft(shared, req),
         "land" => vcs_ops::op_land(shared, req),

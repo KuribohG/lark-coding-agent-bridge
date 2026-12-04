@@ -166,6 +166,9 @@ pub struct Change {
     pub id: String,
     pub status: ChangeStatus,
     pub workspace: Option<String>,
+    /// Optional parent CL for stacked changes (`giv stack`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_change_id: Option<String>,
     pub landed_oid: Option<Oid>,
     pub landed_rev: Option<u64>,
     pub revisions: Vec<ChangeRevision>,
@@ -195,6 +198,10 @@ pub struct OpRecord {
 pub struct Observation {
     pub id: String,
     pub tree_oid: Oid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_digest: Option<Oid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_paths: Vec<String>,
     pub snapshot_id: Option<String>,
     pub change_id: Option<String>,
     pub target: String,
@@ -204,6 +211,47 @@ pub struct Observation {
     #[serde(default)]
     pub recorded_at_ms: i64,
     pub meta: serde_json::Value,
+}
+
+/// Computes a deterministic content-addressed digest over only the declared `input_paths`
+/// (files or directories — directories hash via their Git Merkle subtree OID in O(depth)!).
+/// Unrelated edits outside `input_paths` yield the exact same digest -> 100% TAP cache hit.
+pub fn compute_inputs_digest(
+    store: &crate::store::ObjectStore,
+    root_tree: &Oid,
+    input_paths: &[String],
+) -> io::Result<(Oid, Vec<String>)> {
+    let mut norm: Vec<String> = input_paths
+        .iter()
+        .map(|p| p.trim().trim_matches('/').to_string())
+        .filter(|p| !p.is_empty() && p != ".")
+        .collect();
+    norm.sort();
+    norm.dedup();
+    if norm.is_empty() {
+        return Ok((*root_tree, Vec::new()));
+    }
+    let mut buf = Vec::with_capacity(norm.len() * 64 + 32);
+    buf.extend_from_slice(b"giv-obs-inputs-v1\n");
+    for p in &norm {
+        match store.lookup_path(root_tree, p.as_bytes())? {
+            Some(entry) => {
+                buf.extend_from_slice(b"P\0");
+                buf.extend_from_slice(p.as_bytes());
+                buf.push(0);
+                buf.extend_from_slice(entry.kind.git_mode_bytes());
+                buf.push(0);
+                buf.extend_from_slice(entry.oid.as_bytes());
+                buf.push(b'\n');
+            }
+            None => {
+                buf.extend_from_slice(b"M\0");
+                buf.extend_from_slice(p.as_bytes());
+                buf.push(b'\n');
+            }
+        }
+    }
+    Ok((Oid::hash_git_object(ObjKind::Blob, &buf), norm))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -934,31 +982,98 @@ impl MetaStore {
             .collect()
     }
 
+    pub fn change_children(&self, parent_id: &str) -> Vec<Change> {
+        self.state
+            .read()
+            .unwrap()
+            .changes
+            .values()
+            .filter(|c| c.parent_change_id.as_deref() == Some(parent_id))
+            .cloned()
+            .collect()
+    }
+
+    pub fn has_change_ancestor(&self, start_id: &str, ancestor_id: &str) -> bool {
+        let st = self.state.read().unwrap();
+        let mut cur = Some(start_id.to_string());
+        let mut seen = HashSet::new();
+        while let Some(id) = cur {
+            if id == ancestor_id {
+                return true;
+            }
+            if !seen.insert(id.clone()) {
+                break;
+            }
+            cur = st.changes.get(&id).and_then(|c| c.parent_change_id.clone());
+        }
+        false
+    }
+
     pub fn obs_dir_for_tree(&self, tree_oid: &Oid) -> PathBuf {
         let hex = tree_oid.to_hex();
         self.meta_dir.join("obs").join(&hex[..2]).join(&hex)
     }
 
-    /// Writes an observation atomically as a per-record JSON file under `meta/obs/<aa>/<tree_oid>/<obs_id>.json`.
+    pub fn obs_dir_for_inputs(&self, input_digest: &Oid) -> PathBuf {
+        let hex = input_digest.to_hex();
+        self.meta_dir.join("obs-input").join(&hex[..2]).join(&hex)
+    }
+
+    /// Writes an observation atomically as a per-record JSON file under `meta/obs/<aa>/<tree_oid>/<obs_id>.json`
+    /// and (when `input_digest` is set) also under `meta/obs-input/<aa>/<input_digest>/<obs_id>.json`.
     /// Safe for lock-free concurrent writes from multiple remote nodes (HFAI / DSec) over 3FS/Weka without
     /// touching `events.jsonl` or growing in-memory caches unboundedly.
     pub fn record_observation(&self, mut obs: Observation) -> io::Result<Observation> {
         if obs.recorded_at_ms == 0 {
             obs.recorded_at_ms = now_unix_ms();
         }
-        let dir = self.obs_dir_for_tree(&obs.tree_oid);
-        fs::create_dir_all(&dir)?;
-        let final_path = dir.join(format!("{}.json", obs.id));
-        let tmp_path = dir.join(format!("{}.tmp.{}", obs.id, tmp_suffix()));
         let data = serde_json::to_vec_pretty(&obs).map_err(io::Error::other)?;
-        {
-            let mut f = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp_path)?;
-            f.write_all(&data)?;
-            f.sync_all()?;
+        let write_into = |dir: &Path| -> io::Result<()> {
+            fs::create_dir_all(dir)?;
+            let final_path = dir.join(format!("{}.json", obs.id));
+            let tmp_path = dir.join(format!("{}.tmp.{}", obs.id, tmp_suffix()));
+            {
+                let mut f = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp_path)?;
+                f.write_all(&data)?;
+                f.sync_all()?;
+            }
+            fs::rename(&tmp_path, &final_path)?;
+            sync_dir(dir);
+            Ok(())
+        };
+        write_into(&self.obs_dir_for_tree(&obs.tree_oid))?;
+        if let Some(ref digest) = obs.input_digest {
+            write_into(&self.obs_dir_for_inputs(digest))?;
         }
-        fs::rename(&tmp_path, &final_path)?;
-        sync_dir(&dir);
         Ok(obs)
+    }
+
+    pub fn query_observations_by_inputs(&self, input_digest: &Oid, target: Option<&str>) -> Vec<Observation> {
+        let mut by_id: BTreeMap<String, Observation> = BTreeMap::new();
+        let dir = self.obs_dir_for_inputs(input_digest);
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if p.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                if let Ok(bytes) = fs::read(&p) {
+                    if let Ok(o) = serde_json::from_slice::<Observation>(&bytes) {
+                        if o.input_digest == Some(*input_digest) && target.is_none_or(|t| o.target == t) {
+                            by_id.insert(o.id.clone(), o);
+                        }
+                    }
+                }
+            }
+        }
+        let mut out: Vec<Observation> = by_id.into_values().collect();
+        out.sort_by(|a, b| {
+            a.recorded_at
+                .cmp(&b.recorded_at)
+                .then_with(|| a.recorded_at_ms.cmp(&b.recorded_at_ms))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        out
     }
 
     pub fn query_observations(&self, tree_oid: &Oid, target: Option<&str>) -> Vec<Observation> {
@@ -1473,6 +1588,8 @@ mod tests {
         let obs = Observation {
             id: make_id("obs", &[tree.as_bytes(), b"unit", &1234i64.to_le_bytes()]),
             tree_oid: tree,
+            input_digest: None,
+            input_paths: Vec::new(),
             snapshot_id: Some("snap_test123".into()),
             change_id: None,
             target: "unit-tests".into(),
@@ -1529,6 +1646,7 @@ mod tests {
             id: "chg_open1".into(),
             status: ChangeStatus::Open,
             workspace: Some("w1".into()),
+            parent_change_id: None,
             landed_oid: None,
             landed_rev: None,
             revisions: vec![ChangeRevision {
@@ -1628,6 +1746,7 @@ mod tests {
             id: "chg_landed".into(),
             status: ChangeStatus::Landed,
             workspace: Some("w1".into()),
+            parent_change_id: None,
             landed_oid: Some(c2),
             landed_rev: Some(1),
             revisions: vec![ChangeRevision {
@@ -1665,6 +1784,8 @@ mod tests {
         let obs_early = Observation {
             id: "obs_early".into(),
             tree_oid: t2,
+            input_digest: None,
+            input_paths: Vec::new(),
             snapshot_id: None,
             change_id: None,
             target: "ci".into(),
@@ -1677,6 +1798,8 @@ mod tests {
         let obs_late = Observation {
             id: "obs_late".into(),
             tree_oid: t2,
+            input_digest: None,
+            input_paths: Vec::new(),
             snapshot_id: None,
             change_id: None,
             target: "ci".into(),
@@ -1773,6 +1896,76 @@ mod tests {
         assert_eq!(resolved.id, stash.id);
         assert!(reopened.drop_stash(&stash.id).unwrap());
         assert!(reopened.list_stashes(None).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn input_subset_obs_hits_across_unrelated_edits_and_misses_on_input_edit() {
+        use crate::store::{EntryKind, ObjectStore, TreePatch};
+        let dir = std::env::temp_dir().join(format!("giv-meta-obs-inputs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("objects")).unwrap();
+
+        let store = ObjectStore::open(&dir.join("objects"), None).unwrap();
+        let meta = MetaStore::init(&dir, RepoConfig::default()).unwrap();
+        let empty = store.empty_tree_oid().unwrap();
+
+        let b_lib = store.write_blob(b"pub fn add(a: i32, b: i32) -> i32 { a + b }\n").unwrap();
+        let b_doc1 = store.write_blob(b"readme v1\n").unwrap();
+        let b_doc2 = store.write_blob(b"readme v2 edited\n").unwrap();
+        let b_lib2 = store.write_blob(b"pub fn add(a: i32, b: i32) -> i32 { a + b + 1 }\n").unwrap();
+
+        let t1 = store
+            .patch_tree(
+                empty,
+                &[
+                    TreePatch::Set { path: b"pkg/lib.rs".to_vec(), kind: EntryKind::File, oid: b_lib, size: 44 },
+                    TreePatch::Set { path: b"docs/readme.md".to_vec(), kind: EntryKind::File, oid: b_doc1, size: 10 },
+                ],
+            )
+            .unwrap();
+        // t2 changes ONLY docs/readme.md (unrelated to `pkg/`).
+        let t2 = store
+            .patch_tree(
+                t1,
+                &[TreePatch::Set { path: b"docs/readme.md".to_vec(), kind: EntryKind::File, oid: b_doc2, size: 17 }],
+            )
+            .unwrap();
+        // t3 changes `pkg/lib.rs`.
+        let t3 = store
+            .patch_tree(
+                t2,
+                &[TreePatch::Set { path: b"pkg/lib.rs".to_vec(), kind: EntryKind::File, oid: b_lib2, size: 48 }],
+            )
+            .unwrap();
+
+        let inputs = vec!["pkg".to_string()];
+        let (d1, norm1) = compute_inputs_digest(&store, &t1, &inputs).unwrap();
+        let (d2, _) = compute_inputs_digest(&store, &t2, &inputs).unwrap();
+        let (d3, _) = compute_inputs_digest(&store, &t3, &inputs).unwrap();
+        assert_ne!(t1, t2);
+        assert_eq!(d1, d2, "unrelated edit outside `pkg` must yield identical input_digest");
+        assert_ne!(d2, d3, "edit inside `pkg` must change input_digest");
+
+        meta.record_observation(Observation {
+            id: make_obs_id(&t1, "pkg-unit"),
+            tree_oid: t1,
+            input_digest: Some(d1),
+            input_paths: norm1,
+            snapshot_id: None,
+            change_id: None,
+            target: "pkg-unit".into(),
+            status: "pass".into(),
+            duration_ms: 42,
+            recorded_at: 1000,
+            recorded_at_ms: 1_000_000,
+            meta: serde_json::json!({}),
+        })
+        .unwrap();
+
+        assert_eq!(meta.query_observations_by_inputs(&d2, Some("pkg-unit")).len(), 1);
+        assert!(meta.query_observations_by_inputs(&d3, Some("pkg-unit")).is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

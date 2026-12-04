@@ -537,6 +537,17 @@ pub(crate) fn cmd_exec(args: &[String]) {
 
     let mode = exec::ExecMode::parse(get_opt(opt_args, "--mode").unwrap_or("auto")).unwrap_or_else(|e| die(e));
     let threads: usize = parse_opt(opt_args, "--threads", 16);
+    let mut input_paths = collect_inputs_arg(opt_args);
+    if let Some(ifile) = get_opt(opt_args, "--inputs-file") {
+        let text = std::fs::read_to_string(ifile)
+            .unwrap_or_else(|e| die(format!("cannot read --inputs-file `{ifile}`: {e}")));
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                input_paths.push(trimmed.to_string());
+            }
+        }
+    }
 
     let opts = exec::ExecOptions {
         repo_dir,
@@ -546,6 +557,7 @@ pub(crate) fn cmd_exec(args: &[String]) {
         daemon_socket: get_opt(opt_args, "--daemon-socket").map(PathBuf::from),
         writable: has_flag(opt_args, "--writable"),
         cache_target: get_opt(opt_args, "--cache-target").map(str::to_string),
+        input_paths,
         skip_if_cached: has_flag(opt_args, "--skip-if-cached"),
         record_obs: has_flag(opt_args, "--record-obs"),
         json_output: has_flag(opt_args, "--json"),
@@ -613,7 +625,10 @@ pub(crate) fn cmd_commit(args: &[String]) {
             None
         }
     });
-    let paths = positional(args, &["--control", "--ws", "--token", "-m", "--message", "--author"]);
+    let paths = positional(
+        args,
+        &["--control", "--ws", "--token", "-m", "--message", "--author", "--parent"],
+    );
     let resp = rpc_call_ctx(
         &ctx,
         json!({
@@ -622,6 +637,7 @@ pub(crate) fn cmd_commit(args: &[String]) {
             "message": msg,
             "author": author,
             "new_change": has_flag(args, "--new"),
+            "parent_change": get_opt(args, "--parent"),
             "amend": amend,
             "all": has_flag(args, "--all") || has_flag(args, "-a"),
             "allow_empty": has_flag(args, "--allow-empty"),
@@ -660,10 +676,84 @@ pub(crate) fn cmd_land(args: &[String]) {
             "changes": pos,
             "target": get_opt(args, "--target"),
             "dry_run": has_flag(args, "--dry-run"),
+            "stack": has_flag(args, "--stack"),
         }),
     )
     .unwrap_or_else(|e| die(e));
     println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+}
+
+pub(crate) fn cmd_stack(args: &[String]) {
+    let ctx = discover_ctx(args);
+    let sub = args.first().map(String::as_str).unwrap_or("show");
+    let (action, rest) = match sub {
+        "show" | "sync" | "reparent" => (sub, &args[1..]),
+        _ => ("show", args),
+    };
+    let resp = match action {
+        "show" => {
+            let pos = positional(rest, &["--control", "--ws", "--token"]);
+            rpc_call_ctx(&ctx, json!({ "op": "stack_show", "change": pos.first() }))
+        }
+        "sync" => {
+            let pos = positional(rest, &["--control", "--ws", "--token", "--onto"]);
+            let chg = pos.first().unwrap_or_else(|| die("stack sync requires <change_id>"));
+            rpc_call_ctx(
+                &ctx,
+                json!({
+                    "op": "stack_sync",
+                    "change": chg,
+                    "onto": get_opt(rest, "--onto"),
+                    "sync_workspaces": !has_flag(rest, "--no-sync-workspaces"),
+                }),
+            )
+        }
+        "reparent" => {
+            let pos = positional(rest, &["--control", "--ws", "--token"]);
+            let chg = pos.first().unwrap_or_else(|| die("stack reparent requires <change_id> <parent_id|none>"));
+            let parent = pos.get(1).map(String::as_str);
+            rpc_call_ctx(&ctx, json!({ "op": "change_reparent", "change": chg, "parent": parent }))
+        }
+        _ => die("usage: giv stack [show [<chg>] | sync <chg> [--onto <rev>] | reparent <chg> <parent|none>]"),
+    }
+    .unwrap_or_else(|e| die(e));
+    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+}
+
+pub(crate) fn cmd_index_history(args: &[String]) {
+    let ctx = discover_ctx(args);
+    let limit: u64 = parse_opt(args, "-n", 5000);
+    let pos = positional(args, &["--control", "--ws", "--token", "-n"]);
+    let rev = pos.first().map(String::as_str).unwrap_or("HEAD");
+    let resp = rpc_call_ctx(
+        &ctx,
+        json!({ "op": "index_history", "workspace": ctx.ws, "rev": rev, "limit": limit }),
+    )
+    .unwrap_or_else(|e| die(e));
+    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+}
+
+fn collect_inputs_arg(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let val = if args[i] == "--inputs" {
+            i += 1;
+            args.get(i).map(String::as_str)
+        } else {
+            args[i].strip_prefix("--inputs=")
+        };
+        if let Some(v) = val {
+            for part in v.split(',') {
+                let t = part.trim();
+                if !t.is_empty() {
+                    out.push(t.to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+    out
 }
 
 pub(crate) fn cmd_revert(args: &[String]) {
@@ -768,11 +858,21 @@ pub(crate) fn cmd_obs(args: &[String]) {
                 let status = get_opt(rest, "--status").unwrap_or_else(|| die("--status required"));
                 let duration_ms: u64 = parse_opt(rest, "--duration-ms", 0);
                 let tree_oid = resolve_tree();
+                let raw_inputs = collect_inputs_arg(rest);
+                let (input_digest, input_paths) = if !raw_inputs.is_empty() {
+                    let (d, norm) = meta::compute_inputs_digest(&store, &tree_oid, &raw_inputs)
+                        .unwrap_or_else(|e| die(e));
+                    (Some(d), norm)
+                } else {
+                    (None, Vec::new())
+                };
                 let ts = meta::now_unix();
                 let ts_ms = meta::now_unix_ms();
                 let obs = meta::Observation {
                     id: meta::make_obs_id(&tree_oid, target),
                     tree_oid,
+                    input_digest,
+                    input_paths,
                     snapshot_id: get_opt(rest, "--snapshot").map(str::to_string),
                     change_id: get_opt(rest, "--change").map(str::to_string),
                     target: target.to_string(),
@@ -787,11 +887,28 @@ pub(crate) fn cmd_obs(args: &[String]) {
             }
             "query" => {
                 let tree_oid = resolve_tree();
-                let list = meta.query_observations(&tree_oid, get_opt(rest, "--target"));
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({ "tree_oid": tree_oid, "observations": list })).unwrap()
-                );
+                let raw_inputs = collect_inputs_arg(rest);
+                if !raw_inputs.is_empty() {
+                    let (d, norm) = meta::compute_inputs_digest(&store, &tree_oid, &raw_inputs)
+                        .unwrap_or_else(|e| die(e));
+                    let list = meta.query_observations_by_inputs(&d, get_opt(rest, "--target"));
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "tree_oid": tree_oid,
+                            "input_digest": d,
+                            "input_paths": norm,
+                            "observations": list
+                        }))
+                        .unwrap()
+                    );
+                } else {
+                    let list = meta.query_observations(&tree_oid, get_opt(rest, "--target"));
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({ "tree_oid": tree_oid, "observations": list })).unwrap()
+                    );
+                }
             }
             _ => die("usage: giv obs record|query ..."),
         }
@@ -804,6 +921,7 @@ pub(crate) fn cmd_obs(args: &[String]) {
             let target = get_opt(rest, "--target").unwrap_or_else(|| die("--target required"));
             let status = get_opt(rest, "--status").unwrap_or_else(|| die("--status required"));
             let duration_ms: u64 = parse_opt(rest, "--duration-ms", 0);
+            let inputs = collect_inputs_arg(rest);
             let resp = rpc_call_ctx(
                 &ctx,
                 json!({
@@ -816,12 +934,14 @@ pub(crate) fn cmd_obs(args: &[String]) {
                     "change": get_opt(rest, "--change"),
                     "rev": get_opt(rest, "--rev"),
                     "tree": get_opt(rest, "--tree"),
+                    "inputs": inputs,
                 }),
             )
             .unwrap_or_else(|e| die(e));
             println!("{}", serde_json::to_string_pretty(&resp).unwrap());
         }
         "query" => {
+            let inputs = collect_inputs_arg(rest);
             let resp = rpc_call_ctx(
                 &ctx,
                 json!({
@@ -831,6 +951,7 @@ pub(crate) fn cmd_obs(args: &[String]) {
                     "rev": get_opt(rest, "--rev").unwrap_or("HEAD"),
                     "tree": get_opt(rest, "--tree"),
                     "target": get_opt(rest, "--target"),
+                    "inputs": inputs,
                 }),
             )
             .unwrap_or_else(|e| die(e));
