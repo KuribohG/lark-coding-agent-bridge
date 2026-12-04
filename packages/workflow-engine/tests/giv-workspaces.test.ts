@@ -2,10 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { access, mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { WorkflowKernel } from '../src/engine/kernel';
+import { GivMounts } from '../src/engine/workspace-giv';
 import { workspaceCommand } from '../src/engine/workspace-process';
 import { WorkflowWorkspaces, type WorkspacePlaces } from '../src/engine/workspaces';
 import type { WorkspaceBinding, WorkspaceChange, WorkspaceLanding, WorkspaceSnapshot } from '../src/engine/workspace-types';
@@ -356,5 +357,69 @@ describe.skipIf(!mounts)('giv workspaces', () => {
     // Key remains free for another isolation or compliant base commit.
     expect(await h.op<WorkspaceBinding>('create', 'a', { isolation: 'giv', base: h.base })).toMatchObject({ status: 'ready', baseCommit: h.base });
     await expect(h.op('create', 'b', { isolation: 'overlay' })).rejects.toThrow('isolation is "worktree", "clone", "wsfs" or "giv"');
+  }, 60_000);
+
+  it('preserves repo.giv on retire when user snapshots exist and confines worker.sock in a dedicated w-<hex> dir', async () => {
+    const h = await fixture();
+    const a = await h.member('a');
+    await writeFile(join(a.ws.path, 'saved.txt'), 'snap-payload\n');
+    const marker = JSON.parse(await readFile(join(a.ws.path, '.giv-ws'), 'utf8')) as { socket: string };
+    expect(basename(dirname(marker.socket))).toMatch(/^w-[0-9a-f]{16}$/);
+    expect(marker.socket).toMatch(/\.worker\.sock$/);
+
+    const snap = await h.op<WorkspaceSnapshot>('snapshot', 'snap-keep', { workspace: a.ws.id, label: 'keep-after-retire' });
+    a.idle();
+    expect(await h.op('cleanup', 'clean-a', { workspace: a.ws.id })).toMatchObject({ removed: true });
+
+    // Daemon stopped & mount removed, yet snap.repoPath stays intact so snapshots remain usable!
+    expect((await run('pgrep', ['-f', `giv daemon .*${h.dir}/`])).stdout.trim()).toBe('');
+    expect(await exists(join(snap.repoPath, 'config.json'))).toBe(true);
+
+    // Can still mount a brand-new readonly review workspace directly from the preserved snapshot!
+    const rev = await h.op<WorkspaceBinding>('create', 'rev-after-retire', { snapshot: snap.id });
+    expect(await readFile(join(rev.path, 'saved.txt'), 'utf8')).toBe('snap-payload\n');
+    expect(await h.op('cleanup', 'clean-rev', { workspace: rev.id })).toMatchObject({ removed: true });
+  }, 60_000);
+
+  it('pins grafted check_failed commits across givd GC+restart and propagates abort errors in GivMounts', async () => {
+    const h = await fixture();
+    const check = 'const fs=require("fs");if(fs.existsSync("bad.txt"))process.exit(4)';
+    await h.op<WorkspaceLanding>('landing', 'landing-' + randomUUID(), { checks: [{ argv: [process.execPath, '-e', check] }] });
+    const a = await h.member('a'), c = await h.member('c');
+
+    await a.commit('ok.txt', 'ok\n');
+    const badRaw = await c.commit('bad.txt', 'boom\n');
+    const [rA, rC] = await Promise.all([a.land(), c.land()]);
+    expect(rA).toMatchObject({ status: 'landed' });
+    expect(rC).toMatchObject({ status: 'check_failed' });
+    const failedHead = (rC as { headCommit: string; targetCommit: string }).headCommit;
+    const failedBase = (rC as { headCommit: string; targetCommit: string }).targetCommit;
+    // Grafted commit differs from c's original commit when stacked on top of a.
+    expect(failedHead.length).toBe(40);
+    expect(badRaw.length).toBe(40);
+
+    // Run GC compaction with grace_secs=0 and kill -9 givd to verify `failedHead` is pinned by a ref!
+    const mount = c.ws.path.slice(0, c.ws.path.lastIndexOf('/'));
+    const place = JSON.parse(await readFile(`${mount}.json`, 'utf8')) as { control: string };
+    const comp = await run(binary, ['ctl', '--control', place.control, 'compact', 'gc=true', 'grace_secs=0']);
+    expect(comp.code).toBe(0);
+    expect((await run('pkill', ['-9', '-f', `giv daemon .*${h.dir}/`])).code).toBe(0);
+    await expect.poll(() => readFile(join(c.ws.path, 'shared.txt'), 'utf8').catch((e: NodeJS.ErrnoException) => e.code), { timeout: 10_000 }).toBe('ENOTCONN');
+
+    // After restart + GC, position() must still find and check out the grafted failed commit!
+    expect(await h.manager.position(h.ctx, { workspace: c.ws.id, taskId: 'c', commits: `${failedBase}..${failedHead}` }))
+      .toEqual({ worktree: 'commits', headCommit: failedHead });
+    expect(await readFile(join(c.ws.path, 'bad.txt'), 'utf8')).toBe('boom\n');
+
+    // Verify GivMounts.isAncestor / hasCommit propagate abort errors rather than silently returning false.
+    const mountsClient = new GivMounts(join(h.dir, 'worktrees'), { spawn: (cmd, argv, opts) => { throw new Error(`unexpected spawn ${cmd} ${argv.join(' ')} ${String(opts)}`); }, killTree: () => {} });
+    const aborted = new AbortController();
+    aborted.abort(new Error('caller cancelled'));
+    await expect(mountsClient.isAncestor(c.ws, h.base, failedHead, aborted.signal)).rejects.toThrow('caller cancelled');
+    await expect(mountsClient.hasCommit(c.ws, failedHead, aborted.signal)).rejects.toThrow('caller cancelled');
+    mountsClient.close();
+
+    a.idle(); c.idle();
+    for (const id of [a.ws.id, c.ws.id]) expect(await h.op('cleanup', 'clean-' + id, { workspace: id })).toMatchObject({ removed: true });
   }, 60_000);
 });

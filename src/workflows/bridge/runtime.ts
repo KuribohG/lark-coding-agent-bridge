@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import type { ModelSettings } from '../../agent/model-settings';
 import { sendRunInput } from '../../agent/execution';
 import type { RunStopReason } from '../../agent/types';
@@ -92,11 +92,16 @@ export function gitWritePaths(cwd: string): Promise<string[]> {
 /**
  * The scoped worker control socket a giv workspace needs outside its mount directory, discovered from its hidden
  * `.giv-ws` marker. Admin sockets, `repo.giv`, and the base Git object store stay completely closed to confined workers.
+ * When the worker socket lives in its own dedicated `w-<hex>` subdirectory (separate from `admin.sock`), allow that
+ * directory so confined workers keep working across a `givd` restart that recreates the socket inode.
  */
 export async function givWritePaths(cwd: string): Promise<string[]> {
   try {
     const parsed = JSON.parse(await readFile(join(cwd, '.giv-ws'), 'utf8')) as { socket?: unknown };
-    return typeof parsed.socket === 'string' && parsed.socket.trim() ? [parsed.socket.trim()] : [];
+    if (typeof parsed.socket !== 'string') return [];
+    const sock = parsed.socket.trim();
+    if (!sock || !isAbsolute(sock)) return [];
+    return /^w-[0-9a-f]{16,32}$/.test(basename(dirname(sock))) ? [dirname(sock)] : [sock];
   } catch {
     return [];
   }

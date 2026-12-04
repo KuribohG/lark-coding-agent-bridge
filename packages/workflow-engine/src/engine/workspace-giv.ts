@@ -1,10 +1,10 @@
 import type { ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, openSync, rmSync, symlinkSync } from 'node:fs';
-import { access, mkdir, readFile, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, renameSync, rmSync, symlinkSync } from 'node:fs';
+import { access, lstat, mkdir, readFile, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { tmpdir, userInfo } from 'node:os';
-import { delimiter, dirname, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { workflowDigest } from './digest';
 import type { WorkflowProcesses } from './ports';
@@ -45,6 +45,7 @@ type Answer = {
 } & Record<string, unknown>;
 
 const REQUEST_TIMEOUT_MS = 600_000;
+const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
 const START_TIMEOUT_MS = 120_000;
 const END_GRACE_MS = 5_000;
 const END_KILL_MS = 2_000;
@@ -53,6 +54,14 @@ const WATCH_MS = 15_000;
 const exists = (path: string) => access(path).then(() => true, () => false);
 const pause = (ms: number) => new Promise<void>(done => { setTimeout(done, ms); });
 
+/** Error returned explicitly by `givd` in an RPC response (`{ ok: false, error }`), as opposed to transport/abort faults. */
+export class GivRpcError extends Error {
+  constructor(readonly op: string, message: string) {
+    super(message);
+    this.name = 'GivRpcError';
+  }
+}
+
 /** The `giv` binary: WORKFLOW_GIV_COMMAND, or the one built into `bin/` beside this program. */
 function command(): string {
   const named = process.env.WORKFLOW_GIV_COMMAND;
@@ -60,6 +69,47 @@ function command(): string {
   const built = fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? '../../../../bin/giv' : '../bin/giv', import.meta.url));
   if (!existsSync(built)) throw new Error(`the giv binary is not at ${built} (it is built with the bridge where cargo is found): build packages/giv and name the binary with WORKFLOW_GIV_COMMAND`);
   return built;
+}
+
+/** Resolves a bare binary name against PATH so `dirname()` never yields `.`. */
+function resolveCommandPath(bin: string): string {
+  if (bin.includes('/')) return resolve(bin);
+  for (const dir of (process.env.PATH ?? '').split(delimiter).filter(Boolean)) {
+    const candidate = join(dir, bin);
+    if (existsSync(candidate)) return candidate;
+  }
+  return bin;
+}
+
+/** Parses a non-negative integer env var, falling back safely if missing or malformed. */
+function envInt(name: string, fallback: string, min = 0): string {
+  const raw = process.env[name]?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return fallback;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) && n >= min ? String(n) : fallback;
+}
+
+function envOptionalPosInt(name: string): string | undefined {
+  const raw = process.env[name]?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return undefined;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) && n > 0 ? String(n) : undefined;
+}
+
+function ensurePrivateDirSync(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const st = lstatSync(dir);
+  if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== userInfo().uid || (st.mode & 0o022)) {
+    throw new Error(`${dir} is not a private directory owned by this user`);
+  }
+}
+
+async function ensurePrivateDir(dir: string): Promise<void> {
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const st = await lstat(dir);
+  if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== userInfo().uid || (st.mode & 0o022)) {
+    throw new Error(`${dir} is not a private directory owned by this user`);
+  }
 }
 
 /** Finds real `/usr/bin/git` (skipping any `giv-shim` directory already on PATH). */
@@ -74,6 +124,9 @@ function findRealGit(): string | undefined {
 }
 
 function request(control: string, body: Record<string, unknown>, signal?: AbortSignal, timeoutMs = REQUEST_TIMEOUT_MS): Promise<Answer> {
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error('Workspace request aborted'));
+  }
   return new Promise((done, fail) => {
     const socket = createConnection(control);
     let text = '', settled = false;
@@ -82,14 +135,18 @@ function request(control: string, body: Record<string, unknown>, signal?: AbortS
       settled = true; clearTimeout(timer); signal?.removeEventListener('abort', abort); socket.destroy();
       if (error) fail(error); else done(answer!);
     };
-    const abort = () => settle(new Error('Workspace request aborted'));
+    const abort = () => settle(signal?.reason instanceof Error ? signal.reason : new Error('Workspace request aborted'));
     const timer = setTimeout(() => settle(new Error(`giv did not answer ${String(body.op)} in ${timeoutMs / 1000} s`)), timeoutMs);
     timer.unref(); signal?.addEventListener('abort', abort, { once: true });
-    if (signal?.aborted) abort();
+    if (signal?.aborted) { abort(); return; }
     socket.setEncoding('utf8');
     socket.once('connect', () => socket.write(JSON.stringify(body) + '\n'));
     socket.on('data', (chunk: string) => {
       text += chunk;
+      if (text.length > MAX_RESPONSE_BYTES) {
+        settle(new Error(`giv response for ${String(body.op)} exceeded ${MAX_RESPONSE_BYTES} bytes`));
+        return;
+      }
       const end = text.indexOf('\n');
       if (end < 0) return;
       try { settle(undefined, JSON.parse(text.slice(0, end)) as Answer); } catch { settle(new Error('giv answered what is not JSON')); }
@@ -110,6 +167,10 @@ function listening(control: string): Promise<boolean> {
   });
 }
 
+function daemonReady(control: string): Promise<boolean> {
+  return request(control, { op: 'stat' }, undefined, 5_000).then(ans => ans.ok === true, () => false);
+}
+
 async function endDaemon(child: ChildProcess): Promise<void> {
   if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
   const gone = new Promise<void>(done => child.once('exit', () => done()));
@@ -125,10 +186,10 @@ async function waitForDaemon(child: ChildProcess, control: string, logPath: stri
   child.once('error', error => { ended ??= error.message; });
   child.once('exit', (code, killedBy) => { exited = true; ended ??= killedBy ? `killed by ${killedBy}` : `exit code ${code}`; });
   for (const until = Date.now() + timeoutMs; Date.now() < until; await pause(50)) {
-    if (await listening(control)) return;
+    if (await daemonReady(control)) return;
     if (ended !== undefined) break;
   }
-  const why = ended ?? 'it did not start listening';
+  const why = ended ?? 'it did not become ready';
   if (!exited) await endDaemon(child);
   const said = (await readFile(logPath, 'utf8').catch(() => '')).trim().split('\n').slice(-6).join('\n').slice(-1200);
   throw new Error(`giv could not serve ${mount} (${why}): ${said || 'it logged nothing'}. It needs fusermount3 (package fuse3) on PATH.`);
@@ -147,6 +208,7 @@ export class GivMounts {
   private readonly starting = new Map<string, Promise<void>>();
   private readonly stopping = new Map<string, Promise<void>>();
   private readonly users = new Map<string, number>();
+  private readonly retirePending = new Map<string, { place: Place; keepRepo: boolean }>();
   private usable?: Promise<void>;
   private watch?: NodeJS.Timeout;
   private live?: () => ReadonlySet<string>;
@@ -196,25 +258,35 @@ export class GivMounts {
 
   /** Environment overlay for workers and checks running in a giv workspace (Tier-2 read-only `git` shim + `giv` CLI on PATH). */
   workerEnv(basePath = process.env.PATH ?? ''): Record<string, string> {
-    const bin = command();
-    const binDir = dirname(bin);
+    const bin = resolveCommandPath(command());
+    const binDir = bin.includes('/') ? dirname(bin) : '';
     let shimDir = process.env.WORKFLOW_GIV_SHIM_DIR;
     if (!shimDir || !existsSync(join(shimDir, 'git'))) {
-      const sibling = join(binDir, 'giv-shim');
-      const alt = join(binDir, 'shim');
-      if (existsSync(join(sibling, 'git'))) shimDir = sibling;
-      else if (existsSync(join(alt, 'git'))) shimDir = alt;
+      const sibling = binDir ? join(binDir, 'giv-shim') : '';
+      const alt = binDir ? join(binDir, 'shim') : '';
+      if (sibling && existsSync(join(sibling, 'git'))) shimDir = sibling;
+      else if (alt && existsSync(join(alt, 'git'))) shimDir = alt;
       else {
-        shimDir = join(tmpdir(), `bridge-giv-${userInfo().uid}`, 'shim');
-        mkdirSync(shimDir, { recursive: true, mode: 0o700 });
+        const sockBase = join(tmpdir(), `bridge-giv-${userInfo().uid}`);
+        ensurePrivateDirSync(sockBase);
+        shimDir = join(sockBase, 'shim');
+        ensurePrivateDirSync(shimDir);
         const link = join(shimDir, 'git');
-        try { rmSync(link, { force: true }); symlinkSync(bin, link); } catch { /* raced with another worker */ }
+        const tmpLink = join(shimDir, `.git.${process.pid}.${Math.random().toString(36).slice(2, 10)}`);
+        try {
+          symlinkSync(bin, tmpLink);
+          renameSync(tmpLink, link);
+        } catch {
+          try { rmSync(tmpLink, { force: true }); } catch { /* ignore */ }
+        }
       }
     }
     const realGit = findRealGit();
-    const prefix = [shimDir, binDir].filter(Boolean).join(delimiter);
+    const prefixParts = [shimDir, binDir].filter(Boolean);
+    const baseParts = basePath.split(delimiter).filter(Boolean).filter(p => !prefixParts.includes(p));
+    const mergedPath = [...prefixParts, ...baseParts].join(delimiter);
     return {
-      PATH: basePath ? `${prefix}${delimiter}${basePath}` : prefix,
+      PATH: mergedPath,
       ...(realGit ? { GIV_REAL_GIT: realGit } : {}),
     };
   }
@@ -229,16 +301,20 @@ export class GivMounts {
       try { kept = JSON.parse(await readFile(record, 'utf8')) as typeof kept; } catch { /* first use */ }
       let { repo, state, control, workerControl } = kept;
       if (typeof repo !== 'string' || typeof state !== 'string' || typeof control !== 'string' || typeof workerControl !== 'string') {
-        const sockHash = createHash('sha256').update(mount).digest('hex').slice(0, 32);
-        const sockDir = join(tmpdir(), `bridge-giv-${userInfo().uid}`);
+        const uid = userInfo().uid;
+        const sockHash = createHash('sha256').update(mount).digest('hex').slice(0, 16);
+        let sockDir = join(tmpdir(), `bridge-giv-${uid}`);
+        const candidateWorker = join(sockDir, `w-${sockHash}`, `${sockHash}.worker.sock`);
+        // Linux sockaddr_un.sun_path limit is 107 bytes + NUL; fall back to a short /tmp path when TMPDIR is deep.
+        if (Buffer.byteLength(candidateWorker) > 100) {
+          sockDir = join('/tmp', `bg-${uid}`);
+        }
         repo = typeof repo === 'string' ? repo : this.repo(ws);
         state = typeof state === 'string' ? state : this.state(ws);
         control = typeof control === 'string' ? control : join(sockDir, `${sockHash}.sock`);
         workerControl = typeof workerControl === 'string'
           ? workerControl
-          : (control as string).endsWith('.sock')
-            ? `${(control as string).slice(0, -5)}.worker.sock`
-            : `${control as string}.worker`;
+          : join(sockDir, `w-${sockHash}`, `${sockHash}.worker.sock`);
         await mkdir(dirname(record), { recursive: true, mode: 0o700 });
         await writeFile(`${record}.${process.pid}`, JSON.stringify({ repo, state, control, workerControl }) + '\n', { mode: 0o600 });
         await rename(`${record}.${process.pid}`, record);
@@ -276,12 +352,14 @@ export class GivMounts {
   close(): void { this.closed = true; clearInterval(this.watch); }
 
   private async served<T>(ws: Mounted, work: (place: Place) => Promise<T>, seedCommit?: string): Promise<T> {
+    if (this.closed) throw new Error('Workspace service is closed');
     let place = await this.place(ws);
     this.users.set(place.mount, (this.users.get(place.mount) ?? 0) + 1);
     try {
       const stopping = this.stopping.get(place.mount);
-      if (stopping) { await stopping; place = await this.place(ws); }
+      if (stopping) { await stopping; if (this.closed) throw new Error('Workspace service is closed'); place = await this.place(ws); }
       if (!await listening(place.control)) {
+        if (this.closed) throw new Error('Workspace service is closed');
         let start = this.starting.get(place.mount);
         if (!start) {
           start = this.start(place, ws.commonDir, seedCommit).finally(() => { if (this.starting.get(place.mount) === start) this.starting.delete(place.mount); });
@@ -292,29 +370,50 @@ export class GivMounts {
       return await work(place);
     } finally {
       const left = this.users.get(place.mount)! - 1;
-      if (left) this.users.set(place.mount, left); else this.users.delete(place.mount);
+      if (left) this.users.set(place.mount, left);
+      else {
+        this.users.delete(place.mount);
+        const queued = this.retirePending.get(place.mount);
+        if (queued && !this.closed && !this.stopping.has(place.mount)) {
+          this.retirePending.delete(place.mount);
+          void this.retire(queued.place, queued.keepRepo).catch(() => undefined);
+        }
+      }
     }
   }
 
   private async start(place: Place, commonDir: string, seedCommit?: string): Promise<void> {
     await this.available();
-    for (const dir of [dirname(place.mount), dirname(place.repo), dirname(place.state), dirname(place.control), dirname(place.workerControl)]) {
+    for (const dir of [dirname(place.mount), dirname(place.repo), dirname(place.state)]) {
       await mkdir(dir, { recursive: true, mode: 0o700 });
     }
-    const holds = await stat(dirname(place.control));
-    if (holds.uid !== userInfo().uid || holds.mode & 0o022) throw new Error(`${dirname(place.control)} is not a directory only this user can write to`);
+    await ensurePrivateDir(dirname(place.control));
+    await ensurePrivateDir(dirname(place.workerControl));
     if (!await exists(join(place.repo, 'config.json'))) {
-      const init = await workspaceCommand(command(), ['init', '--from-git', commonDir, '--ref', seedCommit ?? 'HEAD', '--skip-admission', place.repo],
-        '/', new AbortController().signal, 120_000, daemonEnv(), this.processes, { keep: 'tail' });
-      if (init.code) throw new Error(`giv init failed for ${place.repo}: ${(init.stderr || init.stdout).trim().slice(0, 1200)}`);
+      const staging = `${place.repo}.init.${process.pid}.${Date.now()}`;
+      await rm(staging, { recursive: true, force: true }).catch(() => undefined);
+      try {
+        const init = await workspaceCommand(command(), ['init', '--from-git', commonDir, '--ref', seedCommit ?? 'HEAD', '--skip-admission', staging],
+          '/', new AbortController().signal, 120_000, daemonEnv(), this.processes, { keep: 'tail' });
+        if (init.code) throw new Error(`giv init failed for ${place.repo}: ${(init.stderr || init.stdout).trim().slice(0, 1200)}`);
+        if (!await exists(join(place.repo, 'config.json'))) {
+          await rm(place.repo, { recursive: true, force: true }).catch(() => undefined);
+          await rename(staging, place.repo);
+        } else {
+          await rm(staging, { recursive: true, force: true }).catch(() => undefined);
+        }
+      } catch (error) {
+        await rm(staging, { recursive: true, force: true }).catch(() => undefined);
+        if (!await exists(join(place.repo, 'config.json'))) throw error;
+      }
     }
     await mkdir(place.mount, { mode: 0o700 }).catch(() => undefined);
     const log = openSync(place.log, 'a', 0o600);
-    const gcInterval = process.env.WORKFLOW_GIV_GC_INTERVAL_SECS ?? '300';
-    const snapTtl = process.env.WORKFLOW_GIV_SNAPSHOT_TTL_SECS ?? '86400';
-    const keepSnaps = process.env.WORKFLOW_GIV_KEEP_SNAPSHOTS ?? '256';
-    const compactGrace = process.env.WORKFLOW_GIV_COMPACT_GRACE_SECS ?? '3600';
-    const maxRssMb = process.env.WORKFLOW_GIV_MAX_RSS_MB;
+    const gcInterval = envInt('WORKFLOW_GIV_GC_INTERVAL_SECS', '300', 0);
+    const snapTtl = envInt('WORKFLOW_GIV_SNAPSHOT_TTL_SECS', '86400', 0);
+    const keepSnaps = envInt('WORKFLOW_GIV_KEEP_SNAPSHOTS', '256', 0);
+    const compactGrace = envInt('WORKFLOW_GIV_COMPACT_GRACE_SECS', '3600', 0);
+    const maxRssMb = envOptionalPosInt('WORKFLOW_GIV_MAX_RSS_MB');
     const daemonArgs = [
       'daemon',
       '--repo', place.repo,
@@ -342,7 +441,7 @@ export class GivMounts {
 
   private async call(place: Place, body: Record<string, unknown>, signal?: AbortSignal): Promise<Answer> {
     const answer = await request(place.control, body, signal);
-    if (answer.ok !== true) throw new Error(`giv ${String(body.op)} failed: ${String(answer.error ?? 'no reason given').slice(0, 1200)}`);
+    if (answer.ok !== true) throw new GivRpcError(String(body.op), `giv ${String(body.op)} failed: ${String(answer.error ?? 'no reason given').slice(0, 1200)}`);
     return answer;
   }
 
@@ -454,8 +553,9 @@ export class GivMounts {
       try {
         const ans = await this.call(place, { op: 'merge_base', a: older, b: newer, is_ancestor: true }, signal);
         return Boolean(ans.is_ancestor);
-      } catch {
-        return false;
+      } catch (error) {
+        if (error instanceof GivRpcError) return false;
+        throw error;
       }
     });
   }
@@ -465,8 +565,9 @@ export class GivMounts {
       try {
         const ans = await this.call(place, { op: 'merge_base', a, b }, signal);
         return typeof ans.merge_base === 'string' ? ans.merge_base : undefined;
-      } catch {
-        return undefined;
+      } catch (error) {
+        if (error instanceof GivRpcError) return undefined;
+        throw error;
       }
     });
   }
@@ -476,8 +577,9 @@ export class GivMounts {
       try {
         const ans = await this.call(place, { op: 'cat_file', spec: `${rev}^{commit}` }, signal);
         return ans.kind === 'commit';
-      } catch {
-        return false;
+      } catch (error) {
+        if (error instanceof GivRpcError) return false;
+        throw error;
       }
     });
   }
@@ -526,30 +628,67 @@ export class GivMounts {
     });
   }
 
-  async remove(ws: GivOwner, signal: AbortSignal): Promise<void> {
+  async remove(ws: GivOwner, signal: AbortSignal, options: { abandonChanges?: boolean; keepRepo?: boolean } = {}): Promise<void> {
     const place = await this.served(ws, async place => {
-      if (await this.listed(place, ws)) await this.call(place, { op: 'ws_remove', name: ws.id }, signal);
+      if (await this.listed(place, ws)) {
+        await this.call(place, {
+          op: 'ws_remove',
+          name: ws.id,
+          ...(options.abandonChanges ? { abandon_changes: true } : {}),
+        }, signal);
+      }
       return place;
     });
-    await this.retire(place);
+    await this.retire(place, Boolean(options.keepRepo));
   }
 
-  private async retire(place: Place): Promise<void> {
-    if (this.users.has(place.mount) || this.stopping.has(place.mount)) return;
+  private async retire(place: Place, keepRepo = false): Promise<void> {
+    if (this.users.has(place.mount)) {
+      const prev = this.retirePending.get(place.mount);
+      this.retirePending.set(place.mount, { place, keepRepo: Boolean(prev?.keepRepo || keepRepo) });
+      return;
+    }
+    if (this.stopping.has(place.mount)) return;
     const stop = (async () => {
-      const left = await request(place.control, { op: 'ws_list' }, undefined, 10_000).then(answer => answer.workspaces?.length ?? 0, () => undefined);
+      const left = await request(place.control, { op: 'ws_list' }, undefined, 10_000)
+        .then(answer => (answer.ok === true && Array.isArray(answer.workspaces)) ? answer.workspaces.length : undefined, () => undefined);
       if (left !== 0) return;
       await request(place.control, { op: 'shutdown' }, undefined, STOP_TIMEOUT_MS).catch(() => undefined);
-      for (const until = Date.now() + STOP_TIMEOUT_MS; Date.now() < until && await listening(place.control); await pause(50));
+      const until = Date.now() + STOP_TIMEOUT_MS;
+      let deadSince: number | undefined;
+      while (Date.now() < until) {
+        const up = await listening(place.control);
+        if (up) { deadSince = undefined; await pause(50); continue; }
+        if (!await exists(place.control)) break;
+        deadSince ??= Date.now();
+        if (Date.now() - deadSince >= 2_000) break;
+        await pause(50);
+      }
       if (await listening(place.control)) return;
+      // Wait for kernel FUSE teardown to finish before deleting state/repo; if the mountpoint is still busy, keep files intact.
+      let unmounted = !await exists(place.mount);
+      for (let i = 0; !unmounted && i < 40; i++) {
+        try { await rmdir(place.mount); unmounted = true; }
+        catch (err: unknown) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (code === 'ENOENT') { unmounted = true; break; }
+          await pause(50);
+        }
+      }
+      if (!unmounted) return;
       this.places.delete(place.mount);
-      await rmdir(place.mount).catch(() => undefined);
+      this.retirePending.delete(place.mount);
       if (place.state === this.state(place.of)) await rm(place.state, { recursive: true, force: true, maxRetries: 3 }).catch(() => undefined);
-      if (place.repo === this.repo(place.of)) await rm(place.repo, { recursive: true, force: true, maxRetries: 3 }).catch(() => undefined);
+      if (!keepRepo && place.repo === this.repo(place.of)) await rm(place.repo, { recursive: true, force: true, maxRetries: 3 }).catch(() => undefined);
       const stateParent = dirname(place.state);
       if (stateParent !== dirname(place.mount)) await rmdir(stateParent).catch(() => undefined);
       const repoParent = dirname(place.repo);
-      if (repoParent !== stateParent && repoParent !== dirname(place.mount)) await rmdir(repoParent).catch(() => undefined);
+      if (!keepRepo && repoParent !== stateParent && repoParent !== dirname(place.mount)) await rmdir(repoParent).catch(() => undefined);
+      const workerSockDir = dirname(place.workerControl);
+      if (workerSockDir !== dirname(place.control) && /^w-[0-9a-f]{16,32}$/.test(basename(workerSockDir))) {
+        await rm(place.workerControl, { force: true }).catch(() => undefined);
+        await rmdir(workerSockDir).catch(() => undefined);
+      }
       for (const file of [place.record, place.log]) await rm(file, { force: true }).catch(() => undefined);
     })().finally(() => { if (this.stopping.get(place.mount) === stop) this.stopping.delete(place.mount); });
     this.stopping.set(place.mount, stop);

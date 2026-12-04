@@ -136,6 +136,17 @@ describe.skipIf(process.platform !== 'linux')('landlock-exec', () => {
         token: 'ws_deadbeef',
       }));
       expect(await givWritePaths(dir)).toEqual(['/tmp/bridge-giv-1000/abc.worker.sock']);
+      // Dedicated per-mount w-<hex> worker socket directory is opened as a directory so workers survive givd restarts.
+      writeFileSync(join(dir, '.giv-ws'), JSON.stringify({
+        socket: '/tmp/bridge-giv-1000/w-0123456789abcdef/0123456789abcdef.worker.sock',
+        workspace: 'w1',
+        repo: '/hf3fs/repo.giv',
+        token: 'ws_deadbeef',
+      }));
+      expect(await givWritePaths(dir)).toEqual(['/tmp/bridge-giv-1000/w-0123456789abcdef']);
+      // Relative socket paths are rejected.
+      writeFileSync(join(dir, '.giv-ws'), JSON.stringify({ socket: '../escape.sock' }));
+      expect(await givWritePaths(dir)).toEqual([]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

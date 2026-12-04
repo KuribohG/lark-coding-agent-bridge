@@ -122,7 +122,12 @@ interface Candidate { ws: WorkspaceBinding; base: string; head: string; commits:
    * No worktree ran the precheck on it: the commits are the main agent's (see `submit`). A train that carries it
    * runs the precheck before its checks, as it does on outside commits before it takes them (`vet`).
    */
-  unchecked?: true }
+  unchecked?: true;
+  /**
+   * The submission's commits were boarded inside `givd`'s pack slab under `refs/giv/work/...` rather than in the
+   * source repository's `.git` (so ref cleanup and mixed/hybrid plain-git trains know where its objects live).
+   */
+  inGiv?: boolean }
 /**
  * Says so when a precheck could not run at all. The wrapper's 97 (no slot) and 75 (configure) exits say that: the
  * commits were never judged, and are submitted again rather than reworked. Its marker keeps a content red that ends
@@ -250,6 +255,8 @@ export class WorkflowWorkspaces {
   private readonly inFlight = new Map<string, Flight>();
   /** Commits whose tree this service already screened for submodules and checkout filters, one check per commit. */
   private readonly supported = new Map<string, Promise<void>>();
+  /** `(commonDir, commit)` pairs already admitted by `giv check-git`, memoized to avoid O(N) swarm-startup scans. */
+  private readonly givAdmitted = new Map<string, Promise<void>>();
   /** The look at a source checkout for uncommitted changes that is under way; see `uncommitted`. */
   private readonly looking = new Map<string, Promise<{ count: number; first: string[] }>>();
   /** The worktrees whose files are being written and how to stop each; `unwatched` when no creation waits for it. */
@@ -490,7 +497,14 @@ export class WorkflowWorkspaces {
   /** Checks that the directory is the workspace's own checkout of its repository, served again first when wsfs or giv serves it. */
   private async located(ws: WorkspaceBinding, signal: AbortSignal): Promise<WorkspaceBinding> {
     if (ws.isolation === 'giv') {
-      await this.givMounts.serve(ws);
+      try {
+        await this.givMounts.serve(ws);
+      } catch (error) {
+        if (ws.kind === 'review' && !signal.aborted) {
+          if (ws.snapshotId) await this.givMounts.createFromSnapshot(ws, ws.snapshotId, signal, true);
+          else await this.givMounts.create(ws, ws.baseCommit, signal, true);
+        } else throw error;
+      }
       const where = await realpath(ws.path);
       if (where !== this.home(ws, await realpath(this.directory))) throw new Error('Workspace path or repository identity changed');
       return ws;
@@ -1008,6 +1022,7 @@ export class WorkflowWorkspaces {
         if (current !== pinned.headCommit) {
           await this.notCheckedOut(ws, integration.targetRef, ctx.signal);
           await this.git(ws.repository, ['update-ref', '-m', `bridge-workflow: accepted integration ${accepted.id}`, integration.targetRef, pinned.headCommit, current ?? '0'.repeat(pinned.headCommit.length)], ctx.signal);
+          await this.syncGivTargetRef(ws, integration.targetRef, pinned.headCommit, ctx.signal);
           // A script may integrate onto the branch that members also land on: the queue vouches for this commit too.
           if (this.record<LandingHead>(op.workflow, this.headKey(ws.commonDir))?.targetRef === integration.targetRef) this.putHead(ws, { targetRef: integration.targetRef, head: pinned.headCommit });
         }
@@ -1048,6 +1063,7 @@ export class WorkflowWorkspaces {
         await this.worktree(ws, ['remove', '--force', ws.path], ctx.signal);
       } else await rm(ws.path, { recursive: true, force: true, maxRetries: 3 });
       this.putWorkspace({ ...ws, status: 'removed' });
+      if (ws.kind === 'task') await this.retireTrain(ws, ctx.signal);
       return { workspace: ws.id, removed: true };
     }
     // A clone or a wsfs workspace whose removal was interrupted may be half deleted; nothing in it is needed, so the removal is finished.
@@ -1059,6 +1075,7 @@ export class WorkflowWorkspaces {
         if (listed.split('\n').includes(`worktree ${ws.path}`)) throw new Error('Missing worktree is still registered; preserve for recovery');
       }
       this.putWorkspace({ ...ws, status: 'removed', busy: undefined });
+      if (ws.kind === 'task') await this.retireTrain(ws, ctx.signal);
       return { workspace: ws.id, removed: true };
     }
     this.idle(ws, ctx);
@@ -1080,12 +1097,40 @@ export class WorkflowWorkspaces {
     } finally { this.end(ws, token); }
   }
 
+  /** Whether the workflow holds user-captured `WorkspaceSnapshot` records backed by this giv repository. */
+  private hasGivSnapshots(ws: Pick<WorkspaceBinding, 'workflowId' | 'commonDir'>): boolean {
+    const snaps = this.db.prepare("SELECT data FROM workspace_records WHERE workflow=? AND kind='snapshot'").all(ws.workflowId) as Array<{ data: string }>;
+    for (const row of snaps) {
+      const snap = JSON.parse(row.data) as WorkspaceSnapshot;
+      const src = this.db.prepare("SELECT data FROM workspace_records WHERE id=? AND workflow=? AND kind='workspace'").get(snap.workspaceId, ws.workflowId) as { data: string } | undefined;
+      if (src && (JSON.parse(src.data) as WorkspaceBinding).commonDir === ws.commonDir) return true;
+    }
+    return false;
+  }
+
+  /** Wraps giv daemon calls inside the landing train so transient daemon restarts trigger `drive()`'s retry backoff. */
+  private async givTrainCall<T>(work: () => Promise<T>): Promise<T> {
+    try { return await work(); }
+    catch (error) {
+      if (this.stopping.signal.aborted || error instanceof GitFailure) throw error;
+      throw new GitFailure(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  /** Keeps `targetRef` mirrored inside `givd` whenever the workflow has a giv mount for `ws`'s repository. */
+  private async syncGivTargetRef(ws: Pick<WorkspaceBinding, 'workflowId' | 'commonDir'>, targetRef: string, head: string, signal: AbortSignal): Promise<void> {
+    if (this.closed || !await this.givMounts.used(ws)) return;
+    await this.givMounts.setRef(this.trainOwner(ws), targetRef, head, signal).catch(() => undefined);
+  }
+
   /** Removes a workspace that is not a plain worktree, with everything in it. */
   private async drop(ws: WorkspaceBinding, signal: AbortSignal): Promise<void> {
     // wsfs removes the workspace's files and its worktree record, and stops serving once its mount has no workspace.
     if (ws.isolation === 'wsfs') { await this.mounts.remove(ws, signal); return; }
     if (ws.isolation === 'giv') {
-      await this.givMounts.remove(ws, signal);
+      if (await this.givMounts.used(ws)) {
+        await this.givMounts.remove(ws, signal, { abandonChanges: true, keepRepo: this.hasGivSnapshots(ws) });
+      }
       await this.git(ws.repository, ['update-ref', '-d', this.givRef(ws)], signal, true);
       return;
     }
@@ -1103,9 +1148,20 @@ export class WorkflowWorkspaces {
   }
   /** What giv cannot serve, of a repository that workspaces are about to be made from. */
   private async givServable(repo: { repository: string; commonDir: string }, commit: string, signal: AbortSignal): Promise<void> {
-    await this.givMounts.available();
-    if ((await this.git(repo.repository, ['rev-parse', '--show-object-format'], signal)).stdout.trim() !== 'sha1') throw new Error('giv workspaces need a SHA-1 repository');
-    await this.givMounts.checkAdmission(repo.repository, commit, signal);
+    const key = `${repo.commonDir}:${commit}`;
+    let check = this.givAdmitted.get(key);
+    if (!check) {
+      check = (async () => {
+        await this.givMounts.available();
+        if ((await this.git(repo.repository, ['rev-parse', '--show-object-format'], signal)).stdout.trim() !== 'sha1') throw new Error('giv workspaces need a SHA-1 repository');
+        await this.givMounts.checkAdmission(repo.repository, commit, signal);
+      })().catch(error => {
+        if (this.givAdmitted.get(key) === check) this.givAdmitted.delete(key);
+        throw error;
+      });
+      this.givAdmitted.set(key, check);
+    }
+    await check;
   }
   /**
    * Moves a workspace to `commit` as `git reset --hard` does, HEAD included. In a wsfs workspace whose HEAD is detached
@@ -1322,7 +1378,7 @@ export class WorkflowWorkspaces {
         head = at = (await this.clean(ws, signal)).headCommit;
       }
     }
-    const quiet = new AbortController().signal;
+    const quiet = this.stopping.signal;
     if (head === targetCommit) {
       // The branch holds all of it already: the worktree goes there, as after a landing.
       if (at !== head) await this.reset(ws, targetCommit, quiet).catch(() => {});
@@ -1351,22 +1407,32 @@ export class WorkflowWorkspaces {
       const commands = tail(await this.run(ws.path, landing.precheck, signal, ctx.state.deadlineAt, givSnap?.env));
       const failed = { status: 'check_failed' as const, targetRef, targetCommit, headCommit: head, commands };
       const blocked = precheckBlocked(commands);
-      const precheckOk = !blocked && commands.length === landing.precheck.length && commands.every(result => !result.code);
-      if (givSnap) {
+      const recordPrecheckObs = async (status: 'pass' | 'fail') => {
+        if (!givSnap || this.closed) return;
         await this.givMounts.obsRecord(ws, {
           snapshot: givSnap.snapshotId,
           tree: givSnap.treeOid,
-          target: `precheck:${workflowDigest(landing.precheck).slice(0, 16)}`,
-          status: precheckOk ? 'pass' : 'fail',
+          target: `precheck:${workflowDigest(landing.precheck!).slice(0, 16)}`,
+          status,
           durationMs: Date.now() - precheckBegan,
           meta: { phase: 'precheck', workspace: ws.id, head },
-        }, new AbortController().signal).catch(() => undefined);
-      }
+        }, this.stopping.signal).catch(() => undefined);
+      };
       if (blocked) return { ...failed, reason: blocked };
-      if (commands.length !== landing.precheck.length || commands.some(result => result.code)) return failed;
+      if (commands.length !== landing.precheck.length || commands.some(result => result.code)) {
+        await recordPrecheckObs('fail');
+        return failed;
+      }
       const after = await this.clean(ws, signal).catch((error: Error) => error.message);
-      if (typeof after === 'string') return { ...failed, reason: after };
-      if (after.headCommit !== head) return { ...failed, reason: 'Checks changed the worktree HEAD' };
+      if (typeof after === 'string') {
+        await recordPrecheckObs('fail');
+        return { ...failed, reason: after };
+      }
+      if (after.headCommit !== head) {
+        await recordPrecheckObs('fail');
+        return { ...failed, reason: 'Checks changed the worktree HEAD' };
+      }
+      await recordPrecheckObs('pass');
     }
     const commits = givTrain
       ? await this.givMounts.revListCount(ws, targetCommit, head, signal)
@@ -1391,7 +1457,7 @@ export class WorkflowWorkspaces {
       if (back) throw error;
       throw new Error(`${error instanceof Error ? error.message : String(error)}. The commits are ${targetCommit}..${head}, and the worktree was moved back to ${targetCommit}: git cherry-pick brings them back`);
     }
-    const boarded = this.board({ ws, base: targetCommit, head: head, commits, ctx, ...(input.noticed ? { noticed: input.noticed } : {}), ...(label ? { label } : {}) });
+    const boarded = this.board({ ws, base: targetCommit, head: head, commits, ctx, ...(givTrain ? { inGiv: true } : {}), ...(input.noticed ? { noticed: input.noticed } : {}), ...(label ? { label } : {}) });
     // Whoever submitted may be gone when the queue answers.
     void boarded.catch(() => {});
     return boarded;
@@ -1526,34 +1592,40 @@ export class WorkflowWorkspaces {
         catch { return undefined; }
       }));
       // One listing per repository: a queue holds hundreds of submissions, and a command for each would take minutes.
-      const kept = new Map<string, Set<string>>();
+      const keptGit = new Map<string, Set<string>>();
+      const keptGiv = new Map<string, Set<string>>();
       for (const ws of found) {
-        if (!ws || kept.has(ws.repository)) continue;
-        const heads = new Set<string>();
-        await this.git(ws.repository, ['for-each-ref', '--format=%(objectname)', `refs/bridge-workflow/${workflow}/work/`], signal, false, undefined, { scan: records(line => { if (line.trim()) heads.add(line.trim()); }, '\n') });
-        if (ws.isolation === 'giv' || await this.givMounts.used(ws)) {
-          const refs = await this.givMounts.listRefs(ws, signal).catch(() => ({} as Record<string, string>));
+        if (!ws || keptGit.has(ws.repository)) continue;
+        const gitHeads = new Set<string>();
+        const givHeads = new Set<string>();
+        await this.git(ws.repository, ['for-each-ref', '--format=%(objectname)', `refs/bridge-workflow/${workflow}/work/`], signal, false, undefined, { scan: records(line => { if (line.trim()) gitHeads.add(line.trim()); }, '\n') });
+        if (await this.givMounts.used(ws)) {
+          const refs = await this.givMounts.listRefs(ws, signal);
           const prefix = `refs/giv/work/${workflow}/`;
           for (const [ref, oid] of Object.entries(refs)) {
-            if (ref.startsWith(prefix) && oid) heads.add(oid);
+            if (ref.startsWith(prefix) && oid) givHeads.add(oid);
           }
         }
-        kept.set(ws.repository, heads);
+        keptGit.set(ws.repository, gitHeads);
+        keptGiv.set(ws.repository, givHeads);
       }
       // A submission that was answered as the service stopped has lost its ref and not yet its claim. Its commits
       // are in the repository until Git collects them: they are kept again, and a train says what became of them.
       for (const [at, input] of inputs.entries()) {
         const ws = found[at];
-        if (!ws || kept.get(ws.repository)!.has(input.headCommit) || !/^[0-9a-f]{40,64}$/.test(input.headCommit)) continue;
-        if (ws.isolation === 'giv' && this.trainGiv(ws)) {
+        if (!ws || !/^[0-9a-f]{40,64}$/.test(input.headCommit)) continue;
+        const gitHeads = keptGit.get(ws.repository)!;
+        const givHeads = keptGiv.get(ws.repository)!;
+        if (gitHeads.has(input.headCommit) || givHeads.has(input.headCommit)) continue;
+        if (input.workspace !== MAIN_WORKSPACE && ws.isolation === 'giv' && this.trainGiv(ws)) {
           if (!await this.givMounts.hasCommit(ws, input.headCommit, signal)) continue;
           await this.givMounts.setRef(ws, this.givWorkRef(ws, input.headCommit), input.headCommit, signal);
-          kept.get(ws.repository)!.add(input.headCommit);
+          givHeads.add(input.headCommit);
           continue;
         }
         if ((await this.git(ws.repository, ['cat-file', '-e', `${input.headCommit}^{commit}`], signal, true)).code) continue;
         await this.git(ws.repository, ['update-ref', this.workRef(ws, input.headCommit), input.headCommit], signal);
-        kept.get(ws.repository)!.add(input.headCommit);
+        gitHeads.add(input.headCommit);
       }
       const order = inputs.map((_, at) => at).sort((a, b) => inputs[a]!.since - inputs[b]!.since || a - b);
       const turns = new Map(order.filter(at => inputs[at]!.front).sort((a, b) => inputs[a]!.front!.at - inputs[b]!.front!.at).map(at => [at, ++this.expedited]));
@@ -1562,10 +1634,13 @@ export class WorkflowWorkspaces {
       for (const at of order) {
         const input = inputs[at]!, ws = found[at], { settle } = answers[at]!;
         if (!ws) { settle.reject(new Error(input.workspace === MAIN_WORKSPACE ? `No repository of this workflow has the submitted commits ${input.targetCommit}..${input.headCommit} any more` : `Worktree ${input.workspace} is not a task worktree of this workflow any more`)); continue; }
-        if (!kept.get(ws.repository)!.has(input.headCommit)) { settle.reject(new Error(`The submitted commits ${input.targetCommit}..${input.headCommit} are not in ${ws.repository} any more`)); continue; }
+        const inGit = keptGit.get(ws.repository)!.has(input.headCommit);
+        const inGiv = keptGiv.get(ws.repository)!.has(input.headCommit);
+        if (!inGit && !inGiv) { settle.reject(new Error(`The submitted commits ${input.targetCommit}..${input.headCommit} are not in ${ws.repository} any more`)); continue; }
         if (input.signal.aborted) { settle.reject(input.signal.reason); continue; }
         const label: LandLabel = { ...(input.key ? { key: input.key } : {}), ...(input.member ? { member: input.member } : {}) };
         this.board({ ws, base: input.targetCommit, head: input.headCommit, commits: input.commits, ctx: { state, signal: AbortSignal.any([input.signal, signal]) },
+          ...(inGiv && !inGit ? { inGiv: true } : {}),
           ...(input.noticed ? { noticed: input.noticed } : {}), ...(label.key || label.member ? { label } : {}), ...(input.workspace === MAIN_WORKSPACE ? { unchecked: true as const } : {}),
           ...(input.front ? { front: { reason: input.front.reason, turn: turns.get(at)! } } : {}) }, input.since).then(settle.resolve, settle.reject);
         trains.add(this.trains.get(this.trainKey(ws))!);
@@ -1587,11 +1662,11 @@ export class WorkflowWorkspaces {
       const settled = <T>(settle: (value: T) => void, outcome: (value: T) => string) => (value: T) => {
         if (candidate.settled) return;
         candidate.settled = true; candidate.outcome = outcome(value); signal.removeEventListener('abort', leave); settle(value);
-        if (candidate.outcome !== 'landed') return;
+        if (candidate.outcome !== 'landed' || this.closed) return;
         // The branch holds them now.
-        const dropped = (change.ws.isolation === 'giv' && this.trainGiv(change.ws) && !change.unchecked
-          ? this.givMounts.deleteRef(change.ws, this.givWorkRef(change.ws, change.head), new AbortController().signal)
-          : this.git(change.ws.repository, ['update-ref', '-d', this.workRef(change.ws, change.head)], new AbortController().signal, true)
+        const dropped = (change.inGiv
+          ? this.givMounts.deleteRef(change.ws, this.givWorkRef(change.ws, change.head), this.stopping.signal)
+          : this.git(change.ws.repository, ['update-ref', '-d', this.workRef(change.ws, change.head)], this.stopping.signal, true)
         ).then(() => {}, () => {});
         this.pending.add(dropped); void dropped.finally(() => this.pending.delete(dropped));
       };
@@ -1607,6 +1682,7 @@ export class WorkflowWorkspaces {
     });
   }
   private async drive(key: string, train: Train): Promise<void> {
+    let lastWs: WorkspaceBinding | undefined;
     while (train.queue.length && !this.closed) {
       let wait: number | undefined;
       // The landing is read once the worktree is free: a change the main agent made meanwhile applies to this train.
@@ -1614,6 +1690,7 @@ export class WorkflowWorkspaces {
       await this.exclusive(key, 'train', async () => {
         waited();
         if (!train.queue.length) return;
+        lastWs = train.queue[0]!.ws;
         const landing = this.landing(train.queue[0]!.ws.workflowId);
         // The submissions that were put at the head of the queue ride without the others: nothing of theirs is then
         // searched for the one that breaks the checks, and a single run of them lands what cannot wait. So do the ones
@@ -1679,6 +1756,8 @@ export class WorkflowWorkspaces {
     train.running = false;
     if (this.trains.get(key) === train) this.trains.delete(key);
     this.mirror(key);
+    // If the last task workspace was cleaned up while this train was still running, retire the train worktree/daemon now.
+    if (lastWs && !this.closed) await this.retireTrain(lastWs, this.stopping.signal).catch(() => undefined);
   }
   /**
    * Puts submissions a train took back at the head of its queue, in the order they had. The ones that were put at
@@ -1951,13 +2030,16 @@ export class WorkflowWorkspaces {
     if (hit.count) return halt(`the outside commits change protected paths (${hit.files.slice(0, 8).join(', ')}${hit.count > 8 ? ', …' : ''})`);
     await this.park(ws, path, current, signal);
     const commands = [...landing.precheck ?? [], ...landing.commands];
-    const results = await this.run(path, commands, signal, deadlineAt, this.trainGiv(ws) ? this.givMounts.workerEnv() : undefined);
+    const trainIsGiv = this.trainGiv(ws);
+    const givSnap = trainIsGiv ? await this.givMounts.checkEnvFor(this.trainOwner(ws), signal, 'vet') : undefined;
+    const results = await this.run(path, commands, signal, deadlineAt, givSnap?.env);
     const failed = results.find(result => result.code);
     if (failed || results.length !== commands.length) {
       return halt(`the outside commits fail the landing checks (${failed ? `${failed.argv.join(' ').slice(0, 200)} exited ${failed.code}: ${(failed.stderr || failed.stdout).trim().slice(-600)}` : 'the checks did not finish'})`);
     }
     const count = (await this.git(ws.repository, ['rev-list', '--count', `${known.head}..${current}`], signal)).stdout.trim();
     this.putHead(ws, { targetRef, head: current });
+    await this.syncGivTargetRef(ws, targetRef, current, signal);
     return { notice: `落地分支 ${targetRef} 有 ${count} 个提交未经 submit_work 进入（${short(known.head)}..${short(current)}）。它们接在队列上次落地的位置之后、没有改动受保护路径，并通过了落地检查，队列已接纳并继续落地。查明来源：成员只应通过 submit_work 落地，你自己的提交用 submit_work({commit}) 排进同一个队列。` };
   }
 
@@ -2001,12 +2083,19 @@ export class WorkflowWorkspaces {
       if (candidate.settled) continue;
       if (candidate.ctx.signal.aborted) { candidate.reject(candidate.ctx.signal.reason); continue; }
       const head = heads.at(-1)!;
+      if (!trainIsGiv && candidate.inGiv) {
+        await this.givTrainCall(() => this.givMounts.exportObjects(candidate.ws, candidate.head, signal));
+      }
       const grafted = trainIsGiv
-        ? await this.givMounts.graft(this.trainOwner(ws), head, candidate.base, candidate.head, signal)
+        ? await this.givTrainCall(() => this.givMounts.graft(this.trainOwner(ws), head, candidate.base, candidate.head, signal))
         : await this.graft(trainGit, head, candidate, identity, signal);
       let stacked = grafted;
       if (!stacked) {
-        if (trainIsGiv) throw new Error('giv landing trains require linear commits');
+        if (trainIsGiv) {
+          candidate.resolve(told({ status: 'rejected', targetRef, targetCommit: start, files: [],
+            reason: 'giv landing trains require linear commits; rebase your changes into a linear history and resubmit' }));
+          continue;
+        }
         // Not a plain line of commits: the worktree picks them one by one.
         await at(head);
         const detail = await this.stack(path, head, candidate, identity, signal);
@@ -2019,7 +2108,7 @@ export class WorkflowWorkspaces {
         // on the next train it would hear the same, after another wait and in the place of a submission that can land.
         const own = head === start ? stacked : grafted
           ? (trainIsGiv
-            ? await this.givMounts.graft(this.trainOwner(ws), start, candidate.base, candidate.head, signal)
+            ? await this.givTrainCall(() => this.givMounts.graft(this.trainOwner(ws), start, candidate.base, candidate.head, signal))
             : await this.graft(trainGit, start, candidate, identity, signal))
           : undefined;
         if (candidate.settled) continue;
@@ -2057,32 +2146,41 @@ export class WorkflowWorkspaces {
         // A withdrawal stops the commands that run; what Git does around them is left to finish.
         // Commits no worktree prechecked pass the precheck here.
         const checks = landing.precheck && stack.slice(0, count).some(candidate => candidate.unchecked) ? [...landing.precheck, ...landing.commands] : landing.commands;
-        const givSnap = trainIsGiv ? await this.givMounts.checkEnvFor(this.trainOwner(ws), signal, 'train') : undefined;
+        const givSnap = trainIsGiv ? await this.givTrainCall(() => this.givMounts.checkEnvFor(this.trainOwner(ws), signal, 'train')) : undefined;
         const commands = tail(await this.run(path, checks, AbortSignal.any([signal, run.stop.signal]), deadlineAt, givSnap?.env));
         const checksOk = commands.length === checks.length && commands.every(result => !result.code);
-        if (givSnap) {
+        const recordTrainObs = async (status: 'pass' | 'fail') => {
+          if (!givSnap || this.closed || signal.aborted || run.stop.signal.aborted) return;
           await this.givMounts.obsRecord(this.trainOwner(ws), {
             snapshot: givSnap.snapshotId,
             tree: givSnap.treeOid,
             target: `train:${workflowDigest(checks).slice(0, 16)}`,
-            status: checksOk ? 'pass' : 'fail',
+            status,
             durationMs: Date.now() - began,
             meta: { phase: 'train', submissions: count, headCommit: commit },
-          }, new AbortController().signal).catch(() => undefined);
-        }
+          }, this.stopping.signal).catch(() => undefined);
+        };
         if (!checksOk) {
           // The precheck ran here for commits no worktree prechecked; one that could not run says so, as it does there.
           const blocked = checks === landing.commands ? undefined : precheckBlocked(commands);
+          if (!blocked) await recordTrainObs('fail');
           return noted({ commands, ...(blocked ? { reason: blocked } : {}) });
         }
         if (trainIsGiv) {
-          const st = await this.givMounts.status(this.trainOwner(ws), signal);
-          if (st.entries.length) return noted({ commands, reason: 'Checks left uncommitted or untracked files in the worktree' });
-          if (st.base !== commit) return noted({ commands, reason: 'Checks changed the worktree HEAD' });
+          const st = await this.givTrainCall(() => this.givMounts.status(this.trainOwner(ws), signal));
+          if (st.entries.length) {
+            await recordTrainObs('fail');
+            return noted({ commands, reason: 'Checks left uncommitted or untracked files in the worktree' });
+          }
+          if (st.base !== commit) {
+            await recordTrainObs('fail');
+            return noted({ commands, reason: 'Checks changed the worktree HEAD' });
+          }
         } else {
           if ((await this.status(path, signal)).count) return noted({ commands, reason: 'Checks left uncommitted or untracked files in the worktree' });
           if (await this.revision(path, undefined, signal) !== commit) return noted({ commands, reason: 'Checks changed the worktree HEAD' });
         }
+        await recordTrainObs('pass');
       } catch (error) { noted(undefined, error); throw error; }
       return noted();
     };
@@ -2123,13 +2221,17 @@ export class WorkflowWorkspaces {
     // is now lands them. That run looks at the branch first: it vouches for what was added, or halts.
     run.moved = good > 0 && await this.refHead(ws.repository, targetRef, signal) !== expected;
     const landed = run.moved ? 0 : good, head = heads[landed]!;
+    if (failure && trainIsGiv) {
+      // Pin the grafted failed commit in givd BEFORE advancing/resolving so GC cannot reclaim it before position() checks it out.
+      await this.givTrainCall(() => this.givMounts.setRef(this.trainOwner(ws), this.givWorkRef(ws, heads[bad]!), heads[bad]!, signal));
+    }
     if (landed) {
       await this.takeBack(ws, targetRef, signal);
       // Export the winning landed stack ONCE via a single canonical Git Packfile v2 (0 loose objects in source .git!).
-      if (trainIsGiv) await this.givMounts.exportObjects(this.trainOwner(ws), head, signal);
+      if (trainIsGiv) await this.givTrainCall(() => this.givMounts.exportObjects(this.trainOwner(ws), head, signal));
       const those = stack.slice(0, landed), from = those.slice(0, 16).map(candidate => origin(candidate).slice(0, 8)).join(',');
       await this.advance(ws, targetRef, head, expected, `bridge-workflow: landed ${landed} submission(s), ${those.reduce((total, candidate) => total + candidate.commits, 0)} commit(s) from ${from}${landed > 16 ? ',…' : ''}`, signal);
-      if (trainIsGiv) await this.givMounts.setRef(this.trainOwner(ws), targetRef, head, signal).catch(() => undefined);
+      await this.syncGivTargetRef(ws, targetRef, head, signal);
       run.head = head;
     }
     const proven = run.moved ? {} : undefined;
@@ -2138,7 +2240,15 @@ export class WorkflowWorkspaces {
       if (proven) { candidate.proven = proven; again.add(candidate); }
       else candidate.resolve(told({ status: 'landed', targetRef, headCommit: head, commits: candidate.commits }));
     }
-    if (failure) stack[bad - 1]!.resolve(told({ status: 'check_failed', targetRef, targetCommit: heads[good]!, headCommit: heads[bad]!, ...failure }));
+    if (failure) {
+      const failedCandidate = stack[bad - 1]!;
+      const failedHead = heads[bad]!;
+      failedCandidate.resolve(told({ status: 'check_failed', targetRef, targetCommit: heads[good]!, headCommit: failedHead, ...failure }));
+      if (trainIsGiv && failedCandidate.inGiv && failedHead !== failedCandidate.head && !this.closed) {
+        const dropped = this.givMounts.deleteRef(this.trainOwner(ws), this.givWorkRef(ws, failedCandidate.head), this.stopping.signal).catch(() => undefined);
+        this.pending.add(dropped); void dropped.finally(() => this.pending.delete(dropped));
+      }
+    }
     for (const candidate of stack.slice(bad)) again.add(candidate);
     // What it did not apply to has landed, so it is the branch it clashes with; or it has not, and the next train
     // stacks it anew, without the submission that was turned back.
@@ -2400,7 +2510,9 @@ export class WorkflowWorkspaces {
   private async trainWorktree(ws: WorkspaceBinding, signal: AbortSignal): Promise<string> {
     const path = this.trainPath(ws), mounted = this.trainMounted(ws), isGiv = this.trainGiv(ws);
     if (isGiv) {
-      if (!await this.givMounts.has(this.trainOwner(ws))) await this.givMounts.create(this.trainOwner(ws), ws.baseCommit, signal);
+      await this.givTrainCall(async () => {
+        if (!await this.givMounts.has(this.trainOwner(ws))) await this.givMounts.create(this.trainOwner(ws), ws.baseCommit, signal);
+      });
       return path;
     }
     // Asked of the daemon, which is started again if it died: its mount would only say that nothing is there.
@@ -2433,7 +2545,9 @@ export class WorkflowWorkspaces {
     }
     // With it goes the daemon, which serves no workspace of the workflow any more.
     if (await this.mounts.used(ws)) await this.mounts.remove(this.trainOwner(ws), signal).catch(() => undefined);
-    if (await this.givMounts.used(ws)) await this.givMounts.remove(this.trainOwner(ws), signal).catch(() => undefined);
+    if (await this.givMounts.used(ws)) {
+      await this.givMounts.remove(this.trainOwner(ws), signal, { abandonChanges: true, keepRepo: this.hasGivSnapshots(ws) }).catch(() => undefined);
+    }
   }
 
   /**
@@ -2516,7 +2630,8 @@ export class WorkflowWorkspaces {
     const path = await this.trainWorktree(ws, signal);
     await this.park(ws, path, head, signal);
     const trainIsGiv = this.trainGiv(ws);
-    const results = tail(await this.run(path, commands, signal, deadlineAt, trainIsGiv ? this.givMounts.workerEnv() : undefined));
+    const givSnap = trainIsGiv ? await this.givMounts.checkEnvFor(this.trainOwner(ws), signal, 'try') : undefined;
+    const results = tail(await this.run(path, commands, signal, deadlineAt, givSnap?.env));
     const refusal = (reason: string) => ({ repository: ws.repository, headCommit: head, reason, commands: results });
     if (results.length !== commands.length || results.some(result => result.code)) return refusal('The landing branch fails these commands as it is, so every submission would be blamed for it. Nothing was changed: land the repair under the current checks first, then change them.');
     const dirty = trainIsGiv ? (await this.givMounts.status(this.trainOwner(ws), signal)).entries.length : (await this.status(path, signal)).count;
@@ -2530,6 +2645,7 @@ export class WorkflowWorkspaces {
     if (action === 'adopt') {
       if (!current) throw new Error('The landing branch was deleted; restore it');
       this.putHead(ws, { targetRef, head: current });
+      await this.syncGivTargetRef(ws, targetRef, current, signal);
       return { repository: ws.repository, branch: 'adopted', head: current };
     }
     // Whoever moved the branch may still be on it, and stays on the commits it made, which `kept` names.
@@ -2538,6 +2654,7 @@ export class WorkflowWorkspaces {
     if (kept) await this.git(ws.repository, ['update-ref', kept, current!], signal);
     await this.git(ws.repository, ['update-ref', '-m', 'bridge-workflow: restored after a move from outside the landing queue', targetRef, known.head, current ?? '0'.repeat(known.head.length)], signal);
     this.putHead(ws, { targetRef, head: known.head });
+    await this.syncGivTargetRef(ws, targetRef, known.head, signal);
     return { repository: ws.repository, branch: 'restored', head: known.head, ...(kept ? { kept } : {}) };
   }
   private async view(base: WorkspaceLanding, over: LandingOverride, repos: WorkspaceBinding[], signal: AbortSignal): Promise<LandingView> {
@@ -2574,7 +2691,7 @@ export class WorkflowWorkspaces {
     const results = await this.run(ws.path, commands, ctx.signal, ctx.state.deadlineAt, givSnap?.env);
     const after = await this.clean(ws, ctx.signal);
     const passed = results.length === commands.length && results.every(result => result.code === 0) && after.headCommit === pinned.headCommit && after.tree === pinned.tree;
-    if (givSnap) {
+    if (givSnap && !this.closed) {
       await this.givMounts.obsRecord(ws, {
         snapshot: givSnap.snapshotId,
         tree: givSnap.treeOid,
@@ -2582,7 +2699,7 @@ export class WorkflowWorkspaces {
         status: passed ? 'pass' : 'fail',
         durationMs: Date.now() - began,
         meta: { phase: 'check', workspace: ws.id, headCommit: pinned.headCommit },
-      }, new AbortController().signal).catch(() => undefined);
+      }, this.stopping.signal).catch(() => undefined);
     }
     return this.internal<WorkspaceChecks>(op, 'checks', 'checks', id => ({ id, workspaceId: ws.id, ...pinned, passed, commands: results }));
   }

@@ -6,7 +6,7 @@
 // fail this script, and GIV_BUILD=skip leaves the binary as it is.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir, userInfo } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -36,9 +36,18 @@ function sources(dir, below = '') {
 }
 const digest = createHash('sha256');
 for (const path of ['Cargo.toml', 'Cargo.lock', ...sources(crate, 'src')]) digest.update(path + '\0').update(readFileSync(join(crate, path))).update('\0');
+const tmpBase = join(tmpdir(), `lark-channel-bridge-giv-${userInfo().uid}`);
 const target = process.env.CARGO_TARGET_DIR
-  ?? join(tmpdir(), `lark-channel-bridge-giv-${userInfo().uid}`, digest.digest('hex').slice(0, 16));
+  ?? join(tmpBase, digest.digest('hex').slice(0, 16));
 const built = join(target, 'release', 'giv');
+
+function ensurePrivateTmpDir(dir) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const st = lstatSync(dir);
+  if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== userInfo().uid || (st.mode & 0o022)) {
+    throw new Error(`${dir} is not a private directory owned by this user`);
+  }
+}
 
 function install() {
   mkdirSync(dirname(output), { recursive: true });
@@ -47,8 +56,10 @@ function install() {
   chmodSync(`${output}.${process.pid}`, 0o755);
   renameSync(`${output}.${process.pid}`, output);
   mkdirSync(shimDir, { recursive: true });
-  rmSync(shimGit, { force: true });
-  symlinkSync('../giv', shimGit);
+  const tmpShim = `${shimGit}.${process.pid}.${Date.now()}`;
+  rmSync(tmpShim, { force: true });
+  symlinkSync('../giv', tmpShim);
+  renameSync(tmpShim, shimGit);
 }
 function unavailable(reason) {
   rmSync(output, { force: true });
@@ -57,10 +68,13 @@ function unavailable(reason) {
   process.exit(mode === 'required' ? 1 : 0);
 }
 
-if (!process.env.CARGO_TARGET_DIR && existsSync(join(target, 'built')) && existsSync(built)) {
-  install();
-  console.log(`giv: these sources were built before -> ${output}`);
-  process.exit(0);
+if (!process.env.CARGO_TARGET_DIR) {
+  try { ensurePrivateTmpDir(tmpBase); } catch (error) { unavailable(error instanceof Error ? error.message : String(error)); }
+  if (existsSync(join(target, 'built')) && existsSync(built)) {
+    install();
+    console.log(`giv: these sources were built before -> ${output}`);
+    process.exit(0);
+  }
 }
 
 function cargos() {
@@ -92,7 +106,7 @@ for (const cargo of cargos()) {
   }
   if (!existsSync(built)) unavailable(`${cargo} left no binary at ${built}`);
   install();
-  if (!process.env.CARGO_TARGET_DIR) execFileSync('touch', [join(target, 'built')]);
+  if (!process.env.CARGO_TARGET_DIR) writeFileSync(join(target, 'built'), '');
   console.log(`giv: built with ${cargo} -> ${output}`);
   process.exit(0);
 }
