@@ -28,7 +28,7 @@ contextWindow = 1048576
 
 [agents.agy.launch]
 binaryPath = "agy"
-# transport = "acp"  # optional: full-duplex JSON-RPC (`agy acp`), supports mid-turn steering & native images (built-in model IDs only)
+# transport = "acp"  # default: full-duplex JSON-RPC (`agy acp`), supports mid-turn steering, `/btw` forks (`agy >= 1.5.23`), & native images (built-in model IDs only)
 
 [agents.agy.run]
 provider = "high-five-ai"          # or "native" to keep agy's own Google login
@@ -91,8 +91,10 @@ reported, not retried with another account.
   JSON-RPC 2.0 stdio server per run (`input: 'active-turn'`). Follow-up messages
   sent while a turn is active steer the running turn via `session/prompt`,
   images are attached natively as base64 content blocks, conversation forks
-  (`session/fork`) and protocol-level cancellation (`session/cancel`) are
-  supported, and host system instructions are injected through
+  (`session/fork`, used by `/btw`, requiring `agy >= 1.5.23`; ephemeral forks
+  clean up their throwaway saved conversation via `agy conversations clean`)
+  and protocol-level cancellation (`session/cancel`) are supported, and host
+  system instructions are injected through
   `_meta.antigravity.systemPrompt.append`. Note: `agy acp` does not load
   `customModelsConfig` aliases and only accepts Antigravity's built-in model
   IDs (which still route through `GOOGLE_GEMINI_BASE_URL` + `GEMINI_API_KEY`).

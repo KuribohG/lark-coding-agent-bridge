@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { chmod, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgyAdapter } from '../../src/agent/agy/adapter';
 import { newRunHostKey, probeRunHost, readRunHostInput } from '../../src/agent/run-host';
 import type { AgentEvent } from '../../src/agent/types';
@@ -338,14 +338,19 @@ process.stdin.on('end', () => {
 });
 
 describe('Antigravity ACP process contract', () => {
-  async function acpFixture(mode: string, version = '1.5.22') {
+  async function acpFixture(mode: string, version = '1.5.23') {
     const dir = await realpath(await mkdtemp(join(tmpdir(), 'agy-acp-'))); dirs.push(dir);
     const binary = join(dir, 'agy');
+    const cleanupRecordPath = join(dir, 'acp-cleanups.jsonl');
     await writeFile(binary, `#!${process.execPath}
-import { writeFileSync } from 'node:fs';
+import { appendFileSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 const argv = process.argv.slice(2);
 if (argv.includes('--version')) { console.log(${JSON.stringify(version)}); process.exit(0); }
+if (argv[0] === 'conversations') {
+  appendFileSync(${JSON.stringify(cleanupRecordPath)}, JSON.stringify(argv) + '\\n');
+  process.exit(0);
+}
 const mode = ${JSON.stringify(mode)};
 const recordPath = ${JSON.stringify(join(dir, 'acp-record.json'))};
 const messages = [];
@@ -386,7 +391,18 @@ rl.on('line', line => {
   save();
 
   if (msg.method === 'initialize') {
-    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentInfo: { name: 'antigravity-acp', version: '1.5.23' } } });
+    const sessionCapabilities = mode === 'no-fork-cap'
+      ? { resume: {}, close: {} }
+      : { resume: {}, close: {}, fork: {} };
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: { sessionCapabilities },
+        agentInfo: { name: 'antigravity-acp', version: ${JSON.stringify(version)} },
+      },
+    });
     return;
   }
   if (msg.method === 'authenticate') {
@@ -394,8 +410,20 @@ rl.on('line', line => {
     return;
   }
   if (msg.method === 'session/new' || msg.method === 'session/resume' || msg.method === 'session/fork') {
+    if (msg.method === 'session/fork' && mode === 'fork-method-not-found') {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Method not found' } });
+      return;
+    }
+    if (msg.method === 'session/fork' && mode === 'fork-empty-id') {
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: { models: { currentModelId: currentModel, availableModels: [] }, configOptions: configOptions(currentModel) },
+      });
+      return;
+    }
     sessionId = msg.method === 'session/fork'
-      ? 'forked-session-2'
+      ? (mode === 'fork-same-id' ? msg.params?.sessionId : 'forked-session-2')
       : (msg.params?.sessionId || 'acp-session-1');
     send({
       jsonrpc: '2.0',
@@ -534,6 +562,9 @@ rl.on('close', () => { save(); process.exit(0); });
         env: Record<string, string | undefined>;
         messages: Array<Record<string, unknown>>;
       },
+      cleanups: () => existsSync(cleanupRecordPath)
+        ? readFileSync(cleanupRecordPath, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as string[])
+        : [],
       options: { runId: 'acp-run', cwd: dir, prompt: 'hello acp', sandbox: 'danger-full-access' as const },
     };
   }
@@ -705,6 +736,78 @@ rl.on('close', () => { save(); process.exit(0); });
 
     await expect(async () => (await adapter.prepareRun({ ...h.options, forkSession: true })).start())
       .rejects.toThrow('requires a parent session');
+    expect(h.cleanups()).toEqual([]);
+  });
+
+  it('rejects session/fork when server capabilities omit fork or return -32601', async () => {
+    const noCapH = await acpFixture('no-fork-cap', '1.5.22');
+    const noCapAdapter = new AgyAdapter({ binary: noCapH.binary, transport: 'acp', authMode: 'oauth' });
+    const noCapRun = (await noCapAdapter.prepareRun({
+      ...noCapH.options,
+      sessionId: 'parent-session',
+      forkSession: true,
+    })).start();
+    const noCapEvents = await collect(noCapRun.events);
+    expect(await noCapRun.waitForExit(3000)).toBe(true);
+    expect(noCapEvents).toContainEqual(expect.objectContaining({
+      type: 'error',
+      message: expect.stringContaining('requires agy >= 1.5.23'),
+    }));
+    const noCapRec = await noCapH.record();
+    expect(noCapRec.messages.some(m => m.method === 'session/fork')).toBe(false);
+    expect(noCapRec.messages.some(m => m.method === 'session/prompt')).toBe(false);
+
+    const notFoundH = await acpFixture('fork-method-not-found', '1.5.22');
+    const notFoundAdapter = new AgyAdapter({ binary: notFoundH.binary, transport: 'acp', authMode: 'oauth' });
+    const notFoundRun = (await notFoundAdapter.prepareRun({
+      ...notFoundH.options,
+      sessionId: 'parent-session',
+      forkSession: true,
+    })).start();
+    const notFoundEvents = await collect(notFoundRun.events);
+    expect(await notFoundRun.waitForExit(3000)).toBe(true);
+    expect(notFoundEvents).toContainEqual(expect.objectContaining({
+      type: 'error',
+      message: expect.stringContaining('requires agy >= 1.5.23'),
+    }));
+    expect((await notFoundH.record()).messages.some(m => m.method === 'session/prompt')).toBe(false);
+  });
+
+  it.each(['fork-same-id', 'fork-empty-id'] as const)('fails closed on %s without sending a prompt to the parent', async mode => {
+    const h = await acpFixture(mode);
+    const adapter = new AgyAdapter({ binary: h.binary, transport: 'acp', authMode: 'oauth' });
+    const run = (await adapter.prepareRun({
+      ...h.options,
+      sessionId: 'parent-session',
+      forkSession: true,
+      ephemeralSession: true,
+    })).start();
+    const events = await collect(run.events);
+    expect(await run.waitForExit(3000)).toBe(true);
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'error',
+      message: expect.stringContaining('session/fork'),
+    }));
+    const rec = await h.record();
+    expect(rec.messages.some(m => m.method === 'session/prompt')).toBe(false);
+    expect(h.cleanups()).toEqual([]);
+  });
+
+  it('cleans up ephemeral forked conversations on exit without touching the parent session', async () => {
+    const h = await acpFixture('normal');
+    const adapter = new AgyAdapter({ binary: h.binary, transport: 'acp', authMode: 'oauth' });
+    const run = (await adapter.prepareRun({
+      ...h.options,
+      sessionId: 'parent-session',
+      forkSession: true,
+      ephemeralSession: true,
+    })).start();
+    const events = await collect(run.events);
+    expect(await run.waitForExit(3000)).toBe(true);
+    expect(events).toContainEqual({ type: 'final_text', content: 'Final ACP answer' });
+    await vi.waitFor(() => {
+      expect(h.cleanups()).toEqual([['conversations', 'clean', '-y', '--', 'forked-session-2']]);
+    }, { timeout: 10_000 });
   });
 
   it('enforces read-only plan mode permission rejection and workspace-write flags', async () => {

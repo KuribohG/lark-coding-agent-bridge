@@ -205,7 +205,7 @@ When Codex reports context occupancy, `/status` shows the percentage of the mode
 
 ## Side questions
 
-`/btw <question>` returns one reply labeled “旁问 /btw” in the current topic (or current chat for regular groups and DMs). Only `/btw` is registered, with no aliases. Claude and Codex share this behavior; a main session must already exist in this scope.
+`/btw <question>` returns one reply labeled “旁问 /btw” in the current topic (or current chat for regular groups and DMs). Only `/btw` is registered, with no aliases. Claude, Codex, Pi, and Antigravity (default ACP transport, requiring `agy >= 1.5.23`) share this behavior; a main session must already exist in this scope.
 
 A “Typing” reaction acknowledges the question while it is queued or running, and is removed when it finishes or is cancelled. If the question is withdrawn before the answer is sent, the bridge retries against the original topic root when available, or sends to the same chat for non-thread questions.
 

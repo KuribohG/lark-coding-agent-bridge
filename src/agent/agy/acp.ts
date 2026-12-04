@@ -4,7 +4,7 @@ import type { Readable, Writable } from 'node:stream';
 import { getBuildInfo } from '../../build-info';
 import type { CodexSandboxMode } from '../../config/permissions';
 import { log } from '../../core/logger';
-import type { SpawnedProcessByStdio } from '../../platform/spawn';
+import { spawnProcess, type SpawnedProcessByStdio } from '../../platform/spawn';
 import { terminateChild } from '../../platform/terminate';
 import { readJsonLines } from '../jsonl';
 import { parseEffort } from '../model-settings';
@@ -14,6 +14,8 @@ import { AgyAcpProtocol, AgyAcpRunState } from './acp-protocol';
 import { AgyAcpRpc, AgyAcpRpcError, errorMessage, object, text, type ObjectValue } from './acp-rpc';
 
 const DEFAULT_ACK_TIMEOUT_MS = 15_000;
+const EPHEMERAL_CLEANUP_TIMEOUT_MS = 5_000;
+const AGY_SESSION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 
 const ACP_IMAGE_MIME: Record<string, string> = {
@@ -76,6 +78,7 @@ export function startAgyAcpRun(input: AgyAcpRunInput): NativeAgentRun {
   let stopping = false;
   let stopPromise: Promise<void> | undefined;
   let exited = false;
+  let ephemeralForkSessionId: string | undefined;
   let stderr = '';
   let stderrLine = '';
   let resolveExit!: () => void;
@@ -237,6 +240,9 @@ export function startAgyAcpRun(input: AgyAcpRunInput): NativeAgentRun {
       if (stderrLine.trim()) protocol.recordStderrNotice(stderrLine.trim());
       log.info('agent', 'exit', { agent: 'agy', pid: child.pid, code, signal });
       resolveExit();
+      const cleanupId = !hosted?.detached ? ephemeralForkSessionId : undefined;
+      ephemeralForkSessionId = undefined;
+      if (cleanupId) cleanupEphemeralAgySession(input.binary, cleanupId, input.env);
       rpc.failPending(new Error('agy acp disconnected; delivery is unknown'));
       failAllWaiters('agy acp disconnected; delivery is unknown');
       if (!state.ended) {
@@ -266,7 +272,16 @@ export function startAgyAcpRun(input: AgyAcpRunInput): NativeAgentRun {
 
   const ready = attached
     ? restoreHostedRequests(opts.host!.key, rpc, protocol, state, inFlight, onPromptSettled, onPromptFailed)
-    : startSessionAndPrompt(input, rpc, protocol, inFlight, onPromptSettled, onPromptFailed, () => stopping);
+    : startSessionAndPrompt(
+      input,
+      rpc,
+      protocol,
+      inFlight,
+      onPromptSettled,
+      onPromptFailed,
+      () => stopping,
+      forkId => { ephemeralForkSessionId = forkId; },
+    );
 
   void ready.catch(error => {
     if (state.ended) return;
@@ -404,9 +419,10 @@ async function startSessionAndPrompt(
   onPromptSettled: (promptId: number, result: ObjectValue) => void,
   onPromptFailed: (promptId: number, error: Error) => void,
   isStopping: () => boolean,
+  onEphemeralFork: (forkId: string) => void,
 ): Promise<void> {
   const { opts, sandbox } = input;
-  await rpc.request('initialize', {
+  const initResult = await rpc.request('initialize', {
     protocolVersion: 1,
     clientCapabilities: {},
     clientInfo: {
@@ -415,6 +431,9 @@ async function startSessionAndPrompt(
     },
   });
   if (isStopping()) return;
+  if (opts.forkSession) {
+    assertAcpForkSupported(initResult);
+  }
 
   if (input.env.GEMINI_API_KEY?.trim()) {
     await rpc.request('authenticate', { methodId: 'gemini-api-key' });
@@ -427,15 +446,43 @@ async function startSessionAndPrompt(
   const openMethod = opts.sessionId
     ? (opts.forkSession ? 'session/fork' : 'session/resume')
     : 'session/new';
-  const sessionResult = await rpc.request(openMethod, {
-    ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
-    cwd: opts.cwd,
-    mcpServers: [],
-    ...meta,
-  });
+  let sessionResult: ObjectValue;
+  try {
+    sessionResult = await rpc.request(openMethod, {
+      ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+      cwd: opts.cwd,
+      mcpServers: [],
+      ...meta,
+    });
+  } catch (error) {
+    if (
+      openMethod === 'session/fork'
+      && error instanceof AgyAcpRpcError
+      && (error.code === -32601 || /method not found|unknown method|not supported/i.test(error.message))
+    ) {
+      throw new AgyAcpRpcError(
+        `${error.message} (Antigravity ACP session/fork requires agy >= 1.5.23)`,
+        { method: error.method, code: error.code, data: error.data },
+      );
+    }
+    throw error;
+  }
+
+  const returnedSessionId = text(sessionResult.sessionId);
+  if (opts.forkSession && opts.ephemeralSession && returnedSessionId && returnedSessionId !== opts.sessionId) {
+    onEphemeralFork(returnedSessionId);
+  }
   if (isStopping()) return;
 
-  const sessionId = text(sessionResult.sessionId) || opts.sessionId;
+  if (opts.forkSession) {
+    if (!returnedSessionId) {
+      throw new Error('agy acp session/fork did not return a forked sessionId');
+    }
+    if (returnedSessionId === opts.sessionId) {
+      throw new Error('agy acp session/fork returned the parent sessionId instead of a distinct fork');
+    }
+  }
+  const sessionId = returnedSessionId || opts.sessionId;
   if (!sessionId) throw new Error(`agy acp ${openMethod} did not return a sessionId`);
 
   if (sandbox === 'read-only') {
@@ -677,4 +724,53 @@ function isAcpSteerInactive(error: Error): boolean {
     return /session.*not found|not active|closed|cancelled|canceled|already ended/i.test(error.message);
   }
   return false;
+}
+
+function assertAcpForkSupported(initResult: ObjectValue): void {
+  const agentCaps = object(initResult.agentCapabilities);
+  const rawSessionCaps = agentCaps.sessionCapabilities ?? agentCaps.session_capabilities;
+  if (!rawSessionCaps || typeof rawSessionCaps !== 'object' || Array.isArray(rawSessionCaps)) return;
+  const forkCap = (rawSessionCaps as ObjectValue).fork;
+  if (forkCap !== undefined && forkCap !== null && forkCap !== false) return;
+  const version = text(object(initResult.agentInfo).version);
+  const label = version ? `Antigravity ACP server (${version})` : 'Antigravity ACP server';
+  throw new AgyAcpRpcError(
+    `${label} does not support session/fork (requires agy >= 1.5.23)`,
+    { method: 'session/fork', code: -32601 },
+  );
+}
+
+/**
+ * Deletes a throwaway forked conversation once its `agy acp` process has
+ * exited so `/btw` and cache-keepalive forks do not accumulate saved DBs.
+ */
+function cleanupEphemeralAgySession(
+  binary: string,
+  sessionId: string,
+  env: NodeJS.ProcessEnv,
+): void {
+  if (!AGY_SESSION_ID_RE.test(sessionId)) return;
+  try {
+    const child = spawnProcess(binary, ['conversations', 'clean', '-y', '--', sessionId], {
+      env,
+      stdio: 'ignore',
+    });
+    const timer = setTimeout(() => {
+      terminateChild(child, 'SIGKILL');
+    }, EPHEMERAL_CLEANUP_TIMEOUT_MS);
+    timer.unref?.();
+    child.once('error', error => {
+      clearTimeout(timer);
+      log.warn('agy', 'ephemeral-fork-cleanup-failed', { sessionId, message: errorMessage(error) });
+    });
+    child.once('close', code => {
+      clearTimeout(timer);
+      if (code && code !== 0) {
+        log.warn('agy', 'ephemeral-fork-cleanup-failed', { sessionId, code });
+      }
+    });
+    child.unref?.();
+  } catch (error) {
+    log.warn('agy', 'ephemeral-fork-cleanup-failed', { sessionId, message: errorMessage(error) });
+  }
 }

@@ -50,6 +50,17 @@ it.skipIf(!binary || (!oauth && !configPath) || !workspace || !selection)('runs 
     expect.objectContaining({ content: expect.stringContaining('bridge-agy-smoke-6241') }),
   ]);
   expect(second.find(event => event.type === 'done')).toMatchObject({ sessionId, terminationReason: 'normal' });
+  if (transport === 'acp') {
+    const forked = await collect((await adapter.prepareRun({ ...options, runId: 'native-fork', sessionId, forkSession: true, ephemeralSession: true,
+      prompt: 'Side question: what exact marker did the command print earlier? Reply with that marker only. Do not use tools.' })).start());
+    expect(forked.filter(event => event.type === 'final_text')).toEqual([
+      expect.objectContaining({ content: expect.stringContaining('bridge-agy-smoke-6241') }),
+    ]);
+    const forkedDone = forked.find(event => event.type === 'done');
+    expect(forkedDone).toMatchObject({ terminationReason: 'normal' });
+    expect(forkedDone?.type === 'done' ? forkedDone.sessionId : undefined).toBeTruthy();
+    expect(forkedDone?.type === 'done' ? forkedDone.sessionId : undefined).not.toBe(sessionId);
+  }
 }, 200_000);
 
 async function collect(run: AgentRun): Promise<AgentEvent[]> {

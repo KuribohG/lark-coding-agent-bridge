@@ -45,7 +45,10 @@ export class BtwManager {
       await this.run(question, ctx, controller.signal);
     }).catch(async err => {
       log.fail('btw', err);
-      if (!controller.signal.aborted) await this.reply(ctx, '旁问未能完成，请稍后重试。').catch(() => {});
+      if (!controller.signal.aborted) {
+        const hint = unsupportedForkHint(err instanceof Error ? err.message : String(err));
+        await this.reply(ctx, hint ?? '旁问未能完成，请稍后重试。').catch(() => {});
+      }
     }).finally(() => {
       this.jobs.delete(controller);
       // A slow reaction API must not hold up answers, cancellation, or the next question.
@@ -130,6 +133,7 @@ export class BtwManager {
       stopGraceMs: getAgentStopGraceMs(ctx.controls.cfg),
       fork: {
         executionScopeId: `btw:${ctx.scope}`,
+        ephemeral: true,
         prompt: (parentId, policy) => {
           generation = JSON.stringify([capability.agentId, parentId, policy.cwdRealpath, policy.policyFingerprint]);
           return buildAgentPrompt({
@@ -148,17 +152,32 @@ export class BtwManager {
     if (!started.ok) return this.reply(ctx, started.rejectReason.userVisible);
     let text = '';
     let final: string | undefined;
+    let runError: string | undefined;
     for await (const event of started.execution.subscribe()) {
       if (event.type === 'text') text += event.delta;
       if (event.type === 'final_text') final = event.content;
+      if (event.type === 'error') runError = event.message;
     }
     const result = await started.execution.result;
     if (signal.aborted) return;
     const answer = (final ?? text).trim();
-    if (result !== 'completed' || !answer) return this.reply(ctx, '旁问未产生完整答复，请重试。');
+    if (result !== 'completed' || !answer) {
+      const hint = runError ? unsupportedForkHint(runError) : undefined;
+      return this.reply(ctx, hint ?? '旁问未产生完整答复，请重试。');
+    }
     await this.reply(ctx, answer);
     if (!signal.aborted) await this.store.append(ctx.scope, generation, { question, answer });
   }
+}
+
+function unsupportedForkHint(message: string): string | undefined {
+  if (/Antigravity headless mode does not support conversation forks/i.test(message)) {
+    return '当前 Antigravity 使用 stream-json 传输模式，不支持会话分叉（/btw）；请改用默认的 acp 传输模式后再试。';
+  }
+  if (/session\/fork/i.test(message) && /requires agy >= 1\.5\.23|does not support/i.test(message)) {
+    return '当前 Antigravity CLI 版本不支持 ACP session/fork，请升级 agy 到 1.5.23 或更高版本后再使用 /btw。';
+  }
+  return undefined;
 }
 
 function isWithdrawnMessage(err: unknown): boolean {
