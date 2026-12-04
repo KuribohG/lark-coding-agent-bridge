@@ -7,6 +7,7 @@
 mod admission;
 mod cli;
 mod daemon;
+mod delta;
 mod exec;
 mod fs;
 mod git_bridge;

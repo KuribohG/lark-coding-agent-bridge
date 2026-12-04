@@ -26,12 +26,19 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 const RECORD_MAGIC: [u8; 4] = *b"GIVO";
 const RECORD_HEADER_LEN: usize = 40;
 const IDX_MAGIC: [u8; 4] = *b"GIVI";
+const IDX_V2_MAGIC: [u8; 4] = *b"GIV2";
+const IDX_V2_HEADER_LEN: usize = 4 + 4 + 8 + 256 * 4;
 const IDX_ENTRY_LEN: usize = 40;
 const FLAG_ZLIB: u8 = 1;
+const FLAG_DELTA: u8 = 2;
+const MAX_DELTA_CHAIN: usize = 16;
+const DELTA_WINDOW: usize = 8;
+const DELTA_MAX_OBJ_BYTES: usize = 4 << 20;
 const COMPRESS_MIN_BYTES: usize = 64;
 const SEGMENT_ROTATE_BYTES: u64 = 64 << 20;
 const BLOB_CACHE_BYTES: usize = 64 << 20;
 const SIZES_GEN_CAP: usize = 250_000;
+const INDEX_CACHE_CAP: usize = 65_536;
 const TREES_CAP: usize = 250_000;
 const COMMITS_CAP: usize = 65_536;
 const GITIGNORE_CACHE_CAP: usize = 16_384;
@@ -260,6 +267,186 @@ impl Default for BlobCacheState {
 struct SizeCache {
     cur: HashMap<Oid, u64>,
     prev: HashMap<Oid, u64>,
+}
+
+/// Bounded 2-generation cache fronting disk-backed `.gidx` v2 fanout lookups.
+#[derive(Default)]
+struct IndexCache {
+    cur: HashMap<Oid, ObjLoc>,
+    prev: HashMap<Oid, ObjLoc>,
+}
+
+impl IndexCache {
+    fn get(&self, oid: &Oid) -> Option<ObjLoc> {
+        self.cur.get(oid).or_else(|| self.prev.get(oid)).copied()
+    }
+
+    fn insert(&mut self, oid: Oid, loc: ObjLoc) {
+        if self.cur.len() >= INDEX_CACHE_CAP {
+            self.prev = std::mem::take(&mut self.cur);
+        }
+        self.cur.insert(oid, loc);
+    }
+
+    fn clear(&mut self) {
+        self.cur.clear();
+        self.prev.clear();
+    }
+}
+
+/// Disk-backed OID-sorted `.gidx` v2 fanout index (~1.1 KiB RAM per sealed segment).
+///
+/// Format (`GIV2`):
+///   [0..4]     magic `GIV2`
+///   [4..8]     u32 LE record count
+///   [8..16]    u64 LE max end offset in corresponding `.gseg`
+///   [16..1040] 256 x u32 LE cumulative fanout table indexed by `oid[0]`
+///   [1040..]   `count` sorted 40-byte entries (`oid[20] | payload_offset:u64 | stored_len:u32 | raw_len:u32 | kind:u8 | flags:u8 | pad[2]`)
+struct SealedIndex {
+    seg_id: u32,
+    file: Arc<File>,
+    count: u32,
+    max_end: u64,
+    fanout: [u32; 256],
+}
+
+impl SealedIndex {
+    fn open(path: &Path, seg_id: u32) -> io::Result<SealedIndex> {
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        if len < IDX_V2_HEADER_LEN as u64 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated GIV2 header"));
+        }
+        let mut hdr = [0u8; IDX_V2_HEADER_LEN];
+        file.read_exact_at(&mut hdr, 0)?;
+        if &hdr[0..4] != IDX_V2_MAGIC {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "not a GIV2 index"));
+        }
+        let count = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+        let max_end = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+        let expected_len = IDX_V2_HEADER_LEN as u64 + u64::from(count) * IDX_ENTRY_LEN as u64;
+        if len != expected_len {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated GIV2 body"));
+        }
+        let mut fanout = [0u32; 256];
+        for (i, slot) in fanout.iter_mut().enumerate() {
+            let off = 16 + i * 4;
+            *slot = u32::from_le_bytes(hdr[off..off + 4].try_into().unwrap());
+        }
+        if fanout[255] != count {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "corrupt GIV2 fanout"));
+        }
+        Ok(SealedIndex {
+            seg_id,
+            file: Arc::new(file),
+            count,
+            max_end,
+            fanout,
+        })
+    }
+
+    fn parse_entry(seg_id: u32, raw: &[u8]) -> io::Result<(Oid, ObjLoc)> {
+        let oid = Oid::from_bytes(&raw[0..20])?;
+        let payload_offset = u64::from_le_bytes(raw[20..28].try_into().unwrap());
+        let stored_len = u32::from_le_bytes(raw[28..32].try_into().unwrap());
+        let raw_len = u32::from_le_bytes(raw[32..36].try_into().unwrap());
+        let kind = ObjKind::from_u8(raw[36])?;
+        let flags = raw[37];
+        Ok((
+            oid,
+            ObjLoc {
+                seg_id,
+                payload_offset,
+                stored_len,
+                raw_len,
+                kind,
+                flags,
+            },
+        ))
+    }
+
+    fn lookup(&self, target: &Oid) -> io::Result<Option<ObjLoc>> {
+        let b0 = target.as_bytes()[0] as usize;
+        let mut lo = if b0 == 0 { 0 } else { self.fanout[b0 - 1] };
+        let mut hi = self.fanout[b0];
+        if lo >= hi {
+            return Ok(None);
+        }
+        let target_bytes = target.as_bytes();
+        // Narrow via binary search until the remaining span fits in a single <= 2.5 KiB pread.
+        let mut probe = [0u8; IDX_ENTRY_LEN];
+        while hi - lo > 64 {
+            let mid = lo + (hi - lo) / 2;
+            let off = IDX_V2_HEADER_LEN as u64 + u64::from(mid) * IDX_ENTRY_LEN as u64;
+            self.file.read_exact_at(&mut probe, off)?;
+            match probe[0..20].cmp(target_bytes) {
+                Ordering::Equal => return Ok(Some(Self::parse_entry(self.seg_id, &probe)?.1)),
+                Ordering::Less => lo = mid + 1,
+                Ordering::Greater => hi = mid,
+            }
+        }
+        let span = (hi - lo) as usize;
+        if span == 0 {
+            return Ok(None);
+        }
+        let mut buf = vec![0u8; span * IDX_ENTRY_LEN];
+        let off = IDX_V2_HEADER_LEN as u64 + u64::from(lo) * IDX_ENTRY_LEN as u64;
+        self.file.read_exact_at(&mut buf, off)?;
+        let (mut l, mut r) = (0usize, span);
+        while l < r {
+            let m = l + (r - l) / 2;
+            let e = &buf[m * IDX_ENTRY_LEN..(m + 1) * IDX_ENTRY_LEN];
+            match e[0..20].cmp(target_bytes) {
+                Ordering::Equal => return Ok(Some(Self::parse_entry(self.seg_id, e)?.1)),
+                Ordering::Less => l = m + 1,
+                Ordering::Greater => r = m,
+            }
+        }
+        Ok(None)
+    }
+
+    fn lookup_prefix(&self, lower_hex: &[u8]) -> io::Result<Vec<Oid>> {
+        if lower_hex.len() < 2 {
+            return Ok(Vec::new());
+        }
+        let b0 = ((hex_nibble(lower_hex[0]) << 4) | hex_nibble(lower_hex[1])) as usize;
+        let lo = if b0 == 0 { 0 } else { self.fanout[b0 - 1] };
+        let hi = self.fanout[b0];
+        if lo >= hi {
+            return Ok(Vec::new());
+        }
+        let span = (hi - lo) as usize;
+        let mut buf = vec![0u8; span * IDX_ENTRY_LEN];
+        let off = IDX_V2_HEADER_LEN as u64 + u64::from(lo) * IDX_ENTRY_LEN as u64;
+        self.file.read_exact_at(&mut buf, off)?;
+        let mut hits = Vec::new();
+        for i in 0..span {
+            let e = &buf[i * IDX_ENTRY_LEN..(i + 1) * IDX_ENTRY_LEN];
+            let oid = Oid::from_bytes(&e[0..20])?;
+            if oid_matches_hex_prefix(&oid, lower_hex) {
+                hits.push(oid);
+                if hits.len() >= 2 {
+                    break;
+                }
+            }
+        }
+        Ok(hits)
+    }
+
+    fn iter_all(&self) -> io::Result<Vec<(Oid, ObjLoc)>> {
+        let count = self.count as usize;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut buf = vec![0u8; count * IDX_ENTRY_LEN];
+        self.file.read_exact_at(&mut buf, IDX_V2_HEADER_LEN as u64)?;
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let e = &buf[i * IDX_ENTRY_LEN..(i + 1) * IDX_ENTRY_LEN];
+            out.push(Self::parse_entry(self.seg_id, e)?);
+        }
+        Ok(out)
+    }
 }
 
 impl SizeCache {
@@ -513,7 +700,12 @@ pub struct ObjectStore {
     writer_lock: Option<File>,
     base_git: Option<BaseGit>,
     base_git_exclude: Option<PathBuf>,
+    /// In-memory index for active (unsealed) segment, unindexed WAL tails, and legacy v1 `.gidx`.
     index: RwLock<HashMap<Oid, ObjLoc>>,
+    /// Disk-backed sorted `.gidx` v2 fanout indices (newest-first, ~1.1 KiB RAM per segment).
+    sealed_indices: RwLock<Vec<Arc<SealedIndex>>>,
+    /// Bounded 2-generation lookup cache fronting `sealed_indices`.
+    idx_cache: RwLock<IndexCache>,
     segments: RwLock<HashMap<u32, Arc<File>>>,
     seg_scanned: Mutex<HashMap<u32, u64>>,
     manifest_gen: AtomicU64,
@@ -742,11 +934,38 @@ fn record_crc(kind: u8, flags: u8, oid: &Oid, raw_len: u32, stored_len: u32, pay
     h.finalize()
 }
 
-fn write_idx_file(dir: &Path, seg_id: u32, records: &[(Oid, ObjLoc)]) -> io::Result<()> {
-    let mut buf = Vec::with_capacity(8 + records.len() * IDX_ENTRY_LEN);
-    buf.extend_from_slice(&IDX_MAGIC);
-    buf.extend_from_slice(&(records.len() as u32).to_le_bytes());
-    for (oid, loc) in records {
+fn write_idx_file(dir: &Path, seg_id: u32, records: &[(Oid, ObjLoc)]) -> io::Result<Arc<SealedIndex>> {
+    // Deduplicate (keeping latest offset per OID) and sort lexicographically by 20-byte OID.
+    let mut dedup: HashMap<Oid, ObjLoc> = HashMap::with_capacity(records.len());
+    let mut max_end = 0u64;
+    for &(oid, loc) in records {
+        let end = loc.payload_offset.saturating_add(u64::from(loc.stored_len));
+        if end > max_end {
+            max_end = end;
+        }
+        dedup.insert(oid, loc);
+    }
+    let mut sorted: Vec<(Oid, ObjLoc)> = dedup.into_iter().collect();
+    sorted.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+
+    let mut fanout = [0u32; 256];
+    for (oid, _) in &sorted {
+        fanout[oid.as_bytes()[0] as usize] += 1;
+    }
+    let mut acc = 0u32;
+    for slot in &mut fanout {
+        acc += *slot;
+        *slot = acc;
+    }
+
+    let mut buf = Vec::with_capacity(IDX_V2_HEADER_LEN + sorted.len() * IDX_ENTRY_LEN);
+    buf.extend_from_slice(&IDX_V2_MAGIC);
+    buf.extend_from_slice(&(sorted.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&max_end.to_le_bytes());
+    for f in &fanout {
+        buf.extend_from_slice(&f.to_le_bytes());
+    }
+    for (oid, loc) in &sorted {
         buf.extend_from_slice(oid.as_bytes());
         buf.extend_from_slice(&loc.payload_offset.to_le_bytes());
         buf.extend_from_slice(&loc.stored_len.to_le_bytes());
@@ -762,13 +981,29 @@ fn write_idx_file(dir: &Path, seg_id: u32, records: &[(Oid, ObjLoc)]) -> io::Res
         f.write_all(&buf)?;
         f.sync_all()?;
     }
-    fs::rename(&tmp, idx_path(dir, seg_id))?;
+    let final_path = idx_path(dir, seg_id);
+    fs::rename(&tmp, &final_path)?;
     sync_dir(dir);
-    Ok(())
+    let sealed = SealedIndex::open(&final_path, seg_id)?;
+    Ok(Arc::new(sealed))
 }
 
-/// Loads a `.gidx` file into `out`, returning `(record_count, max_end_offset_in_gseg)`.
-fn load_idx_file(path: &Path, seg_id: u32, out: &mut HashMap<Oid, ObjLoc>) -> io::Result<(usize, u64)> {
+/// Loads either a v2 disk-backed `SealedIndex` (O(1) RAM) or legacy v1 `.gidx` into `out`.
+enum LoadedIdx {
+    V2(Arc<SealedIndex>),
+    V1 { max_end: u64 },
+}
+
+fn open_or_load_idx(path: &Path, seg_id: u32, out: &mut HashMap<Oid, ObjLoc>) -> io::Result<LoadedIdx> {
+    if let Ok(sealed) = SealedIndex::open(path, seg_id) {
+        return Ok(LoadedIdx::V2(Arc::new(sealed)));
+    }
+    let (_, max_end) = load_idx_v1_file(path, seg_id, out)?;
+    Ok(LoadedIdx::V1 { max_end })
+}
+
+/// Loads a legacy v1 `.gidx` (`GIVI`) file into `out`, returning `(record_count, max_end_offset_in_gseg)`.
+fn load_idx_v1_file(path: &Path, seg_id: u32, out: &mut HashMap<Oid, ObjLoc>) -> io::Result<(usize, u64)> {
     let data = fs::read(path)?;
     if data.len() < 8 || &data[0..4] != IDX_MAGIC {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "corrupt .gidx header"));
@@ -995,6 +1230,7 @@ impl ObjectStore {
         };
 
         let mut index = HashMap::new();
+        let mut sealed_indices: Vec<Arc<SealedIndex>> = Vec::new();
         let mut segments = HashMap::new();
         let mut seg_scanned = HashMap::new();
         let mut active_id = max_retired_id + 1;
@@ -1008,16 +1244,29 @@ impl ObjectStore {
             let seg_len = fs::metadata(&sp)?.len();
             if readonly {
                 if ip.exists() {
-                    if let Ok((_, idx_end)) = load_idx_file(&ip, seg_id, &mut index) {
-                        if seg_len > idx_end {
-                            let (off, _) = scan_segment_from(&sp, seg_id, idx_end, false, &mut index)?;
-                            seg_scanned.insert(seg_id, off);
-                        } else {
-                            seg_scanned.insert(seg_id, idx_end);
+                    match open_or_load_idx(&ip, seg_id, &mut index) {
+                        Ok(LoadedIdx::V2(sealed)) => {
+                            let idx_end = sealed.max_end;
+                            sealed_indices.push(sealed);
+                            if seg_len > idx_end {
+                                let (off, _) = scan_segment_from(&sp, seg_id, idx_end, false, &mut index)?;
+                                seg_scanned.insert(seg_id, off);
+                            } else {
+                                seg_scanned.insert(seg_id, idx_end);
+                            }
                         }
-                    } else {
-                        let (off, _) = scan_segment_from(&sp, seg_id, 0, false, &mut index)?;
-                        seg_scanned.insert(seg_id, off);
+                        Ok(LoadedIdx::V1 { max_end: idx_end }) => {
+                            if seg_len > idx_end {
+                                let (off, _) = scan_segment_from(&sp, seg_id, idx_end, false, &mut index)?;
+                                seg_scanned.insert(seg_id, off);
+                            } else {
+                                seg_scanned.insert(seg_id, idx_end);
+                            }
+                        }
+                        Err(_) => {
+                            let (off, _) = scan_segment_from(&sp, seg_id, 0, false, &mut index)?;
+                            seg_scanned.insert(seg_id, off);
+                        }
                     }
                 } else {
                     let (off, _) = scan_segment_from(&sp, seg_id, 0, false, &mut index)?;
@@ -1025,31 +1274,45 @@ impl ObjectStore {
                 }
             } else if ip.exists() {
                 let mut need_rebuild = false;
-                match load_idx_file(&ip, seg_id, &mut index) {
-                    Ok((_, idx_end)) if seg_len <= idx_end => {}
+                match open_or_load_idx(&ip, seg_id, &mut index) {
+                    Ok(LoadedIdx::V2(sealed)) if seg_len <= sealed.max_end => {
+                        sealed_indices.push(sealed);
+                    }
+                    Ok(LoadedIdx::V1 { max_end }) if seg_len <= max_end => {}
                     _ => {
                         need_rebuild = true;
                     }
                 }
                 if need_rebuild {
-                    let (_, recs) = recover_segment(&sp, seg_id, &mut index)?;
-                    let _ = write_idx_file(objects_dir, seg_id, &recs);
+                    let mut rebuilt = HashMap::new();
+                    let (_, recs) = recover_segment(&sp, seg_id, &mut rebuilt)?;
+                    if let Ok(sealed) = write_idx_file(objects_dir, seg_id, &recs) {
+                        sealed_indices.push(sealed);
+                    } else {
+                        index.extend(rebuilt);
+                    }
                 }
                 if is_last {
                     active_id = seg_id.max(max_retired_id) + 1;
                 }
             } else {
-                let (off, recs) = recover_segment(&sp, seg_id, &mut index)?;
+                let mut seg_map = HashMap::new();
+                let (off, recs) = recover_segment(&sp, seg_id, &mut seg_map)?;
                 if is_last {
+                    index.extend(seg_map);
                     active_id = seg_id;
                     active_offset = off;
                     active_records = recs;
+                } else if let Ok(sealed) = write_idx_file(objects_dir, seg_id, &recs) {
+                    sealed_indices.push(sealed);
                 } else {
-                    let _ = write_idx_file(objects_dir, seg_id, &recs);
+                    index.extend(seg_map);
                 }
             }
             segments.insert(seg_id, Arc::new(File::open(&sp)?));
         }
+        // Probe newest sealed segments first.
+        sealed_indices.sort_unstable_by(|a, b| b.seg_id.cmp(&a.seg_id));
 
         let writer = if readonly {
             None
@@ -1100,6 +1363,8 @@ impl ObjectStore {
             base_git,
             base_git_exclude,
             index: RwLock::new(index),
+            sealed_indices: RwLock::new(sealed_indices),
+            idx_cache: RwLock::new(IndexCache::default()),
             segments: RwLock::new(segments),
             seg_scanned: Mutex::new(seg_scanned),
             manifest_gen: AtomicU64::new(manifest_gen),
@@ -1138,6 +1403,7 @@ impl ObjectStore {
             if let Some(ref m) = manifest {
                 if m.generation > prev_gen {
                     let mut new_index = HashMap::new();
+                    let mut new_sealed: Vec<Arc<SealedIndex>> = Vec::new();
                     let mut new_segs = HashMap::new();
                     let mut new_scanned = HashMap::new();
                     let retired_ids: HashSet<u32> = m.retired.iter().map(|r| r.seg_id).collect();
@@ -1170,17 +1436,31 @@ impl ObjectStore {
                         let cur_len = meta.len();
                         let ip = idx_path(&self.objects_dir, seg_id);
                         let off = if ip.exists() {
-                            if let Ok((_, idx_end)) = load_idx_file(&ip, seg_id, &mut new_index) {
-                                if cur_len > idx_end {
-                                    let (tail_off, _) =
-                                        scan_segment_from(&sp, seg_id, idx_end, false, &mut new_index)?;
-                                    tail_off
-                                } else {
-                                    idx_end
+                            match open_or_load_idx(&ip, seg_id, &mut new_index) {
+                                Ok(LoadedIdx::V2(sealed)) => {
+                                    let idx_end = sealed.max_end;
+                                    new_sealed.push(sealed);
+                                    if cur_len > idx_end {
+                                        let (tail_off, _) =
+                                            scan_segment_from(&sp, seg_id, idx_end, false, &mut new_index)?;
+                                        tail_off
+                                    } else {
+                                        idx_end
+                                    }
                                 }
-                            } else {
-                                let (off, _) = scan_segment_from(&sp, seg_id, 0, false, &mut new_index)?;
-                                off
+                                Ok(LoadedIdx::V1 { max_end: idx_end }) => {
+                                    if cur_len > idx_end {
+                                        let (tail_off, _) =
+                                            scan_segment_from(&sp, seg_id, idx_end, false, &mut new_index)?;
+                                        tail_off
+                                    } else {
+                                        idx_end
+                                    }
+                                }
+                                Err(_) => {
+                                    let (off, _) = scan_segment_from(&sp, seg_id, 0, false, &mut new_index)?;
+                                    off
+                                }
                             }
                         } else {
                             let (off, _) = scan_segment_from(&sp, seg_id, 0, false, &mut new_index)?;
@@ -1201,11 +1481,15 @@ impl ObjectStore {
                             ),
                         ));
                     }
-                    let count = new_index.len();
+                    new_sealed.sort_unstable_by(|a, b| b.seg_id.cmp(&a.seg_id));
+                    let count = new_index.len()
+                        + new_sealed.iter().map(|s| s.count as usize).sum::<usize>();
                     {
                         let mut segs = self.segments.write().unwrap();
                         *segs = new_segs;
                         *self.index.write().unwrap() = new_index;
+                        *self.sealed_indices.write().unwrap() = new_sealed;
+                        self.idx_cache.write().unwrap().clear();
                         *scanned = new_scanned;
                         self.manifest_gen.store(m.generation, AtomOrd::Release);
                     }
@@ -1253,17 +1537,32 @@ impl ObjectStore {
                 }
                 let ip = idx_path(&self.objects_dir, seg_id);
                 let mut batch = HashMap::new();
+                let mut new_sealed_opt: Option<Arc<SealedIndex>> = None;
                 let new_off = if prev_off == 0 && ip.exists() {
-                    if let Ok((_, idx_end)) = load_idx_file(&ip, seg_id, &mut batch) {
-                        if cur_len > idx_end {
-                            let (tail_off, _) = scan_segment_from(&sp, seg_id, idx_end, false, &mut batch)?;
-                            tail_off
-                        } else {
-                            idx_end
+                    match open_or_load_idx(&ip, seg_id, &mut batch) {
+                        Ok(LoadedIdx::V2(sealed)) => {
+                            let idx_end = sealed.max_end;
+                            added += sealed.count as usize;
+                            new_sealed_opt = Some(sealed);
+                            if cur_len > idx_end {
+                                let (tail_off, _) = scan_segment_from(&sp, seg_id, idx_end, false, &mut batch)?;
+                                tail_off
+                            } else {
+                                idx_end
+                            }
                         }
-                    } else {
-                        let (off, _) = scan_segment_from(&sp, seg_id, prev_off, false, &mut batch)?;
-                        off
+                        Ok(LoadedIdx::V1 { max_end: idx_end }) => {
+                            if cur_len > idx_end {
+                                let (tail_off, _) = scan_segment_from(&sp, seg_id, idx_end, false, &mut batch)?;
+                                tail_off
+                            } else {
+                                idx_end
+                            }
+                        }
+                        Err(_) => {
+                            let (off, _) = scan_segment_from(&sp, seg_id, prev_off, false, &mut batch)?;
+                            off
+                        }
                     }
                 } else {
                     let (off, _) = scan_segment_from(&sp, seg_id, prev_off, false, &mut batch)?;
@@ -1275,6 +1574,12 @@ impl ObjectStore {
                     } else {
                         continue;
                     }
+                }
+                if let Some(sealed) = new_sealed_opt {
+                    let mut list = self.sealed_indices.write().unwrap();
+                    list.retain(|s| s.seg_id != seg_id);
+                    list.push(sealed);
+                    list.sort_unstable_by(|a, b| b.seg_id.cmp(&a.seg_id));
                 }
                 if !batch.is_empty() {
                     added += batch.len();
@@ -1304,12 +1609,68 @@ impl ObjectStore {
         base.with_dedup_repo(|repo| repo.try_find_header(gix::ObjectId::from(*oid)).ok().flatten().is_some())
     }
 
+    /// Resolves `oid` across active in-memory index, hot 2-gen cache, and disk-backed `.gidx` v2 fanout indices.
+    fn lookup_slab_loc(&self, oid: &Oid) -> Option<ObjLoc> {
+        if let Some(loc) = self.index.read().unwrap().get(oid).copied() {
+            return Some(loc);
+        }
+        if let Some(loc) = self.idx_cache.read().unwrap().get(oid) {
+            return Some(loc);
+        }
+        let gen = self.manifest_gen.load(AtomOrd::Acquire);
+        let sealed_snapshot: Vec<Arc<SealedIndex>> = self.sealed_indices.read().unwrap().clone();
+        for sealed in &sealed_snapshot {
+            if let Ok(Some(loc)) = sealed.lookup(oid) {
+                if self.manifest_gen.load(AtomOrd::Acquire) == gen {
+                    self.idx_cache.write().unwrap().insert(*oid, loc);
+                }
+                return Some(loc);
+            }
+        }
+        None
+    }
+
+    /// Atomically resolves `(ObjLoc, Arc<File>)` under `segments` read lock so compaction cannot
+    /// drop the segment handle between index lookup and file-handle retrieval.
+    fn lookup_slab_with_file(&self, oid: &Oid) -> Option<(ObjLoc, Arc<File>)> {
+        let gen = self.manifest_gen.load(AtomOrd::Acquire);
+        let segs = self.segments.read().unwrap();
+        if let Some(loc) = self.index.read().unwrap().get(oid).copied() {
+            return segs.get(&loc.seg_id).cloned().map(|f| (loc, f));
+        }
+        if let Some(loc) = self.idx_cache.read().unwrap().get(oid) {
+            if let Some(f) = segs.get(&loc.seg_id).cloned() {
+                return Some((loc, f));
+            }
+        }
+        let found = {
+            let sealed_list = self.sealed_indices.read().unwrap();
+            let mut hit = None;
+            for sealed in sealed_list.iter() {
+                if let Ok(Some(loc)) = sealed.lookup(oid) {
+                    if let Some(f) = segs.get(&loc.seg_id).cloned() {
+                        hit = Some((loc, f));
+                        break;
+                    }
+                }
+            }
+            hit
+        };
+        drop(segs);
+        if let Some((loc, ref _f)) = found {
+            if self.manifest_gen.load(AtomOrd::Acquire) == gen {
+                self.idx_cache.write().unwrap().insert(*oid, loc);
+            }
+        }
+        found
+    }
+
     pub fn has_in_slab(&self, oid: &Oid) -> bool {
-        self.index.read().unwrap().contains_key(oid)
+        self.lookup_slab_loc(oid).is_some()
     }
 
     pub fn has_object(&self, oid: &Oid) -> bool {
-        if self.index.read().unwrap().contains_key(oid) {
+        if self.has_in_slab(oid) {
             return true;
         }
         self.with_base_git_retry(|repo| {
@@ -1322,8 +1683,48 @@ impl ObjectStore {
         .unwrap_or(false)
     }
 
+    /// Computes delta chain depth for an existing slab object (0 for full/base_git objects).
+    fn delta_chain_depth(&self, oid: &Oid) -> usize {
+        let mut cur = *oid;
+        for depth in 0..MAX_DELTA_CHAIN {
+            let Some((loc, file)) = self.lookup_slab_with_file(&cur) else {
+                return depth;
+            };
+            if loc.flags & FLAG_DELTA == 0 {
+                return depth;
+            }
+            let mut stored = vec![0u8; loc.stored_len as usize];
+            if file.read_exact_at(&mut stored, loc.payload_offset).is_err() {
+                return MAX_DELTA_CHAIN;
+            }
+            let payload = if loc.flags & FLAG_ZLIB != 0 {
+                let mut dec = ZlibDecoder::new(&stored[..]);
+                let mut out = Vec::new();
+                if dec.read_to_end(&mut out).is_err() {
+                    return MAX_DELTA_CHAIN;
+                }
+                out
+            } else {
+                stored
+            };
+            if payload.len() < 20 {
+                return MAX_DELTA_CHAIN;
+            }
+            let Ok(base) = Oid::from_bytes(&payload[..20]) else {
+                return MAX_DELTA_CHAIN;
+            };
+            cur = base;
+        }
+        MAX_DELTA_CHAIN
+    }
+
     /// Writes a canonical Git object into the append-only pack segment (deduplicated, 0 loose files).
     pub fn put_object(&self, kind: ObjKind, raw: &[u8]) -> io::Result<Oid> {
+        self.put_object_with_delta(kind, raw, None)
+    }
+
+    /// Writes a canonical Git object, optionally delta-compressed against `base_oid` when smaller.
+    pub fn put_object_with_delta(&self, kind: ObjKind, raw: &[u8], base_oid: Option<&Oid>) -> io::Result<Oid> {
         let oid = Oid::hash_git_object(kind, raw);
         let gc_active = self.gc_scans.load(AtomOrd::Acquire) > 0;
         if !gc_active && self.has_in_slab(&oid) {
@@ -1333,19 +1734,13 @@ impl ObjectStore {
         if self.has_in_base_git_cached(&oid) && (!gc_active || !self.has_in_slab(&oid)) {
             return Ok(oid);
         }
-        self.put_object_with_oid(kind, oid, raw)?;
+        let (flags, stored_buf) = self.encode_record_payload(kind, raw, base_oid)?;
+        self.put_encoded_with_oid(kind, oid, raw.len(), flags, &stored_buf)?;
         Ok(oid)
     }
 
-    /// Writes an object whose canonical OID is already known, directly into the pack slab.
-    pub fn put_object_with_oid(&self, kind: ObjKind, oid: Oid, raw: &[u8]) -> io::Result<()> {
-        if self.gc_scans.load(AtomOrd::Acquire) == 0 && self.has_in_slab(&oid) {
-            return Ok(());
-        }
-        let raw_len = u32::try_from(raw.len())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "object exceeds 4 GiB"))?;
-
-        let (flags, stored_buf): (u8, Vec<u8>) = if raw.len() >= COMPRESS_MIN_BYTES {
+    fn encode_record_payload(&self, kind: ObjKind, raw: &[u8], base_oid: Option<&Oid>) -> io::Result<(u8, Vec<u8>)> {
+        let (mut best_flags, mut best_buf): (u8, Vec<u8>) = if raw.len() >= COMPRESS_MIN_BYTES {
             let mut enc = ZlibEncoder::new(Vec::with_capacity(raw.len() / 2 + 16), Compression::fast());
             enc.write_all(raw)?;
             let compressed = enc.finish()?;
@@ -1357,8 +1752,70 @@ impl ObjectStore {
         } else {
             (0, raw.to_vec())
         };
-        let stored_len = stored_buf.len() as u32;
-        let crc = record_crc(kind as u8, flags, &oid, raw_len, stored_len, &stored_buf);
+
+        if let Some(base) = base_oid {
+            if matches!(kind, ObjKind::Blob | ObjKind::Tree)
+                && raw.len() >= 128
+                && raw.len() <= DELTA_MAX_OBJ_BYTES
+                && self.delta_chain_depth(base) + 1 < MAX_DELTA_CHAIN
+            {
+                if let Ok((bkind, base_raw)) = self.read_raw_depth(base, 0) {
+                    if bkind == kind {
+                        if let Some(delta_bytes) = crate::delta::encode_delta(&base_raw, raw) {
+                            let mut combined = Vec::with_capacity(20 + delta_bytes.len());
+                            combined.extend_from_slice(base.as_bytes());
+                            combined.extend_from_slice(&delta_bytes);
+                            let (dflags, dbuf) = if combined.len() >= COMPRESS_MIN_BYTES {
+                                let mut enc = ZlibEncoder::new(
+                                    Vec::with_capacity(combined.len() / 2 + 16),
+                                    Compression::fast(),
+                                );
+                                enc.write_all(&combined)?;
+                                let compressed = enc.finish()?;
+                                if compressed.len() < combined.len() {
+                                    (FLAG_DELTA | FLAG_ZLIB, compressed)
+                                } else {
+                                    (FLAG_DELTA, combined)
+                                }
+                            } else {
+                                (FLAG_DELTA, combined)
+                            };
+                            if dbuf.len() + 32 <= best_buf.len()
+                                && dbuf.len().saturating_mul(100) <= best_buf.len().saturating_mul(85)
+                            {
+                                best_flags = dflags;
+                                best_buf = dbuf;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok((best_flags, best_buf))
+    }
+
+    /// Writes an object whose canonical OID is already known, directly into the pack slab.
+    pub fn put_object_with_oid(&self, kind: ObjKind, oid: Oid, raw: &[u8]) -> io::Result<()> {
+        if self.gc_scans.load(AtomOrd::Acquire) == 0 && self.has_in_slab(&oid) {
+            return Ok(());
+        }
+        let (flags, stored_buf) = self.encode_record_payload(kind, raw, None)?;
+        self.put_encoded_with_oid(kind, oid, raw.len(), flags, &stored_buf)
+    }
+
+    fn put_encoded_with_oid(
+        &self,
+        kind: ObjKind,
+        oid: Oid,
+        raw_byte_len: usize,
+        flags: u8,
+        stored_buf: &[u8],
+    ) -> io::Result<()> {
+        let raw_len = u32::try_from(raw_byte_len)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "object exceeds 4 GiB"))?;
+        let stored_len = u32::try_from(stored_buf.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "stored record exceeds 4 GiB"))?;
+        let crc = record_crc(kind as u8, flags, &oid, raw_len, stored_len, stored_buf);
 
         let mut hdr = [0u8; RECORD_HEADER_LEN];
         hdr[0..4].copy_from_slice(&RECORD_MAGIC);
@@ -1375,7 +1832,7 @@ impl ObjectStore {
             .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "object store is read-only or sealed"))?;
         // Re-check under writer lock (mutually exclusive with `compact_locked`). If a GC scan is active,
         // pin the deduplicated OID in `gc_inflight` so GC cannot reclaim it before our caller publishes a root!
-        if self.index.read().unwrap().contains_key(&oid) {
+        if self.has_in_slab(&oid) {
             if self.gc_scans.load(AtomOrd::Acquire) > 0 {
                 let mut inflight = self.gc_inflight.lock().unwrap();
                 if self.gc_scans.load(AtomOrd::Acquire) > 0 {
@@ -1387,7 +1844,8 @@ impl ObjectStore {
 
         if writer.offset >= SEGMENT_ROTATE_BYTES && !writer.records.is_empty() {
             writer.file.sync_data()?;
-            write_idx_file(&self.objects_dir, writer.seg_id, &writer.records)?;
+            let sealed_seg_id = writer.seg_id;
+            let sealed_idx = write_idx_file(&self.objects_dir, sealed_seg_id, &writer.records)?;
             let next_id = writer.seg_id + 1;
             let next_path = seg_path(&self.objects_dir, next_id);
             let next_file = OpenOptions::new()
@@ -1414,7 +1872,14 @@ impl ObjectStore {
                     retired,
                 },
             )?;
-            self.segments.write().unwrap().insert(next_id, next_reader);
+            {
+                let mut segs = self.segments.write().unwrap();
+                segs.insert(next_id, next_reader);
+                let mut active_idx = self.index.write().unwrap();
+                let mut sealed_list = self.sealed_indices.write().unwrap();
+                sealed_list.insert(0, sealed_idx);
+                active_idx.retain(|_, loc| loc.seg_id != sealed_seg_id);
+            }
             writer.seg_id = next_id;
             writer.file = next_file;
             writer.offset = 0;
@@ -1425,7 +1890,7 @@ impl ObjectStore {
         let payload_offset = rec_start + RECORD_HEADER_LEN as u64;
         let mut frame = Vec::with_capacity(RECORD_HEADER_LEN + stored_buf.len());
         frame.extend_from_slice(&hdr);
-        frame.extend_from_slice(&stored_buf);
+        frame.extend_from_slice(stored_buf);
         if let Err(e) = writer.file.write_all_at(&frame, rec_start) {
             let _ = writer.file.set_len(rec_start);
             return Err(e);
@@ -1600,7 +2065,20 @@ impl ObjectStore {
             .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "object store is read-only or sealed"))?;
         writer.file.sync_all()?;
 
-        let old_index: HashMap<Oid, ObjLoc> = self.index.read().unwrap().clone();
+        // Collect all live entries across both active in-memory index and disk-backed sealed `.gidx` files.
+        let mut old_index: HashMap<Oid, ObjLoc> = HashMap::new();
+        {
+            let sealed_list = self.sealed_indices.read().unwrap();
+            // Iterate oldest-to-newest so newer segment locations win on duplicate OIDs.
+            for sealed in sealed_list.iter().rev() {
+                for (oid, loc) in sealed.iter_all()? {
+                    old_index.insert(oid, loc);
+                }
+            }
+            for (&oid, &loc) in self.index.read().unwrap().iter() {
+                old_index.insert(oid, loc);
+            }
+        }
         let old_seg_ids: Vec<u32> = {
             let mut ids: Vec<u32> = self.segments.read().unwrap().keys().copied().collect();
             ids.sort_unstable();
@@ -1627,60 +2105,128 @@ impl ObjectStore {
             .truncate(true)
             .open(&compact_path)?;
 
-        // Sort live entries by (seg_id, payload_offset) so reads are sequential instead of random.
-        let mut ordered: Vec<(Oid, ObjLoc)> = old_index.iter().map(|(&o, &l)| (o, l)).collect();
-        ordered.sort_unstable_by_key(|&(_, loc)| (loc.seg_id, loc.payload_offset));
-
-        let mut new_index = HashMap::new();
-        let mut new_records = Vec::new();
-        let mut offset = 0u64;
+        let mut direct_entries: Vec<(Oid, ObjLoc)> = Vec::new();
+        let mut delta_entries: Vec<(Oid, ObjLoc)> = Vec::new();
         let mut reclaimed = 0usize;
+        for (oid, loc) in old_index {
+            if let Some(keep) = keep_only {
+                if !keep.contains(&oid) {
+                    reclaimed += 1;
+                    continue;
+                }
+            }
+            if matches!(loc.kind, ObjKind::Blob | ObjKind::Tree)
+                && (loc.raw_len as usize) >= 128
+                && (loc.raw_len as usize) <= DELTA_MAX_OBJ_BYTES
+            {
+                delta_entries.push((oid, loc));
+            } else {
+                direct_entries.push((oid, loc));
+            }
+        }
+        // Sequential read order for non-delta objects; size-grouped order for delta candidates.
+        direct_entries.sort_unstable_by_key(|&(_, loc)| (loc.seg_id, loc.payload_offset));
+        delta_entries.sort_unstable_by_key(|&(_, loc)| (loc.kind as u8, loc.raw_len, loc.seg_id, loc.payload_offset));
+
+        let mut new_records = Vec::with_capacity(direct_entries.len() + delta_entries.len());
+        let mut offset = 0u64;
+        let mut delta_objects = 0usize;
+        let mut delta_saved_bytes = 0u64;
 
         let copy_res: io::Result<()> = (|| {
             let mut buf_writer = BufWriter::with_capacity(1 << 20, &compact_file);
-            for (oid, loc) in &ordered {
-                if let Some(keep) = keep_only {
-                    if !keep.contains(oid) {
-                        reclaimed += 1;
-                        continue;
-                    }
-                }
-                let sf = {
-                    let segs = self.segments.read().unwrap();
-                    segs.get(&loc.seg_id).cloned()
-                }
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("missing segment handle seg-{:06} for object {oid}", loc.seg_id),
-                    )
-                })?;
-                let mut stored = vec![0u8; loc.stored_len as usize];
-                sf.read_exact_at(&mut stored, loc.payload_offset)?;
-                let crc = record_crc(loc.kind as u8, loc.flags, oid, loc.raw_len, loc.stored_len, &stored);
+            let mut emit_rec = |oid: Oid, kind: ObjKind, flags: u8, raw_len: u32, stored: &[u8]| -> io::Result<()> {
+                let stored_len = stored.len() as u32;
+                let crc = record_crc(kind as u8, flags, &oid, raw_len, stored_len, stored);
                 let mut hdr = [0u8; RECORD_HEADER_LEN];
                 hdr[0..4].copy_from_slice(&RECORD_MAGIC);
-                hdr[4] = loc.kind as u8;
-                hdr[5] = loc.flags;
+                hdr[4] = kind as u8;
+                hdr[5] = flags;
                 hdr[8..28].copy_from_slice(oid.as_bytes());
-                hdr[28..32].copy_from_slice(&loc.raw_len.to_le_bytes());
-                hdr[32..36].copy_from_slice(&loc.stored_len.to_le_bytes());
+                hdr[28..32].copy_from_slice(&raw_len.to_le_bytes());
+                hdr[32..36].copy_from_slice(&stored_len.to_le_bytes());
                 hdr[36..40].copy_from_slice(&crc.to_le_bytes());
-
                 let payload_offset = offset + RECORD_HEADER_LEN as u64;
                 buf_writer.write_all(&hdr)?;
-                buf_writer.write_all(&stored)?;
+                buf_writer.write_all(stored)?;
                 let new_loc = ObjLoc {
                     seg_id: compact_id,
                     payload_offset,
-                    stored_len: loc.stored_len,
-                    raw_len: loc.raw_len,
-                    kind: loc.kind,
-                    flags: loc.flags,
+                    stored_len,
+                    raw_len,
+                    kind,
+                    flags,
                 };
-                new_index.insert(*oid, new_loc);
-                new_records.push((*oid, new_loc));
-                offset = payload_offset + u64::from(loc.stored_len);
+                new_records.push((oid, new_loc));
+                offset = payload_offset + u64::from(stored_len);
+                Ok(())
+            };
+
+            // 1. Direct objects: zero-decompression copy unless previously delta-encoded (must materialize safely).
+            for (oid, loc) in &direct_entries {
+                if loc.flags & FLAG_DELTA != 0 {
+                    let (kind, raw) = self.read_raw_depth(oid, 0)?;
+                    let (flags, stored) = compress_raw_only(&raw)?;
+                    emit_rec(*oid, kind, flags, raw.len() as u32, &stored)?;
+                } else {
+                    let sf = {
+                        let segs = self.segments.read().unwrap();
+                        segs.get(&loc.seg_id).cloned()
+                    }
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!("missing segment handle seg-{:06} for object {oid}", loc.seg_id),
+                        )
+                    })?;
+                    let mut stored = vec![0u8; loc.stored_len as usize];
+                    sf.read_exact_at(&mut stored, loc.payload_offset)?;
+                    emit_rec(*oid, loc.kind, loc.flags, loc.raw_len, &stored)?;
+                }
+            }
+
+            // 2. Sliding-window delta compression for Blobs and Trees.
+            // Every base in `window` is already emitted into this compacted segment, so GC can never dangle a base.
+            let mut window: std::collections::VecDeque<(Oid, ObjKind, Vec<u8>, usize)> =
+                std::collections::VecDeque::with_capacity(DELTA_WINDOW);
+            for (oid, _loc) in &delta_entries {
+                let (kind, raw) = self.read_raw_depth(oid, 0)?;
+                let (base_flags, base_stored) = compress_raw_only(&raw)?;
+                let mut best_flags = base_flags;
+                let mut best_stored = base_stored;
+                let mut best_depth = 0usize;
+
+                for (cand_oid, cand_kind, cand_raw, cand_depth) in window.iter().rev() {
+                    if *cand_kind != kind || *cand_depth + 1 >= MAX_DELTA_CHAIN {
+                        continue;
+                    }
+                    if let Some(d_bytes) = crate::delta::encode_delta(cand_raw, &raw) {
+                        let mut combined = Vec::with_capacity(20 + d_bytes.len());
+                        combined.extend_from_slice(cand_oid.as_bytes());
+                        combined.extend_from_slice(&d_bytes);
+                        let (df, ds) = compress_delta_payload(&combined)?;
+                        if ds.len() + 24 <= best_stored.len()
+                            && ds.len().saturating_mul(100) <= best_stored.len().saturating_mul(85)
+                        {
+                            best_flags = df;
+                            best_stored = ds;
+                            best_depth = *cand_depth + 1;
+                        }
+                    }
+                }
+
+                if best_flags & FLAG_DELTA != 0 {
+                    delta_objects += 1;
+                    // Recompute baseline compressed len to record accurate byte savings.
+                    let (_, plain_stored) = compress_raw_only(&raw)?;
+                    delta_saved_bytes += plain_stored.len().saturating_sub(best_stored.len()) as u64;
+                }
+                emit_rec(*oid, kind, best_flags, raw.len() as u32, &best_stored)?;
+
+                if window.len() >= DELTA_WINDOW {
+                    window.pop_front();
+                }
+                window.push_back((*oid, kind, raw, best_depth));
             }
             buf_writer.flush()?;
             Ok(())
@@ -1690,10 +2236,13 @@ impl ObjectStore {
             return Err(e);
         }
         compact_file.sync_all()?;
-        if let Err(e) = write_idx_file(&self.objects_dir, compact_id, &new_records) {
-            let _ = fs::remove_file(&compact_path);
-            return Err(e);
-        }
+        let compact_sealed = match write_idx_file(&self.objects_dir, compact_id, &new_records) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = fs::remove_file(&compact_path);
+                return Err(e);
+            }
+        };
 
         let next_active_id = compact_id + 1;
         let next_active_path = seg_path(&self.objects_dir, next_active_id);
@@ -1749,11 +2298,14 @@ impl ObjectStore {
         }
 
         // Commit in-memory switch atomically now that manifest is durable on disk.
+        // Active index starts empty; all compacted objects live in the disk-backed GIV2 SealedIndex!
         {
             let mut segs = self.segments.write().unwrap();
             segs.insert(compact_id, compact_reader);
             segs.insert(next_active_id, next_active_reader);
-            *self.index.write().unwrap() = new_index;
+            self.index.write().unwrap().clear();
+            *self.sealed_indices.write().unwrap() = vec![compact_sealed];
+            self.idx_cache.write().unwrap().clear();
             for &old_id in &old_seg_ids {
                 segs.remove(&old_id);
             }
@@ -1779,6 +2331,8 @@ impl ObjectStore {
             reclaimed_objects: reclaimed,
             before_bytes,
             after_bytes: offset,
+            delta_objects,
+            delta_saved_bytes,
             deferred_segments,
             unlinked_retired_segments,
             manifest_generation: new_gen,
@@ -1786,25 +2340,55 @@ impl ObjectStore {
     }
 
     pub fn read_raw(&self, oid: &Oid) -> io::Result<(ObjKind, Vec<u8>)> {
-        // Acquire `segments` before `index` (matching `compact` and `refresh` lock order) so a racing
-        // compaction cannot remove the segment between the index lookup and the file-handle lookup.
-        let slab_hit = {
-            let segs = self.segments.read().unwrap();
-            let idx = self.index.read().unwrap();
-            idx.get(oid)
-                .copied()
-                .and_then(|loc| segs.get(&loc.seg_id).cloned().map(|file| (loc, file)))
-        };
-        if let Some((loc, file)) = slab_hit {
+        self.read_raw_depth(oid, 0)
+    }
+
+    fn read_raw_depth(&self, oid: &Oid, depth: usize) -> io::Result<(ObjKind, Vec<u8>)> {
+        if depth > MAX_DELTA_CHAIN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("delta chain depth exceeded {MAX_DELTA_CHAIN} for object {oid}"),
+            ));
+        }
+        if let Some((loc, file)) = self.lookup_slab_with_file(oid) {
             let mut stored = vec![0u8; loc.stored_len as usize];
             file.read_exact_at(&mut stored, loc.payload_offset)?;
-            if loc.flags & FLAG_ZLIB != 0 {
+            let payload = if loc.flags & FLAG_ZLIB != 0 {
                 let mut dec = ZlibDecoder::new(&stored[..]);
-                let mut raw = Vec::with_capacity(loc.raw_len as usize);
+                let mut raw = Vec::with_capacity(if loc.flags & FLAG_DELTA != 0 {
+                    stored.len().saturating_mul(2)
+                } else {
+                    loc.raw_len as usize
+                });
                 dec.read_to_end(&mut raw)?;
-                return Ok((loc.kind, raw));
+                raw
+            } else {
+                stored
+            };
+            if loc.flags & FLAG_DELTA != 0 {
+                if payload.len() < 20 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("truncated delta payload for object {oid}"),
+                    ));
+                }
+                let base_oid = Oid::from_bytes(&payload[..20])?;
+                let delta_bytes = &payload[20..];
+                // Check hot blob cache for delta base first to accelerate deep chains.
+                // Release `blobs` mutex BEFORE recursing into `read_raw_depth`!
+                let cached_base = if loc.kind == ObjKind::Blob {
+                    self.blobs.lock().unwrap().map.get(&base_oid).map(|(b, _)| b.clone())
+                } else {
+                    None
+                };
+                let base_raw = match cached_base {
+                    Some(cached) => (*cached).clone(),
+                    None => self.read_raw_depth(&base_oid, depth + 1)?.1,
+                };
+                let reconstructed = crate::delta::apply_delta(&base_raw, delta_bytes)?;
+                return Ok((loc.kind, reconstructed));
             }
-            return Ok((loc.kind, stored));
+            return Ok((loc.kind, payload));
         }
 
         if let Some(res) = self.with_base_git_retry(|repo| -> io::Result<(ObjKind, Vec<u8>)> {
@@ -1827,7 +2411,7 @@ impl ObjectStore {
     }
 
     pub fn object_header(&self, oid: &Oid) -> io::Result<(ObjKind, u64)> {
-        if let Some(loc) = self.index.read().unwrap().get(oid).copied() {
+        if let Some(loc) = self.lookup_slab_loc(oid) {
             return Ok((loc.kind, u64::from(loc.raw_len)));
         }
         if let Some(res) = self.with_base_git_retry(|repo| -> io::Result<(ObjKind, u64)> {
@@ -1888,6 +2472,10 @@ impl ObjectStore {
 
     pub fn write_blob(&self, data: &[u8]) -> io::Result<Oid> {
         self.put_object(ObjKind::Blob, data)
+    }
+
+    pub fn write_blob_with_base(&self, data: &[u8], base_oid: Option<&Oid>) -> io::Result<Oid> {
+        self.put_object_with_delta(ObjKind::Blob, data, base_oid)
     }
 
     pub fn write_tree(&self, tree: Tree) -> io::Result<Oid> {
@@ -1985,6 +2573,7 @@ impl ObjectStore {
         }
         *self.large_blob.lock().unwrap() = None;
         self.sizes.write().unwrap().prev.clear();
+        self.idx_cache.write().unwrap().prev.clear();
         if let Some(base) = &self.base_git {
             base.trim_pools();
         }
@@ -2378,13 +2967,25 @@ impl ObjectStore {
         let mut found: Option<Oid> = None;
         for oid in self.index.read().unwrap().keys() {
             if oid_matches_hex_prefix(oid, lower_bytes) {
-                if found.is_some() {
+                if found.is_some_and(|prev| prev != *oid) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         format!("ambiguous object prefix {prefix}"),
                     ));
                 }
                 found = Some(*oid);
+            }
+        }
+        let sealed_snapshot: Vec<Arc<SealedIndex>> = self.sealed_indices.read().unwrap().clone();
+        for sealed in &sealed_snapshot {
+            for oid in sealed.lookup_prefix(lower_bytes)? {
+                if found.is_some_and(|prev| prev != oid) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("ambiguous object prefix {prefix}"),
+                    ));
+                }
+                found = Some(oid);
             }
         }
         if let Some(res) = self.with_base_git_retry(|repo| -> io::Result<Option<Oid>> {
@@ -2421,7 +3022,11 @@ impl ObjectStore {
     }
 
     pub fn stats(&self) -> StoreStats {
-        let index_len = self.index.read().unwrap().len();
+        let active_index_objects = self.index.read().unwrap().len();
+        let (sealed_index_segments, sealed_index_objects) = {
+            let list = self.sealed_indices.read().unwrap();
+            (list.len(), list.iter().map(|s| s.count as usize).sum::<usize>())
+        };
         let segment_count = self.segments.read().unwrap().len();
         let trees_cached = self.trees.read().unwrap().len();
         let blobs_cached_bytes = self.blobs.lock().unwrap().bytes;
@@ -2434,7 +3039,10 @@ impl ObjectStore {
             .filter_map(|e| e.metadata().ok().map(|m| m.len()))
             .sum();
         StoreStats {
-            slab_objects: index_len,
+            slab_objects: active_index_objects + sealed_index_objects,
+            active_index_objects,
+            sealed_index_objects,
+            sealed_index_segments,
             segment_count,
             retired_segments,
             manifest_generation,
@@ -2493,6 +3101,8 @@ pub struct CompactReport {
     pub reclaimed_objects: usize,
     pub before_bytes: u64,
     pub after_bytes: u64,
+    pub delta_objects: usize,
+    pub delta_saved_bytes: u64,
     pub deferred_segments: usize,
     pub unlinked_retired_segments: usize,
     pub manifest_generation: u64,
@@ -2501,6 +3111,9 @@ pub struct CompactReport {
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct StoreStats {
     pub slab_objects: usize,
+    pub active_index_objects: usize,
+    pub sealed_index_objects: usize,
+    pub sealed_index_segments: usize,
     pub segment_count: usize,
     pub retired_segments: usize,
     pub manifest_generation: u64,
@@ -2511,6 +3124,30 @@ pub struct StoreStats {
     pub written_objects: u64,
     pub written_bytes: u64,
     pub has_base_git: bool,
+}
+
+fn compress_raw_only(raw: &[u8]) -> io::Result<(u8, Vec<u8>)> {
+    if raw.len() >= COMPRESS_MIN_BYTES {
+        let mut enc = ZlibEncoder::new(Vec::with_capacity(raw.len() / 2 + 16), Compression::fast());
+        enc.write_all(raw)?;
+        let compressed = enc.finish()?;
+        if compressed.len() < raw.len() {
+            return Ok((FLAG_ZLIB, compressed));
+        }
+    }
+    Ok((0, raw.to_vec()))
+}
+
+fn compress_delta_payload(combined: &[u8]) -> io::Result<(u8, Vec<u8>)> {
+    if combined.len() >= COMPRESS_MIN_BYTES {
+        let mut enc = ZlibEncoder::new(Vec::with_capacity(combined.len() / 2 + 16), Compression::fast());
+        enc.write_all(combined)?;
+        let compressed = enc.finish()?;
+        if compressed.len() < combined.len() {
+            return Ok((FLAG_DELTA | FLAG_ZLIB, compressed));
+        }
+    }
+    Ok((FLAG_DELTA, combined.to_vec()))
 }
 
 #[cfg(test)]
@@ -3012,6 +3649,125 @@ mod tests {
 
         // Overlong OID prefix (>40 chars) must return None cleanly.
         assert!(store.resolve_oid_prefix(&"a".repeat(41)).unwrap().is_none());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn gidx_v2_disk_backed_fanout_and_prefix_lookup() {
+        let tmp = std::env::temp_dir().join(format!("giv-gidx2-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let mut oids = Vec::new();
+        {
+            let store = ObjectStore::open(&tmp, None).unwrap();
+            for i in 0..400u32 {
+                let payload = format!("object payload number {i:04} with deterministic content\n");
+                oids.push((store.write_blob(payload.as_bytes()).unwrap(), payload));
+            }
+            store.seal_on_shutdown().unwrap();
+        }
+
+        // Reopen: all 400 objects should live in disk-backed GIV2 SealedIndex (0 in active in-memory HashMap!).
+        let store = ObjectStore::open(&tmp, None).unwrap();
+        let st = store.stats();
+        assert_eq!(st.active_index_objects, 0, "sealed objects must not bloat active RAM index");
+        assert_eq!(st.sealed_index_objects, 400);
+        assert_eq!(st.sealed_index_segments, 1);
+
+        for (oid, expected) in &oids {
+            assert!(store.has_in_slab(oid));
+            assert_eq!(store.blob(oid).unwrap().as_slice(), expected.as_bytes());
+            let prefix = &oid.to_hex()[..10];
+            assert_eq!(store.resolve_oid_prefix(prefix).unwrap(), Some(*oid));
+        }
+
+        // Verify readonly peer also opens GIV2 disk-backed without loading into active index.
+        let ro = ObjectStore::open_readonly(&tmp, None).unwrap();
+        assert_eq!(ro.stats().active_index_objects, 0);
+        assert_eq!(ro.stats().sealed_index_objects, 400);
+        assert_eq!(ro.blob(&oids[123].0).unwrap().as_slice(), oids[123].1.as_bytes());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn delta_compaction_and_gc_base_reclamation_safety() {
+        let tmp = std::env::temp_dir().join(format!("giv-delta-compact-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let store = ObjectStore::open(&tmp, None).unwrap();
+        let mut base = Vec::new();
+        for i in 0..1000 {
+            base.extend_from_slice(format!("record {i:05}: deterministic monorepo source content line\n").as_bytes());
+        }
+        let mut versions = Vec::new();
+        for v in 0..8usize {
+            let mut body = base.clone();
+            let pos = 1000 + v * 250;
+            body.splice(pos..pos + 10, format!("EDIT_VER_{v}").bytes());
+            let oid = store.write_blob(&body).unwrap();
+            versions.push((oid, body));
+        }
+        store.sync_slab().unwrap();
+
+        let rep = store.compact(None, 0).unwrap();
+        assert!(rep.delta_objects >= 5, "expected delta compression across versions: {rep:?}");
+        assert!(rep.delta_saved_bytes > 10_000, "expected substantial delta byte savings: {rep:?}");
+        assert!(rep.after_bytes < rep.before_bytes, "compacted slab should shrink: {rep:?}");
+        assert_eq!(store.stats().active_index_objects, 0);
+        assert_eq!(store.stats().sealed_index_objects, versions.len());
+
+        // Every version must reconstruct bit-for-bit identically.
+        for (oid, body) in &versions {
+            assert_eq!(store.read_raw(oid).unwrap().1, *body);
+        }
+
+        // Now GC away all versions except the last one (even if it was delta-encoded on a reclaimed base!).
+        let mut keep = HashSet::new();
+        keep.insert(versions.last().unwrap().0);
+        let gc_rep = store.compact(Some(&keep), 0).unwrap();
+        assert_eq!(gc_rep.kept_objects, 1);
+        assert_eq!(gc_rep.reclaimed_objects, versions.len() - 1);
+        assert_eq!(store.read_raw(&versions.last().unwrap().0).unwrap().1, versions.last().unwrap().1);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn on_write_delta_hint_chain_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!("giv-delta-hint-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let store = ObjectStore::open(&tmp, None).unwrap();
+        let mut cur = Vec::new();
+        for i in 0..1500 {
+            cur.extend_from_slice(format!("fn func_{i:04}() {{ println!(\"hello {i}\"); }}\n").as_bytes());
+        }
+        let mut prev_oid = store.write_blob(&cur).unwrap();
+        let mut chain = vec![(prev_oid, cur.clone())];
+
+        for step in 1..=6usize {
+            let mut next = cur.clone();
+            let at = step * 1000;
+            next.splice(at..at + 12, format!("PATCHED_{step:04}").bytes());
+            let oid = store.write_blob_with_base(&next, Some(&prev_oid)).unwrap();
+            chain.push((oid, next.clone()));
+            prev_oid = oid;
+            cur = next;
+        }
+        store.sync_slab().unwrap();
+
+        for (oid, expected) in &chain {
+            let (kind, bytes) = store.read_raw(oid).unwrap();
+            assert_eq!(kind, ObjKind::Blob);
+            assert_eq!(bytes, *expected);
+            let (_, hdr_len) = store.object_header(oid).unwrap();
+            assert_eq!(hdr_len, expected.len() as u64);
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }
