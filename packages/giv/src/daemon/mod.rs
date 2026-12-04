@@ -1309,13 +1309,14 @@ fn run_maintenance_loop(shared: Arc<Shared>, stop: Arc<(Mutex<bool>, Condvar)>, 
         0
     };
     let tick_secs = match (gc_interval > 0, auto_snap_secs > 0) {
-        (true, true) => gc_interval.min(auto_snap_secs).clamp(5, 30),
+        (true, true) => gc_interval.min(auto_snap_secs).max(1),
         (true, false) => gc_interval.max(1),
-        (false, true) => auto_snap_secs.clamp(5, 30),
+        (false, true) => auto_snap_secs.max(1),
         (false, false) => 30,
     };
     let interval = Duration::from_secs(tick_secs);
     let mut last_gc_tick = Instant::now();
+    let mut last_snap_tick = Instant::now();
     let mut last_meta_bytes: u64 = 0;
     loop {
         {
@@ -1329,7 +1330,10 @@ fn run_maintenance_loop(shared: Arc<Shared>, stop: Arc<(Mutex<bool>, Condvar)>, 
             }
         }
         // Debounced periodic auto-snapshots for dirty writable workspaces.
-        if auto_snap_secs > 0 {
+        let snap_due = auto_snap_secs > 0
+            && last_snap_tick.elapsed() + Duration::from_millis(20) >= Duration::from_secs(auto_snap_secs);
+        if snap_due {
+            last_snap_tick = Instant::now();
             let now_s = now_unix().max(0) as u64;
             let workspaces: Vec<Arc<Workspace>> = shared.table.read().unwrap().by_slot.values().cloned().collect();
             for ws in workspaces {
@@ -1347,7 +1351,10 @@ fn run_maintenance_loop(shared: Arc<Shared>, stop: Arc<(Mutex<bool>, Condvar)>, 
         if gc_interval == 0 && maint.max_rss_mb == 0 {
             continue;
         }
-        if gc_interval > 0 && last_gc_tick.elapsed() < Duration::from_secs(gc_interval) && maint.max_rss_mb == 0 {
+        if gc_interval > 0
+            && last_gc_tick.elapsed() + Duration::from_millis(20) < Duration::from_secs(gc_interval)
+            && maint.max_rss_mb == 0
+        {
             continue;
         }
         last_gc_tick = Instant::now();

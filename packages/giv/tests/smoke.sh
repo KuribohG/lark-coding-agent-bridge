@@ -911,5 +911,102 @@ ok "Phase 2 end-to-end (tracked symlinks, read-only submodule mount-through, tra
 
 GIV_HOME="$HUMAN_HOME" GIV_MOUNT_ROOT="$HUMAN_MNT_DIR" GIV_SOCK_ROOT="$HUMAN_CTL_DIR" "$GIV" daemon stop "$TMP/p2-repo" >/dev/null
 
+echo "=== 21. Phase 3: Piper+CitC parity (writeback, dir rename, hard links, sparse, auto-snap/.giv/rewind, stacked CLs, subset obs, path index) ==="
+mkdir -p "$TMP/p3-repo/dir_a/sub" "$TMP/p3-repo/dir_b" "$TMP/p3-repo/docs"
+printf '0123456789' > "$TMP/p3-repo/len.txt"
+printf 'alpha-1\nalpha-2\nalpha-3\nalpha-4\n' > "$TMP/p3-repo/dir_a/sub/f1.txt"
+printf 'beta-content\n' > "$TMP/p3-repo/dir_b/f2.txt"
+printf 'docs-v1\n' > "$TMP/p3-repo/docs/guide.md"
+"$REAL_GIT" -C "$TMP/p3-repo" init -q -b main
+"$REAL_GIT" -C "$TMP/p3-repo" config user.email test@example.com
+"$REAL_GIT" -C "$TMP/p3-repo" config user.name Tester
+"$REAL_GIT" -C "$TMP/p3-repo" add -A
+"$REAL_GIT" -C "$TMP/p3-repo" commit -q -m "p3 base"
+
+"$GIV" init --from-git "$TMP/p3-repo" "$TMP/p3.giv" >/dev/null
+"$GIV" daemon --repo "$TMP/p3.giv" --state "$TMP/p3.state" --control "$TMP/p3.sock" "$TMP/p3.mnt" >/dev/null 2>&1 &
+P3_PID=$!
+P3_STOP() {
+  kill "$P3_PID" 2>/dev/null || true
+  wait "$P3_PID" 2>/dev/null || true
+  fusermount3 -u -z "$TMP/p3.mnt" 2>/dev/null || true
+}
+for _ in $(seq 1 50); do [ -S "$TMP/p3.sock" ] && "$GIV" ctl --control "$TMP/p3.sock" stat >/dev/null 2>&1 && break; sleep 0.05; done
+
+"$GIV" ctl --control "$TMP/p3.sock" stat | grep -q '"writeback": true' || fail "writeback cache should default on"
+"$GIV" ctl --control "$TMP/p3.sock" ws_create name=w1 human=true >/dev/null
+"$GIV" ctl --control "$TMP/p3.sock" ws_create name=w2 human=true >/dev/null
+
+# 1) Writeback + set_base length grow/shrink safety
+assert_eq "$(cat "$TMP/p3.mnt/w2/len.txt")" "0123456789" "initial len.txt"
+python3 -S -c 'open("'"$TMP/p3.mnt/w1/len.txt"'","w").write("Z"*4096)'
+C_BIG="$("$GIV" commit --control "$TMP/p3.sock" --ws w1 -a -m "grow" | python3 -S -c 'import sys,json; print(json.load(sys.stdin)["commit_oid"])')"
+"$GIV" sync --control "$TMP/p3.sock" --ws w2 "$C_BIG" --mode reset >/dev/null
+assert_eq "$(stat -c%s "$TMP/p3.mnt/w2/len.txt")" "4096" "writeback set_base grow size"
+printf 'XYZ' > "$TMP/p3.mnt/w1/len.txt"
+C_SMALL="$("$GIV" commit --control "$TMP/p3.sock" --ws w1 -a -m "shrink" | python3 -S -c 'import sys,json; print(json.load(sys.stdin)["commit_oid"])')"
+"$GIV" sync --control "$TMP/p3.sock" --ws w2 "$C_SMALL" --mode reset >/dev/null
+assert_eq "$(stat -c%s "$TMP/p3.mnt/w2/len.txt")" "3" "writeback set_base shrink size"
+assert_eq "$(cat "$TMP/p3.mnt/w2/len.txt")" "XYZ" "writeback set_base shrink content"
+
+# 2) Lower dir rename (no EXDEV), hard links, and sparse view
+mv "$TMP/p3.mnt/w2/dir_a" "$TMP/p3.mnt/w2/dir_moved"
+[ ! -e "$TMP/p3.mnt/w2/dir_a" ] || fail "old lower dir still exists after rename"
+assert_eq "$(head -n 1 "$TMP/p3.mnt/w2/dir_moved/sub/f1.txt")" "alpha-1" "renamed lower dir file readable"
+
+ln "$TMP/p3.mnt/w2/dir_b/f2.txt" "$TMP/p3.mnt/w2/dir_b/f2_hl.txt"
+assert_eq "$(stat -c%h "$TMP/p3.mnt/w2/dir_b/f2.txt")" "2" "hard link nlink=2"
+assert_eq "$(stat -c%i "$TMP/p3.mnt/w2/dir_b/f2.txt")" "$(stat -c%i "$TMP/p3.mnt/w2/dir_b/f2_hl.txt")" "hard link shares inode"
+printf 'via-hl\n' > "$TMP/p3.mnt/w2/dir_b/f2_hl.txt"
+assert_eq "$(cat "$TMP/p3.mnt/w2/dir_b/f2.txt")" "via-hl" "hard link write visible on sibling"
+rm "$TMP/p3.mnt/w2/dir_b/f2.txt"
+assert_eq "$(cat "$TMP/p3.mnt/w2/dir_b/f2_hl.txt")" "via-hl" "hard link survives sibling unlink"
+
+"$GIV" sparse set dir_a --control "$TMP/p3.sock" --ws w1 >/dev/null
+[ -f "$TMP/p3.mnt/w1/dir_a/sub/f1.txt" ] || fail "sparse included file missing"
+[ ! -e "$TMP/p3.mnt/w1/dir_b" ] || fail "sparse excluded dir visible"
+"$GIV" sparse clear --control "$TMP/p3.sock" --ws w1 >/dev/null
+[ -f "$TMP/p3.mnt/w1/dir_b/f2.txt" ] || fail "sparse clear did not restore dir_b"
+ok "Phase 3 FUSE writeback+set_base, lower dir rename, hard links, and sparse client views verified"
+
+# 3) Auto-snapshots, virtual .giv/ browser, and CitC upper rewind
+! ls -A "$TMP/p3.mnt/w1" | grep -qx '.giv' || fail ".giv leaked into root readdir"
+printf 'precious-wip\n' > "$TMP/p3.mnt/w1/dir_a/sub/f1.txt"
+cat "$TMP/p3.mnt/w1/.giv/modified" | grep -qx 'dir_a/sub/f1.txt' || fail ".giv/modified missing dirty file"
+"$GIV" sync --control "$TMP/p3.sock" --ws w1 HEAD --mode reset >/dev/null
+assert_eq "$(head -n 1 "$TMP/p3.mnt/w1/dir_a/sub/f1.txt")" "alpha-1" "reset dropped wip"
+AUTO_SNAP="$("$GIV" history --control "$TMP/p3.sock" --ws w1 | python3 -S -c 'import sys,json; print(json.load(sys.stdin)["snapshots"][0]["snapshot_id"])')"
+assert_eq "$(cat "$TMP/p3.mnt/w1/.giv/snapshots/$AUTO_SNAP/dir_a/sub/f1.txt")" "precious-wip" ".giv/snapshots serves historical dirty file"
+"$GIV" undo --workspace --control "$TMP/p3.sock" --ws w1 >/dev/null
+assert_eq "$(cat "$TMP/p3.mnt/w1/dir_a/sub/f1.txt")" "precious-wip" "giv undo --workspace restored dirty upper"
+ok "Phase 3 auto-snapshots, virtual .giv/ directory, and CitC upper time-travel rewind verified"
+
+# 4) Stacked CLs + cascade stack sync + atomic land --stack + subset obs cache + path-indexed history
+"$GIV" ctl --control "$TMP/p3.sock" ws_create name=s1 human=false >/dev/null
+printf 'stack-parent-1\n' > "$TMP/p3.mnt/s1/dir_a/p.rs"
+S1_OUT="$("$GIV" commit --control "$TMP/p3.sock" --ws s1 -m "stack parent v1")"
+S1_CHG="$(python3 -S -c 'import sys,json; print(json.load(sys.stdin)["change_id"])' <<<"$S1_OUT")"
+S1_OID="$(python3 -S -c 'import sys,json; print(json.load(sys.stdin)["commit_oid"])' <<<"$S1_OUT")"
+
+"$GIV" ctl --control "$TMP/p3.sock" ws_create name=s2 base="$S1_OID" human=false >/dev/null
+printf 'stack-child-1\n' > "$TMP/p3.mnt/s2/dir_a/c.rs"
+S2_CHG="$("$GIV" commit --control "$TMP/p3.sock" --ws s2 --parent "$S1_CHG" -m "stack child" | python3 -S -c 'import sys,json; print(json.load(sys.stdin)["change_id"])')"
+
+printf 'stack-parent-extra\n' > "$TMP/p3.mnt/s1/dir_a/p_extra.rs"
+"$GIV" commit --control "$TMP/p3.sock" --ws s1 --amend -m "stack parent v2" >/dev/null
+"$GIV" stack sync "$S1_CHG" --control "$TMP/p3.sock" | grep -q '"synced_workspace": true' || fail "stack sync did not update child ws"
+[ -f "$TMP/p3.mnt/s2/dir_a/p_extra.rs" ] || fail "cascade rebased child ws missing parent amend"
+"$GIV" land --stack "$S2_CHG" --control "$TMP/p3.sock" | python3 -S -c 'import sys,json; d=json.load(sys.stdin); assert [x["id"] for x in d["landed"]]==["'"$S1_CHG"'","'"$S2_CHG"'"], d'
+
+"$GIV" exec --repo "$TMP/p3.giv" --rev main --cache-target dir_a_test --inputs dir_a --json -- test -f dir_a/c.rs | grep -q '"cached": false' || fail "initial subset obs exec"
+"$GIV" ctl --control "$TMP/p3.sock" ws_create name=s3 base=main human=false >/dev/null
+printf 'docs-v2\n' > "$TMP/p3.mnt/s3/docs/guide.md"
+S3_CHG="$("$GIV" commit --control "$TMP/p3.sock" --ws s3 -m "docs only" | python3 -S -c 'import sys,json; print(json.load(sys.stdin)["change_id"])')"
+"$GIV" land "$S3_CHG" --control "$TMP/p3.sock" >/dev/null
+"$GIV" exec --repo "$TMP/p3.giv" --rev main --cache-target dir_a_test --inputs dir_a --skip-if-cached --json -- false | grep -q '"cached": true' || fail "subset obs cache should hit across unrelated docs edit"
+"$GIV" index-history --control "$TMP/p3.sock" main | grep -q '"indexed_commits":' || fail "index-history failed"
+P3_STOP
+ok "Phase 3 stacked CLs (sync + land --stack), subset obs cache, and path-inverted history index verified"
+
 echo ""
 echo "ALL $PASS SMOKE CHECKS PASSED!"

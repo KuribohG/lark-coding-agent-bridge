@@ -9,16 +9,18 @@ Developed as a standalone Rust module (`packages/giv`) with zero runtime depende
 ```
 packages/giv/src/
 ├── main.rs            # Multi-call entrypoint (`git` -> git_shim, else -> cli)
-├── store.rs           # Pack-only Git SHA-1 object store (`pread`, zero loose objects, GC/compaction)
-├── meta.rs            # Event-sourced refs/tags, ChangeIds, snapshots, stashes, op-log, atomic obs
+├── delta.rs           # Pure-Rust Git pack-delta binary encoder/decoder
+├── store.rs           # Pack-only Git SHA-1 store (`pread`, delta compaction, disk-backed GIV2 fanout `.gidx`)
+├── meta.rs            # Event-sourced refs/tags, stacked ChangeIds, snapshots, stashes, op-log, subset obs cache
+├── path_index.rs      # Persistent path-inverted commit history index (`log --follow`, O(1)-skip `blame`)
 ├── admission.rs       # Tree & .gitattributes admission (allows symlinks, submodules, filter=lfs)
 ├── submodule.rs       # Read-only Git submodule mount-through registry (O(1) off when absent)
 ├── lfs.rs             # Transparent Git LFS clean/smudge & pure-Rust SHA-256 object store
-├── merge.rs           # O(changed) subtree-sharing 3-way merge, conflict markers, blame, describe
+├── merge.rs           # O(changed) subtree-sharing rename-aware 3-way merge, conflict markers, indexed blame, describe
 ├── ignore.rs          # Root + nested `.gitignore` & `<git>/info/exclude` matcher
-├── workspace.rs       # Per-workspace overlay (`upper/` + `white.log` + `staged.json` + `conflicts.json`)
-├── setbase.rs         # O(changed) base-pointer sync (`reset`/`keep`/`merge`) & overlay ops
-├── fs.rs              # FUSE3 server (zero `.git`, hidden `.giv-ws`, LFS `pread`, submodule mount-through)
+├── workspace.rs       # Per-workspace overlay (`upper/`, `white.log`, `staged.json`, `conflicts.json`, `sparse.json`, `auto_snaps.json`)
+├── setbase.rs         # O(changed) base-pointer sync (`reset`/`keep`/`merge`) & writeback-safe inode orphaning
+├── fs.rs              # FUSE3 server (writeback cache, lower dir rename, hard links, sparse views, virtual `.giv/` browser)
 ├── git_bridge.rs      # Bidirectional Git packfile import/export, tag import, remote mirror sync
 ├── exec.rs            # Hermetic execution over immutable `snap_id` (`daemon`/`fuse`/`materialize`)
 ├── daemon/
@@ -38,22 +40,21 @@ packages/giv/src/
 
 ## Architecture
 
-1. **Pack-Only Object Store (`src/store.rs`)**:
+1. **Pack-Only Object Store with Delta Compression & Disk-Backed GIV2 Index (`src/store.rs`, `src/delta.rs`)**:
    - Uses exact Git SHA-1 canonical serialization (`blob`/`tree`/`commit`), so every commit and tree OID is 100% GitLab/GitHub-compatible.
-   - All writes append sequentially into framed, zlib-compressed, CRC32-checked pack segments (`objects/seg-*.gseg` + `.gidx`) — **zero loose object files**.
+   - All writes append sequentially into framed, zlib/delta-compressed (`FLAG_DELTA`), CRC32-checked pack segments (`objects/seg-*.gseg` + OID-sorted 256-bucket fanout `GIV2` `.gidx`) — **zero loose object files**, with bounded on-write & compaction sliding-window delta compression (GC-safe base reconstruction) and ~1.1 KiB RAM per sealed segment via `pread` binary search + 2-generation lookup cache.
    - Reads use `pread()` (never `mmap()`), avoiding stale-mmap corruption on 3FS/Weka, with `open_readonly()` + incremental `refresh()` for cross-node CitC readers, gradual LRU / 2-generation bounded caches (`trim_caches` on RSS watermark), and `compact [--gc] [--grace-secs <secs>]` with atomic `objects/manifest.json` generation switching.
    - Supports zero-copy onboarding over an immutable base Git repository (`--from-git`) or full self-contained copy (`--copy`).
 
-2. **Stable `ChangeId`, Immutable `Snapshot`, Stash, Op Log & Observation Cache (`src/meta.rs`)**:
-   - Every logical change has a stable `chg_<hex>` ID that survives rebases and landing replays (`Giv-Change-Id` trailer emitted in exported commits).
-   - `ws_snap` freezes O(changed) workspace edits into a content-addressed `snap_<hex>` that can be mounted read-only or with a local scratch overlay (`scratch=true`) in milliseconds (`snap_mount`), materialized directly without a daemon (`giv materialize`), or executed via `giv exec`.
-   - `giv stash push|list|pop|apply|drop` persists O(changed) stashes backed by pinned immutable snapshots (zero loose objects, GC-safe).
-   - `obs_record` / `obs_query` attach build/test results directly to `(tree_oid, target)` via lock-free atomic per-record files under `meta/obs/`.
-   - `op_log` + `undo` record and reverse ref movements safely; `givd` runs automatic background GC/checkpoint maintenance.
+2. **Stacked `ChangeId`, Auto-Snapshots, Time-Travel Rewind & Input-Subset Observation Cache (`src/meta.rs`, `src/path_index.rs`)**:
+   - Every logical change has a stable `chg_<hex>` ID that survives rebases and landing replays (`Giv-Change-Id` trailer), with optional `parent_change_id` dependency links (`giv stack show|sync|reparent`, `giv land --stack`) supporting in-memory cascade rebase & atomic bottom-up stack landing.
+   - Automatic workspace safety snapshots (`auto_snaps.json`, pre-op + debounced periodic) + CitC time-travel `giv rewind` / `giv undo --workspace` restore both base commit and uncommitted `upper/` + `white.log`.
+   - `obs_record` / `obs_query` and `giv exec --inputs <paths...>` attach build/test results either to `(tree_oid, target)` or fine-grained `(input_digest, target)` under `meta/obs-input/` (Merkle subtree OID hashing so unrelated edits still hit cache!).
+   - Persistent path-inverted commit history index (`meta/path_index.jsonl`) accelerates `log -- <path>`, `log --follow`, and `blame` across renames in O(1) per untouched commit.
 
-3. **CitC-Style FUSE3 Thin Workspaces, Submodules & Git LFS (`src/fs.rs`, `src/workspace.rs`, `src/submodule.rs`, `src/lfs.rs`)**:
-   - **No `.git` directory, no Git index, no `index.lock`** inside workspaces.
-   - Hidden lookup-only `.giv-ws` marker (omitted from `readdir`) lets `giv` and the `git` shim auto-discover the daemon socket, workspace mode (`human: bool`), and per-workspace 128-bit capability `token` (`ws_*`).
+3. **CitC-Style FUSE3 Thin Workspaces, Writeback Cache, Sparse Views & Virtual `.giv/` (`src/fs.rs`, `src/workspace.rs`, `src/submodule.rs`, `src/lfs.rs`)**:
+   - **No `.git` directory, no Git index, no `index.lock`** inside workspaces; supports `FUSE_WRITEBACK_CACHE` (safe across `set_base` via per-file inode generation orphaning), lower-backed directory `rename` (zero `EXDEV`), hard links (`link()` with automatic copy-up), and workspace-level sparse client views (`giv sparse set|add|clear`).
+   - Hidden lookup-only `.giv-ws` marker and read-only virtual `.giv/` browser (`.giv/base`, `.giv/modified`, `.giv/status`, `.giv/snapshots/<snap_id>/...` served directly from `ObjectStore` with zero disk copy).
    - Least-privilege dual control sockets (`--control <admin.sock>` + `--worker-control <worker.sock>`): agent worker sockets stay strictly read-only/workspace-scoped and block all admin/daemon operations.
    - **Tracked symlinks (`120000`)**: read, edited, snapshotted, merged, and exported identically to Git.
    - **Read-only Git submodule mount-through (`160000`)**: lazily opens `<base_git>/modules/<name>` read-only (O(1) no-op on repos without `.gitmodules`), mounts submodule files transparently via FUSE while keeping untracked/build outputs (e.g. `src/storage/chunk_engine/target`) local in `upper/` across `ws_sync --mode reset` without corrupting parent `160000` entries.
