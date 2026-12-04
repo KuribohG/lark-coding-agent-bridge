@@ -341,10 +341,10 @@ pub(crate) fn cmd_ctl(args: &[String]) {
     let mut map = serde_json::Map::new();
     map.insert("op".into(), Value::String(op.clone()));
     let string_keys = [
-        "name", "workspace", "rev", "rev_a", "rev_b", "a", "b", "oid", "expected", "base", "onto", "head",
-        "target", "target_ref", "branch", "commit", "message", "author", "label", "token", "snapshot",
-        "change", "status", "mode", "src_ref", "dst_ref", "remote_ref", "git_path", "remote_url", "dest",
-        "spec", "path", "tree", "actor", "diff_filter", "landed_oid", "stash", "side", "source",
+        "name", "workspace", "src", "from", "dst", "rev", "rev_a", "rev_b", "a", "b", "oid", "expected", "base",
+        "onto", "head", "target", "target_ref", "branch", "commit", "message", "author", "label", "token",
+        "snapshot", "change", "status", "mode", "src_ref", "dst_ref", "remote_ref", "git_path", "remote_url",
+        "dest", "spec", "path", "tree", "actor", "diff_filter", "landed_oid", "stash", "side", "source",
     ];
     for kv in &pos[1..] {
         let Some((k, v)) = kv.split_once('=') else {
@@ -428,22 +428,33 @@ pub(crate) fn cmd_status(args: &[String]) {
 
 pub(crate) fn cmd_diff(args: &[String]) {
     let ctx = discover_ctx(args);
-    let mode = if has_flag(args, "--name-only") {
+    let (before_dd, after_dd) = match args.iter().position(|a| a == "--") {
+        Some(idx) => (&args[..idx], args[idx + 1..].to_vec()),
+        None => (args, Vec::new()),
+    };
+    let mode = if has_flag(before_dd, "--name-only") {
         "name_only"
-    } else if has_flag(args, "--name-status") {
+    } else if has_flag(before_dd, "--name-status") {
         "name_status"
-    } else if has_flag(args, "--shortstat") {
+    } else if has_flag(before_dd, "--shortstat") {
         "shortstat"
-    } else if has_flag(args, "--stat") {
+    } else if has_flag(before_dd, "--stat") {
         "stat"
-    } else if has_flag(args, "--numstat") {
+    } else if has_flag(before_dd, "--numstat") {
         "numstat"
     } else {
         "patch"
     };
-    let staged = has_flag(args, "--staged") || has_flag(args, "--cached");
-    let pos = positional(args, &["--control", "--ws", "--token"]);
-    let mut req = json!({ "op": "diff", "workspace": ctx.ws, "mode": mode, "staged": staged });
+    let staged = has_flag(before_dd, "--staged") || has_flag(before_dd, "--cached");
+    let pos = positional(before_dd, &["--control", "--ws", "--token"]);
+    let mut req = json!({
+        "op": "diff",
+        "workspace": ctx.ws,
+        "mode": mode,
+        "staged": staged,
+        "allow_at_snap": true,
+        "paths": after_dd,
+    });
     if let Some(a) = pos.first() {
         req["rev_a"] = json!(a);
     }
@@ -804,6 +815,139 @@ pub(crate) fn cmd_changes(args: &[String]) {
     let resp = rpc_call_ctx(&ctx, json!({ "op": "change_list", "status": get_opt(args, "--status") }))
         .unwrap_or_else(|e| die(e));
     println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+}
+
+fn parse_rev_num(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix('r')
+        .or_else(|| trimmed.strip_prefix('R'))
+        .or_else(|| trimmed.strip_prefix('v'))
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    stripped.parse::<u32>().ok()
+}
+
+pub(crate) fn cmd_change(args: &[String]) {
+    let ctx = discover_ctx(args);
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let (action, rest) = match sub {
+        "show" | "diff" => (sub, &args[1..]),
+        "" => die("usage: giv change show <chg_id> | giv change diff <chg_id> [r1..r2 | r2] [--full|--stat|--shortstat|--name-only|--name-status|--numstat|--json] [-- <path...>]"),
+        _ => ("show", args),
+    };
+    match action {
+        "show" => {
+            let pos = positional(rest, &["--control", "--ws", "--token"]);
+            let cid = pos.first().unwrap_or_else(|| die("change show requires <chg_id>"));
+            let resp = rpc_call_ctx(&ctx, json!({ "op": "change_show", "change": cid }))
+                .unwrap_or_else(|e| die(e));
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+                return;
+            }
+            let ch = &resp["change"];
+            println!(
+                "change {}  status={}  ws={}  parent={}",
+                ch["id"].as_str().unwrap_or(cid),
+                ch["status"].as_str().unwrap_or("-"),
+                ch["workspace"].as_str().unwrap_or("-"),
+                ch["parent_change_id"].as_str().unwrap_or("-"),
+            );
+            if let Some(revs) = ch["revisions"].as_array() {
+                for r in revs {
+                    let rev_n = r["rev"].as_u64().unwrap_or(0);
+                    let base = r["base_commit"].as_str().unwrap_or("");
+                    let commit = r["commit_oid"].as_str().unwrap_or("");
+                    let msg = r["message"].as_str().unwrap_or("").lines().next().unwrap_or("");
+                    println!(
+                        "  r{:<3} commit={} base={}  {}",
+                        rev_n,
+                        &commit[..commit.len().min(10)],
+                        &base[..base.len().min(10)],
+                        msg
+                    );
+                }
+            }
+        }
+        "diff" => {
+            let (before_dd, after_dd) = match rest.iter().position(|a| a == "--") {
+                Some(idx) => (&rest[..idx], rest[idx + 1..].to_vec()),
+                None => (rest, Vec::new()),
+            };
+            let mode = if has_flag(before_dd, "--name-only") {
+                "name_only"
+            } else if has_flag(before_dd, "--name-status") {
+                "name_status"
+            } else if has_flag(before_dd, "--shortstat") {
+                "shortstat"
+            } else if has_flag(before_dd, "--stat") {
+                "stat"
+            } else if has_flag(before_dd, "--numstat") {
+                "numstat"
+            } else {
+                "patch"
+            };
+            let full = has_flag(before_dd, "--full");
+            let as_json = has_flag(before_dd, "--json");
+            let pos = positional(before_dd, &["--control", "--ws", "--token"]);
+            let cid = pos
+                .first()
+                .unwrap_or_else(|| die("change diff requires <chg_id> [r1..r2 | r2]"));
+
+            let mut from_rev: Option<u32> = None;
+            let mut to_rev: Option<u32> = None;
+            if let Some(spec) = pos.get(1) {
+                if let Some((a, b)) = spec.split_once("..") {
+                    if !a.is_empty() {
+                        from_rev = Some(
+                            parse_rev_num(a)
+                                .unwrap_or_else(|| die(format!("invalid revision number `{a}` in `{spec}`"))),
+                        );
+                    }
+                    if !b.is_empty() {
+                        to_rev = Some(
+                            parse_rev_num(b)
+                                .unwrap_or_else(|| die(format!("invalid revision number `{b}` in `{spec}`"))),
+                        );
+                    }
+                } else if let Some(r1) = parse_rev_num(spec) {
+                    if let Some(spec2) = pos.get(2) {
+                        from_rev = Some(r1);
+                        to_rev = Some(
+                            parse_rev_num(spec2)
+                                .unwrap_or_else(|| die(format!("invalid revision number `{spec2}`"))),
+                        );
+                    } else {
+                        to_rev = Some(r1);
+                    }
+                } else {
+                    die(format!("invalid revision range `{spec}` (expected r1..r2 or r2)"));
+                }
+            }
+
+            let mut req = json!({
+                "op": "change_diff",
+                "change": cid,
+                "mode": mode,
+                "full": full,
+                "paths": after_dd,
+            });
+            if let Some(f) = from_rev {
+                req["from_rev"] = json!(f);
+            }
+            if let Some(t) = to_rev {
+                req["to_rev"] = json!(t);
+            }
+            let resp = rpc_call_ctx(&ctx, req).unwrap_or_else(|e| die(e));
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            } else {
+                print!("{}", resp["text"].as_str().unwrap_or(""));
+            }
+        }
+        _ => unreachable!(),
+    }
 }
 
 pub(crate) fn cmd_log(args: &[String]) {

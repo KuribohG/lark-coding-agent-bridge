@@ -865,6 +865,7 @@ fn authorize_worker(shared: &Shared, op: &str, req: &Value) -> io::Result<()> {
             | "stat"
             | "snap_get"
             | "change_show"
+            | "change_diff"
             | "obs_record"
             | "obs_query"
     );
@@ -1170,6 +1171,7 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
     match op {
         // Workspace & human interactive operations
         "ws_create" => ws_ops::op_ws_create(shared, req),
+        "ws_clone" => ws_ops::op_ws_clone(shared, req),
         "ws_remove" => ws_ops::op_ws_remove(shared, req),
         "ws_list" => ws_ops::op_ws_list(shared),
         "ws_sync" => ws_ops::op_ws_sync(shared, req),
@@ -1200,6 +1202,7 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
         // VCS / landing / Git bridge / GC operations
         "change_list" => vcs_ops::op_change_list(shared, req),
         "change_show" => vcs_ops::op_change_show(shared, req),
+        "change_diff" => vcs_ops::op_change_diff(shared, req),
         "change_close" => vcs_ops::op_change_close(shared, req),
         "change_reparent" => vcs_ops::op_change_reparent(shared, req),
         "stack_show" => vcs_ops::op_stack_show(shared, req),

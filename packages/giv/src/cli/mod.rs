@@ -16,6 +16,7 @@ usage:
     giv open <git-repo> [ws-name] [--ref <ref>] [--branch <branch>] [--mount <dir>] [--state <dir>] [--copy] [--json]
     giv daemon status|ensure|stop [<slug-or-repo>]
     giv ws create <name> [--branch <b>] [--rev <r>] [--readonly] [--agent]
+    giv ws clone <src> <dst> [--branch <b>] [--readonly] [--agent|--human] [--exclude-ignored] [--json]
     giv ws list [--json]
     giv ws rm|remove <name>
     giv ws path <name>
@@ -34,13 +35,13 @@ usage:
     giv describe [--abbrev <n>] [--long] [--always] [--dirty] [<rev>]
     giv sparse [show | set <path...> [--exclude <path...>] | add <path...> [--exclude <path...>] | clear]
     giv history [-n <N>]
-    giv rewind [<snap_id> | @~<N>]
+    giv rewind [<snap_id> | @~<N>] [-- <path...>]
     giv push [--to-git <path> | --remote <url>] [--ref <src>] [--as <dst>]
     giv pull [--from-git <path>] [--ref <src>]
 
   workspace & agent commands (auto-discover daemon via .giv-ws, or --control <sock> --ws <name>):
     giv status [--ignored] [--json]
-    giv diff [<revA> [<revB>]] [--staged] [--name-only|--name-status|--stat]
+    giv diff [<revA|snapA|@~N> [<revB|snapB|@~M>]] [--staged] [--name-only|--name-status|--stat|--shortstat|--numstat] [-- <path...>]
     giv snap [--label <label>] [--no-tree]
     giv snap show|list [--repo <giv-repo>|--control <sock>] [<snap_id>]
     giv commit [-m <msg>] [--author <author>] [--amend [--no-edit]] [-a|--all] [--new] [--parent <chg_id>] [--ignore-submodules] [<path...>]
@@ -49,6 +50,7 @@ usage:
     giv stack [show [<chg_id>] | sync <chg_id> [--onto <rev>] | reparent <chg_id> <parent_id|none>]
     giv revert <rev> [-n|--no-commit] [--target <ref>]
     giv changes [--status open|landed]
+    giv change [show <chg_id> [--json] | diff <chg_id> [r1..r2 | r2] [--full|--stat|--shortstat|--name-only|--name-status|--numstat|--json] [-- <path...>]]
     giv log [-n <N>] [<rev>]
     giv index-history [<rev>] [-n <N>]
     giv obs record|query [--repo <giv-repo>|--control <sock>] [--inputs <p1,p2,...>] ...
@@ -382,6 +384,7 @@ pub fn run(args: &[String]) {
         "stack" => ops::cmd_stack(rest),
         "revert" => ops::cmd_revert(rest),
         "changes" => ops::cmd_changes(rest),
+        "change" => ops::cmd_change(rest),
         "log" => ops::cmd_log(rest),
         "index-history" => ops::cmd_index_history(rest),
         "obs" => ops::cmd_obs(rest),

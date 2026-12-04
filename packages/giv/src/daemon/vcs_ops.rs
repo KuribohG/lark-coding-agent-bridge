@@ -2,7 +2,7 @@
 
 use super::{
     bad, flag, ms, opt_str, pin_ephemeral_root, reachable_with_workspaces, req_str, resolve_rev_spec,
-    strip_invalid_rewritten_headers,
+    str_list, strip_invalid_rewritten_headers,
 };
 use crate::fs::Shared;
 use crate::git_bridge;
@@ -32,6 +32,106 @@ pub(crate) fn op_change_show(shared: &Shared, req: &Value) -> io::Result<Value> 
         .get_change(cid)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("change `{cid}` not found")))?;
     Ok(json!({ "change": ch }))
+}
+
+/// Critique-style CL interdiff across revisions of a `ChangeId`.
+///
+/// When `r1.base_commit != r2.base_commit` (the CL was rebased/synced between revisions), replays
+/// `r1`'s delta onto `r2.base_commit` in memory via 3-way `merge_trees` and diffs the rebased tree
+/// against `r2.tree_oid` so unrelated upstream commits from the rebase are stripped out cleanly.
+pub(crate) fn op_change_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let started = Instant::now();
+    let cid = req_str(req, "change")?;
+    let ch = shared
+        .meta
+        .get_change(cid)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("change `{cid}` not found")))?;
+    if ch.revisions.is_empty() {
+        return Err(bad(format!("change `{cid}` has no revisions")));
+    }
+
+    let mode = opt_str(req, "mode").unwrap_or("patch");
+    let full = flag(req, "full");
+    let from_req = req.get("from_rev").and_then(Value::as_u64).map(|n| n as u32);
+    let to_req = req.get("to_rev").and_then(Value::as_u64).map(|n| n as u32);
+    let paths_filter = str_list(req, "paths").unwrap_or_default();
+
+    let to_idx = match to_req {
+        Some(n) => ch
+            .revisions
+            .iter()
+            .position(|r| r.rev == n)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("change `{cid}` has no revision r{n}")))?,
+        None => ch.revisions.len() - 1,
+    };
+    let r2 = &ch.revisions[to_idx];
+
+    // Decide whether we are computing a full CL diff (`base_commit -> r2`) or an interdiff (`r1 -> r2`).
+    let r1_opt: Option<&ChangeRevision> = if full || from_req == Some(0) {
+        None
+    } else if let Some(f) = from_req {
+        let r1 = ch
+            .revisions
+            .iter()
+            .find(|r| r.rev == f)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("change `{cid}` has no revision r{f}")))?;
+        Some(r1)
+    } else if to_idx > 0 {
+        Some(&ch.revisions[to_idx - 1])
+    } else {
+        None
+    };
+
+    let (left_tree, from_rev_num, from_base_oid, rebased_interdiff, rebase_conflicts) = match r1_opt {
+        None => {
+            let base_tree = shared.store.commit_tree(&r2.base_commit)?;
+            (base_tree, 0u32, r2.base_commit, false, Vec::new())
+        }
+        Some(r1) if r1.base_commit == r2.base_commit => (r1.tree_oid, r1.rev, r1.base_commit, false, Vec::new()),
+        Some(r1) => {
+            if shared.daemon_readonly {
+                // Read-only daemon cannot write ephemeral merge trees to slab; fall back to direct tree diff.
+                (r1.tree_oid, r1.rev, r1.base_commit, false, Vec::new())
+            } else {
+                let r1_base_tree = shared.store.commit_tree(&r1.base_commit)?;
+                let r2_base_tree = shared.store.commit_tree(&r2.base_commit)?;
+                let _tx = shared.store.begin_write_tx();
+                let merged = merge::merge_trees(
+                    &shared.store,
+                    Some(r1_base_tree),
+                    Some(r2_base_tree),
+                    Some(r1.tree_oid),
+                )?;
+                pin_ephemeral_root(shared, merged.tree_oid, false);
+                (merged.tree_oid, r1.rev, r1.base_commit, true, merged.conflicts)
+            }
+        }
+    };
+
+    let matches_path = |p: &str| {
+        paths_filter.is_empty()
+            || paths_filter.iter().any(|pref| {
+                let c = pref.trim_end_matches('/');
+                c.is_empty() || c == "." || p == c || p.starts_with(&format!("{c}/"))
+            })
+    };
+
+    let entries: Vec<_> = merge::diff_trees(&shared.store, Some(&left_tree), Some(&r2.tree_oid))?
+        .into_iter()
+        .filter(|e| matches_path(&e.path))
+        .collect();
+    let mut resp = super::query_ops::format_diff_response(&shared.store, &entries, None, mode)?;
+    if let Some(obj) = resp.as_object_mut() {
+        obj.insert("change_id".into(), json!(ch.id));
+        obj.insert("from_rev".into(), json!(from_rev_num));
+        obj.insert("to_rev".into(), json!(r2.rev));
+        obj.insert("from_base".into(), json!(from_base_oid));
+        obj.insert("to_base".into(), json!(r2.base_commit));
+        obj.insert("rebased_interdiff".into(), json!(rebased_interdiff));
+        obj.insert("rebase_conflicts".into(), json!(rebase_conflicts));
+        obj.insert("ms".into(), json!(ms(started)));
+    }
+    Ok(resp)
 }
 
 pub(crate) fn op_change_close(shared: &Shared, req: &Value) -> io::Result<Value> {

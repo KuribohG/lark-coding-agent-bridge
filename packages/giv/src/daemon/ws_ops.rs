@@ -295,6 +295,50 @@ fn resolve_3way_path_to_overlay(
     }
 }
 
+struct PendingNameGuard<'a> {
+    shared: &'a Shared,
+    name: String,
+}
+
+impl Drop for PendingNameGuard<'_> {
+    fn drop(&mut self) {
+        self.shared.table.write().unwrap().pending.remove(&self.name);
+    }
+}
+
+fn copy_file_cow(src: &std::path::Path, dst: &std::path::Path) -> io::Result<bool> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let mut src_f = fs::File::open(src)?;
+    let src_md = src_f.metadata()?;
+    let mode = src_md.mode() & 0o7777;
+    let mut dst_f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(mode)
+        .open(dst)?;
+
+    let mut reflinked = false;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // Linux FICLONE (`_IOW(0x94, 9, int)` = 0x40049409) for instant CoW reflink when supported.
+        const FICLONE: libc::Ioctl = 0x4004_9409 as libc::Ioctl;
+        let rc = unsafe { libc::ioctl(dst_f.as_raw_fd(), FICLONE, src_f.as_raw_fd()) };
+        if rc == 0 {
+            reflinked = true;
+        }
+    }
+    if !reflinked {
+        io::copy(&mut src_f, &mut dst_f)?;
+    }
+    let _ = dst_f.set_permissions(fs::Permissions::from_mode(mode));
+    if let Ok(mtime) = src_md.modified() {
+        let _ = dst_f.set_modified(mtime);
+    }
+    Ok(reflinked)
+}
+
 pub(crate) fn op_ws_create(shared: &Arc<Shared>, req: &Value) -> io::Result<Value> {
     let started = Instant::now();
     let name = req_str(req, "name")?;
@@ -364,9 +408,22 @@ pub(crate) fn op_ws_create(shared: &Arc<Shared>, req: &Value) -> io::Result<Valu
         (oid, tree, None)
     };
 
-    // Preload tree objects in parallel before inserting the workspace so the first `status`/`ls-files`
-    // and FUSE lookups hit hot in-memory trees instead of serial cold reads.
-    shared.store.load_all_trees(&root, shared.threads)?;
+    let initial_sparse = {
+        let include = str_list(req, "sparse_include").unwrap_or_default();
+        let exclude = str_list(req, "sparse_exclude").unwrap_or_default();
+        let sp = crate::workspace::SparseSpec { include, exclude }.normalized();
+        sp.is_active().then_some(sp)
+    };
+
+    // Bounded breadth-first tree preload: warms small/medium repos (<= 256 dirs) or the active
+    // sparse subtree in parallel, while keeping million-file monorepos O(1) at workspace creation
+    // and decoding deeper subtrees lazily on demand through `ObjectStore::tree`.
+    shared.store.load_trees_bounded(
+        &root,
+        crate::store::configured_preload_trees(),
+        initial_sparse.as_ref(),
+        shared.threads,
+    )?;
 
     // If a human workspace requested a brand-new branch ref, create it pointing at `base`.
     if let Some(ref tr) = target_ref {
@@ -374,16 +431,6 @@ pub(crate) fn op_ws_create(shared: &Arc<Shared>, req: &Value) -> io::Result<Valu
             shared
                 .meta
                 .set_ref_cas(tr, None, base, name, "branch_create", json!({ "workspace": name }))?;
-        }
-    }
-
-    struct PendingNameGuard<'a> {
-        shared: &'a Shared,
-        name: String,
-    }
-    impl Drop for PendingNameGuard<'_> {
-        fn drop(&mut self) {
-            self.shared.table.write().unwrap().pending.remove(&self.name);
         }
     }
 
@@ -430,6 +477,10 @@ pub(crate) fn op_ws_create(shared: &Arc<Shared>, req: &Value) -> io::Result<Valu
         marker,
         shared.paths.clone(),
     )?);
+    if let Some(ref sp) = initial_sparse {
+        ws.view.write().unwrap().sparse = Some(sp.clone());
+        ws.save_sparse(Some(sp))?;
+    }
 
     {
         let mut tbl = shared.table.write().unwrap();
@@ -457,6 +508,368 @@ pub(crate) fn op_ws_create(shared: &Arc<Shared>, req: &Value) -> io::Result<Valu
         "human": human,
         "target_ref": target_ref,
         "snapshot_id": snap_id,
+        "ms": ms(started),
+    }))
+}
+
+/// Zero-copy dirty workspace fork: shares the immutable pack-slab lower tree with `src` and
+/// clones only dirty `upper/` files (preferring Linux `FICLONE` CoW reflinks), `white.log`,
+/// `staged.json`, `conflicts.json`, `sparse.json`, and `times.log`.
+///
+/// The clone does NOT inherit `src`'s `change_id` (so committing in `dst` starts an independent CL)
+/// and starts detached unless `--branch` / `target_ref` is explicitly requested.
+pub(crate) fn op_ws_clone(shared: &Arc<Shared>, req: &Value) -> io::Result<Value> {
+    let started = Instant::now();
+    let src_name = opt_str(req, "src")
+        .or_else(|| opt_str(req, "from"))
+        .ok_or_else(|| bad("src workspace is required"))?;
+    let dst_name = opt_str(req, "name")
+        .or_else(|| opt_str(req, "dst"))
+        .ok_or_else(|| bad("destination workspace name is required"))?;
+    validate_ws_name(dst_name)?;
+    if src_name == dst_name {
+        return Err(bad("source and destination workspace cannot be the same"));
+    }
+
+    let readonly = flag(req, "readonly");
+    if shared.daemon_readonly && !readonly {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "readonly givd refuses writable workspace clones unless readonly=true",
+        ));
+    }
+    let exclude_ignored = flag(req, "exclude_ignored");
+    let target_ref = opt_str(req, "target_ref")
+        .or_else(|| opt_str(req, "branch"))
+        .filter(|s| !s.is_empty())
+        .map(normalize_branch_ref);
+
+    let src_ws = find_ws(shared, src_name)?;
+    let human = req
+        .get("human")
+        .and_then(Value::as_bool)
+        .unwrap_or(src_ws.human)
+        && !readonly
+        && !shared.daemon_readonly;
+    let persist = !shared.daemon_readonly && req.get("persist").and_then(Value::as_bool).unwrap_or(true);
+
+    // For a readonly clone of a dirty workspace, capture an immutable snapshot tree first
+    // (before acquiring `src_ws.gate`, because `snapshot` takes its own read lock).
+    let readonly_snap: Option<(Oid, Oid, Option<String>)> = if readonly {
+        let (base, root, is_dirty) = {
+            let v = src_ws.view.read().unwrap();
+            let (f, _, w) = v.counts();
+            (v.base, v.root, f > 0 || w > 0)
+        };
+        if is_dirty {
+            if shared.daemon_readonly {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "cannot snapshot dirty workspace on a --readonly givd",
+                ));
+            }
+            let ctx = shared.read_ctx();
+            let snap = src_ws.snapshot(&ctx, &shared.meta, Some(format!("clone:{dst_name}")), true)?;
+            let tree = ensure_snapshot_tree(shared, &snap)?;
+            Some((snap.base_commit, tree, Some(snap.id)))
+        } else {
+            Some((base, root, None))
+        }
+    } else {
+        None
+    };
+
+    // Reserve destination name + slot atomically before touching disk.
+    let (slot, ws_dir) = {
+        let mut tbl = shared.table.write().unwrap();
+        if tbl.by_name.contains_key(dst_name) || tbl.pending.contains(dst_name) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("workspace `{dst_name}` already exists"),
+            ));
+        }
+        tbl.pending.insert(dst_name.to_string());
+        let slot = match tbl.alloc_slot() {
+            Ok(s) => s,
+            Err(e) => {
+                tbl.pending.remove(dst_name);
+                return Err(e);
+            }
+        };
+        let ws_dir = shared.state.join("ws").join(dst_name);
+        (slot, ws_dir)
+    };
+    let _pending_guard = PendingNameGuard {
+        shared,
+        name: dst_name.to_string(),
+    };
+
+    let token = crate::workspace::generate_token(dst_name, slot);
+    let marker = shared.marker_json(dst_name, readonly, human, &token);
+
+    if let Some((base, root, snap_id)) = readonly_snap {
+        let sparse = src_ws.view.read().unwrap().sparse.clone();
+        let ws = Arc::new(Workspace::create(
+            dst_name.to_string(),
+            slot,
+            ws_dir,
+            base,
+            root,
+            true,
+            false,
+            persist,
+            None,
+            snap_id.clone(),
+            None,
+            token,
+            marker,
+            shared.paths.clone(),
+        )?);
+        if let Some(ref sp) = sparse {
+            ws.view.write().unwrap().sparse = Some(sp.clone());
+            ws.save_sparse(Some(sp))?;
+        }
+        {
+            let mut tbl = shared.table.write().unwrap();
+            tbl.by_name.insert(dst_name.to_string(), slot);
+            tbl.by_token.insert(ws.token.clone(), slot);
+            tbl.by_slot.insert(slot, ws.clone());
+        }
+        shared.changed_list();
+        if let Some(n) = shared.notifier.get() {
+            let _ = n.inval_entry(INodeNo(1), OsStr::new(dst_name));
+        }
+        return Ok(json!({
+            "name": dst_name,
+            "cloned_from": src_name,
+            "path": shared.mount.join(dst_name),
+            "base": base,
+            "root": root,
+            "readonly": true,
+            "human": false,
+            "target_ref": null,
+            "snapshot_id": snap_id,
+            "upper_files": 0,
+            "reflinked_files": 0,
+            "whiteouts": 0,
+            "staged_count": 0,
+            "ms": ms(started),
+        }));
+    }
+
+    // Acquire read gate on source workspace for a consistent point-in-time clone of upper + metadata.
+    let _src_gate = src_ws.gate.read().unwrap();
+    if src_ws.gone.load(Ordering::Relaxed) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no workspace `{src_name}`"),
+        ));
+    }
+
+    let (base, root, sparse, mut uppers, whites, ignore_rules) = {
+        let v = src_ws.view.read().unwrap();
+        let ig = if exclude_ignored {
+            Some(crate::ignore::IgnoreRules::load_view(
+                &shared.store,
+                &v,
+                Some(&src_ws.upper_dir),
+            )?)
+        } else {
+            None
+        };
+        (v.base, v.root, v.sparse.clone(), v.uppers(), v.whites(), ig)
+    };
+    let staged = src_ws.staged.read().unwrap().clone();
+    let conflicts = src_ws.conflicts.read().unwrap().clone();
+    let times_snapshot: Vec<(u64, u64)> = src_ws.times.read().unwrap().iter().map(|(&k, &v)| (k, v)).collect();
+    let staged_count = staged.len();
+    let whites_count = whites.len();
+
+    let dst_ws = Arc::new(Workspace::create(
+        dst_name.to_string(),
+        slot,
+        ws_dir.clone(),
+        base,
+        root,
+        false,
+        human,
+        persist,
+        None,
+        None,
+        target_ref.clone(),
+        token,
+        marker,
+        shared.paths.clone(),
+    )?);
+
+    let populate = || -> io::Result<(usize, usize)> {
+        let mut dst_view = dst_ws.view.write().unwrap();
+        if let Some(ref sp) = sparse {
+            dst_view.sparse = Some(sp.clone());
+            dst_ws.save_sparse(Some(sp))?;
+        }
+
+        // Process directories (shallowest first) before files/symlinks.
+        uppers.sort_by(|(pa, da), (pb, db)| {
+            db.cmp(da)
+                .then_with(|| pa.len().cmp(&pb.len()))
+                .then_with(|| pa.cmp(pb))
+        });
+
+        let ensure_ancestors = |ws: &Workspace, view: &mut crate::workspace::View, dir: &[u8]| -> io::Result<()> {
+            if dir.is_empty() {
+                return Ok(());
+            }
+            let mut cur = Vec::new();
+            for part in dir.split(|&b| b == b'/') {
+                if !cur.is_empty() {
+                    cur.push(b'/');
+                }
+                cur.extend_from_slice(part);
+                if !view.has_dir(&cur) {
+                    crate::workspace::make_dir(&ws.real(&cur), true)?;
+                    view.add_upper(&cur, true);
+                }
+            }
+            Ok(())
+        };
+
+        let mut skipped_dirs: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+        let mut copied_files = 0usize;
+        let mut reflinked_files = 0usize;
+
+        for (rel_path, is_dir) in &uppers {
+            if crate::workspace::split(rel_path)
+                .1
+                .starts_with(crate::workspace::HIDDEN)
+            {
+                continue;
+            }
+            if let Some(ref ig) = ignore_rules {
+                let under_skipped = skipped_dirs
+                    .iter()
+                    .any(|sd| crate::workspace::within(rel_path, sd));
+                if under_skipped {
+                    continue;
+                }
+                let p_str = String::from_utf8_lossy(rel_path);
+                if ig.is_ignored(&p_str, *is_dir) && shared.store.lookup_path(&root, rel_path)?.is_none() {
+                    if *is_dir {
+                        skipped_dirs.insert(rel_path.clone());
+                    }
+                    continue;
+                }
+            }
+
+            let src_real = src_ws.real(rel_path);
+            let dst_real = dst_ws.real(rel_path);
+            if *is_dir {
+                let parent = crate::workspace::split(rel_path).0;
+                ensure_ancestors(&dst_ws, &mut dst_view, parent)?;
+                crate::workspace::make_dir(&dst_real, true)?;
+                if let Ok(md) = fs::symlink_metadata(&src_real) {
+                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    let _ = fs::set_permissions(&dst_real, fs::Permissions::from_mode(md.mode() & 0o7777));
+                }
+                dst_view.add_upper(rel_path, true);
+            } else {
+                let md = match fs::symlink_metadata(&src_real) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
+                let parent = crate::workspace::split(rel_path).0;
+                ensure_ancestors(&dst_ws, &mut dst_view, parent)?;
+                if md.file_type().is_symlink() {
+                    let target = fs::read_link(&src_real)?;
+                    std::os::unix::fs::symlink(&target, &dst_real)?;
+                    dst_view.add_upper(rel_path, false);
+                    copied_files += 1;
+                } else if md.file_type().is_file() {
+                    if copy_file_cow(&src_real, &dst_real)? {
+                        reflinked_files += 1;
+                    }
+                    dst_view.add_upper(rel_path, false);
+                    copied_files += 1;
+                }
+            }
+        }
+
+        for w in &whites {
+            dst_view.add_white(w);
+        }
+        if !whites.is_empty() {
+            dst_ws.rewrite_whites(&dst_view)?;
+        }
+        drop(dst_view);
+
+        if !staged.is_empty() {
+            *dst_ws.staged.write().unwrap() = staged;
+            dst_ws.save_staged()?;
+        }
+        if !conflicts.is_empty() {
+            *dst_ws.conflicts.write().unwrap() = conflicts;
+            dst_ws.save_conflicts()?;
+        }
+        if !times_snapshot.is_empty() {
+            dst_ws.retime(&times_snapshot)?;
+        }
+        Ok((copied_files, reflinked_files))
+    };
+
+    let (copied_files, reflinked_files) = match populate() {
+        Ok(counts) => counts,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&ws_dir);
+            return Err(e);
+        }
+    };
+    drop(_src_gate);
+
+    if let Some(ref tr) = target_ref {
+        if !shared.daemon_readonly && shared.meta.get_ref(tr).is_none() {
+            shared.meta.set_ref_cas(
+                tr,
+                None,
+                base,
+                dst_name,
+                "branch_create",
+                json!({ "workspace": dst_name, "cloned_from": src_name }),
+            )?;
+        }
+    }
+
+    {
+        let mut tbl = shared.table.write().unwrap();
+        if tbl.by_name.contains_key(dst_name) {
+            let _ = fs::remove_dir_all(&ws_dir);
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("workspace `{dst_name}` already exists"),
+            ));
+        }
+        tbl.by_name.insert(dst_name.to_string(), slot);
+        tbl.by_token.insert(dst_ws.token.clone(), slot);
+        tbl.by_slot.insert(slot, dst_ws.clone());
+    }
+    shared.changed_list();
+    if let Some(n) = shared.notifier.get() {
+        let _ = n.inval_entry(INodeNo(1), OsStr::new(dst_name));
+    }
+
+    Ok(json!({
+        "name": dst_name,
+        "cloned_from": src_name,
+        "path": shared.mount.join(dst_name),
+        "base": base,
+        "root": root,
+        "readonly": false,
+        "human": human,
+        "target_ref": target_ref,
+        "upper_files": copied_files,
+        "reflinked_files": reflinked_files,
+        "whiteouts": whites_count,
+        "staged_count": staged_count,
         "ms": ms(started),
     }))
 }
@@ -2751,8 +3164,18 @@ pub(crate) fn op_ws_sparse(shared: &Shared, req: &Value) -> io::Result<Value> {
         pairs
     };
     let root_id = ws.root_id();
+    let ws_root_tree = view.root;
     drop(view);
     drop(_gate);
+
+    if let Some(ref sp) = next {
+        let _ = shared.store.load_trees_bounded(
+            &ws_root_tree,
+            crate::store::configured_preload_trees(),
+            Some(sp),
+            shared.threads,
+        );
+    }
 
     if let Some(notifier) = shared.notifier.get() {
         let _ = notifier.inval_inode(INodeNo(root_id), 0, 0);
@@ -2856,7 +3279,8 @@ pub(crate) fn op_ws_history(shared: &Shared, req: &Value) -> io::Result<Value> {
 }
 
 /// CitC-style workspace time travel: restores BOTH base commit and uncommitted `upper/` + `white.log`
-/// to any historical snapshot (saving a pre-rewind safety snapshot first so rewind itself is undoable).
+/// to any historical snapshot (or restores ONLY `paths` when path-filtered, leaving `base`, `staged`,
+/// and unrelated edits intact). Always saves a pre-rewind safety snapshot first unless disabled.
 pub(crate) fn op_ws_rewind(shared: &Shared, req: &Value) -> io::Result<Value> {
     let started = Instant::now();
     let name = req_str(req, "name")?;
@@ -2866,10 +3290,14 @@ pub(crate) fn op_ws_rewind(shared: &Shared, req: &Value) -> io::Result<Value> {
     }
 
     let snap_id = if let Some(sid) = opt_str(req, "snapshot_id").or_else(|| opt_str(req, "snapshot")) {
-        if let Some(n_str) = sid.strip_prefix("@~") {
+        let step_str = sid
+            .strip_prefix("@~")
+            .or_else(|| sid.strip_prefix("snap~"))
+            .or_else(|| sid.strip_prefix("@snap~"));
+        if let Some(n_str) = step_str {
             let steps: usize = n_str
                 .parse()
-                .map_err(|_| bad(format!("invalid rewind spec `{sid}` (expected @~N or snap_...)")))?;
+                .map_err(|_| bad(format!("invalid rewind spec `{sid}` (expected @~N, snap~N, or snap_...)")))?;
             let ring = ws.list_auto_snaps();
             if steps == 0 || steps > ring.len() {
                 return Err(io::Error::new(
@@ -2897,6 +3325,141 @@ pub(crate) fn op_ws_rewind(shared: &Shared, req: &Value) -> io::Result<Value> {
         .meta
         .get_snapshot(&snap_id)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("snapshot `{snap_id}` not found")))?;
+
+    let paths: Vec<String> = str_list(req, "paths")
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().trim_matches('/').to_string())
+        .filter(|s| !s.is_empty() && s != ".")
+        .collect();
+
+    // Path-filtered partial rewind: restore ONLY matching files/subtrees from `target_snap`
+    // without changing workspace `base`, `staged`, or any unrelated dirty files.
+    if !paths.is_empty() {
+        let safety = if !flag(req, "no_safety_snap") {
+            take_auto_snapshot(shared, &ws, "auto:pre-rewind-paths", false)?
+        } else {
+            None
+        };
+
+        let snap_tree = ensure_snapshot_tree(shared, &target_snap)?;
+        let matches_filter = |rel: &[u8]| -> bool {
+            let s = String::from_utf8_lossy(rel);
+            paths.iter().any(|p| {
+                s == p.as_str() || (s.len() > p.len() && s.starts_with(p.as_str()) && s.as_bytes()[p.len()] == b'/')
+            })
+        };
+
+        let mut snap_files: std::collections::BTreeMap<Vec<u8>, crate::store::TreeEntry> =
+            std::collections::BTreeMap::new();
+        for p in &paths {
+            let pb = p.as_bytes();
+            if let Some(entry) = shared.store.lookup_path(&snap_tree, pb)? {
+                if entry.kind == EntryKind::Dir {
+                    let mut listed = Vec::new();
+                    shared.store.list_files(&entry.oid, pb, &mut listed)?;
+                    for (fp, fe) in listed {
+                        snap_files.insert(fp, fe);
+                    }
+                } else {
+                    snap_files.insert(pb.to_vec(), entry);
+                }
+            }
+        }
+
+        let (cur_root, cur_files, upper_set, white_set, whited_ancestors) = {
+            let _gate = ws.gate.read().unwrap();
+            let view = ws.view.read().unwrap();
+            let cur_root = view.root;
+            let whites_vec = view.whites();
+            let white_set: std::collections::HashSet<Vec<u8>> = whites_vec.into_iter().collect();
+            let mut upper_set: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+            let mut cur_files: BTreeSet<Vec<u8>> = BTreeSet::new();
+
+            for (up_path, is_dir) in view.uppers() {
+                if !is_dir {
+                    upper_set.insert(up_path.clone());
+                    if matches_filter(&up_path) {
+                        cur_files.insert(up_path);
+                    }
+                }
+            }
+            for p in &paths {
+                let pb = p.as_bytes();
+                if let Some(entry) = shared.store.lookup_path(&cur_root, pb)? {
+                    if entry.kind == EntryKind::Dir {
+                        let mut listed = Vec::new();
+                        shared.store.list_files(&entry.oid, pb, &mut listed)?;
+                        for (fp, _) in listed {
+                            if !white_set.contains(&fp) && !view.has_whited_ancestor(&fp) {
+                                cur_files.insert(fp);
+                            }
+                        }
+                    } else if !white_set.contains(pb) && !view.has_whited_ancestor(pb) {
+                        cur_files.insert(pb.to_vec());
+                    }
+                }
+            }
+            let whited_ancestors: std::collections::HashSet<Vec<u8>> = snap_files
+                .keys()
+                .filter(|k| view.has_whited_ancestor(k))
+                .cloned()
+                .collect();
+            (cur_root, cur_files, upper_set, white_set, whited_ancestors)
+        };
+
+        let mut ops = Vec::new();
+        let mut restored_paths = Vec::new();
+        let mut deleted_paths = Vec::new();
+
+        for (path, entry) in &snap_files {
+            if entry.kind == EntryKind::Module {
+                continue;
+            }
+            let lower_hit = shared.store.lookup_path(&cur_root, path)?;
+            let matches_lower = lower_hit
+                .as_ref()
+                .is_some_and(|le| le.kind == entry.kind && le.oid == entry.oid);
+            let under_whited_dir = whited_ancestors.contains(path);
+
+            if matches_lower && !under_whited_dir {
+                if !upper_set.contains(path) && !white_set.contains(path) {
+                    // Already identical to snapshot via clean lower tree.
+                    continue;
+                }
+                ops.push(OverlayOp::RevertToLower { path: path.clone() });
+                restored_paths.push(String::from_utf8_lossy(path).into_owned());
+            } else {
+                let bytes = shared.store.blob(&entry.oid)?;
+                ops.push(OverlayOp::Write {
+                    path: path.clone(),
+                    kind: entry.kind,
+                    data: (*bytes).clone(),
+                });
+                restored_paths.push(String::from_utf8_lossy(path).into_owned());
+            }
+        }
+
+        for path in &cur_files {
+            if !snap_files.contains_key(path) {
+                ops.push(OverlayOp::Delete { path: path.clone() });
+                deleted_paths.push(String::from_utf8_lossy(path).into_owned());
+            }
+        }
+
+        let replayed = setbase::apply_overlay_ops(shared, &ws, &ops)?;
+        return Ok(json!({
+            "rewound": true,
+            "partial": true,
+            "workspace": name,
+            "snapshot_id": target_snap.id,
+            "replayed_changes": replayed,
+            "restored_paths": restored_paths,
+            "deleted_paths": deleted_paths,
+            "safety_snapshot": safety.map(|s| s.snapshot_id),
+            "ms": ms(started),
+        }));
+    }
 
     // Save current dirty state before rewinding so rewind itself is reversible!
     let safety = if !flag(req, "no_safety_snap") {

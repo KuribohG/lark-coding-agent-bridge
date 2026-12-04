@@ -284,7 +284,13 @@ pub fn set_base(
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
     }
     let store = &shared.store;
-    store.load_all_trees(&new_root, shared.threads)?;
+    let sparse_hint = ws.view.read().unwrap().sparse.clone();
+    store.load_trees_bounded(
+        &new_root,
+        crate::store::configured_preload_trees(),
+        sparse_hint.as_ref(),
+        shared.threads,
+    )?;
 
     let gate = ws.gate.write().unwrap();
     if ws.gone.load(Ordering::Relaxed) {

@@ -8,7 +8,7 @@ use crate::fs::Shared;
 use crate::ignore::IgnoreRules;
 use crate::merge;
 use crate::meta::{now_unix, Observation};
-use crate::oid::Oid;
+use crate::oid::{ObjKind, Oid};
 use crate::store::{EntryKind, ObjectStore};
 use crate::workspace::StatusKind;
 use serde_json::{json, Value};
@@ -200,12 +200,58 @@ pub(crate) fn op_ls_files(shared: &Shared, req: &Value) -> io::Result<Value> {
     Ok(json!({ "files": files }))
 }
 
+/// Resolves a diff endpoint spec to a tree OID and whether it came from a workspace snapshot:
+/// - `snap_<id>` -> snapshot's materialized tree
+/// - `snap~<N>` / `@snap~<N>` (and `@~<N>` when `allow_at_snap` is true, i.e. `giv diff`) -> workspace auto-snapshot ring
+/// - any Git commit/ref/SHA/tree spec -> tree OID (supports direct `ObjKind::Tree` OIDs too)
+fn resolve_tree_spec(
+    shared: &Shared,
+    ws_name: Option<&str>,
+    spec: &str,
+    allow_at_snap: bool,
+) -> io::Result<(Oid, bool)> {
+    let trimmed = spec.trim();
+    let ring_step_str = trimmed
+        .strip_prefix("snap~")
+        .or_else(|| trimmed.strip_prefix("@snap~"))
+        .or_else(|| if allow_at_snap { trimmed.strip_prefix("@~") } else { None });
+    if let Some(n_str) = ring_step_str {
+        let steps: usize = n_str
+            .parse()
+            .map_err(|_| bad(format!("invalid snapshot spec `{trimmed}` (expected @~N, snap~N, or snap_...)")))?;
+        let wn = ws_name.ok_or_else(|| bad(format!("workspace is required to resolve `{trimmed}`")))?;
+        let ws = find_ws(shared, wn)?;
+        let ring = ws.list_auto_snaps();
+        if steps == 0 || steps > ring.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("cannot resolve `{trimmed}`: workspace `{wn}` has {} snapshot(s)", ring.len()),
+            ));
+        }
+        let sid = &ring[ring.len() - steps].snapshot_id;
+        return Ok((resolve_snapshot_tree_for_obs(shared, sid)?, true));
+    }
+
+    if trimmed.starts_with("snap_") || shared.meta.get_snapshot(trimmed).is_some() {
+        return Ok((resolve_snapshot_tree_for_obs(shared, trimmed)?, true));
+    }
+
+    let oid = resolve_rev_spec(shared, ws_name, trimmed)?;
+    let (kind, _) = shared.store.object_header(&oid)?;
+    if kind == ObjKind::Tree {
+        Ok((oid, false))
+    } else {
+        Ok((shared.store.commit_tree(&oid)?, false))
+    }
+}
+
 pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
     let ws_name = opt_str(req, "workspace");
     let rev_a = opt_str(req, "rev_a");
     let rev_b = opt_str(req, "rev_b");
     let mode = opt_str(req, "mode").unwrap_or("patch");
     let staged_only = flag(req, "staged");
+    let allow_at_snap = flag(req, "allow_at_snap");
     let paths_filter: Vec<String> = req
         .get("paths")
         .and_then(Value::as_array)
@@ -220,12 +266,10 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
             })
     };
 
-    // Case 1: tree-to-tree diff (`rev_a` vs `rev_b`).
+    // Case 1: tree-to-tree diff (`rev_a` vs `rev_b`, supporting commits, refs, snapshots, `@~N`, and raw trees).
     if let (Some(a), Some(b)) = (rev_a, rev_b) {
-        let oid_a = resolve_rev_spec(shared, ws_name, a)?;
-        let oid_b = resolve_rev_spec(shared, ws_name, b)?;
-        let tree_a = shared.store.commit_tree(&oid_a)?;
-        let tree_b = shared.store.commit_tree(&oid_b)?;
+        let (tree_a, _) = resolve_tree_spec(shared, ws_name, a, allow_at_snap)?;
+        let (tree_b, _) = resolve_tree_spec(shared, ws_name, b, allow_at_snap)?;
         let entries: Vec<_> = merge::diff_trees(&shared.store, Some(&tree_a), Some(&tree_b))?
             .into_iter()
             .filter(|e| matches_path(&e.path))
@@ -235,17 +279,18 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
 
     // Case 2: working tree vs index / `rev_a`, or staged index vs `rev_a` (default HEAD).
     let wn = ws_name.ok_or_else(|| bad("workspace is required for working-tree diff"))?;
+    let resolved_a = match rev_a {
+        Some(a) => Some(resolve_tree_spec(shared, Some(wn), a, allow_at_snap)?),
+        None => None,
+    };
     let ws = find_ws(shared, wn)?;
     let _gate = ws.gate.read().unwrap();
     let staged_map = ws.staged.read().unwrap().clone();
     let ws_root = ws.view.read().unwrap().root;
 
-    let base_tree = match rev_a {
-        Some(a) => {
-            let oid = resolve_rev_spec(shared, Some(wn), a)?;
-            shared.store.commit_tree(&oid)?
-        }
-        None => ws_root,
+    let (base_tree, rev_a_is_snap) = match resolved_a {
+        Some((t, is_snap)) => (t, is_snap),
+        None => (ws_root, false),
     };
 
     if staged_only && base_tree == ws_root && staged_map.is_empty() {
@@ -342,17 +387,18 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
             );
         }
     } else {
-        // Explicit `git diff <rev_a>` (e.g. `git diff HEAD`): compare `<rev_a>` directly vs live worktree.
+        // Explicit `git diff <rev_a>` / `giv diff <snap>`: compare `<rev_a>` directly vs live worktree.
         let ctx = shared.read_ctx();
         for st in ws.status_locked(&ctx, false)? {
             if st.kind == StatusKind::SubmoduleModified {
                 continue;
             }
-            if st.index_status == Some('?') && st.worktree_status == Some('?') {
-                continue;
-            }
+            let is_untracked = st.index_status == Some('?') && st.worktree_status == Some('?');
             let pb = st.path.as_bytes();
             let base_e = shared.store.lookup_path(&base_tree, pb)?;
+            if is_untracked && !rev_a_is_snap && base_e.is_none() {
+                continue;
+            }
             let wt_deleted = st.worktree_status == Some('D')
                 || (st.worktree_status.is_none() && st.index_status == Some('D'));
             if wt_deleted {
@@ -490,7 +536,7 @@ fn format_diff_stat(rows: &[(String, usize, usize)]) -> String {
     out
 }
 
-fn format_diff_response(
+pub(crate) fn format_diff_response(
     store: &ObjectStore,
     entries: &[merge::TreeDiffEntry],
     override_new: Option<&HashMap<String, Option<Vec<u8>>>>,

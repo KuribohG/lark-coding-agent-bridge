@@ -537,6 +537,40 @@ pub(crate) fn cmd_ws(args: &[String]) {
                 println!("{}", resp["path"].as_str().unwrap_or(""));
             }
         }
+        "clone" | "fork" => {
+            let pos = positional(rest, &["--control", "--ws", "--token", "--branch"]);
+            let src = pos.first().unwrap_or_else(|| {
+                die("usage: giv ws clone <src> <dst> [--branch <b>] [--readonly] [--agent|--human] [--exclude-ignored] [--json]")
+            });
+            let dst = pos.get(1).unwrap_or_else(|| {
+                die("usage: giv ws clone <src> <dst> [--branch <b>] [--readonly] [--agent|--human] [--exclude-ignored] [--json]")
+            });
+            let readonly = has_flag(rest, "--readonly");
+            let human: Option<bool> = if has_flag(rest, "--agent") {
+                Some(false)
+            } else if has_flag(rest, "--human") {
+                Some(true)
+            } else {
+                None
+            };
+            let mut req = json!({
+                "op": "ws_clone",
+                "src": src,
+                "name": dst,
+                "branch": get_opt(rest, "--branch"),
+                "readonly": readonly,
+                "exclude_ignored": has_flag(rest, "--exclude-ignored"),
+            });
+            if let Some(h) = human {
+                req["human"] = json!(h);
+            }
+            let resp = rpc_call_ctx(&ctx, req).unwrap_or_else(|e| die(e));
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            } else {
+                println!("{}", resp["path"].as_str().unwrap_or(""));
+            }
+        }
         "rm" | "remove" => {
             let pos = positional(rest, &["--control", "--ws", "--token"]);
             let name = pos.first().unwrap_or_else(|| die("usage: giv ws rm <name>"));
@@ -1345,13 +1379,23 @@ pub(crate) fn cmd_history(args: &[String]) {
 pub(crate) fn cmd_rewind(args: &[String]) {
     let ctx = discover_ctx(args);
     let ws = ctx.ws.as_deref().unwrap_or_else(|| die("--ws required"));
-    let pos = positional(args, &["--control", "--ws", "--token"]);
+    let (before_dd, after_dd) = match args.iter().position(|a| a == "--") {
+        Some(idx) => (&args[..idx], args[idx + 1..].to_vec()),
+        None => (args, Vec::new()),
+    };
+    let pos = positional(before_dd, &["--control", "--ws", "--token"]);
     let target = pos.first().cloned();
-    let req = if let Some(t) = target {
+    let mut paths = if pos.len() > 1 { pos[1..].to_vec() } else { Vec::new() };
+    paths.extend(after_dd);
+
+    let mut req = if let Some(t) = target {
         json!({ "op": "ws_rewind", "name": ws, "snapshot_id": t })
     } else {
         json!({ "op": "ws_rewind", "name": ws, "steps": 1 })
     };
+    if !paths.is_empty() {
+        req["paths"] = json!(paths);
+    }
     let resp = rpc_call_ctx(&ctx, req).unwrap_or_else(|e| die(e));
     println!("{}", serde_json::to_string_pretty(&resp).unwrap());
 }

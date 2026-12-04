@@ -40,6 +40,36 @@ const BLOB_CACHE_BYTES: usize = 64 << 20;
 const SIZES_GEN_CAP: usize = 250_000;
 const INDEX_CACHE_CAP: usize = 65_536;
 const TREES_CAP: usize = 250_000;
+/// Default upper bound on eagerly preloaded directory trees during `ws_create` / `set_base`.
+/// Small/medium repos stay 100% eagerly warmed; million-file monorepos stay O(1) at creation
+/// and decode deeper subtrees lazily on demand via `ObjectStore::tree`.
+pub const DEFAULT_PRELOAD_TREES: usize = 256;
+
+/// Reads `GIV_PRELOAD_TREES` (`0`/`false` => root-only 1, `all`/`full`/`true` => unlimited,
+/// `<N>` => cap at `N.max(1)`, unset => `DEFAULT_PRELOAD_TREES`).
+pub fn configured_preload_trees() -> usize {
+    match std::env::var("GIV_PRELOAD_TREES") {
+        Ok(raw) => {
+            let s = raw.trim();
+            if s.is_empty() {
+                DEFAULT_PRELOAD_TREES
+            } else if s.eq_ignore_ascii_case("all")
+                || s.eq_ignore_ascii_case("full")
+                || s.eq_ignore_ascii_case("true")
+                || s.eq_ignore_ascii_case("yes")
+            {
+                usize::MAX
+            } else if s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("no") || s == "0" {
+                1
+            } else if let Ok(n) = s.parse::<usize>() {
+                n.max(1)
+            } else {
+                DEFAULT_PRELOAD_TREES
+            }
+        }
+        Err(_) => DEFAULT_PRELOAD_TREES,
+    }
+}
 const COMMITS_CAP: usize = 65_536;
 const GITIGNORE_CACHE_CAP: usize = 16_384;
 /// Minimum ODB index slots for layered `base_git` (~128 KiB in gix-odb).
@@ -2742,41 +2772,127 @@ impl ObjectStore {
         Ok(Tree::from_entries(entries))
     }
 
-    /// Decodes all subtrees below `root` in parallel.
-    pub fn load_all_trees(&self, root: &Oid, threads: usize) -> io::Result<()> {
-        let mut level = vec![*root];
-        while !level.is_empty() {
-            let chunk = level.len().div_ceil(threads.max(1)).max(1);
-            let results: Vec<io::Result<Vec<Oid>>> = std::thread::scope(|scope| {
-                let workers: Vec<_> = level
-                    .chunks(chunk)
-                    .map(|part| {
-                        scope.spawn(move || {
-                            let mut below = Vec::new();
-                            for oid in part {
-                                let t = self.tree(oid)?;
-                                below.extend(t.entries.iter().filter(|e| e.kind == EntryKind::Dir).map(|e| e.oid));
-                            }
-                            Ok(below)
-                        })
-                    })
-                    .collect();
-                workers
-                    .into_iter()
-                    .map(|w| w.join().unwrap_or_else(|_| Err(other("tree loader panicked"))))
-                    .collect()
-            });
-            let mut next = HashSet::new();
-            for r in results {
-                next.extend(r?);
+    pub fn cached_tree_count(&self) -> usize {
+        self.trees.read().unwrap().len()
+    }
+
+    /// Breadth-first parallel preload of up to `max_trees` directory trees below `root`,
+    /// optionally filtered by `sparse` view rules. Always loads at least `root`.
+    /// Returns the number of directory trees loaded/visited.
+    pub fn load_trees_bounded(
+        &self,
+        root: &Oid,
+        max_trees: usize,
+        sparse: Option<&crate::workspace::SparseSpec>,
+        threads: usize,
+    ) -> io::Result<usize> {
+        let budget = max_trees.max(1);
+        let sparse_active = sparse.filter(|s| s.is_active());
+        let mut level: Vec<(Vec<u8>, Oid)> = vec![(Vec::new(), *root)];
+        let mut visited: HashSet<Oid> = HashSet::new();
+        visited.insert(*root);
+        let mut loaded = 0usize;
+
+        let max_workers = if budget <= 1024 {
+            threads.clamp(1, 8)
+        } else {
+            threads.max(1)
+        };
+
+        while !level.is_empty() && loaded < budget {
+            let remaining = budget - loaded;
+            if level.len() > remaining {
+                level.truncate(remaining);
             }
-            let known = self.trees.read().unwrap();
-            level = next.into_iter().filter(|oid| !known.contains_key(oid)).collect();
+            loaded += level.len();
+            let collect_children = loaded < budget;
+
+            let mut next: Vec<(Vec<u8>, Oid)> = Vec::new();
+            if level.len() < 16 || max_workers <= 1 {
+                for (dir_path, oid) in &level {
+                    let t = self.tree(oid)?;
+                    if !collect_children {
+                        continue;
+                    }
+                    for e in t.entries.iter().filter(|e| e.kind == EntryKind::Dir) {
+                        if let Some(sp) = sparse_active {
+                            let mut child = Vec::with_capacity(dir_path.len() + 1 + e.name.len());
+                            if !dir_path.is_empty() {
+                                child.extend_from_slice(dir_path);
+                                child.push(b'/');
+                            }
+                            child.extend_from_slice(&e.name);
+                            if !sp.allows_path(&child, true) {
+                                continue;
+                            }
+                            next.push((child, e.oid));
+                        } else {
+                            next.push((Vec::new(), e.oid));
+                        }
+                    }
+                }
+            } else {
+                let chunk = level.len().div_ceil(max_workers).max(1);
+                let results: Vec<io::Result<Vec<(Vec<u8>, Oid)>>> = std::thread::scope(|scope| {
+                    let workers: Vec<_> = level
+                        .chunks(chunk)
+                        .map(|part| {
+                            scope.spawn(move || {
+                                let mut below = Vec::new();
+                                for (dir_path, oid) in part {
+                                    let t = self.tree(oid)?;
+                                    if !collect_children {
+                                        continue;
+                                    }
+                                    for e in t.entries.iter().filter(|e| e.kind == EntryKind::Dir) {
+                                        if let Some(sp) = sparse_active {
+                                            let mut child = Vec::with_capacity(dir_path.len() + 1 + e.name.len());
+                                            if !dir_path.is_empty() {
+                                                child.extend_from_slice(dir_path);
+                                                child.push(b'/');
+                                            }
+                                            child.extend_from_slice(&e.name);
+                                            if !sp.allows_path(&child, true) {
+                                                continue;
+                                            }
+                                            below.push((child, e.oid));
+                                        } else {
+                                            below.push((Vec::new(), e.oid));
+                                        }
+                                    }
+                                }
+                                Ok(below)
+                            })
+                        })
+                        .collect();
+                    workers
+                        .into_iter()
+                        .map(|w| w.join().unwrap_or_else(|_| Err(other("tree loader panicked"))))
+                        .collect()
+                });
+                for r in results {
+                    next.extend(r?);
+                }
+            }
+
+            level = next
+                .into_iter()
+                .filter(|(_, oid)| visited.insert(*oid))
+                .collect();
         }
-        #[cfg(target_env = "gnu")]
-        unsafe {
-            libc::malloc_trim(0);
+        if loaded >= 64 {
+            #[cfg(target_env = "gnu")]
+            unsafe {
+                libc::malloc_trim(0);
+            }
         }
+        Ok(loaded)
+    }
+
+    /// Decodes all subtrees below `root` in parallel.
+    #[allow(dead_code)]
+    pub fn load_all_trees(&self, root: &Oid, threads: usize) -> io::Result<()> {
+        self.load_trees_bounded(root, usize::MAX, None, threads)?;
         Ok(())
     }
 
@@ -3028,7 +3144,7 @@ impl ObjectStore {
             (list.len(), list.iter().map(|s| s.count as usize).sum::<usize>())
         };
         let segment_count = self.segments.read().unwrap().len();
-        let trees_cached = self.trees.read().unwrap().len();
+        let trees_cached = self.cached_tree_count();
         let blobs_cached_bytes = self.blobs.lock().unwrap().bytes;
         let manifest_generation = self.manifest_gen.load(AtomOrd::Relaxed);
         let retired_segments = self.retired_count();
@@ -3768,6 +3884,70 @@ mod tests {
             let (_, hdr_len) = store.object_header(oid).unwrap();
             assert_eq!(hdr_len, expected.len() as u64);
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn load_trees_bounded_caps_ram_and_respects_sparse_while_deep_paths_load_lazily() {
+        let tmp = std::env::temp_dir().join(format!("giv-lazy-tree-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let store = ObjectStore::open(&tmp, None).unwrap();
+        let empty = store.empty_tree_oid().unwrap();
+
+        // Build 32 top-level buckets x 4 nested dirs with distinct content = 161 unique tree OIDs.
+        let mut patches = Vec::new();
+        let mut deep_blob = empty;
+        for b in 0..32 {
+            for s in 0..4 {
+                let body = format!("hello lazy monorepo pkg={b:02} sub={s}\n");
+                let blob = store.write_blob(body.as_bytes()).unwrap();
+                if b == 31 && s == 3 {
+                    deep_blob = blob;
+                }
+                let p = format!("pkg_{b:02}/sub_{s}/file.rs");
+                patches.push(TreePatch::Set {
+                    path: p.into_bytes(),
+                    kind: EntryKind::File,
+                    oid: blob,
+                    size: body.len() as u64,
+                });
+            }
+        }
+        let root = store.patch_tree(empty, &patches).unwrap();
+        store.sync_slab().unwrap();
+        drop(store);
+
+        // Reopen with cold tree cache.
+        let cold = ObjectStore::open(&tmp, None).unwrap();
+        assert_eq!(cold.cached_tree_count(), 0);
+        let loaded = cold.load_trees_bounded(&root, 12, None, 4).unwrap();
+        assert_eq!(loaded, 12, "bounded preload must stop cleanly at max_trees");
+        assert!(
+            cold.cached_tree_count() <= 12,
+            "cold tree cache should stay bounded at <= 12, got {}",
+            cold.cached_tree_count()
+        );
+
+        // A deep path beyond the preloaded frontier still resolves cleanly on demand!
+        let deep = cold.lookup_path(&root, b"pkg_31/sub_3/file.rs").unwrap();
+        assert!(deep.is_some(), "deep uncached tree must resolve lazily via store.tree()");
+        assert_eq!(deep.unwrap().oid, deep_blob);
+        drop(cold);
+
+        // Sparse-aware preload only warms directories matching the sparse include set.
+        let cold_sparse = ObjectStore::open(&tmp, None).unwrap();
+        let sp = crate::workspace::SparseSpec {
+            include: vec!["pkg_07".into()],
+            exclude: vec!["pkg_07/sub_3".into()],
+        }
+        .normalized();
+        let sparse_loaded = cold_sparse.load_trees_bounded(&root, 256, Some(&sp), 4).unwrap();
+        // root + pkg_07 + sub_0 + sub_1 + sub_2 = 5 trees (NOT all 161, and sub_3 excluded!).
+        assert_eq!(sparse_loaded, 5, "sparse preload should load only root + allowed subtree");
+        assert_eq!(cold_sparse.cached_tree_count(), 5);
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -1030,7 +1030,111 @@ GREP_LOG="$(cd "$TMP/p3.mnt/w1" && PATH="$TMP/shim:$PATH" GIV_REAL_GIT="$REAL_GI
 (cd "$TMP/p3.mnt/w1" && PATH="$TMP/shim:$PATH" GIV_REAL_GIT="$REAL_GIT" git diff-tree --no-commit-id --name-only -r main | grep -q 'docs/guide.md') || fail "git diff-tree failed"
 (cd "$TMP/p3.mnt/w1" && PATH="$TMP/shim:$PATH" GIV_REAL_GIT="$REAL_GIT" git ls-remote . | grep -q 'refs/heads/main') || fail "git ls-remote . failed"
 
-# 6) Busy-mount shutdown safety: even with a process holding cwd inside the mountpoint,
+# 6) Phase 4 CitC+Critique UX: cross-rebase `change diff` interdiff + `change show`,
+#    snapshot-to-snapshot & `@~N` `giv diff`, single-file/dir partial `giv rewind`,
+#    and zero-copy dirty `giv ws clone` (writable, `--exclude-ignored`, `--readonly`).
+# 6a) Critique-style cross-rebase `change diff` interdiff
+"$GIV" ctl --control "$TMP/p3.sock" ws_create name=cl_a base=main human=false >/dev/null
+printf 'line1\nline2-cl-r1\nline3\n' > "$TMP/p3.mnt/cl_a/dir_a/feature.rs"
+CL_R1_OUT="$("$GIV" commit --control "$TMP/p3.sock" --ws cl_a -m "feature r1")"
+CL_ID="$(python3 -S -c 'import sys,json; print(json.load(sys.stdin)["change_id"])' <<<"$CL_R1_OUT")"
+
+# Advance upstream `main` with an unrelated file while CL is open.
+"$GIV" ctl --control "$TMP/p3.sock" ws_create name=cl_up base=main human=false >/dev/null
+printf 'unrelated-upstream-change\n' > "$TMP/p3.mnt/cl_up/docs/upstream_noise.md"
+UP_CHG="$("$GIV" commit --control "$TMP/p3.sock" --ws cl_up -m "upstream noise" | python3 -S -c 'import sys,json; print(json.load(sys.stdin)["change_id"])')"
+"$GIV" land "$UP_CHG" --control "$TMP/p3.sock" >/dev/null
+
+# Rebase CL onto the new `main`, make a review fix (r2), and amend same ChangeId.
+"$GIV" rebase --control "$TMP/p3.sock" --ws cl_a main >/dev/null
+printf 'line1\nline2-cl-r2-review-fix\nline3\n' > "$TMP/p3.mnt/cl_a/dir_a/feature.rs"
+"$GIV" commit --control "$TMP/p3.sock" --ws cl_a --amend -m "feature r2 after rebase" >/dev/null
+
+"$GIV" change show "$CL_ID" --control "$TMP/p3.sock" | grep -q 'r2' || fail "giv change show missing r2"
+INTERDIFF_JSON="$("$GIV" change diff "$CL_ID" 1..2 --json --control "$TMP/p3.sock")"
+python3 -S -c '
+import sys, json
+d = json.load(sys.stdin)
+assert d["rebased_interdiff"] is True, d
+assert d["from_rev"] == 1 and d["to_rev"] == 2, d
+paths = [e["path"] for e in d["entries"]]
+assert paths == ["dir_a/feature.rs"], f"expected pure interdiff without upstream noise, got {paths}"
+assert "line2-cl-r1" in d["text"] and "line2-cl-r2-review-fix" in d["text"], d["text"]
+assert "upstream_noise.md" not in d["text"], d["text"]
+' <<<"$INTERDIFF_JSON"
+FULL_DIFF="$("$GIV" change diff "$CL_ID" --full --name-only --control "$TMP/p3.sock")"
+assert_eq "$FULL_DIFF" "dir_a/feature.rs" "giv change diff --full shows full CL delta"
+
+# 6b) Snapshot-to-snapshot & `@~N` `giv diff` + single-file & dir-prefix partial `giv rewind`
+"$GIV" ctl --control "$TMP/p3.sock" ws_create name=rw_ws base=main human=true >/dev/null
+printf 'a-v1\n' > "$TMP/p3.mnt/rw_ws/dir_a/sub/f1.txt"
+printf 'keep-b-v1\n' > "$TMP/p3.mnt/rw_ws/dir_b/f2.txt"
+printf 'new-untracked-v1\n' > "$TMP/p3.mnt/rw_ws/dir_a/temp.txt"
+SNAP_A="$("$GIV" snap --control "$TMP/p3.sock" --ws rw_ws --label snap-a | python3 -S -c 'import sys,json; print(json.load(sys.stdin)["snapshot"]["id"])')"
+
+printf 'a-v2\n' > "$TMP/p3.mnt/rw_ws/dir_a/sub/f1.txt"
+printf 'keep-b-v2-staged\n' > "$TMP/p3.mnt/rw_ws/dir_b/f2.txt"
+printf 'added-after-snap-a\n' > "$TMP/p3.mnt/rw_ws/dir_a/extra.txt"
+"$GIV" add --control "$TMP/p3.sock" --ws rw_ws dir_b/f2.txt >/dev/null
+SNAP_B="$("$GIV" snap --control "$TMP/p3.sock" --ws rw_ws --label snap-b | python3 -S -c 'import sys,json; print(json.load(sys.stdin)["snapshot"]["id"])')"
+
+# Snapshot-to-snapshot diff and snapshot-to-worktree diff (including untracked files in snapshots!)
+SNAP_AB_DIFF="$("$GIV" diff --control "$TMP/p3.sock" --ws rw_ws "$SNAP_A" "$SNAP_B" --name-status)"
+echo "$SNAP_AB_DIFF" | grep -q 'dir_a/sub/f1.txt' || fail "snapA..snapB diff missing f1.txt: $SNAP_AB_DIFF"
+echo "$SNAP_AB_DIFF" | grep -q 'dir_a/extra.txt' || fail "snapA..snapB diff missing extra.txt: $SNAP_AB_DIFF"
+SNAP_B_CLEAN="$("$GIV" diff --control "$TMP/p3.sock" --ws rw_ws "$SNAP_B" --name-only)"
+assert_eq "$SNAP_B_CLEAN" "" "giv diff snapB vs identical live worktree (with untracked files) must be empty"
+
+# Partial rewind of `dir_a` ONLY back to SNAP_A: restores f1.txt, deletes extra.txt, leaves dir_b/f2.txt & staged intact!
+PARTIAL_RW="$("$GIV" rewind --control "$TMP/p3.sock" --ws rw_ws "$SNAP_A" -- dir_a)"
+python3 -S -c '
+import sys, json
+d = json.load(sys.stdin)
+assert d["partial"] is True, d
+assert "dir_a/sub/f1.txt" in d["restored_paths"], d
+assert "dir_a/extra.txt" in d["deleted_paths"], d
+assert d["safety_snapshot"], d
+' <<<"$PARTIAL_RW"
+assert_eq "$(cat "$TMP/p3.mnt/rw_ws/dir_a/sub/f1.txt")" "a-v1" "partial rewind restored dir_a/sub/f1.txt"
+[ ! -e "$TMP/p3.mnt/rw_ws/dir_a/extra.txt" ] || fail "partial rewind did not delete dir_a/extra.txt"
+assert_eq "$(cat "$TMP/p3.mnt/rw_ws/dir_b/f2.txt")" "keep-b-v2-staged" "partial rewind must leave unrelated dir_b/f2.txt untouched"
+"$GIV" diff --control "$TMP/p3.sock" --ws rw_ws --staged --name-only | grep -qx 'dir_b/f2.txt' || fail "partial rewind must preserve staged index"
+# Verify `@~1` diff against pre-rewind safety snapshot shows the partial rewind delta!
+AT1_DIFF="$("$GIV" diff --control "$TMP/p3.sock" --ws rw_ws @~1 --name-only)"
+echo "$AT1_DIFF" | grep -q 'dir_a/sub/f1.txt' || fail "giv diff @~1 missing rewound file: $AT1_DIFF"
+
+# 6c) Zero-copy dirty workspace clone (`giv ws clone`)
+printf '*.ign\n' > "$TMP/p3.mnt/rw_ws/.gitignore"
+printf 'ignored-payload\n' > "$TMP/p3.mnt/rw_ws/build.ign"
+rm "$TMP/p3.mnt/rw_ws/docs/guide.md"
+CLONE_OUT="$("$GIV" ws clone rw_ws rw_fork --control "$TMP/p3.sock" --json)"
+python3 -S -c '
+import sys, json
+d = json.load(sys.stdin)
+assert d["cloned_from"] == "rw_ws", d
+assert d["upper_files"] >= 4, d
+assert d["whiteouts"] >= 1, d
+assert d["staged_count"] >= 1, d
+' <<<"$CLONE_OUT"
+assert_eq "$(cat "$TMP/p3.mnt/rw_fork/dir_a/sub/f1.txt")" "a-v1" "cloned ws inherited dirty upper file"
+assert_eq "$(cat "$TMP/p3.mnt/rw_fork/dir_b/f2.txt")" "keep-b-v2-staged" "cloned ws inherited second dirty file"
+assert_eq "$(cat "$TMP/p3.mnt/rw_fork/build.ign")" "ignored-payload" "default ws clone preserves ignored files"
+[ ! -e "$TMP/p3.mnt/rw_fork/docs/guide.md" ] || fail "cloned ws did not inherit whiteout deletion"
+"$GIV" diff --control "$TMP/p3.sock" --ws rw_fork --staged --name-only | grep -qx 'dir_b/f2.txt' || fail "cloned ws did not inherit staged entry"
+
+# Modifying fork must NOT affect source workspace (strict isolation)
+printf 'fork-only-edit\n' > "$TMP/p3.mnt/rw_fork/dir_a/sub/f1.txt"
+assert_eq "$(cat "$TMP/p3.mnt/rw_ws/dir_a/sub/f1.txt")" "a-v1" "mutating cloned ws must not affect source ws"
+
+# Clone with `--exclude-ignored` skips ignored untracked files, and `--readonly` freezes dirty state!
+"$GIV" ws clone rw_ws rw_noign --exclude-ignored --control "$TMP/p3.sock" >/dev/null
+[ ! -e "$TMP/p3.mnt/rw_noign/build.ign" ] || fail "ws clone --exclude-ignored copied ignored file"
+assert_eq "$(cat "$TMP/p3.mnt/rw_noign/dir_a/sub/f1.txt")" "a-v1" "ws clone --exclude-ignored kept dirty tracked file"
+"$GIV" ws clone rw_ws rw_ro --readonly --control "$TMP/p3.sock" >/dev/null
+assert_eq "$(cat "$TMP/p3.mnt/rw_ro/dir_a/sub/f1.txt")" "a-v1" "ws clone --readonly serves dirty upper snapshot"
+ok "Phase 4 CitC+Critique UX (cross-rebase change diff, snapshot/@~N diff, partial rewind, dirty ws clone) verified"
+
+# 7) Busy-mount shutdown safety: even with a process holding cwd inside the mountpoint,
 #    `giv ctl shutdown` must seal cleanly and exit within a few seconds (no SIGTERM hang).
 (cd "$TMP/p3.mnt/w1" && sleep 30) &
 HOLDER_PID=$!
