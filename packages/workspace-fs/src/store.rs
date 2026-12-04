@@ -6,11 +6,10 @@
 
 use gix::objs::tree::EntryKind;
 use gix::ObjectId;
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// Contents kept for reads in progress. When full it is emptied: what was read is in the page cache.
@@ -82,24 +81,16 @@ struct RepoState {
 }
 
 pub struct Store {
-    id: usize,
     path: PathBuf,
     epoch: AtomicU64,
     repo: RwLock<RepoState>,
     reopen_lock: Mutex<()>,
+    pool: Mutex<(u64, Vec<gix::Repository>)>,
     trees: RwLock<HashMap<ObjectId, Arc<Tree>>>,
     sizes: RwLock<HashMap<ObjectId, u64>>,
     blobs: Mutex<(Contents, usize)>,
     /// The one content too large for `blobs`, kept while it is read piece by piece.
     large: Mutex<Option<(ObjectId, Arc<Vec<u8>>)>>,
-}
-
-static STORES: AtomicUsize = AtomicUsize::new(0);
-
-thread_local! {
-    /// A repository handle is not shared between threads; each thread opens its own from the store's,
-    /// tagged with the store's reopen epoch so stale handles are replaced in-place after an ODB reopen.
-    static LOCAL: RefCell<HashMap<usize, (u64, gix::Repository)>> = RefCell::new(HashMap::new());
 }
 
 fn other(error: impl std::fmt::Display) -> io::Error {
@@ -121,7 +112,7 @@ fn open_gix_repo(path: &Path, slots: gix::odb::store::init::Slots) -> io::Result
 }
 
 fn slots_for_min(min_slots: usize) -> gix::odb::store::init::Slots {
-    if min_slots >= MAX_ODB_SLOTS {
+    if min_slots > MAX_ODB_SLOTS / 2 {
         gix::odb::store::init::Slots::Given(MAX_ODB_SLOTS as u16)
     } else {
         gix::odb::store::init::Slots::AsNeededByDiskState {
@@ -147,7 +138,6 @@ impl Store {
     fn open_with_slots(path: &Path, slots: gix::odb::store::init::Slots, min_slots: usize) -> io::Result<Store> {
         let repo = open_gix_repo(path, slots)?;
         Ok(Store {
-            id: STORES.fetch_add(1, Ordering::Relaxed),
             path: path.to_path_buf(),
             epoch: AtomicU64::new(1),
             repo: RwLock::new(RepoState {
@@ -156,6 +146,7 @@ impl Store {
                 repo,
             }),
             reopen_lock: Mutex::new(()),
+            pool: Mutex::new((1, Vec::new())),
             trees: RwLock::new(HashMap::new()),
             sizes: RwLock::new(HashMap::new()),
             blobs: Mutex::new((HashMap::new(), 0)),
@@ -173,20 +164,44 @@ impl Store {
         ObjectId::null(gix::hash::Kind::Sha1)
     }
 
-    fn with_repo<R>(&self, work: impl FnOnce(&gix::Repository) -> R) -> (u64, R) {
-        let cur_epoch = self.epoch.load(Ordering::Acquire);
-        LOCAL.with(|local| {
-            let mut local = local.borrow_mut();
-            let needs_refresh = local.get(&self.id).is_none_or(|(ep, _)| *ep != cur_epoch);
-            if needs_refresh {
-                let state = self.repo.read().unwrap();
-                let mut repo = state.repo.to_thread_local();
-                repo.object_cache_size(0);
-                local.insert(self.id, (state.epoch, repo));
+    fn checkout(&self) -> (u64, gix::Repository) {
+        {
+            let mut pool = self.pool.lock().unwrap();
+            let cur_epoch = self.epoch.load(Ordering::Acquire);
+            if cur_epoch > pool.0 {
+                pool.1.clear();
+                pool.0 = cur_epoch;
             }
-            let (ep, repo) = local.get(&self.id).unwrap();
-            (*ep, work(repo))
-        })
+            if let Some(repo) = pool.1.pop() {
+                return (pool.0, repo);
+            }
+        }
+        let state = self.repo.read().unwrap();
+        let mut repo = state.repo.to_thread_local();
+        repo.object_cache_size(0);
+        (state.epoch, repo)
+    }
+
+    fn checkin(&self, epoch: u64, repo: gix::Repository) {
+        let mut pool = self.pool.lock().unwrap();
+        let cur_epoch = self.epoch.load(Ordering::Acquire);
+        if cur_epoch != epoch {
+            return;
+        }
+        if cur_epoch > pool.0 {
+            pool.1.clear();
+            pool.0 = cur_epoch;
+        }
+        if pool.0 == epoch && pool.1.len() < 8 {
+            pool.1.push(repo);
+        }
+    }
+
+    fn with_repo<R>(&self, work: impl FnOnce(&gix::Repository) -> R) -> (u64, R) {
+        let (ep, repo) = self.checkout();
+        let out = work(&repo);
+        self.checkin(ep, repo);
+        (ep, out)
     }
 
     fn reopen(&self, failed_epoch: u64) -> io::Result<()> {
@@ -195,9 +210,13 @@ impl Store {
             return Ok(());
         }
         let prev_slots = self.repo.read().unwrap().min_slots;
-        let next_slots = prev_slots
-            .saturating_mul(2)
-            .clamp(DEFAULT_MIN_ODB_SLOTS, MAX_ODB_SLOTS);
+        let next_slots = if prev_slots >= DEFAULT_MIN_ODB_SLOTS {
+            MAX_ODB_SLOTS
+        } else {
+            prev_slots
+                .saturating_mul(2)
+                .clamp(DEFAULT_MIN_ODB_SLOTS, MAX_ODB_SLOTS)
+        };
         let new_repo = open_gix_repo(&self.path, slots_for_min(next_slots))?;
         let new_epoch = failed_epoch + 1;
         {
@@ -207,6 +226,11 @@ impl Store {
             state.epoch = new_epoch;
         }
         self.epoch.store(new_epoch, Ordering::Release);
+        {
+            let mut pool = self.pool.lock().unwrap();
+            pool.1.clear();
+            pool.0 = new_epoch;
+        }
         log::warn!(
             "reopened Git ODB for {} after index slot exhaustion (epoch={}, min_slots={})",
             self.path.display(),
@@ -217,14 +241,25 @@ impl Store {
     }
 
     fn with_repo_retry<T>(&self, mut work: impl FnMut(&gix::Repository) -> io::Result<T>) -> io::Result<T> {
-        let (used_epoch, res) = self.with_repo(|repo| work(repo));
+        let (used_epoch, repo) = self.checkout();
+        let res = work(&repo);
         match res {
-            Ok(val) => Ok(val),
-            Err(err) if is_odb_capacity_error(&err) => {
-                self.reopen(used_epoch)?;
-                self.with_repo(|repo| work(repo)).1
+            Ok(val) => {
+                self.checkin(used_epoch, repo);
+                Ok(val)
             }
-            Err(err) => Err(err),
+            Err(err) if is_odb_capacity_error(&err) => {
+                drop(repo);
+                self.reopen(used_epoch)?;
+                let (ep2, repo2) = self.checkout();
+                let res2 = work(&repo2);
+                self.checkin(ep2, repo2);
+                res2
+            }
+            Err(err) => {
+                self.checkin(used_epoch, repo);
+                Err(err)
+            }
         }
     }
 
