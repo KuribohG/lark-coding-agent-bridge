@@ -28,7 +28,7 @@ describe('workflow IPC', () => {
 
   it('has a caller that outlives the controller repeat its call until the next controller has bound its token again', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'workflow-ipc-'));
-    cleanup.push(() => rm(dir, { recursive: true, force: true }));
+    cleanup.push(() => rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
     const endpointFile = join(dir, 'endpoint.json');
     const first = new WorkflowIpc(async () => 'first', undefined, endpointFile); await first.listen();
     const binding = first.bind({ kind: 'worker', scopeId: 'topic', workflowId: 'w', taskId: 't', attemptId: 'a' }, Date.now() + 60_000);
@@ -53,7 +53,7 @@ describe('workflow IPC', () => {
 
   it('gives up on a controller that does not come back, and does not wait for one that has no successor', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'workflow-ipc-'));
-    cleanup.push(() => rm(dir, { recursive: true, force: true }));
+    cleanup.push(() => rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
     const published = new WorkflowIpc(async () => 'ok', undefined, join(dir, 'endpoint.json')); await published.listen();
     const kept = published.bind({ kind: 'main', scopeId: 'topic' }, Date.now() + 60_000);
     await published.close();
@@ -90,7 +90,7 @@ describe('workflow IPC', () => {
   // staff_swarm makes worktrees before it answers, so it waits like a landing does rather than giving up after seconds.
   it.each(['submit_work', 'staff_swarm'])('answers a long call (%s) it cannot finish with a request to repeat it when it closes', async method => {
     const dir = await mkdtemp(join(tmpdir(), 'workflow-ipc-'));
-    cleanup.push(() => rm(dir, { recursive: true, force: true }));
+    cleanup.push(() => rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
     const endpointFile = join(dir, 'endpoint.json');
     let entered!: () => void; const running = new Promise<void>(resolve => { entered = resolve; });
     const first = new WorkflowIpc(() => { entered(); return new Promise(() => {}); }, undefined, endpointFile); await first.listen();
@@ -166,7 +166,7 @@ describe('a call that got no answer', () => {
   /** A controller that dies with the first call it was sent, and whose successor answers. */
   async function dyingController() {
     const dir = await mkdtemp(join(tmpdir(), 'workflow-ipc-'));
-    cleanup.push(() => rm(dir, { recursive: true, force: true }));
+    cleanup.push(() => rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
     const sockets: Socket[] = [];
     const server = createSocketServer(socket => {
       sockets.push(socket);
@@ -196,7 +196,7 @@ describe('a call that got no answer', () => {
 
   it('repeats any call that a controller that is down never received', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'workflow-ipc-'));
-    cleanup.push(() => rm(dir, { recursive: true, force: true }));
+    cleanup.push(() => rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
     const endpointFile = join(dir, 'endpoint.json');
     const first = new WorkflowIpc(async () => 'first', undefined, endpointFile); await first.listen();
     const binding = first.bind({ kind: 'worker', scopeId: 'topic', workflowId: 'w', taskId: 't', attemptId: 'a' }, Date.now() + 60_000);

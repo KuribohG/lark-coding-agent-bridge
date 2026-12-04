@@ -1045,7 +1045,8 @@ describe('taking a submission out of the queue', () => {
     expect(byKey(again)).toMatchObject([{ key: 'item-a', outcome: 'landed' }, { key: 'item-c', outcome: 'landed' }]);
   }, 60_000);
 
-  it('asks the check it stops to end, so that the lock it held in the train\'s Git directory is gone when the train runs again', async () => {
+  // Windows workspaceCommand terminates via killTree rather than POSIX SIGTERM, so a SIGTERM cleanup handler cannot run there.
+  it.skipIf(process.platform === 'win32')('asks the check it stops to end, so that the lock it held in the train\'s Git directory is gone when the train runs again', async () => {
     const h = await fixture();
     const holds = join(h.dir, 'holds');
     // With slow.txt on the train the check holds the lock of the train's index as a Git command would, and removes it

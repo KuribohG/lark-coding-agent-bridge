@@ -198,7 +198,7 @@ describe('nested workflow capability',()=>{
   });
 
   it('keeps the opened directories as the script last set them, across a replay, until it closes them',async()=>{
-    const dir=await mkdtemp(join(tmpdir(),'workflow-writes-'));cleanup.push(()=>rm(dir,{recursive:true,force:true}));
+    const dir=await mkdtemp(join(tmpdir(),'workflow-writes-'));cleanup.push(()=>rm(dir,{recursive:true,force:true,maxRetries:20,retryDelay:100}));
     const h=harness(join(dir,'state.sqlite'));await h.start({maxAgents:3});
     const writes=(paths:unknown)=>h.kernel.scriptWork('nested-test',h.state().workflowId,h.state().script!.runId,{kind:'writes',paths});
     await writes(['/shared/cache']);await writes(['/shared/pool']);
@@ -226,7 +226,7 @@ describe('nested workflow capability',()=>{
   });
 
   it('requires explicit root replay after restart and continues the suspended child before resuming the parent',async()=>{
-    const dir=await mkdtemp(join(tmpdir(),'nested-recovery-'));cleanup.push(()=>rm(dir,{recursive:true,force:true}));
+    const dir=await mkdtemp(join(tmpdir(),'nested-recovery-'));cleanup.push(()=>rm(dir,{recursive:true,force:true,maxRetries:20,retryDelay:100}));
     const h=harness(join(dir,'state.db'));await h.start();await h.agent(h.state());await h.run(1);
     const parent=h.requests[0]!;const child=await h.child(parent,{checkpoint:'saved parent progress'});await h.finish(parent);
     h.begin(child.workflowId);await h.agent(h.state(child.workflowId),{member:'child',workflowTool:false});await h.run(2);
@@ -250,7 +250,7 @@ describe('nested workflow capability',()=>{
   });
 
   it.each(['before-yield','result-committed'])('recovers across the %s persistence boundary without duplicating the child',async boundary=>{
-    const dir=await mkdtemp(join(tmpdir(),'nested-boundary-'));cleanup.push(()=>rm(dir,{recursive:true,force:true}));
+    const dir=await mkdtemp(join(tmpdir(),'nested-boundary-'));cleanup.push(()=>rm(dir,{recursive:true,force:true,maxRetries:20,retryDelay:100}));
     const h=harness(join(dir,'state.db'));await h.start();await h.agent(h.state());await h.run(1);
     const parent=h.requests[0]!;
     const child=await h.child(parent,{checkpoint:{boundary}});
@@ -300,7 +300,7 @@ describe('nested workflow capability',()=>{
   });
 
   it('rolls back every descendant when a later child rejects root replay',async()=>{
-    const dir=await mkdtemp(join(tmpdir(),'nested-atomic-'));cleanup.push(()=>rm(dir,{recursive:true,force:true}));
+    const dir=await mkdtemp(join(tmpdir(),'nested-atomic-'));cleanup.push(()=>rm(dir,{recursive:true,force:true,maxRetries:20,retryDelay:100}));
     const path=join(dir,'state.db');const h=harness(path);await h.start({maxConcurrent:2});
     await h.agent(h.state(),{key:'A'});await h.agent(h.state(),{key:'B'});await h.run(2);
     const children=[];

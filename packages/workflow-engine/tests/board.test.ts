@@ -679,6 +679,7 @@ describe('swarm', () => {
     expect(h.prompts('dev')[1]).toContain('"text":"main question 1"');
     expect(h.prompts('dev')[1]).toContain('"text":"main question 2"');
     expect(h.prompts('dev')[1]).not.toContain('"text":"qa question 1"');
+    await h.calm();
     await h.cancel();
   });
 

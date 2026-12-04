@@ -75,7 +75,7 @@ describe('script kernel lifecycle', () => {
 
   it('restores journal evidence after restart but only explicitly replays completed matching tasks', async () => {
     const directory = await mkdtemp(join(tmpdir(),'script-journal-'));
-    cleanup.push(()=>rm(directory,{recursive:true,force:true}));
+    cleanup.push(()=>rm(directory,{recursive:true,force:true,maxRetries:20,retryDelay:100}));
     const h = harness(join(directory,'workflow.sqlite')); await h.start();
     await h.agent('completed'); await h.kernel.tick();
     await vi.waitFor(()=>expect(h.finishes).toHaveLength(1));

@@ -89,7 +89,7 @@ describe('durable workflow members', () => {
   });
 
   it('persists an empty wait through restart and resumes from a message sent while interrupted', async () => {
-    const dir = await mkdtemp(join(tmpdir(),'durable-wait-')); cleanup.push(()=>rm(dir,{recursive:true,force:true}));
+    const dir = await mkdtemp(join(tmpdir(),'durable-wait-')); cleanup.push(()=>rm(dir,{recursive:true,force:true,maxRetries:20,retryDelay:100}));
     const h = harness(join(dir,'state.db')); await h.start(); await h.agent('prepare'); await h.run(); await h.finish('waiting');
     const first = await h.mail('receive','A','review');
     expect(h.received(first.receiptId!)).toBeUndefined();

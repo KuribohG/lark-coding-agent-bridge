@@ -154,7 +154,7 @@ describe('workflow kernel with a host execution ledger', () => {
 
   it('marks a submitted attempt unknown across a restart and settles its durable completion once', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'governed-execution-'));
-    cleanup.push(() => rm(directory, { recursive: true, force: true }));
+    cleanup.push(() => rm(directory, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
     const h = await harness({ path: join(directory, 'workflow.sqlite') });
     await h.claimed();
     const executionId = h.state().tasks[0]!.attempts[0]!.executionId!;
