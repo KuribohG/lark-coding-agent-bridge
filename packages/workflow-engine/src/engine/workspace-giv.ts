@@ -249,7 +249,7 @@ export class GivMounts {
     });
   }
 
-  /** Verifies that `commit` in `repoPath` satisfies giv admission rules (no submodules, tracked symlinks, or LFS/ident/eol filters). */
+  /** Verifies that `commit` in `repoPath` satisfies giv admission rules (supports tracked symlinks, read-only submodules, and Git LFS; rejects eol=crlf/ident/working-tree-encoding/non-LFS filters). */
   async checkAdmission(repoPath: string, commit: string, signal: AbortSignal): Promise<void> {
     await this.available();
     const res = await workspaceCommand(command(), ['check-git', '--ref', commit, repoPath], repoPath, signal, 120_000, daemonEnv(), this.processes, { keep: 'tail' });

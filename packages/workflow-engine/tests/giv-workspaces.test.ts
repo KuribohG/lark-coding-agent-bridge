@@ -348,11 +348,34 @@ describe.skipIf(!mounts)('giv workspaces', () => {
     for (const id of [revWs.id, a.ws.id]) expect(await h.op('cleanup', 'clean-' + id, { workspace: id })).toMatchObject({ removed: true });
   }, 60_000);
 
-  it('refuses non-compliant repositories before recording and validates isolation names', async () => {
+  it('accepts tracked symlinks and submodules in giv, refuses non-LFS byte-altering filters, and validates isolation names', async () => {
     const h = await fixture();
+    // Tracked symlink + initialized submodule both pass giv admission and mount cleanly over FUSE!
+    const subRepo = join(h.dir, 'sublib');
+    await mkdir(subRepo, { recursive: true });
+    await git(subRepo, 'init', '-b', 'main');
+    await git(subRepo, 'config', 'user.name', 'Sub');
+    await git(subRepo, 'config', 'user.email', 'sub@localhost');
+    await writeFile(join(subRepo, 'hdr.h'), '#define SUB_OK 1\n');
+    await git(subRepo, 'add', '.');
+    await git(subRepo, 'commit', '-m', 'sub init');
+
     await symlink('shared.txt', join(h.repo, 'link.txt'));
-    await git(h.repo, 'add', 'link.txt');
-    await git(h.repo, 'commit', '-m', 'add tracked symlink');
+    await git(h.repo, '-c', 'protocol.file.allow=always', 'submodule', 'add', subRepo, 'third_party/sublib');
+    await git(h.repo, 'add', '.');
+    await git(h.repo, 'commit', '-m', 'add tracked symlink and submodule');
+    const richCommit = await git(h.repo, 'rev-parse', 'HEAD');
+
+    const richWs = await h.op<WorkspaceBinding>('create', 'rich', { isolation: 'giv', base: richCommit });
+    expect(richWs).toMatchObject({ status: 'ready', baseCommit: richCommit });
+    expect(await readFile(join(richWs.path, 'link.txt'), 'utf8')).toBe('baseline\n');
+    expect(await readFile(join(richWs.path, 'third_party/sublib/hdr.h'), 'utf8')).toBe('#define SUB_OK 1\n');
+    expect(await h.op('cleanup', 'clean-rich', { workspace: richWs.id })).toMatchObject({ removed: true });
+
+    // Non-LFS byte-altering checkout filter (eol=crlf) is still rejected before recording.
+    await writeFile(join(h.repo, '.gitattributes'), '*.txt eol=crlf\n');
+    await git(h.repo, 'add', '.gitattributes');
+    await git(h.repo, 'commit', '-m', 'add crlf filter');
     await expect(h.op('create', 'a', { isolation: 'giv' })).rejects.toThrow('admission check failed');
     // Key remains free for another isolation or compliant base commit.
     expect(await h.op<WorkspaceBinding>('create', 'a', { isolation: 'giv', base: h.base })).toMatchObject({ status: 'ready', baseCommit: h.base });

@@ -942,7 +942,8 @@ export class WorkflowWorkspaces {
         if (isolation.isolation === 'giv') await this.givServable(repo, baseCommit, ctx.signal);
         seed = { ...repo, baseCommit }; this.save(op, seed);
       }
-      await this.supportedTree(seed.repository, seed.baseCommit, ctx.signal);
+      if (isolation.isolation === 'giv') await this.givServable({ repository: seed.repository, commonDir: seed.commonDir }, seed.baseCommit, ctx.signal);
+      else await this.supportedTree(seed.repository, seed.baseCommit, ctx.signal);
       return this.materialize(ctx, op, { ...seed, kind: 'task', ...isolation }, seed.baseCommit, defer);
     }
     if (kind === 'snapshot') {
@@ -990,7 +991,8 @@ export class WorkflowWorkspaces {
       if (kind === 'freeze') {
         const pinned = await this.clean(ws, ctx.signal);
         await this.publish(ws, pinned.headCommit, ctx.signal);
-        await this.supportedTree(ws.repository, pinned.headCommit, ctx.signal);
+        if (ws.isolation === 'giv') await this.givServable(ws, pinned.headCommit, ctx.signal);
+        else await this.supportedTree(ws.repository, pinned.headCommit, ctx.signal);
         const gitRepo = ws.isolation === 'giv' ? ws.repository : ws.path;
         if ((await this.git(gitRepo, ['merge-base', '--is-ancestor', ws.baseCommit, pinned.headCommit], ctx.signal, true)).code) throw new Error('Candidate no longer descends from its recorded base');
         const integration = ws.kind === 'integration' ? this.integration(ws) : undefined;
