@@ -435,6 +435,7 @@ impl Shared {
                     true,
                 )
             },
+            Found::GivVirtual { .. } => self.virtual_attr(ws, path, id)?,
             Found::Lower(low) => self.lower_attr(id, low, generation, ws.modified(path), ws.readonly),
             Found::Upper { .. } => {
                 if ws.readonly {
@@ -472,10 +473,16 @@ impl Shared {
         if ws.readonly {
             return Err(Errno::EROFS);
         }
-        if name.starts_with(HIDDEN) || name == crate::workspace::MARKER_NAME {
+        if name.starts_with(HIDDEN)
+            || name == crate::workspace::MARKER_NAME
+            || (self.path(ws, parent)?.is_empty() && name == crate::workspace::VIRTUAL_DIR)
+        {
             return Err(Errno::EINVAL);
         }
         let dir = self.path(ws, parent)?;
+        if crate::workspace::is_virtual_path(&dir) {
+            return Err(Errno::EROFS);
+        }
         let path = join(&dir, name);
         let view = ws.view.read().unwrap();
         let ctx = self.read_ctx();
@@ -510,6 +517,192 @@ impl Shared {
         ws.materialize(&ctx, low, &ws.real(path), true, ws.modified(path))?;
         ws.view.write().unwrap().add_upper(path, false);
         Ok(())
+    }
+
+    fn virtual_base_bytes(&self, ws: &Workspace) -> Vec<u8> {
+        let base = ws.view.read().unwrap().base;
+        let tref = ws
+            .target_ref
+            .read()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| "HEAD".into());
+        format!("{base}\n{tref}\n").into_bytes()
+    }
+
+    fn virtual_modified_bytes(&self, ws: &Workspace) -> Res<Vec<u8>> {
+        let ctx = self.read_ctx();
+        let entries = ws.status_locked(&ctx, false)?;
+        let mut out = String::new();
+        for e in entries {
+            out.push_str(&e.path);
+            out.push('\n');
+        }
+        Ok(out.into_bytes())
+    }
+
+    fn virtual_status_bytes(&self, ws: &Workspace) -> Res<Vec<u8>> {
+        let ctx = self.read_ctx();
+        let entries = ws.status_locked(&ctx, false)?;
+        let (base, root, generation, sparse) = {
+            let v = ws.view.read().unwrap();
+            (v.base, v.root, v.generation, v.sparse.clone())
+        };
+        let target_ref = ws.target_ref.read().unwrap().clone();
+        let auto_snaps = ws.list_auto_snaps();
+        let val = serde_json::json!({
+            "workspace": ws.name,
+            "base": base,
+            "root": root,
+            "generation": generation,
+            "target_ref": target_ref,
+            "human": ws.human,
+            "sparse": sparse,
+            "dirty_count": entries.len(),
+            "auto_snapshots": auto_snaps.len(),
+            "latest_snapshot": auto_snaps.last().map(|s| &s.snapshot_id),
+        });
+        let mut bytes = serde_json::to_vec_pretty(&val).map_err(|_| Errno::EIO)?;
+        bytes.push(b'\n');
+        Ok(bytes)
+    }
+
+    fn virtual_snapshot_ids(&self, ws: &Workspace) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for entry in ws.list_auto_snaps().into_iter().rev() {
+            if seen.insert(entry.snapshot_id.clone()) {
+                out.push(entry.snapshot_id);
+            }
+        }
+        for snap in self.meta.list_snapshots() {
+            if snap.workspace == ws.name && snap.tree_oid.is_some() && seen.insert(snap.id.clone()) {
+                out.push(snap.id);
+            }
+        }
+        out
+    }
+
+    fn resolve_virtual_snapshot<'a>(&self, rest: &'a [u8]) -> Res<(crate::oid::Oid, &'a [u8])> {
+        let (sid_bytes, sub) = match rest.iter().position(|&b| b == b'/') {
+            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+            None => (rest, &b""[..]),
+        };
+        let sid = std::str::from_utf8(sid_bytes).map_err(|_| Errno::ENOENT)?;
+        let snap = self.meta.get_snapshot(sid).ok_or(Errno::ENOENT)?;
+        let tree_oid = snap.tree_oid.ok_or(Errno::ENOENT)?;
+        Ok((tree_oid, sub))
+    }
+
+    fn virtual_attr(&self, ws: &Workspace, path: &[u8], id: u64) -> Res<FileAttr> {
+        let make_file = |size: u64, perm: u16| FileAttr {
+            perm,
+            ..self.lower_attr(
+                id,
+                &Low::main(EntryKind::File, crate::oid::Oid::ZERO, size),
+                0,
+                FILE_NANOS,
+                true,
+            )
+        };
+        if path == crate::workspace::VIRTUAL_DIR || path == b".giv/snapshots" {
+            return Ok(self.directory(id, FILE_TIME, 0o555));
+        }
+        if path == b".giv/base" {
+            return Ok(make_file(self.virtual_base_bytes(ws).len() as u64, 0o444));
+        }
+        if path == b".giv/modified" {
+            return Ok(make_file(self.virtual_modified_bytes(ws)?.len() as u64, 0o444));
+        }
+        if path == b".giv/status" {
+            return Ok(make_file(self.virtual_status_bytes(ws)?.len() as u64, 0o444));
+        }
+        if let Some(rest) = path.strip_prefix(b".giv/snapshots/") {
+            let (tree_oid, sub) = self.resolve_virtual_snapshot(rest)?;
+            if sub.is_empty() {
+                return Ok(self.directory(id, FILE_TIME, 0o555));
+            }
+            let entry = self.store.lookup_path(&tree_oid, sub)?.ok_or(Errno::ENOENT)?;
+            return Ok(self.lower_attr(
+                id,
+                &Low::main(entry.kind, entry.oid, entry.size),
+                0,
+                FILE_NANOS,
+                true,
+            ));
+        }
+        Err(Errno::ENOENT)
+    }
+
+    fn read_virtual_bytes(&self, ws: &Workspace, path: &[u8]) -> Res<Vec<u8>> {
+        if path == b".giv/base" {
+            return Ok(self.virtual_base_bytes(ws));
+        }
+        if path == b".giv/modified" {
+            return self.virtual_modified_bytes(ws);
+        }
+        if path == b".giv/status" {
+            return self.virtual_status_bytes(ws);
+        }
+        if let Some(rest) = path.strip_prefix(b".giv/snapshots/") {
+            let (tree_oid, sub) = self.resolve_virtual_snapshot(rest)?;
+            if sub.is_empty() {
+                return Err(Errno::EISDIR);
+            }
+            let entry = self.store.lookup_path(&tree_oid, sub)?.ok_or(Errno::ENOENT)?;
+            if entry.kind.is_dir() {
+                return Err(Errno::EISDIR);
+            }
+            return Ok((*self.store.blob(&entry.oid)?).clone());
+        }
+        Err(Errno::ENOENT)
+    }
+
+    fn list_virtual_dir(&self, ws: &Workspace, path: &[u8]) -> Res<Vec<(Vec<u8>, FileAttr)>> {
+        let mut out = Vec::new();
+        if path == crate::workspace::VIRTUAL_DIR {
+            for name in [&b"base"[..], &b"modified"[..], &b"status"[..], &b"snapshots"[..]] {
+                let child = join(path, name);
+                let node = ws.nodes.lock().unwrap().peek(&child).unwrap_or(ws.root_id() | natural(&child));
+                if let Ok(attr) = self.virtual_attr(ws, &child, node) {
+                    out.push((name.to_vec(), attr));
+                }
+            }
+            return Ok(out);
+        }
+        if path == b".giv/snapshots" {
+            for sid in self.virtual_snapshot_ids(ws) {
+                let child = join(path, sid.as_bytes());
+                let node = ws.nodes.lock().unwrap().peek(&child).unwrap_or(ws.root_id() | natural(&child));
+                out.push((sid.into_bytes(), self.directory(node, FILE_TIME, 0o555)));
+            }
+            return Ok(out);
+        }
+        if let Some(rest) = path.strip_prefix(b".giv/snapshots/") {
+            let (tree_oid, sub) = self.resolve_virtual_snapshot(rest)?;
+            let dir_oid = if sub.is_empty() {
+                tree_oid
+            } else {
+                let entry = self.store.lookup_path(&tree_oid, sub)?.ok_or(Errno::ENOENT)?;
+                if !entry.kind.is_dir() {
+                    return Err(Errno::ENOTDIR);
+                }
+                entry.oid
+            };
+            let tree = self.store.tree(&dir_oid)?;
+            for e in &tree.entries {
+                let child = join(path, &e.name);
+                let node = ws.nodes.lock().unwrap().peek(&child).unwrap_or(ws.root_id() | natural(&child));
+                let attr = self.lower_attr(node, &Low::main(e.kind, e.oid, e.size), 0, FILE_NANOS, true);
+                out.push((e.name.to_vec(), attr));
+            }
+            return Ok(out);
+        }
+        Err(Errno::ENOTDIR)
+    }
+
+    fn is_dynamic_virtual(path: &[u8]) -> bool {
+        crate::workspace::is_virtual_path(path) && !path.starts_with(b".giv/snapshots/")
     }
 
     fn read_lower_data(&self, low: &Low) -> Res<Data> {
@@ -553,6 +746,8 @@ impl Shared {
                     None => return Err(Errno::ENOENT),
                     Some(Found::GivMarker) if write => return Err(Errno::EACCES),
                     Some(Found::GivMarker) => return Ok(Data::Blob(Arc::new(ws.marker_bytes.clone()))),
+                    Some(Found::GivVirtual { .. }) if write => return Err(Errno::EROFS),
+                    Some(Found::GivVirtual { .. }) => return Ok(Data::Blob(Arc::new(self.read_virtual_bytes(ws, &path)?))),
                     Some(f) if f.is_dir() => return Err(Errno::EISDIR),
                     Some(Found::Lower(low)) if write => {
                         self.copy_up(ws, &path, &low)?;
@@ -679,6 +874,16 @@ impl Mount {
                 Some(Found::Lower(low)) if low.kind == EntryKind::Link => {
                     Ok(shared.read_ctx().blob(low.store_id, &low.oid)?.to_vec())
                 }
+                Some(Found::GivVirtual { .. }) => {
+                    if let Some(rest) = path.strip_prefix(b".giv/snapshots/") {
+                        let (tree_oid, sub) = shared.resolve_virtual_snapshot(rest)?;
+                        let entry = shared.store.lookup_path(&tree_oid, sub)?.ok_or(Errno::ENOENT)?;
+                        if entry.kind == EntryKind::Link {
+                            return Ok((*shared.store.blob(&entry.oid)?).clone());
+                        }
+                    }
+                    Err(Errno::EINVAL)
+                }
                 Some(Found::Upper { .. }) => Ok(fs::read_link(ws.real(&path))?.into_os_string().into_vec()),
                 Some(_) => Err(Errno::EINVAL),
                 None => Err(Errno::ENOENT),
@@ -723,7 +928,7 @@ impl Mount {
             }
             None => match shared.find(&ws, &path)?.0 {
                 None => return Err(Errno::ENOENT),
-                Some(Found::GivMarker) => return Err(Errno::EPERM),
+                Some(Found::GivMarker) | Some(Found::GivVirtual { .. }) => return Err(Errno::EROFS),
                 Some(Found::Lower(low)) if low.kind.is_dir() => {
                     ws.ensure_dirs(&path)?;
                     ws.real(&path)
@@ -769,6 +974,9 @@ impl Mount {
                 }
             }
         }
+        if size.is_some() || mode.is_some() {
+            ws.mark_dirty();
+        }
         Ok(shared.upper_attr(id, &fs::symlink_metadata(&real)?))
     }
 
@@ -799,6 +1007,7 @@ impl Mount {
                 .files
                 .put(attr.ino.0, f, true, shared.late_times, &shared.dirty_mtime);
         }
+        ws.mark_dirty();
         Ok(attr)
     }
 
@@ -828,13 +1037,14 @@ impl Mount {
             }
         }
         match found {
-            Found::GivMarker => Err(Errno::EPERM),
+            Found::GivMarker | Found::GivVirtual { .. } => Err(Errno::EROFS),
             Found::Lower(low) => {
                 ws.delete(&mut ws.view.write().unwrap(), &path)?;
                 ws.nodes
                     .lock()
                     .unwrap()
                     .orphan(&path, if dir { Orphan::Gone } else { Orphan::Blob(low) });
+                ws.mark_dirty();
                 Ok(())
             }
             Found::Upper { under, .. } => {
@@ -867,6 +1077,7 @@ impl Mount {
                     .lock()
                     .unwrap()
                     .orphan(&path, kept.map_or(Orphan::Gone, Orphan::File));
+                ws.mark_dirty();
                 Ok(())
             }
         }
@@ -908,8 +1119,11 @@ impl Mount {
         let _one = ws.copy.lock().unwrap();
         let source = shared.find(&ws, &from)?.0.ok_or(Errno::ENOENT)?;
         let target = shared.find(&ws, &to)?.0;
-        if matches!(source, Found::GivMarker) || matches!(target, Some(Found::GivMarker)) {
-            return Err(Errno::EPERM);
+        if matches!(source, Found::GivMarker | Found::GivVirtual { .. })
+            || matches!(target, Some(Found::GivMarker | Found::GivVirtual { .. }))
+            || crate::workspace::is_virtual_path(&to)
+        {
+            return Err(Errno::EROFS);
         }
         if target.is_some() && flags.contains(RenameFlags::RENAME_NOREPLACE) {
             return Err(Errno::EEXIST);
@@ -944,6 +1158,7 @@ impl Mount {
                 let mut nodes = ws.nodes.lock().unwrap();
                 nodes.orphan(&to, Orphan::Gone);
                 nodes.rename_tree(&from, &to);
+                ws.mark_dirty();
                 return Ok(());
             }
             // Lower-backed directory rename: materialize lower subtree into `upper/<to>`, move any
@@ -968,7 +1183,7 @@ impl Mount {
                         };
                         let child_path = join(cur, name);
                         match child_found {
-                            Found::GivMarker => {}
+                            Found::GivMarker | Found::GivVirtual { .. } => {}
                             Found::Lower(low) if low.kind.is_dir() => {
                                 out.push((child_path.clone(), Some(low), true));
                                 collect_dir(view, ctx, &child_path, &child_found, out)?;
@@ -1049,6 +1264,7 @@ impl Mount {
             let mut nodes = ws.nodes.lock().unwrap();
             nodes.orphan(&to, Orphan::Gone);
             nodes.rename_tree(&from, &to);
+            ws.mark_dirty();
             return Ok(());
         }
         if target.as_ref().is_some_and(Found::is_dir) {
@@ -1088,6 +1304,7 @@ impl Mount {
             nodes.orphan(&to, r);
         }
         nodes.rename(&from, &to);
+        ws.mark_dirty();
         Ok(())
     }
 
@@ -1109,7 +1326,7 @@ impl Mount {
         let dst_path = shared.vacant(&ws, new_parent, new_name)?;
         let src_found = shared.find(&ws, &src_path)?.0.ok_or(Errno::ENOENT)?;
         match src_found {
-            Found::GivMarker => return Err(Errno::EPERM),
+            Found::GivMarker | Found::GivVirtual { .. } => return Err(Errno::EROFS),
             f if f.is_dir() => return Err(Errno::EPERM),
             Found::Lower(low) => {
                 ws.ensure_dirs(split(&src_path).0)?;
@@ -1129,6 +1346,7 @@ impl Mount {
             .link_path(ino, &dst_path)
             .ok_or_else(stale)?;
         let attr = shared.upper_attr(ino, &fs::symlink_metadata(ws.real(&dst_path))?);
+        ws.mark_dirty();
         Ok((attr, gen))
     }
 
@@ -1172,6 +1390,43 @@ impl Mount {
         let ws = shared.workspace(id)?;
         let _gate = ws.gate.read().unwrap();
         let path = shared.path(&ws, id)?;
+        if crate::workspace::is_virtual_path(&path) {
+            let entries = shared.list_virtual_dir(&ws, &path)?;
+            let parent_path = split(&path).0.to_vec();
+            let here_attr = shared.directory(id, FILE_TIME, 0o555);
+            let parent_id = if path == crate::workspace::VIRTUAL_DIR {
+                ws.root_id()
+            } else {
+                ws.nodes.lock().unwrap().peek(&parent_path).unwrap_or(ws.root_id())
+            };
+            let parent_attr = shared.directory(parent_id, FILE_TIME, 0o555);
+            let fixed = 2;
+            for index in offset as usize..fixed + entries.len() {
+                let (name, node, attr) = match index {
+                    0 => (&b"."[..], id, here_attr),
+                    1 => (&b".."[..], parent_id, parent_attr),
+                    _ => {
+                        let (ref n, a) = entries[index - fixed];
+                        let child = join(&path, n);
+                        let node = if plus {
+                            ws.nodes.lock().unwrap().enter(&child)
+                        } else {
+                            a.ino.0
+                        };
+                        let mut a = a;
+                        a.ino = INodeNo(node);
+                        (n.as_slice(), node, a)
+                    }
+                };
+                if add(node, index as u64 + 1, name, &attr) {
+                    if index >= 2 && plus {
+                        ws.nodes.lock().unwrap().forget(node, 1);
+                    }
+                    break;
+                }
+            }
+            return Ok(());
+        }
         let (found, listing, gen) = {
             let view = ws.view.read().unwrap();
             let ctx = shared.read_ctx();
@@ -1250,18 +1505,41 @@ impl Filesystem for Mount {
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         self.0.count(Count::Lookup);
-        let ttl = if parent.0 == 1 { BRIEF } else { KEEP };
         match self.lookup_in(parent.0, name.as_bytes()) {
             Ok(attr) => {
-                let gen = self
+                let (gen, is_dyn_virt) = self
                     .0
                     .workspace(attr.ino.0)
-                    .map(|ws| ws.nodes.lock().unwrap().gen_of(attr.ino.0))
-                    .unwrap_or(0);
+                    .map(|ws| {
+                        let nodes = ws.nodes.lock().unwrap();
+                        let dyn_v = nodes
+                            .at(attr.ino.0)
+                            .is_some_and(|(p, _)| Shared::is_dynamic_virtual(&p));
+                        (nodes.gen_of(attr.ino.0), dyn_v)
+                    })
+                    .unwrap_or((0, false));
+                let ttl = if is_dyn_virt {
+                    Duration::ZERO
+                } else if parent.0 == 1 {
+                    BRIEF
+                } else {
+                    KEEP
+                };
                 reply.entry(&ttl, &attr, Generation(gen));
             }
             Err(e) if e == Errno::ENOENT && parent.0 != 1 => {
-                reply.entry(&KEEP, &self.0.directory(0, 0, 0), Generation(0))
+                // Never cache negative dentries inside `.giv/` (snapshots appear dynamically).
+                let under_virt = self
+                    .0
+                    .workspace(parent.0)
+                    .ok()
+                    .and_then(|ws| ws.nodes.lock().unwrap().at(parent.0))
+                    .is_some_and(|(p, _)| crate::workspace::is_virtual_path(&p));
+                if under_virt || name.as_bytes() == crate::workspace::VIRTUAL_DIR {
+                    reply.error(Errno::ENOENT);
+                } else {
+                    reply.entry(&KEEP, &self.0.directory(0, 0, 0), Generation(0));
+                }
             }
             Err(e) => reply.error(e),
         }
@@ -1284,7 +1562,14 @@ impl Filesystem for Mount {
         if id.0 == 1 {
             return reply.attr(&BRIEF, &self.0.mount_attr());
         }
-        answer!(self.attr_of(id.0), reply, |a| reply.attr(&KEEP, &a))
+        let is_dyn_virt = self
+            .0
+            .workspace(id.0)
+            .ok()
+            .and_then(|ws| ws.nodes.lock().unwrap().at(id.0))
+            .is_some_and(|(p, _)| Shared::is_dynamic_virtual(&p));
+        let ttl = if is_dyn_virt { Duration::ZERO } else { KEEP };
+        answer!(self.attr_of(id.0), reply, |a| reply.attr(&ttl, &a))
     }
 
     fn setattr(
@@ -1405,9 +1690,20 @@ impl Filesystem for Mount {
         })
     }
 
-    fn open(&self, _req: &Request, _id: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+    fn open(&self, _req: &Request, id: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
         if self.0.writeback && !self.0.daemon_readonly {
-            reply.opened(FileHandle(0), FopenFlags::FOPEN_KEEP_CACHE);
+            let is_dyn_virt = self
+                .0
+                .workspace(id.0)
+                .ok()
+                .and_then(|ws| ws.nodes.lock().unwrap().at(id.0))
+                .is_some_and(|(p, _)| Shared::is_dynamic_virtual(&p));
+            let flags = if is_dyn_virt {
+                FopenFlags::FOPEN_DIRECT_IO
+            } else {
+                FopenFlags::FOPEN_KEEP_CACHE
+            };
+            reply.opened(FileHandle(0), flags);
         } else {
             reply.error(Errno::ENOSYS);
         }
@@ -1471,6 +1767,7 @@ impl Filesystem for Mount {
                     if self.0.late_times {
                         self.0.dirty_mtime.lock().unwrap().insert(id.0);
                     }
+                    ws.mark_dirty();
                     reply.written(data.len() as u32)
                 }
                 Err(e) => reply.error(e.into()),

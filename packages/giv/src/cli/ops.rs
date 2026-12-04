@@ -849,6 +849,15 @@ pub(crate) fn cmd_op_log(args: &[String]) {
 
 pub(crate) fn cmd_undo(args: &[String]) {
     let ctx = discover_ctx(args);
+    if has_flag(args, "--workspace") || has_flag(args, "-w") {
+        let ws = ctx.ws.as_deref().unwrap_or_else(|| die("--ws required for --workspace undo"));
+        let pos = positional(args, &["--control", "--ws", "--token"]);
+        let steps: u64 = pos.first().and_then(|s| s.parse().ok()).unwrap_or(1);
+        let resp = rpc_call_ctx(&ctx, json!({ "op": "ws_rewind", "name": ws, "steps": steps }))
+            .unwrap_or_else(|e| die(e));
+        println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+        return;
+    }
     let pos = positional(args, &["--control", "--ws", "--token"]);
     let op_id = pos.first().map(|s| {
         s.parse::<u64>()

@@ -79,7 +79,7 @@ fn read_live_ws_bytes(shared: &Shared, ws: &Workspace, root_tree: &Oid, path: &[
     let view = ws.view.read().unwrap();
     let ctx = shared.read_ctx();
     match view.find(&ctx, path)? {
-        None | Some(crate::workspace::Found::GivMarker) => Ok(None),
+        None | Some(crate::workspace::Found::GivMarker) | Some(crate::workspace::Found::GivVirtual { .. }) => Ok(None),
         Some(crate::workspace::Found::Upper { dir: true, .. }) => Ok(None),
         Some(crate::workspace::Found::Upper { dir: false, .. }) => {
             let real = ws.real(path);
@@ -544,6 +544,9 @@ pub(crate) fn op_ws_sync(shared: &Shared, req: &Value) -> io::Result<Value> {
     let to_commit = resolve_rev_spec(shared, Some(name), &target_spec)?;
     let new_root = shared.store.commit_tree(&to_commit)?;
     let old_root = ws.view.read().unwrap().root;
+
+    // CitC-style safety snapshot before mutating base/overlay if workspace is dirty.
+    let _ = take_auto_snapshot(shared, &ws, &format!("auto:pre-sync-{mode_str}"), false);
 
     let mut merge_conflicts: Vec<ConflictEntry> = Vec::new();
     let rep = if mode_str == "merge" {
@@ -1044,6 +1047,7 @@ pub(crate) fn op_ws_restore(shared: &Shared, req: &Value) -> io::Result<Value> {
     if staged_only {
         return op_ws_unstage(shared, req);
     }
+    let _ = take_auto_snapshot(shared, &ws, "auto:pre-restore", false);
 
     let head_root = ws.view.read().unwrap().root;
     let src_tree = match source {
@@ -2634,6 +2638,9 @@ pub(crate) fn op_ws_clean(shared: &Shared, req: &Value) -> io::Result<Value> {
         ));
     }
     let ws = find_ws(shared, name)?;
+    if !dry_run {
+        let _ = take_auto_snapshot(shared, &ws, "auto:pre-clean", false);
+    }
     let removed = setbase::clean_workspace(
         shared,
         &ws,
@@ -2757,6 +2764,201 @@ pub(crate) fn op_ws_sparse(shared: &Shared, req: &Value) -> io::Result<Value> {
         "include": sp.include,
         "exclude": sp.exclude,
         "invalidated": inval_pairs.len(),
+        "ms": ms(started),
+    }))
+}
+
+/// Captures an O(changed) immutable auto-snapshot for `ws`, deduplicating against the latest ring entry
+/// so idle or unchanged workspaces never spam duplicate snapshots.
+pub(crate) fn take_auto_snapshot(
+    shared: &Shared,
+    ws: &Workspace,
+    trigger: &str,
+    force_if_clean: bool,
+) -> io::Result<Option<crate::workspace::AutoSnapEntry>> {
+    if ws.readonly || shared.daemon_readonly {
+        return Ok(None);
+    }
+    let ctx = shared.read_ctx();
+    let dirty_entries = ws.status(&ctx, false)?;
+    if dirty_entries.is_empty() && !force_if_clean {
+        return Ok(None);
+    }
+    let epoch = ws.dirty_epoch.load(std::sync::atomic::Ordering::Relaxed);
+    let snap = ws.snapshot(&ctx, &shared.meta, Some(trigger.to_string()), true)?;
+    let cur_base = snap.base_commit;
+    let cur_tree = snap.tree_oid;
+    if let Some(last) = ws.list_auto_snaps().last() {
+        if last.base_commit == cur_base && last.tree_oid == cur_tree {
+            ws.last_snapped_epoch
+                .store(epoch, std::sync::atomic::Ordering::Relaxed);
+            return Ok(Some(last.clone()));
+        }
+    }
+    let entry = ws.record_auto_snap(crate::workspace::AutoSnapEntry {
+        seq: 0,
+        snapshot_id: snap.id.clone(),
+        base_commit: cur_base,
+        tree_oid: cur_tree,
+        trigger: trigger.to_string(),
+        changed_count: snap.changes.len(),
+        created_at: snap.created_at,
+    })?;
+    ws.last_snapped_epoch
+        .store(epoch, std::sync::atomic::Ordering::Relaxed);
+    Ok(Some(entry))
+}
+
+/// Lists CitC-style workspace history snapshots (auto-snapshots ring + manual snapshots), newest first.
+pub(crate) fn op_ws_history(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let name = req_str(req, "name")?;
+    let limit = req.get("limit").and_then(Value::as_u64).unwrap_or(32) as usize;
+    let ws = find_ws(shared, name)?;
+    let mut history: Vec<Value> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for e in ws.list_auto_snaps().into_iter().rev() {
+        if seen.insert(e.snapshot_id.clone()) {
+            history.push(json!({
+                "seq": e.seq,
+                "snapshot_id": e.snapshot_id,
+                "base_commit": e.base_commit,
+                "tree_oid": e.tree_oid,
+                "trigger": e.trigger,
+                "changed_count": e.changed_count,
+                "created_at": e.created_at,
+                "auto": true,
+            }));
+        }
+    }
+    for s in shared.meta.list_snapshots().into_iter().rev() {
+        if s.workspace == ws.name && seen.insert(s.id.clone()) {
+            history.push(json!({
+                "seq": null,
+                "snapshot_id": s.id,
+                "base_commit": s.base_commit,
+                "tree_oid": s.tree_oid,
+                "trigger": s.label.unwrap_or_else(|| "manual".into()),
+                "changed_count": s.changes.len(),
+                "created_at": s.created_at,
+                "auto": false,
+            }));
+        }
+    }
+    history.truncate(limit);
+    Ok(json!({
+        "workspace": name,
+        "snapshots": history,
+    }))
+}
+
+/// CitC-style workspace time travel: restores BOTH base commit and uncommitted `upper/` + `white.log`
+/// to any historical snapshot (saving a pre-rewind safety snapshot first so rewind itself is undoable).
+pub(crate) fn op_ws_rewind(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let started = Instant::now();
+    let name = req_str(req, "name")?;
+    let ws = find_ws(shared, name)?;
+    if ws.readonly || shared.daemon_readonly {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
+    }
+
+    let snap_id = if let Some(sid) = opt_str(req, "snapshot_id").or_else(|| opt_str(req, "snapshot")) {
+        if let Some(n_str) = sid.strip_prefix("@~") {
+            let steps: usize = n_str
+                .parse()
+                .map_err(|_| bad(format!("invalid rewind spec `{sid}` (expected @~N or snap_...)")))?;
+            let ring = ws.list_auto_snaps();
+            if steps == 0 || steps > ring.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("cannot rewind {steps} step(s): workspace has {} snapshot(s)", ring.len()),
+                ));
+            }
+            ring[ring.len() - steps].snapshot_id.clone()
+        } else {
+            sid.to_string()
+        }
+    } else {
+        let steps = req.get("steps").and_then(Value::as_u64).unwrap_or(1) as usize;
+        let ring = ws.list_auto_snaps();
+        if steps == 0 || steps > ring.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("cannot rewind {steps} step(s): workspace has {} snapshot(s)", ring.len()),
+            ));
+        }
+        ring[ring.len() - steps].snapshot_id.clone()
+    };
+
+    let target_snap = shared
+        .meta
+        .get_snapshot(&snap_id)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("snapshot `{snap_id}` not found")))?;
+
+    // Save current dirty state before rewinding so rewind itself is reversible!
+    let safety = if !flag(req, "no_safety_snap") {
+        take_auto_snapshot(shared, &ws, "auto:pre-rewind", false)?
+    } else {
+        None
+    };
+
+    let target_base_tree = shared.store.commit_tree(&target_snap.base_commit)?;
+    setbase::set_base(
+        shared,
+        &ws,
+        target_snap.base_commit,
+        target_base_tree,
+        SyncMode::Reset,
+        false,
+    )?;
+
+    // Replay the snapshot's O(changed) delta back onto `upper/` and `white.log`.
+    let mut ops = Vec::with_capacity(target_snap.changes.len());
+    for ch in &target_snap.changes {
+        match ch {
+            SnapshotDelta::Set {
+                path,
+                executable,
+                symlink,
+                oid,
+                ..
+            } => {
+                let kind = if *symlink {
+                    EntryKind::Link
+                } else if *executable {
+                    EntryKind::Exec
+                } else {
+                    EntryKind::File
+                };
+                let bytes = shared.store.blob(oid)?;
+                ops.push(setbase::OverlayOp::Write {
+                    path: path.as_bytes().to_vec(),
+                    kind,
+                    data: (*bytes).clone(),
+                });
+            }
+            SnapshotDelta::Delete { path } => {
+                ops.push(setbase::OverlayOp::Delete {
+                    path: path.as_bytes().to_vec(),
+                });
+            }
+        }
+    }
+    let replayed = setbase::apply_overlay_ops(shared, &ws, &ops)?;
+
+    ws.staged.write().unwrap().clear();
+    ws.conflicts.write().unwrap().clear();
+    ws.save_staged()?;
+    ws.save_conflicts()?;
+    clear_merge_head(&ws);
+    clear_rebase_state(&ws);
+
+    Ok(json!({
+        "rewound": true,
+        "workspace": name,
+        "snapshot_id": target_snap.id,
+        "base_commit": target_snap.base_commit,
+        "replayed_changes": replayed,
+        "safety_snapshot": safety.map(|s| s.snapshot_id),
         "ms": ms(started),
     }))
 }

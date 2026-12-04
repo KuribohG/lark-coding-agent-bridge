@@ -1332,3 +1332,26 @@ pub(crate) fn cmd_sparse(args: &[String]) {
     .unwrap_or_else(|e| die(e));
     println!("{}", serde_json::to_string_pretty(&resp).unwrap());
 }
+
+pub(crate) fn cmd_history(args: &[String]) {
+    let ctx = discover_ctx(args);
+    let ws = ctx.ws.as_deref().unwrap_or_else(|| die("--ws required"));
+    let limit: u64 = parse_opt(args, "-n", 32);
+    let resp = rpc_call_ctx(&ctx, json!({ "op": "ws_history", "name": ws, "limit": limit }))
+        .unwrap_or_else(|e| die(e));
+    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+}
+
+pub(crate) fn cmd_rewind(args: &[String]) {
+    let ctx = discover_ctx(args);
+    let ws = ctx.ws.as_deref().unwrap_or_else(|| die("--ws required"));
+    let pos = positional(args, &["--control", "--ws", "--token"]);
+    let target = pos.first().cloned();
+    let req = if let Some(t) = target {
+        json!({ "op": "ws_rewind", "name": ws, "snapshot_id": t })
+    } else {
+        json!({ "op": "ws_rewind", "name": ws, "steps": 1 })
+    };
+    let resp = rpc_call_ctx(&ctx, req).unwrap_or_else(|e| die(e));
+    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+}

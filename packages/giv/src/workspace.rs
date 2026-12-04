@@ -35,6 +35,13 @@ const HASH_MASK: u64 = (1 << HASH_BITS) - 1;
 pub const HIDDEN: &[u8] = b".giv-tmp-";
 /// Virtual read-only workspace discovery marker (lookup-only, omitted from readdir).
 pub const MARKER_NAME: &[u8] = b".giv-ws";
+/// Virtual read-only CitC-style workspace metadata & snapshot browser (lookup-only, omitted from root readdir).
+pub const VIRTUAL_DIR: &[u8] = b".giv";
+pub const AUTO_SNAP_CAP: usize = 64;
+
+pub fn is_virtual_path(path: &[u8]) -> bool {
+    path == VIRTUAL_DIR || path.starts_with(b".giv/")
+}
 
 pub fn natural(path: &[u8]) -> u64 {
     if path.is_empty() {
@@ -192,6 +199,7 @@ impl Low {
 #[derive(Clone, Copy, Debug)]
 pub enum Found {
     GivMarker,
+    GivVirtual { dir: bool },
     Lower(Low),
     Upper { dir: bool, under: Option<Low> },
 }
@@ -200,6 +208,7 @@ impl Found {
     pub fn is_dir(&self) -> bool {
         match self {
             Found::GivMarker => false,
+            Found::GivVirtual { dir } => *dir,
             Found::Lower(low) => low.kind.is_dir(),
             Found::Upper { dir, .. } => *dir,
         }
@@ -355,6 +364,9 @@ impl View {
         }
         if path == MARKER_NAME {
             return Ok(Some(Found::GivMarker));
+        }
+        if is_virtual_path(path) {
+            return Ok(Some(Found::GivVirtual { dir: path == VIRTUAL_DIR }));
         }
         let mut cur_store: u16 = 0;
         let mut cur_root_tree = self.root;
@@ -1073,6 +1085,18 @@ impl StagedEntry {
     }
 }
 
+/// Persisted CitC-style workspace auto-snapshot ring entry (`auto_snaps.json`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AutoSnapEntry {
+    pub seq: u64,
+    pub snapshot_id: String,
+    pub base_commit: Oid,
+    pub tree_oid: Option<Oid>,
+    pub trigger: String,
+    pub changed_count: usize,
+    pub created_at: i64,
+}
+
 /// Persisted conflict record for interactive human conflict resolution (`conflicts.json`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ConflictEntry {
@@ -1131,6 +1155,10 @@ pub struct Workspace {
     pub target_ref: RwLock<Option<String>>,
     pub staged: RwLock<BTreeMap<String, StagedEntry>>,
     pub conflicts: RwLock<BTreeMap<String, ConflictEntry>>,
+    pub auto_snaps: RwLock<Vec<AutoSnapEntry>>,
+    pub dirty_epoch: AtomicU64,
+    pub last_write_ts: AtomicU64,
+    pub last_snapped_epoch: AtomicU64,
     pub gate: RwLock<()>,
     pub copy: Mutex<()>,
     pub commit_lock: Mutex<()>,
@@ -1213,6 +1241,10 @@ impl Workspace {
             target_ref: RwLock::new(target_ref),
             staged: RwLock::new(BTreeMap::new()),
             conflicts: RwLock::new(BTreeMap::new()),
+            auto_snaps: RwLock::new(Vec::new()),
+            dirty_epoch: AtomicU64::new(0),
+            last_write_ts: AtomicU64::new(0),
+            last_snapped_epoch: AtomicU64::new(0),
             gate: RwLock::new(()),
             copy: Mutex::new(()),
             commit_lock: Mutex::new(()),
@@ -1308,6 +1340,10 @@ impl Workspace {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
+        let auto_snaps: Vec<AutoSnapEntry> = fs::read(dir.join("auto_snaps.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
         if let Ok(sp_bytes) = fs::read(dir.join("sparse.json")) {
             if let Ok(sp) = serde_json::from_slice::<SparseSpec>(&sp_bytes) {
                 let norm = sp.normalized();
@@ -1345,6 +1381,10 @@ impl Workspace {
             target_ref: RwLock::new(meta.target_ref),
             staged: RwLock::new(staged),
             conflicts: RwLock::new(conflicts),
+            auto_snaps: RwLock::new(auto_snaps),
+            dirty_epoch: AtomicU64::new(0),
+            last_write_ts: AtomicU64::new(0),
+            last_snapped_epoch: AtomicU64::new(0),
             gate: RwLock::new(()),
             copy: Mutex::new(()),
             commit_lock: Mutex::new(()),
@@ -1457,6 +1497,33 @@ impl Workspace {
                 Ok(())
             }
         }
+    }
+
+    pub fn mark_dirty(&self) {
+        self.dirty_epoch.fetch_add(1, Ordering::Relaxed);
+        let ts = now_unix().max(0) as u64;
+        self.last_write_ts.store(ts, Ordering::Relaxed);
+    }
+
+    pub fn record_auto_snap(&self, entry: AutoSnapEntry) -> io::Result<AutoSnapEntry> {
+        let mut ring = self.auto_snaps.write().unwrap();
+        let next_seq = ring.last().map_or(1, |e| e.seq + 1);
+        let mut rec = entry;
+        rec.seq = next_seq;
+        ring.push(rec.clone());
+        if ring.len() > AUTO_SNAP_CAP {
+            let drop_n = ring.len() - AUTO_SNAP_CAP;
+            ring.drain(0..drop_n);
+        }
+        if self.persist && !self.readonly {
+            let raw = serde_json::to_vec_pretty(&*ring).map_err(io::Error::other)?;
+            write_whole(&self.dir.join("auto_snaps.json"), &raw)?;
+        }
+        Ok(rec)
+    }
+
+    pub fn list_auto_snaps(&self) -> Vec<AutoSnapEntry> {
+        self.auto_snaps.read().unwrap().clone()
     }
 
     pub fn save_staged(&self) -> io::Result<()> {
@@ -1865,7 +1932,7 @@ impl Workspace {
                 };
 
                 let (mut wt_ch, executable) = match view.find(ctx, pb)? {
-                    None | Some(Found::GivMarker) | Some(Found::Upper { dir: true, .. }) => match se {
+                    None | Some(Found::GivMarker) | Some(Found::GivVirtual { .. }) | Some(Found::Upper { dir: true, .. }) => match se {
                         StagedEntry::Delete => (None, false),
                         StagedEntry::Set { executable, .. } => (Some('D'), *executable),
                     },
@@ -2014,7 +2081,7 @@ impl Workspace {
             }
             let base_e = store.lookup_path(&view.root, pb)?;
             match view.find(ctx, pb)? {
-                None | Some(Found::GivMarker) => {
+                None | Some(Found::GivMarker) | Some(Found::GivVirtual { .. }) => {
                     if base_e.is_some() {
                         staged.insert(rel.clone(), StagedEntry::Delete);
                         touched.push(rel);

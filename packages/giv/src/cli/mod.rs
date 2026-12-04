@@ -33,6 +33,8 @@ usage:
     giv blame [-L <start>,<end>] [--rev <r>] <path>
     giv describe [--abbrev <n>] [--long] [--always] [--dirty] [<rev>]
     giv sparse [show | set <path...> [--exclude <path...>] | add <path...> [--exclude <path...>] | clear]
+    giv history [-n <N>]
+    giv rewind [<snap_id> | @~<N>]
     giv push [--to-git <path> | --remote <url>] [--ref <src>] [--as <dst>]
     giv pull [--from-git <path>] [--ref <src>]
 
@@ -219,6 +221,8 @@ pub fn run(args: &[String]) {
         "blame" => user::cmd_blame(rest),
         "describe" => user::cmd_describe(rest),
         "sparse" => user::cmd_sparse(rest),
+        "history" => user::cmd_history(rest),
+        "rewind" => user::cmd_rewind(rest),
         "push" => user::cmd_push(rest),
         "pull" => user::cmd_pull(rest),
 

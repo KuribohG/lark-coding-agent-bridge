@@ -603,10 +603,18 @@ pub fn run_daemon(
     }
     shared.mark_loaded();
 
-    let maint_handle = if !shared.daemon_readonly && (maintenance.gc_interval_secs > 0 || maintenance.max_rss_mb > 0) {
+    let auto_snap_secs: u64 = std::env::var("GIV_AUTO_SNAP_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30);
+    let maint_handle = if !shared.daemon_readonly
+        && (maintenance.gc_interval_secs > 0 || maintenance.max_rss_mb > 0 || auto_snap_secs > 0)
+    {
         let m_shared = shared.clone();
         let m_stop = maint_stop.clone();
-        Some(std::thread::spawn(move || run_maintenance_loop(m_shared, m_stop)))
+        Some(std::thread::spawn(move || {
+            run_maintenance_loop(m_shared, m_stop, auto_snap_secs)
+        }))
     } else {
         None
     };
@@ -1123,6 +1131,8 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
         "ws_stash_apply" => ws_ops::op_ws_stash_apply(shared, req),
         "ws_stash_drop" => ws_ops::op_ws_stash_drop(shared, req),
         "ws_sparse" => ws_ops::op_ws_sparse(shared, req),
+        "ws_history" => ws_ops::op_ws_history(shared, req),
+        "ws_rewind" => ws_ops::op_ws_rewind(shared, req),
         "snap_mount" => ws_ops::op_snap_mount(shared, req),
         "snap_get" => ws_ops::op_snap_get(shared, req),
         "snap_list" => ws_ops::op_snap_list(shared),
@@ -1237,6 +1247,12 @@ pub(crate) fn reachable_with_workspaces(shared: &Shared) -> io::Result<std::coll
                     staged_blobs.push(o);
                 }
             }
+            for entry in ws.list_auto_snaps() {
+                ws_commits.push(entry.base_commit);
+                if let Some(t) = entry.tree_oid {
+                    ws_trees.push(t);
+                }
+            }
             if let Ok(raw) = fs::read_to_string(ws.dir.join("rebase_state.json")) {
                 if let Ok(v) = serde_json::from_str::<Value>(&raw) {
                     for key in ["orig_head", "onto", "current_base", "current_commit"] {
@@ -1279,13 +1295,21 @@ pub(crate) fn reachable_with_workspaces(shared: &Shared) -> io::Result<std::coll
     Ok(keep)
 }
 
-fn run_maintenance_loop(shared: Arc<Shared>, stop: Arc<(Mutex<bool>, Condvar)>) {
+fn run_maintenance_loop(shared: Arc<Shared>, stop: Arc<(Mutex<bool>, Condvar)>, auto_snap_secs: u64) {
     let maint = shared.maintenance;
-    let interval = Duration::from_secs(if maint.gc_interval_secs > 0 {
+    let gc_interval = if maint.gc_interval_secs > 0 {
         maint.gc_interval_secs
     } else {
-        30
-    });
+        0
+    };
+    let tick_secs = match (gc_interval > 0, auto_snap_secs > 0) {
+        (true, true) => gc_interval.min(auto_snap_secs).clamp(5, 30),
+        (true, false) => gc_interval.max(1),
+        (false, true) => auto_snap_secs.clamp(5, 30),
+        (false, false) => 30,
+    };
+    let interval = Duration::from_secs(tick_secs);
+    let mut last_gc_tick = Instant::now();
     let mut last_meta_bytes: u64 = 0;
     loop {
         {
@@ -1298,6 +1322,29 @@ fn run_maintenance_loop(shared: Arc<Shared>, stop: Arc<(Mutex<bool>, Condvar)>) 
                 break;
             }
         }
+        // Debounced periodic auto-snapshots for dirty writable workspaces.
+        if auto_snap_secs > 0 {
+            let now_s = now_unix().max(0) as u64;
+            let workspaces: Vec<Arc<Workspace>> = shared.table.read().unwrap().by_slot.values().cloned().collect();
+            for ws in workspaces {
+                if ws.readonly || !ws.human {
+                    continue;
+                }
+                let ep = ws.dirty_epoch.load(Ordering::Relaxed);
+                let snapped = ws.last_snapped_epoch.load(Ordering::Relaxed);
+                let last_w = ws.last_write_ts.load(Ordering::Relaxed);
+                if ep != snapped && last_w > 0 && now_s.saturating_sub(last_w) >= 2 {
+                    let _ = ws_ops::take_auto_snapshot(&shared, &ws, "auto:periodic", false);
+                }
+            }
+        }
+        if gc_interval == 0 && maint.max_rss_mb == 0 {
+            continue;
+        }
+        if gc_interval > 0 && last_gc_tick.elapsed() < Duration::from_secs(gc_interval) && maint.max_rss_mb == 0 {
+            continue;
+        }
+        last_gc_tick = Instant::now();
         let mut did_work = false;
         let mut just_pruned_meta = false;
 
