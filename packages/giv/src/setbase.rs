@@ -7,7 +7,7 @@
 use crate::fs::Shared;
 use crate::oid::Oid;
 use crate::store::{EntryKind, ObjectStore};
-use crate::workspace::{natural, same_blob_content, split, write_whole, Low, Orphan, Workspace, HASH_BITS};
+use crate::workspace::{natural, split, write_whole, Low, Orphan, Workspace, HASH_BITS};
 use fuser::INodeNo;
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
@@ -62,6 +62,7 @@ enum Hit {
     None,
     Entry(Low),
     Blocked,
+    InSubmodule,
 }
 
 fn lookup_hit(store: &ObjectStore, root: &Oid, path: &[u8]) -> io::Result<Hit> {
@@ -75,13 +76,12 @@ fn lookup_hit(store: &ObjectStore, root: &Oid, path: &[u8]) -> io::Result<Hit> {
         let Some(e) = tree.get(&path[start..end]) else {
             return Ok(Hit::None);
         };
-        let low = Low {
-            kind: e.kind,
-            oid: e.oid,
-            size: e.size,
-        };
+        let low = Low::main(e.kind, e.oid, e.size);
         if end == path.len() {
             return Ok(Hit::Entry(low));
+        }
+        if low.kind == EntryKind::Module {
+            return Ok(Hit::InSubmodule);
         }
         if low.kind != EntryKind::Dir {
             return Ok(Hit::Blocked);
@@ -170,9 +170,9 @@ fn diff_trees_inval(
                         out.content(prefix);
                         touched_files.push(natural(prefix));
                     } else {
-                        // Either S_IFMT changed (file <-> dir <-> symlink) or symlink target changed
+                        // Either S_IFMT changed (file <-> dir <-> symlink), submodule commit changed, or symlink target changed
                         // (kernel caches symlinks with FUSE_CACHE_SYMLINKS): orphan old inode + inval_entry.
-                        out.retype(prefix, a.kind == EntryKind::Dir);
+                        out.retype(prefix, a.kind == EntryKind::Dir || a.kind == EntryKind::Module);
                         if !b.kind.is_dir() {
                             touched_files.push(natural(prefix));
                         }
@@ -307,19 +307,30 @@ pub fn set_base(
         let new_hit = lookup_hit(store, &new_root, &path)?;
         let real = ws.real(&path);
         let drop = match mode {
-            SyncMode::Reset => old_hit != Hit::None || new_hit != Hit::None,
+            SyncMode::Reset => {
+                !matches!(old_hit, Hit::None | Hit::InSubmodule)
+                    || !matches!(new_hit, Hit::None | Hit::InSubmodule)
+            }
             SyncMode::Keep => {
                 // Never drop an upper file under a whited-out ancestor directory in Keep mode,
                 // otherwise the directory whiteout would hide the file after dropping it from upper!
                 let under_white = view.has_whited_ancestor(&path);
                 match new_hit {
+                    Hit::InSubmodule => false,
                     Hit::Entry(low)
                         if !under_white
                             && !low.kind.is_dir()
                             && fs::symlink_metadata(&real)
                                 .ok()
                                 .is_some_and(|m| {
-                                    same_blob_content(store, &real, &m, low.kind, &low.oid, low.size).unwrap_or(false)
+                                    let is_lfs = shared
+                                        .lfs
+                                        .rules_for_tree(store, &new_root)
+                                        .is_ok_and(|r| r.matches(&path));
+                                    crate::workspace::same_blob_content_with_lfs(
+                                        store, &real, &m, low.kind, &low.oid, low.size, is_lfs,
+                                    )
+                                    .unwrap_or(false)
                                 }) =>
                     {
                         true
@@ -334,8 +345,15 @@ pub fn set_base(
         };
         if drop {
             if let (Hit::Entry(low), Ok(meta)) = (new_hit, fs::symlink_metadata(&real)) {
+                let is_lfs = shared
+                    .lfs
+                    .rules_for_tree(store, &new_root)
+                    .is_ok_and(|r| r.matches(&path));
                 if !low.kind.is_dir()
-                    && same_blob_content(store, &real, &meta, low.kind, &low.oid, low.size).unwrap_or(false)
+                    && crate::workspace::same_blob_content_with_lfs(
+                        store, &real, &meta, low.kind, &low.oid, low.size, is_lfs,
+                    )
+                    .unwrap_or(false)
                 {
                     let at = (meta.mtime().max(0) as u64) * 1_000_000_000 + meta.mtime_nsec() as u64;
                     unchanged_times.push((natural(&path), at));
@@ -385,7 +403,9 @@ pub fn set_base(
         let old_hit = lookup_hit(store, &old_root, dir)?;
         let conflicts_with_file = matches!(new_hit, Hit::Blocked)
             || matches!(new_hit, Hit::Entry(low) if !low.kind.is_dir());
-        let reset_tracked = mode == SyncMode::Reset && (old_hit != Hit::None || new_hit != Hit::None);
+        let reset_tracked = mode == SyncMode::Reset
+            && (!matches!(old_hit, Hit::None | Hit::InSubmodule)
+                || !matches!(new_hit, Hit::None | Hit::InSubmodule));
         if conflicts_with_file || reset_tracked {
             let new_is_dir = matches!(new_hit, Hit::Entry(low) if low.kind.is_dir());
             candidate_empty_dirs.push((dir.clone(), new_is_dir));
@@ -581,4 +601,128 @@ pub fn clean_untracked(shared: &Shared, ws: &Workspace) -> io::Result<usize> {
     drop(gate);
     let _ = tell_kernel(shared, ws, &changes, &[]);
     Ok(cleaned)
+}
+
+/// Direct overlay mutation applied under `ws.gate.write()` with surgical FUSE cache invalidation.
+pub enum OverlayOp {
+    Write { path: Vec<u8>, kind: EntryKind, data: Vec<u8> },
+    Delete { path: Vec<u8> },
+    RevertToLower { path: Vec<u8> },
+}
+
+pub fn apply_overlay_ops(shared: &Shared, ws: &Workspace, ops: &[OverlayOp]) -> io::Result<usize> {
+    if ws.readonly {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
+    }
+    if ops.is_empty() {
+        return Ok(0);
+    }
+    let gate = ws.gate.write().unwrap();
+    if ws.gone.load(Ordering::Relaxed) {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let mut view = ws.view.write().unwrap();
+    let root = view.root;
+    let mut changes = InvalChanges::default();
+    let mut extra_inodes = Vec::new();
+    let mut applied = 0usize;
+
+    let ensure_upper_parents = |ws: &Workspace, view: &mut crate::workspace::View, dir: &[u8]| -> io::Result<()> {
+        if dir.is_empty() {
+            return Ok(());
+        }
+        let mut cur = Vec::new();
+        for part in dir.split(|&b| b == b'/') {
+            if !cur.is_empty() {
+                cur.push(b'/');
+            }
+            cur.extend_from_slice(part);
+            if !view.has_dir(&cur) {
+                crate::workspace::make_dir(&ws.real(&cur), false)?;
+                view.add_upper(&cur, true);
+            }
+        }
+        Ok(())
+    };
+
+    for op in ops {
+        match op {
+            OverlayOp::Write { path, kind, data } => {
+                let parent = split(path).0;
+                ensure_upper_parents(ws, &mut view, parent)?;
+                let real = ws.real(path);
+                let _ = fs::remove_file(&real);
+                if *kind == EntryKind::Link {
+                    let tmp = real.with_file_name(format!(".giv-tmp-o-{}", std::process::id()));
+                    let _ = fs::remove_file(&tmp);
+                    std::os::unix::fs::symlink(OsStr::from_bytes(data), &tmp)?;
+                    fs::rename(&tmp, &real)?;
+                } else {
+                    use std::os::unix::fs::PermissionsExt;
+                    write_whole(&real, data)?;
+                    let mode = if *kind == EntryKind::Exec { 0o755 } else { 0o644 };
+                    let _ = fs::set_permissions(&real, fs::Permissions::from_mode(mode));
+                }
+                view.remove_white(path);
+                view.add_upper(path, false);
+                if let Some(id) = ws.nodes.lock().unwrap().peek(path) {
+                    shared.files.close(id);
+                    extra_inodes.push(id);
+                }
+                if *kind == EntryKind::Link {
+                    changes.retype(path, false);
+                } else {
+                    changes.name(path, false);
+                }
+                applied += 1;
+            }
+            OverlayOp::Delete { path } => {
+                let real = ws.real(path);
+                let _ = fs::remove_file(&real);
+                view.remove_upper(path);
+                if lookup_hit(&shared.store, &root, path)? != Hit::None {
+                    ws.delete(&mut view, path)?;
+                }
+                if let Some(id) = ws.nodes.lock().unwrap().orphan(path, Orphan::Gone) {
+                    shared.files.close(id);
+                    extra_inodes.push(id);
+                }
+                changes.name(path, false);
+                applied += 1;
+            }
+            OverlayOp::RevertToLower { path } => {
+                let real = ws.real(path);
+                let _ = fs::remove_file(&real);
+                view.remove_upper(path);
+                view.remove_white(path);
+                let in_lower = lookup_hit(&shared.store, &root, path)? != Hit::None;
+                let maybe_id = if in_lower {
+                    ws.nodes.lock().unwrap().peek(path)
+                } else {
+                    ws.nodes.lock().unwrap().orphan(path, Orphan::Gone)
+                };
+                if let Some(id) = maybe_id {
+                    shared.files.close(id);
+                    extra_inodes.push(id);
+                }
+                changes.name(path, false);
+                applied += 1;
+            }
+        }
+    }
+
+    ws.rewrite_whites(&view)?;
+    if !changes.retyped.is_empty() {
+        let mut nodes = ws.nodes.lock().unwrap();
+        for p in &changes.retyped {
+            if let Some(id) = nodes.orphan(p, Orphan::Gone) {
+                shared.files.close(id);
+                extra_inodes.push(id);
+            }
+        }
+    }
+    drop(view);
+    drop(gate);
+    let _ = tell_kernel(shared, ws, &changes, &extra_inodes);
+    Ok(applied)
 }

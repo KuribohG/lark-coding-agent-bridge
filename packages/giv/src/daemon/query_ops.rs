@@ -1,0 +1,708 @@
+//! Read-only query, diff, log, blame, describe, observation, and stat RPC handlers.
+
+use super::{
+    bad, ensure_snapshot_tree, find_ws, flag, hex_encode, opt_str, proc_rss_kb, read_upper_diff_bytes, req_str,
+    resolve_rev_spec,
+};
+use crate::fs::Shared;
+use crate::ignore::IgnoreRules;
+use crate::merge;
+use crate::meta::{now_unix, Observation};
+use crate::oid::Oid;
+use crate::store::{EntryKind, ObjectStore};
+use crate::workspace::StatusKind;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io;
+use std::sync::atomic::Ordering;
+
+const MAX_WORKER_OBS_META_BYTES: usize = 64 << 10;
+
+fn resolve_snapshot_tree_for_obs(shared: &Shared, sid: &str) -> io::Result<Oid> {
+    let mut snap_opt = shared.meta.get_snapshot(sid);
+    if snap_opt.is_none() && shared.daemon_readonly {
+        let _ = shared.meta.refresh();
+        let _ = shared.store.refresh();
+        snap_opt = shared.meta.get_snapshot(sid);
+    }
+    let snap = snap_opt
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("snapshot `{sid}` not found")))?;
+    if shared.daemon_readonly {
+        snap.tree_oid.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("snapshot `{sid}` has no materialized tree_oid"),
+            )
+        })
+    } else {
+        ensure_snapshot_tree(shared, &snap)
+    }
+}
+
+pub(crate) fn op_obs_record(shared: &Shared, req: &Value, is_worker: bool) -> io::Result<Value> {
+    let target = req_str(req, "target")?.to_string();
+    let status = req_str(req, "status")?.to_string();
+    let duration_ms = req.get("duration_ms").and_then(Value::as_u64).unwrap_or(0);
+    let snapshot_id = opt_str(req, "snapshot").map(str::to_string);
+    let change_id = opt_str(req, "change").map(str::to_string);
+    let meta_val = req.get("meta").cloned().unwrap_or(Value::Null);
+    if is_worker {
+        let serialized_len = serde_json::to_vec(&meta_val).map_or(usize::MAX, |v| v.len());
+        if serialized_len > MAX_WORKER_OBS_META_BYTES {
+            return Err(bad(format!(
+                "observation meta exceeds worker limit ({MAX_WORKER_OBS_META_BYTES} bytes)"
+            )));
+        }
+    }
+    let tree_oid = if let Some(t) = opt_str(req, "tree") {
+        Oid::from_hex(t)?
+    } else if let Some(sid) = &snapshot_id {
+        resolve_snapshot_tree_for_obs(shared, sid)?
+    } else if let Some(rev) = opt_str(req, "rev") {
+        let oid = resolve_rev_spec(shared, opt_str(req, "workspace"), rev)?;
+        shared.store.commit_tree(&oid)?
+    } else {
+        return Err(bad("tree, snapshot, or rev is required"));
+    };
+    let ts = now_unix();
+    let ts_ms = crate::meta::now_unix_ms();
+    let obs = Observation {
+        id: crate::meta::make_obs_id(&tree_oid, &target),
+        tree_oid,
+        snapshot_id,
+        change_id,
+        target,
+        status,
+        duration_ms,
+        recorded_at: ts,
+        recorded_at_ms: ts_ms,
+        meta: meta_val,
+    };
+    let saved = shared.meta.record_observation(obs)?;
+    Ok(json!({ "observation": saved }))
+}
+
+pub(crate) fn op_obs_query(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let tree_oid = if let Some(t) = opt_str(req, "tree") {
+        Oid::from_hex(t)?
+    } else if let Some(sid) = opt_str(req, "snapshot") {
+        resolve_snapshot_tree_for_obs(shared, sid)?
+    } else {
+        let rev = req_str(req, "rev")?;
+        let oid = resolve_rev_spec(shared, opt_str(req, "workspace"), rev)?;
+        shared.store.commit_tree(&oid)?
+    };
+    let target = opt_str(req, "target");
+    let list = shared.meta.query_observations(&tree_oid, target);
+    Ok(json!({ "tree_oid": tree_oid, "observations": list }))
+}
+
+pub(crate) fn op_resolve_rev(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let ws_name = opt_str(req, "workspace");
+    let rev = req_str(req, "rev")?;
+    let oid = resolve_rev_spec(shared, ws_name, rev)?;
+    let target_ref = if (rev == "HEAD" || rev == "@") && ws_name.is_some() {
+        find_ws(shared, ws_name.unwrap())
+            .ok()
+            .and_then(|w| w.target_ref.read().unwrap().clone())
+    } else {
+        None
+    };
+    Ok(json!({ "oid": oid, "target_ref": target_ref }))
+}
+
+pub(crate) fn op_ls_files(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let ws_name = req_str(req, "workspace")?;
+    let ws = find_ws(shared, ws_name)?;
+    let others = flag(req, "others");
+    let exclude_std = flag(req, "exclude_standard");
+    let modified = flag(req, "modified");
+    let deleted = flag(req, "deleted");
+    let cached = flag(req, "cached") || (!others && !modified && !deleted);
+    let prefixes: Vec<String> = req
+        .get("paths")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+
+    let matches_prefix = |p: &str| {
+        prefixes.is_empty()
+            || prefixes.iter().any(|pref| {
+                let stripped = if let Some(rest) = pref.strip_prefix(":(") {
+                    rest.split_once(')').map(|(_, t)| t).unwrap_or(pref.as_str())
+                } else {
+                    pref.strip_prefix(":/").unwrap_or(pref.as_str())
+                };
+                let clean = stripped.trim_end_matches('/');
+                clean.is_empty() || clean == "." || p == clean || p.starts_with(&format!("{clean}/"))
+            })
+    };
+
+    let mut out_set: BTreeSet<String> = BTreeSet::new();
+    if cached {
+        let root = ws.view.read().unwrap().root;
+        let mut raw_files = Vec::new();
+        shared.store.list_files(&root, b"", &mut raw_files)?;
+        for (p, _) in raw_files {
+            let s = String::from_utf8_lossy(&p).into_owned();
+            if matches_prefix(&s) {
+                out_set.insert(s);
+            }
+        }
+    }
+    if others || modified || deleted {
+        let ctx = shared.read_ctx();
+        let entries = ws.status(&ctx, !exclude_std)?;
+        for e in entries {
+            let want = (others && e.kind == StatusKind::Untracked)
+                || (modified && (e.kind == StatusKind::Modified || e.kind == StatusKind::Deleted))
+                || (deleted && e.kind == StatusKind::Deleted);
+            if want && matches_prefix(&e.path) {
+                out_set.insert(e.path);
+            }
+        }
+    }
+    let files: Vec<String> = out_set.into_iter().collect();
+    Ok(json!({ "files": files }))
+}
+
+pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let ws_name = opt_str(req, "workspace");
+    let rev_a = opt_str(req, "rev_a");
+    let rev_b = opt_str(req, "rev_b");
+    let mode = opt_str(req, "mode").unwrap_or("patch");
+    let staged_only = flag(req, "staged");
+    let paths_filter: Vec<String> = req
+        .get("paths")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+
+    let matches_path = |p: &str| {
+        paths_filter.is_empty()
+            || paths_filter.iter().any(|pref| {
+                let c = pref.trim_end_matches('/');
+                c.is_empty() || c == "." || p == c || p.starts_with(&format!("{c}/"))
+            })
+    };
+
+    // Case 1: tree-to-tree diff (`rev_a` vs `rev_b`).
+    if let (Some(a), Some(b)) = (rev_a, rev_b) {
+        let oid_a = resolve_rev_spec(shared, ws_name, a)?;
+        let oid_b = resolve_rev_spec(shared, ws_name, b)?;
+        let tree_a = shared.store.commit_tree(&oid_a)?;
+        let tree_b = shared.store.commit_tree(&oid_b)?;
+        let entries: Vec<_> = merge::diff_trees(&shared.store, Some(&tree_a), Some(&tree_b))?
+            .into_iter()
+            .filter(|e| matches_path(&e.path))
+            .collect();
+        return format_diff_response(&shared.store, &entries, None, mode);
+    }
+
+    // Case 2: working tree (or staged subset) vs `rev_a` (or workspace base when `rev_a` is None).
+    let wn = ws_name.ok_or_else(|| bad("workspace is required for working-tree diff"))?;
+    let ws = find_ws(shared, wn)?;
+    let _gate = ws.gate.read().unwrap();
+    let staged_set = ws.staged.read().unwrap().clone();
+    if staged_only && staged_set.is_empty() {
+        return Ok(json!({ "changed": false, "entries": [], "text": "" }));
+    }
+
+    let base_tree = match rev_a {
+        Some(a) => {
+            let oid = resolve_rev_spec(shared, Some(wn), a)?;
+            shared.store.commit_tree(&oid)?
+        }
+        None => ws.view.read().unwrap().root,
+    };
+
+    let ws_root = ws.view.read().unwrap().root;
+    let mut entries_map: BTreeMap<String, (String, Option<Oid>, Option<u32>, Option<u32>, Option<Vec<u8>>)> =
+        BTreeMap::new();
+
+    if !staged_only && base_tree != ws_root {
+        for d in merge::diff_trees(&shared.store, Some(&base_tree), Some(&ws_root))? {
+            let new_bytes = match d.new_oid {
+                Some(oid) => Some(shared.store.blob(&oid)?.to_vec()),
+                None => None,
+            };
+            entries_map.insert(d.path, (d.status, d.old_oid, d.old_mode, d.new_mode, new_bytes));
+        }
+    }
+
+    let ctx = shared.read_ctx();
+    for st in ws.status_locked(&ctx, false)? {
+        if st.kind == StatusKind::SubmoduleModified {
+            continue;
+        }
+        if staged_only {
+            if !staged_set.contains(&st.path) {
+                continue;
+            }
+        } else if st.kind == StatusKind::Untracked {
+            continue;
+        }
+        let base_e = shared.store.lookup_path(&base_tree, st.path.as_bytes())?;
+        match st.kind {
+            StatusKind::Deleted => {
+                if let Some(be) = base_e {
+                    entries_map.insert(
+                        st.path,
+                        ("D".into(), Some(be.oid), Some(be.kind.git_mode()), None, None),
+                    );
+                } else {
+                    entries_map.remove(&st.path);
+                }
+            }
+            StatusKind::Modified | StatusKind::Added | StatusKind::Untracked => {
+                let Some((bytes, kind)) = read_upper_diff_bytes(&ws.real(st.path.as_bytes()))? else {
+                    continue;
+                };
+                let status = if base_e.is_some() { "M" } else { "A" };
+                entries_map.insert(
+                    st.path,
+                    (
+                        status.into(),
+                        base_e.as_ref().map(|e| e.oid),
+                        base_e.as_ref().map(|e| e.kind.git_mode()),
+                        Some(kind.git_mode()),
+                        Some(bytes),
+                    ),
+                );
+            }
+            StatusKind::SubmoduleModified => {}
+        }
+    }
+
+    let mut diff_entries = Vec::new();
+    let mut override_new: HashMap<String, Option<Vec<u8>>> = HashMap::new();
+    for (path, (status, old_oid, old_mode, new_mode, new_bytes)) in entries_map {
+        if !matches_path(&path) {
+            continue;
+        }
+        let mode_changed = old_mode.is_some() && new_mode.is_some() && old_mode != new_mode;
+        if !mode_changed {
+            if let (Some(oo), Some(nb)) = (old_oid, &new_bytes) {
+                if shared.store.blob(&oo).ok().is_some_and(|ob| &*ob == nb) {
+                    continue;
+                }
+            }
+        }
+        diff_entries.push(merge::TreeDiffEntry {
+            path: path.clone(),
+            status,
+            old_oid,
+            new_oid: None,
+            old_mode,
+            new_mode,
+        });
+        override_new.insert(path, new_bytes);
+    }
+
+    format_diff_response(&shared.store, &diff_entries, Some(&override_new), mode)
+}
+
+fn format_diff_response(
+    store: &ObjectStore,
+    entries: &[merge::TreeDiffEntry],
+    override_new: Option<&HashMap<String, Option<Vec<u8>>>>,
+    mode: &str,
+) -> io::Result<Value> {
+    let mut text = String::new();
+    let mut items = Vec::with_capacity(entries.len());
+
+    for e in entries {
+        items.push(json!({ "status": e.status, "path": e.path }));
+        match mode {
+            "name_only" => {
+                text.push_str(&e.path);
+                text.push('\n');
+            }
+            "name_status" => {
+                text.push_str(&format!("{}\t{}\n", e.status, e.path));
+            }
+            "stat" | "numstat" => {
+                let old_b = match e.old_oid {
+                    Some(o) => Some(store.blob(&o)?.to_vec()),
+                    None => None,
+                };
+                let new_b = if let Some(ov) = override_new {
+                    ov.get(&e.path).cloned().flatten()
+                } else {
+                    match e.new_oid {
+                        Some(o) => Some(store.blob(&o)?.to_vec()),
+                        None => None,
+                    }
+                };
+                let (ins, del) = merge::line_stats(old_b.as_deref(), new_b.as_deref());
+                if mode == "numstat" {
+                    text.push_str(&format!("{ins}\t{del}\t{}\n", e.path));
+                } else {
+                    text.push_str(&format!(" {} | {} +{} -{}\n", e.path, ins + del, ins, del));
+                }
+            }
+            _ => {
+                let old_b = match e.old_oid {
+                    Some(o) => Some(store.blob(&o)?.to_vec()),
+                    None => None,
+                };
+                let new_b = if let Some(ov) = override_new {
+                    ov.get(&e.path).cloned().flatten()
+                } else {
+                    match e.new_oid {
+                        Some(o) => Some(store.blob(&o)?.to_vec()),
+                        None => None,
+                    }
+                };
+                text.push_str(&merge::unified_diff(&e.path, old_b.as_deref(), new_b.as_deref(), 3));
+            }
+        }
+    }
+
+    Ok(json!({
+        "changed": !entries.is_empty(),
+        "entries": items,
+        "text": text,
+    }))
+}
+
+pub(crate) fn op_log(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let ws_name = opt_str(req, "workspace");
+    let rev = opt_str(req, "rev").unwrap_or("HEAD");
+    let stop = opt_str(req, "stop");
+    let limit = req.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+    let diff_filter = opt_str(req, "diff_filter");
+    let include_files = flag(req, "include_files");
+    let path_filters: Vec<String> = req
+        .get("paths")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+
+    let tip = resolve_rev_spec(shared, ws_name, rev)?;
+    let stop_oid = match stop {
+        Some(s) => Some(resolve_rev_spec(shared, ws_name, s)?),
+        None => None,
+    };
+
+    let walk_cap = if path_filters.is_empty() && diff_filter.is_none() {
+        limit
+    } else {
+        (limit * 20).max(5000)
+    };
+    let oids = merge::rev_walk(&shared.store, &tip, stop_oid.as_ref(), walk_cap)?;
+    let mut commits = Vec::new();
+    for oid in oids {
+        let c = shared.store.read_commit(&oid)?;
+        let need_diff = !path_filters.is_empty() || diff_filter.is_some() || include_files;
+        let files = if need_diff {
+            let parent_tree = match c.parents.first() {
+                Some(p) => Some(shared.store.commit_tree(p)?),
+                None => None,
+            };
+            let diff = merge::diff_trees(&shared.store, parent_tree.as_ref(), Some(&c.tree))?;
+            let matched: Vec<_> = diff
+                .into_iter()
+                .filter(|d| {
+                    let df_ok = diff_filter.is_none_or(|f| f.contains(&d.status));
+                    let p_ok = path_filters.is_empty()
+                        || path_filters.iter().any(|pf| {
+                            let clean = pf.trim_end_matches('/');
+                            d.path == clean || d.path.starts_with(&format!("{clean}/"))
+                        });
+                    df_ok && p_ok
+                })
+                .collect();
+            if (!path_filters.is_empty() || diff_filter.is_some()) && matched.is_empty() {
+                continue;
+            }
+            matched
+        } else {
+            Vec::new()
+        };
+        commits.push(json!({
+            "oid": oid,
+            "tree": c.tree,
+            "parents": c.parents,
+            "author": c.author,
+            "committer": c.committer,
+            "subject": c.subject(),
+            "message": c.message,
+            "files": files,
+        }));
+        if commits.len() >= limit {
+            break;
+        }
+    }
+    Ok(json!({ "commits": commits }))
+}
+
+pub(crate) fn op_blame(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let ws_name = opt_str(req, "workspace");
+    let path = req_str(req, "path")?.trim_start_matches('/');
+    let rev = opt_str(req, "rev").unwrap_or("HEAD");
+    let start_line = req.get("start_line").and_then(Value::as_u64).map(|n| n as usize);
+    let end_line = req.get("end_line").and_then(Value::as_u64).map(|n| n as usize);
+    let max_commits = req.get("max_commits").and_then(Value::as_u64).unwrap_or(4096) as usize;
+    let tip = resolve_rev_spec(shared, ws_name, rev)?;
+    let lines = merge::blame_file(&shared.store, &tip, path.as_bytes(), start_line, end_line, max_commits)?;
+    Ok(json!({ "path": path, "rev": tip, "lines": lines }))
+}
+
+pub(crate) fn op_describe(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let ws_name = opt_str(req, "workspace");
+    let rev = opt_str(req, "rev").unwrap_or("HEAD");
+    let abbrev = req.get("abbrev").and_then(Value::as_u64).unwrap_or(7) as usize;
+    let long = flag(req, "long");
+    let always = flag(req, "always");
+    let tip = resolve_rev_spec(shared, ws_name, rev)?;
+
+    let mut tag_map: HashMap<Oid, Vec<String>> = HashMap::new();
+    for (name, oid) in shared.meta.list_refs() {
+        if let Some(tag) = name.strip_prefix("refs/tags/") {
+            tag_map.entry(oid).or_default().push(tag.to_string());
+        }
+    }
+    for list in tag_map.values_mut() {
+        list.sort();
+    }
+
+    match merge::describe_commit(&shared.store, &tag_map, &tip, abbrev, long)? {
+        Some(desc) => Ok(json!({ "describe": desc, "oid": tip })),
+        None if always => Ok(json!({ "describe": tip.short(abbrev.max(7).min(40)), "oid": tip })),
+        None => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no names found, cannot describe {}", tip.short(12)),
+        )),
+    }
+}
+
+pub(crate) fn op_show_path(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let ws_name = opt_str(req, "workspace");
+    let rev = req_str(req, "rev")?;
+    let path = req_str(req, "path")?.trim_start_matches('/');
+    let oid = resolve_rev_spec(shared, ws_name, rev)?;
+    let tree_oid = match shared.store.object_header(&oid)?.0 {
+        crate::oid::ObjKind::Tree => oid,
+        crate::oid::ObjKind::Commit => shared.store.commit_tree(&oid)?,
+        _ => return Err(bad("revision is not a commit or tree")),
+    };
+    let entry = shared
+        .store
+        .lookup_path(&tree_oid, path.as_bytes())?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("path `{path}` not found in `{rev}`")))?;
+    let bytes = shared.store.blob(&entry.oid)?;
+    Ok(json!({
+        "oid": entry.oid,
+        "size": bytes.len(),
+        "data_hex": hex_encode(&bytes),
+    }))
+}
+
+pub(crate) fn op_cat_file(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let ws_name = opt_str(req, "workspace");
+    let spec = req_str(req, "spec")?;
+    let include_data = flag(req, "data");
+    let oid = if let Some((rev, path)) = spec.split_once(':') {
+        let base = resolve_rev_spec(shared, ws_name, if rev.is_empty() { "HEAD" } else { rev })?;
+        let tree = shared.store.commit_tree(&base)?;
+        shared
+            .store
+            .lookup_path(&tree, path.trim_start_matches('/').as_bytes())?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("path not found: {spec}")))?
+            .oid
+    } else {
+        resolve_rev_spec(shared, ws_name, spec)?
+    };
+    let (kind, size) = shared.store.object_header(&oid)?;
+    let data_hex = if include_data {
+        let (_, raw) = shared.store.read_raw(&oid)?;
+        Some(hex_encode(&raw))
+    } else {
+        None
+    };
+    Ok(json!({
+        "oid": oid,
+        "kind": kind.git_name(),
+        "size": size,
+        "data_hex": data_hex,
+    }))
+}
+
+pub(crate) fn op_ls_tree(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let ws_name = opt_str(req, "workspace");
+    let rev = req_str(req, "rev")?;
+    let recursive = flag(req, "recursive");
+    let subpath = opt_str(req, "path").unwrap_or("").trim_matches('/');
+    let oid = resolve_rev_spec(shared, ws_name, rev)?;
+    let root = match shared.store.object_header(&oid)?.0 {
+        crate::oid::ObjKind::Tree => oid,
+        crate::oid::ObjKind::Commit => shared.store.commit_tree(&oid)?,
+        _ => return Err(bad("not a tree-ish")),
+    };
+    let target_tree = if subpath.is_empty() {
+        root
+    } else {
+        let e = shared
+            .store
+            .lookup_path(&root, subpath.as_bytes())?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("path `{subpath}` not found")))?;
+        if e.kind != EntryKind::Dir {
+            let kind_str = if e.kind == EntryKind::Module { "commit" } else { "blob" };
+            return Ok(json!({
+                "entries": [{
+                    "mode": format!("{:06o}", e.kind.git_mode()),
+                    "kind": kind_str,
+                    "oid": e.oid,
+                    "path": subpath,
+                }]
+            }));
+        }
+        e.oid
+    };
+
+    let mut out = Vec::new();
+    if recursive {
+        let mut files = Vec::new();
+        shared.store.list_files(&target_tree, subpath.as_bytes(), &mut files)?;
+        for (p, e) in files {
+            let kind_str = match e.kind {
+                EntryKind::Dir => "tree",
+                EntryKind::Module => "commit",
+                _ => "blob",
+            };
+            out.push(json!({
+                "mode": format!("{:06o}", e.kind.git_mode()),
+                "kind": kind_str,
+                "oid": e.oid,
+                "path": String::from_utf8_lossy(&p),
+            }));
+        }
+    } else {
+        let t = shared.store.tree(&target_tree)?;
+        for e in &t.entries {
+            let p = if subpath.is_empty() {
+                String::from_utf8_lossy(&e.name).into_owned()
+            } else {
+                format!("{subpath}/{}", String::from_utf8_lossy(&e.name))
+            };
+            let kind_str = match e.kind {
+                EntryKind::Dir => "tree",
+                EntryKind::Module => "commit",
+                _ => "blob",
+            };
+            out.push(json!({
+                "mode": format!("{:06o}", e.kind.git_mode()),
+                "kind": kind_str,
+                "oid": e.oid,
+                "path": p,
+            }));
+        }
+    }
+    Ok(json!({ "entries": out }))
+}
+
+pub(crate) fn op_merge_base(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let ws_name = opt_str(req, "workspace");
+    let a = resolve_rev_spec(shared, ws_name, req_str(req, "a")?)?;
+    let b = resolve_rev_spec(shared, ws_name, req_str(req, "b")?)?;
+    if flag(req, "is_ancestor") {
+        let anc = merge::is_ancestor(&shared.store, &a, &b)?;
+        return Ok(json!({ "is_ancestor": anc }));
+    }
+    let mb = merge::merge_base(&shared.store, &a, &b)?;
+    Ok(json!({ "merge_base": mb }))
+}
+
+pub(crate) fn op_rev_list(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let ws_name = opt_str(req, "workspace");
+    let rev = req_str(req, "rev")?;
+    let stop = opt_str(req, "stop");
+    let limit = req.get("limit").and_then(Value::as_u64).unwrap_or(100_000) as usize;
+    let tip = resolve_rev_spec(shared, ws_name, rev)?;
+    let stop_oid = match stop {
+        Some(s) => Some(resolve_rev_spec(shared, ws_name, s)?),
+        None => None,
+    };
+    let list = merge::rev_walk(&shared.store, &tip, stop_oid.as_ref(), limit)?;
+    if flag(req, "count_only") {
+        Ok(json!({ "count": list.len() }))
+    } else {
+        Ok(json!({ "count": list.len(), "commits": list }))
+    }
+}
+
+pub(crate) fn op_check_ignore(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let ws_name = req_str(req, "workspace")?;
+    let ws = find_ws(shared, ws_name)?;
+    let _gate = ws.gate.read().unwrap();
+    let view = ws.view.read().unwrap();
+    let ig = IgnoreRules::load_view(&shared.store, &view, Some(&ws.upper_dir))?;
+    let ctx = shared.read_ctx();
+    let paths: Vec<String> = req
+        .get("paths")
+        .and_then(Value::as_array)
+        .ok_or_else(|| bad("paths array is required"))?
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    let mut matched = Vec::new();
+    for p in paths {
+        let clean = p.trim_matches('/');
+        let is_dir = p.ends_with('/')
+            || (!clean.is_empty()
+                && !clean.split('/').any(|seg| seg == "..")
+                && view
+                    .find(&ctx, clean.as_bytes())
+                    .ok()
+                    .flatten()
+                    .is_some_and(|f| f.is_dir()));
+        if let Some(pat) = ig.matched_pattern(&p, is_dir) {
+            matched.push(json!({ "path": p, "pattern": pat }));
+        }
+    }
+    Ok(json!({ "matched": matched }))
+}
+
+pub(crate) fn op_stat(shared: &Shared, is_worker: bool) -> io::Result<Value> {
+    let store_stats = shared.store.stats();
+    let (refs, changes, snapshots, ops) = shared.meta.counts();
+    let ws_count = shared.table.read().unwrap().by_name.len();
+    let rss_kb = proc_rss_kb();
+    let mut out = json!({
+        "repo": shared.repo_dir,
+        "mount": shared.mount,
+        "worker_control": shared.worker_control,
+        "main_oid": shared.meta.main_oid(),
+        "main_rev": shared.meta.main_rev(),
+        "workspaces": ws_count,
+        "submodules_loaded": shared.submodules.loaded_count(),
+        "open_files": shared.files.len(),
+        "paths_held": shared.paths.len(),
+        "late_times": shared.late_times,
+        "readonly": shared.daemon_readonly,
+        "rss_kb": rss_kb,
+        "meta": { "refs": refs, "changes": changes, "snapshots": snapshots, "ops": ops },
+        "store": store_stats,
+        "maintenance": {
+            "config": shared.maintenance,
+            "gc_runs": shared.gc_runs.load(Ordering::Relaxed),
+            "last_gc_at": shared.last_gc_at.load(Ordering::Relaxed),
+            "rss_trims": shared.rss_trims.load(Ordering::Relaxed),
+        },
+        "fuse_requests": {
+            "lookup": shared.requests[0].load(Ordering::Relaxed),
+            "attr": shared.requests[1].load(Ordering::Relaxed),
+            "list": shared.requests[2].load(Ordering::Relaxed),
+            "read": shared.requests[3].load(Ordering::Relaxed),
+            "write": shared.requests[4].load(Ordering::Relaxed),
+            "change": shared.requests[5].load(Ordering::Relaxed),
+        }
+    });
+    if !is_worker {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("control".into(), json!(shared.control));
+        }
+    }
+    Ok(out)
+}

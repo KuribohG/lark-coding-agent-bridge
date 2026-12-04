@@ -1,0 +1,1805 @@
+//! Workspace lifecycle, snapshot, commit, staging, restore, stash, interactive merge/cherry-pick,
+//! and conflict-resolution RPC handlers.
+
+use super::{
+    bad, ensure_snapshot_tree, find_ws, flag, ms, normalize_branch_ref, opt_str, pin_ephemeral_root, req_str,
+    resolve_rev_spec, sanitize_author, str_list, strip_invalid_rewritten_headers, validate_ws_name,
+};
+use crate::fs::Shared;
+use crate::merge;
+use crate::meta::{now_unix, Change, ChangeRevision, ChangeStatus, SnapshotDelta, StashEntry};
+use crate::oid::Oid;
+use crate::setbase::{self, OverlayOp, SyncMode, SyncOutcome};
+use crate::store::{CommitObj, EntryKind};
+use crate::workspace::{ConflictEntry, StatusKind, Workspace};
+use fuser::INodeNo;
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::fs;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Instant;
+
+fn kind_from_mode(mode: Option<u32>) -> EntryKind {
+    match mode.unwrap_or(0o100644) {
+        0o100755 => EntryKind::Exec,
+        0o120000 => EntryKind::Link,
+        0o160000 => EntryKind::Module,
+        0o040000 => EntryKind::Dir,
+        _ => EntryKind::File,
+    }
+}
+
+fn read_merge_head(ws: &Workspace) -> Option<Oid> {
+    let raw = fs::read_to_string(ws.dir.join("merge_head.json")).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    Oid::from_hex(v.get("oid")?.as_str()?).ok()
+}
+
+fn write_merge_head(ws: &Workspace, oid: Oid, label: &str) -> io::Result<()> {
+    let bytes = json!({ "oid": oid, "label": label }).to_string();
+    crate::workspace::write_whole(&ws.dir.join("merge_head.json"), bytes.as_bytes())
+}
+
+fn clear_merge_head(ws: &Workspace) {
+    let _ = fs::remove_file(ws.dir.join("merge_head.json"));
+}
+
+fn read_live_ws_bytes(shared: &Shared, ws: &Workspace, root_tree: &Oid, path: &[u8]) -> io::Result<Option<(EntryKind, Vec<u8>)>> {
+    let view = ws.view.read().unwrap();
+    let ctx = shared.read_ctx();
+    match view.find(&ctx, path)? {
+        None | Some(crate::workspace::Found::GivMarker) => Ok(None),
+        Some(crate::workspace::Found::Upper { dir: true, .. }) => Ok(None),
+        Some(crate::workspace::Found::Upper { dir: false, .. }) => {
+            let real = ws.real(path);
+            let md = fs::symlink_metadata(&real)?;
+            if md.file_type().is_symlink() {
+                let target = fs::read_link(&real)?;
+                Ok(Some((EntryKind::Link, target.as_os_str().as_bytes().to_vec())))
+            } else if md.is_file() {
+                use std::os::unix::fs::MetadataExt;
+                let kind = if (md.mode() & 0o100) != 0 {
+                    EntryKind::Exec
+                } else {
+                    EntryKind::File
+                };
+                Ok(Some((kind, fs::read(&real)?)))
+            } else {
+                Ok(None)
+            }
+        }
+        Some(crate::workspace::Found::Lower(low)) => {
+            if low.kind.is_dir() || low.kind == EntryKind::Module {
+                return Ok(None);
+            }
+            if low.lfs {
+                let raw = ctx.blob(low.store_id, &low.oid)?;
+                if let Some(ptr) = crate::lfs::parse_pointer(&raw) {
+                    if let Some(p) = shared.lfs.object_path(&ptr.sha256) {
+                        return Ok(Some((low.kind, fs::read(p)?)));
+                    }
+                }
+            }
+            let _ = root_tree;
+            Ok(Some((low.kind, ctx.blob(low.store_id, &low.oid)?.to_vec())))
+        }
+    }
+}
+
+fn read_tree_blob(shared: &Shared, tree: Option<&Oid>, path: &[u8]) -> io::Result<Option<(EntryKind, Oid, Vec<u8>)>> {
+    let Some(t) = tree else {
+        return Ok(None);
+    };
+    let Some(e) = shared.store.lookup_path(t, path)? else {
+        return Ok(None);
+    };
+    if e.kind.is_dir() || e.kind == EntryKind::Module {
+        return Ok(None);
+    }
+    let data = shared.store.blob(&e.oid)?.to_vec();
+    Ok(Some((e.kind, e.oid, data)))
+}
+
+fn has_conflict_markers(bytes: &[u8]) -> bool {
+    for line in bytes.split(|&b| b == b'\n') {
+        let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+        if trimmed.starts_with(b"<<<<<<< ")
+            || trimmed == b"======="
+            || trimmed.starts_with(b">>>>>>> ")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Computes `OverlayOp`s and optional `ConflictEntry` for a single 3-way conflicted path.
+#[allow(clippy::too_many_arguments)]
+fn resolve_3way_path_to_overlay(
+    shared: &Shared,
+    path: &str,
+    base: Option<(EntryKind, Oid, Vec<u8>)>,
+    ours: Option<(EntryKind, Option<Oid>, Vec<u8>)>,
+    theirs: Option<(EntryKind, Oid, Vec<u8>)>,
+    ours_label: &str,
+    theirs_label: &str,
+) -> io::Result<(OverlayOp, Option<ConflictEntry>)> {
+    let path_bytes = path.as_bytes().to_vec();
+    match (base, ours, theirs) {
+        // Both sides deleted -> delete.
+        (_, None, None) => Ok((OverlayOp::Delete { path: path_bytes }, None)),
+
+        // Ours deleted, theirs modified -> modify/delete conflict (keep theirs bytes with conflict record).
+        (Some((_, b_oid, _)), None, Some((t_kind, t_oid, t_bytes))) => {
+            let ce = ConflictEntry {
+                path: path.to_string(),
+                reason: "modify/delete (deleted locally, modified remotely)".into(),
+                base: Some(b_oid),
+                ours: None,
+                theirs: Some(t_oid),
+            };
+            Ok((
+                OverlayOp::Write {
+                    path: path_bytes,
+                    kind: t_kind,
+                    data: t_bytes,
+                },
+                Some(ce),
+            ))
+        }
+
+        // Ours modified, theirs deleted -> modify/delete conflict (keep ours bytes with conflict record).
+        (Some((_, b_oid, _)), Some((o_kind, o_oid, o_bytes)), None) => {
+            let stored_ours = match o_oid {
+                Some(id) => Some(id),
+                None => Some(shared.store.write_blob(&o_bytes)?),
+            };
+            let ce = ConflictEntry {
+                path: path.to_string(),
+                reason: "modify/delete (modified locally, deleted remotely)".into(),
+                base: Some(b_oid),
+                ours: stored_ours,
+                theirs: None,
+            };
+            Ok((
+                OverlayOp::Write {
+                    path: path_bytes,
+                    kind: o_kind,
+                    data: o_bytes,
+                },
+                Some(ce),
+            ))
+        }
+
+        // Only theirs added (not in base or ours).
+        (None, None, Some((t_kind, _, t_bytes))) => Ok((
+            OverlayOp::Write {
+                path: path_bytes,
+                kind: t_kind,
+                data: t_bytes,
+            },
+            None,
+        )),
+
+        // Only ours exists (not in base or theirs).
+        (None, Some((o_kind, _, o_bytes)), None) => Ok((
+            OverlayOp::Write {
+                path: path_bytes,
+                kind: o_kind,
+                data: o_bytes,
+            },
+            None,
+        )),
+
+        // Both sides present (either modify/modify or add/add).
+        (b_opt, Some((o_kind, o_oid, o_bytes)), Some((t_kind, t_oid, t_bytes))) => {
+            if o_kind == t_kind && o_bytes == t_bytes {
+                return Ok((
+                    OverlayOp::Write {
+                        path: path_bytes,
+                        kind: o_kind,
+                        data: o_bytes,
+                    },
+                    None,
+                ));
+            }
+            let b_oid = b_opt.as_ref().map(|(_, id, _)| *id);
+            let b_bytes = b_opt.as_ref().map(|(_, _, b)| b.as_slice()).unwrap_or(b"");
+            if o_kind == EntryKind::Link || t_kind == EntryKind::Link {
+                let stored_ours = match o_oid {
+                    Some(id) => Some(id),
+                    None => Some(shared.store.write_blob(&o_bytes)?),
+                };
+                let ce = ConflictEntry {
+                    path: path.to_string(),
+                    reason: "symlink conflict".into(),
+                    base: b_oid,
+                    ours: stored_ours,
+                    theirs: Some(t_oid),
+                };
+                return Ok((
+                    OverlayOp::Write {
+                        path: path_bytes,
+                        kind: o_kind,
+                        data: o_bytes,
+                    },
+                    Some(ce),
+                ));
+            }
+            let (merged, conflicted) =
+                merge::merge_blobs_3way_marked(b_bytes, &o_bytes, &t_bytes, ours_label, theirs_label);
+            let kind = if o_kind == EntryKind::Exec || t_kind == EntryKind::Exec {
+                EntryKind::Exec
+            } else {
+                EntryKind::File
+            };
+            let ce = if conflicted {
+                let stored_ours = match o_oid {
+                    Some(id) => Some(id),
+                    None => Some(shared.store.write_blob(&o_bytes)?),
+                };
+                Some(ConflictEntry {
+                    path: path.to_string(),
+                    reason: if b_oid.is_some() {
+                        "content conflict".into()
+                    } else {
+                        "add/add conflict".into()
+                    },
+                    base: b_oid,
+                    ours: stored_ours,
+                    theirs: Some(t_oid),
+                })
+            } else {
+                None
+            };
+            Ok((
+                OverlayOp::Write {
+                    path: path_bytes,
+                    kind,
+                    data: merged,
+                },
+                ce,
+            ))
+        }
+    }
+}
+
+pub(crate) fn op_ws_create(shared: &Arc<Shared>, req: &Value) -> io::Result<Value> {
+    let started = Instant::now();
+    let name = req_str(req, "name")?;
+    validate_ws_name(name)?;
+    let scratch = flag(req, "scratch");
+    let explicit_readonly = req.get("readonly").and_then(Value::as_bool);
+    if shared.daemon_readonly && !scratch && explicit_readonly == Some(false) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "readonly givd refuses writable workspaces unless scratch=true",
+        ));
+    }
+    let readonly = if shared.daemon_readonly && !scratch {
+        true
+    } else {
+        explicit_readonly.unwrap_or(false)
+    };
+    let human = flag(req, "human") && !readonly && !shared.daemon_readonly;
+    let persist = !shared.daemon_readonly && !scratch && req.get("persist").and_then(Value::as_bool).unwrap_or(true);
+    let target_ref = opt_str(req, "target_ref")
+        .or_else(|| opt_str(req, "branch"))
+        .map(normalize_branch_ref);
+
+    let (base, root, snap_id) = if let Some(sid) = opt_str(req, "snapshot") {
+        let mut snap_opt = shared.meta.get_snapshot(sid);
+        if snap_opt.is_none() && shared.daemon_readonly {
+            let _ = shared.meta.refresh();
+            let _ = shared.store.refresh();
+            snap_opt = shared.meta.get_snapshot(sid);
+        }
+        let snap = snap_opt
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("snapshot `{sid}` not found")))?;
+        let tree = if shared.daemon_readonly {
+            snap.tree_oid.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("snapshot `{sid}` has no materialized tree_oid"),
+                )
+            })?
+        } else {
+            ensure_snapshot_tree(shared, &snap)?
+        };
+        (snap.base_commit, tree, Some(snap.id))
+    } else {
+        let explicit_rev = opt_str(req, "base").or_else(|| opt_str(req, "rev"));
+        let rev_spec = if let Some(r) = explicit_rev {
+            r.to_string()
+        } else if let Some(ref tr) = target_ref {
+            if shared.meta.get_ref(tr).is_some() {
+                tr.clone()
+            } else {
+                shared.meta.default_ref()
+            }
+        } else {
+            shared.meta.default_ref()
+        };
+        let oid = match resolve_rev_spec(shared, None, &rev_spec) {
+            Ok(o) => o,
+            Err(_) if shared.daemon_readonly => {
+                let _ = shared.meta.refresh();
+                let _ = shared.store.refresh();
+                resolve_rev_spec(shared, None, &rev_spec)?
+            }
+            Err(e) => return Err(e),
+        };
+        let tree = shared.store.commit_tree(&oid)?;
+        (oid, tree, None)
+    };
+
+    // Preload tree objects in parallel before inserting the workspace so the first `status`/`ls-files`
+    // and FUSE lookups hit hot in-memory trees instead of serial cold reads.
+    shared.store.load_all_trees(&root, shared.threads)?;
+
+    // If a human workspace requested a brand-new branch ref, create it pointing at `base`.
+    if let Some(ref tr) = target_ref {
+        if !readonly && !shared.daemon_readonly && shared.meta.get_ref(tr).is_none() {
+            shared
+                .meta
+                .set_ref_cas(tr, None, base, name, "branch_create", json!({ "workspace": name }))?;
+        }
+    }
+
+    struct PendingNameGuard<'a> {
+        shared: &'a Shared,
+        name: String,
+    }
+    impl Drop for PendingNameGuard<'_> {
+        fn drop(&mut self) {
+            self.shared.table.write().unwrap().pending.remove(&self.name);
+        }
+    }
+
+    // Reserve name + slot under write lock before creating directory to eliminate TOCTOU duplicate creation.
+    let (slot, ws_dir) = {
+        let mut tbl = shared.table.write().unwrap();
+        if tbl.by_name.contains_key(name) || tbl.pending.contains(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("workspace `{name}` already exists"),
+            ));
+        }
+        tbl.pending.insert(name.to_string());
+        let slot = match tbl.alloc_slot() {
+            Ok(s) => s,
+            Err(e) => {
+                tbl.pending.remove(name);
+                return Err(e);
+            }
+        };
+        let ws_dir = shared.state.join("ws").join(name);
+        (slot, ws_dir)
+    };
+    let _pending_guard = PendingNameGuard {
+        shared,
+        name: name.to_string(),
+    };
+
+    let token = crate::workspace::generate_token(name, slot);
+    let marker = shared.marker_json(name, readonly, human, &token);
+    let ws = Arc::new(Workspace::create(
+        name.to_string(),
+        slot,
+        ws_dir,
+        base,
+        root,
+        readonly,
+        human,
+        persist,
+        None,
+        snap_id.clone(),
+        target_ref.clone(),
+        token,
+        marker,
+        shared.paths.clone(),
+    )?);
+
+    {
+        let mut tbl = shared.table.write().unwrap();
+        if tbl.by_name.contains_key(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("workspace `{name}` already exists"),
+            ));
+        }
+        tbl.by_name.insert(name.to_string(), slot);
+        tbl.by_token.insert(ws.token.clone(), slot);
+        tbl.by_slot.insert(slot, ws.clone());
+    }
+    shared.changed_list();
+    if let Some(n) = shared.notifier.get() {
+        let _ = n.inval_entry(INodeNo(1), OsStr::new(name));
+    }
+
+    Ok(json!({
+        "name": name,
+        "path": shared.mount.join(name),
+        "base": base,
+        "root": root,
+        "readonly": readonly,
+        "human": human,
+        "target_ref": target_ref,
+        "snapshot_id": snap_id,
+        "ms": ms(started),
+    }))
+}
+
+pub(crate) fn op_ws_remove(shared: &Arc<Shared>, req: &Value) -> io::Result<Value> {
+    let name = req_str(req, "name")?;
+    let abandon_changes = flag(req, "abandon_changes");
+    let ws = {
+        let mut tbl = shared.table.write().unwrap();
+        let Some(slot) = tbl.by_name.remove(name) else {
+            return Err(io::Error::new(io::ErrorKind::NotFound, format!("no workspace `{name}`")));
+        };
+        let ws = tbl.by_slot.remove(&slot).unwrap();
+        tbl.by_token.remove(&ws.token);
+        ws
+    };
+    ws.gone.store(true, Ordering::Relaxed);
+    let _gate = ws.gate.write().unwrap();
+    shared.files.close_slot(ws.slot);
+    if ws.dir.exists() {
+        let _ = fs::remove_dir_all(&ws.dir);
+    }
+    if abandon_changes && !shared.daemon_readonly {
+        let _ = shared.meta.close_workspace_changes(name, ChangeStatus::Abandoned);
+    }
+    shared.changed_list();
+    if let Some(n) = shared.notifier.get() {
+        let _ = n.inval_entry(INodeNo(1), OsStr::new(name));
+    }
+    Ok(json!({ "removed": name }))
+}
+
+pub(crate) fn op_ws_list(shared: &Shared) -> io::Result<Value> {
+    let tbl = shared.table.read().unwrap();
+    let mut list = Vec::with_capacity(tbl.by_slot.len());
+    for ws in tbl.by_slot.values() {
+        let v = ws.view.read().unwrap();
+        let (up_files, up_dirs, whites) = v.counts();
+        list.push(json!({
+            "name": ws.name,
+            "path": shared.mount.join(&ws.name),
+            "base": v.base,
+            "root": v.root,
+            "generation": v.generation,
+            "readonly": ws.readonly,
+            "human": ws.human,
+            "target_ref": ws.target_ref.read().unwrap().clone(),
+            "change_id": ws.change_id.read().unwrap().clone(),
+            "snapshot_id": ws.snapshot_id.read().unwrap().clone(),
+            "staged_count": ws.staged.read().unwrap().len(),
+            "conflict_count": ws.conflicts.read().unwrap().len(),
+            "upper_files": up_files,
+            "upper_dirs": up_dirs,
+            "whiteouts": whites,
+        }));
+    }
+    list.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    Ok(json!({ "workspaces": list }))
+}
+
+pub(crate) fn op_ws_sync(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let started = Instant::now();
+    let name = req_str(req, "name")?;
+    let ws = find_ws(shared, name)?;
+    if ws.readonly {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
+    }
+    let target_spec = opt_str(req, "target")
+        .or_else(|| opt_str(req, "rev"))
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            ws.target_ref
+                .read()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| shared.meta.default_ref())
+        });
+    let mode_str = opt_str(req, "mode").unwrap_or("keep");
+    let clean_untracked = flag(req, "clean_untracked");
+    let detach = flag(req, "detach");
+    let new_target_ref = opt_str(req, "target_ref")
+        .or_else(|| opt_str(req, "branch"))
+        .map(normalize_branch_ref);
+
+    let to_commit = resolve_rev_spec(shared, Some(name), &target_spec)?;
+    let new_root = shared.store.commit_tree(&to_commit)?;
+    let old_root = ws.view.read().unwrap().root;
+
+    let mut merge_conflicts: Vec<ConflictEntry> = Vec::new();
+    let rep = if mode_str == "merge" {
+        match setbase::set_base(shared, &ws, to_commit, new_root, SyncMode::Keep, false)? {
+            SyncOutcome::Done(r) => r,
+            SyncOutcome::Conflicts(paths) => {
+                let _tx = shared.store.begin_write_tx();
+                let mut ops = Vec::with_capacity(paths.len());
+                for p in &paths {
+                    let pb = p.as_bytes();
+                    let base = read_tree_blob(shared, Some(&old_root), pb)?;
+                    let theirs = read_tree_blob(shared, Some(&new_root), pb)?;
+                    let ours = read_live_ws_bytes(shared, &ws, &old_root, pb)?
+                        .map(|(k, b)| (k, None, b));
+                    let (op, ce) = resolve_3way_path_to_overlay(
+                        shared,
+                        p,
+                        base,
+                        ours,
+                        theirs,
+                        "local changes",
+                        &target_spec,
+                    )?;
+                    ops.push(op);
+                    if let Some(c) = ce {
+                        merge_conflicts.push(c);
+                    }
+                }
+                shared.store.sync_slab()?;
+                setbase::apply_overlay_ops(shared, &ws, &ops)?;
+                if !merge_conflicts.is_empty() {
+                    let mut cmap = ws.conflicts.write().unwrap();
+                    for c in &merge_conflicts {
+                        cmap.insert(c.path.clone(), c.clone());
+                    }
+                    drop(cmap);
+                    ws.save_conflicts()?;
+                }
+                match setbase::set_base(shared, &ws, to_commit, new_root, SyncMode::Keep, true)? {
+                    SyncOutcome::Done(r) => r,
+                    SyncOutcome::Conflicts(left) => {
+                        return Ok(json!({ "synced": false, "conflicts": left, "ms": ms(started) }));
+                    }
+                }
+            }
+        }
+    } else {
+        let mode = SyncMode::parse(mode_str)
+            .ok_or_else(|| bad(format!("invalid mode `{mode_str}` (expected reset, keep, or merge)")))?;
+        match setbase::set_base(shared, &ws, to_commit, new_root, mode, false)? {
+            SyncOutcome::Done(r) => {
+                if mode == SyncMode::Reset {
+                    ws.conflicts.write().unwrap().clear();
+                    ws.staged.write().unwrap().clear();
+                    ws.save_conflicts()?;
+                    ws.save_staged()?;
+                    clear_merge_head(&ws);
+                }
+                r
+            }
+            SyncOutcome::Conflicts(conflicts) => {
+                return Ok(json!({ "synced": false, "conflicts": conflicts, "ms": ms(started) }));
+            }
+        }
+    };
+
+    if detach {
+        *ws.target_ref.write().unwrap() = None;
+        ws.save(&ws.view.read().unwrap())?;
+    } else if let Some(ref tr) = new_target_ref {
+        *ws.target_ref.write().unwrap() = Some(tr.clone());
+        ws.save(&ws.view.read().unwrap())?;
+    }
+
+    let cleaned = if clean_untracked {
+        setbase::clean_untracked(shared, &ws)?
+    } else {
+        0
+    };
+
+    Ok(json!({
+        "synced": merge_conflicts.is_empty(),
+        "base": to_commit,
+        "root": new_root,
+        "target_ref": ws.target_ref.read().unwrap().clone(),
+        "dropped": rep.dropped,
+        "kept": rep.kept,
+        "deleted": rep.deleted,
+        "cleaned": cleaned,
+        "told": rep.told,
+        "conflicts": merge_conflicts,
+        "held_ms": (rep.held.as_micros() as f64) / 1000.0,
+        "ms": ms(started),
+    }))
+}
+
+pub(crate) fn op_ws_status(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let name = req_str(req, "name")?;
+    let include_ignored = flag(req, "include_ignored");
+    let ws = find_ws(shared, name)?;
+    let ctx = shared.read_ctx();
+    let entries = ws.status(&ctx, include_ignored)?;
+    let (base, root, gen) = {
+        let v = ws.view.read().unwrap();
+        (v.base, v.root, v.generation)
+    };
+    let staged: Vec<String> = ws.staged.read().unwrap().iter().cloned().collect();
+    let conflicts = ws.list_conflicts();
+    Ok(json!({
+        "name": name,
+        "base": base,
+        "root": root,
+        "generation": gen,
+        "human": ws.human,
+        "target_ref": ws.target_ref.read().unwrap().clone(),
+        "change_id": ws.change_id.read().unwrap().clone(),
+        "staged": staged,
+        "conflicts": conflicts,
+        "entries": entries,
+    }))
+}
+
+pub(crate) fn op_ws_snap(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let started = Instant::now();
+    let name = req_str(req, "name")?;
+    let label = opt_str(req, "label").map(str::to_string);
+    let compute_tree = req.get("compute_tree").and_then(Value::as_bool).unwrap_or(true);
+    let ws = find_ws(shared, name)?;
+    let ctx = shared.read_ctx();
+    let snap = ws.snapshot(&ctx, &shared.meta, label, compute_tree)?;
+    Ok(json!({ "snapshot": snap, "ms": ms(started) }))
+}
+
+pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let started = Instant::now();
+    let name = req_str(req, "name")?;
+    let amend = flag(req, "amend");
+    let all = flag(req, "all");
+    let allow_empty = flag(req, "allow_empty") || amend;
+    let new_change = flag(req, "new_change");
+    let ignore_submodules = flag(req, "ignore_submodules");
+    let explicit_paths = str_list(req, "paths").filter(|v| !v.is_empty());
+
+    let ws = find_ws(shared, name)?;
+    if ws.readonly {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
+    }
+    let _commit_guard = ws.commit_lock.lock().unwrap();
+    if ws.has_conflicts() {
+        let cpaths: Vec<String> = ws.list_conflicts().into_iter().map(|c| c.path).collect();
+        return Err(bad(format!(
+            "cannot commit with unresolved conflicts: {} (fix markers and run `giv resolve`)",
+            cpaths.join(", ")
+        )));
+    }
+
+    let ts = now_unix();
+    let raw_author = opt_str(req, "author").unwrap_or("giv-agent <agent@giv.local>");
+    let author = sanitize_author(raw_author, ts);
+
+    // Choose path filter:
+    // - Explicit paths always win.
+    // - Else if `--amend` without `--all` and nothing staged: message-only amend (never silently swallows unstaged/untracked files, matching Git!).
+    // - Else if non-empty staged set (and not `--all`): commit only staged paths.
+    // - Else: full workspace commit (default for agents and un-staged `giv commit -m`).
+    let staged_snapshot: Vec<String> = ws.staged.read().unwrap().iter().cloned().collect();
+    let used_staged = explicit_paths.is_none() && !all && !staged_snapshot.is_empty();
+    let amend_msg_only = amend && !all && explicit_paths.is_none() && staged_snapshot.is_empty();
+    let path_filter: Option<Vec<String>> = if let Some(ep) = explicit_paths {
+        Some(ep)
+    } else if used_staged {
+        Some(staged_snapshot)
+    } else {
+        None
+    };
+
+    let _tx = shared.store.begin_write_tx();
+    let ctx = shared.read_ctx();
+    let (base_commit, tree_oid, snap_id, changed_paths) = if amend_msg_only {
+        let v = ws.view.read().unwrap();
+        (v.base, v.root, None, Vec::new())
+    } else {
+        let snap = ws.snapshot_filtered_in_tx(
+            &ctx,
+            &shared.meta,
+            Some("commit".into()),
+            true,
+            path_filter.as_deref(),
+            ignore_submodules,
+        )?;
+        let merge_head_check = read_merge_head(&ws);
+        if snap.changes.is_empty() && !allow_empty && merge_head_check.is_none() {
+            return Err(bad(if used_staged {
+                "nothing to commit in staged paths"
+            } else {
+                "nothing to commit (workspace is clean)"
+            }));
+        }
+        let cp: Vec<String> = snap
+            .changes
+            .iter()
+            .map(|d| match d {
+                SnapshotDelta::Set { path, .. } | SnapshotDelta::Delete { path } => path.clone(),
+            })
+            .collect();
+        (snap.base_commit, snap.tree_oid.expect("compute_tree=true"), Some(snap.id), cp)
+    };
+
+    let merge_head = read_merge_head(&ws);
+    let head_commit = shared.store.read_commit(&base_commit)?;
+    let raw_msg = opt_str(req, "message")
+        .filter(|m| !m.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| if amend { Some(head_commit.message.clone()) } else { None })
+        .ok_or_else(|| bad("message is required"))?;
+
+    let existing_cid = if new_change {
+        None
+    } else {
+        ws.change_id.read().unwrap().clone().filter(|cid| {
+            shared
+                .meta
+                .get_change(cid)
+                .is_some_and(|c| c.status == ChangeStatus::Open)
+        })
+    };
+    let change_id = existing_cid.unwrap_or_else(|| {
+        crate::oid::make_id("chg", &[name.as_bytes(), tree_oid.as_bytes(), &ts.to_le_bytes()])
+    });
+
+    let msg_with_trailer = if raw_msg.contains("Giv-Change-Id:") {
+        if raw_msg.ends_with('\n') {
+            raw_msg
+        } else {
+            format!("{raw_msg}\n")
+        }
+    } else {
+        format!("{}\n\nGiv-Change-Id: {change_id}\n", raw_msg.trim_end())
+    };
+
+    let parents = if amend {
+        head_commit.parents.clone()
+    } else if let Some(mh) = merge_head {
+        vec![base_commit, mh]
+    } else {
+        vec![base_commit]
+    };
+
+    let commit_obj = CommitObj {
+        tree: tree_oid,
+        parents,
+        author: author.clone(),
+        committer: author.clone(),
+        message: msg_with_trailer,
+        extra_headers: vec![],
+    };
+    let commit_oid = shared.store.write_commit(&commit_obj)?;
+    shared.store.sync_slab()?;
+
+    let mut change = shared.meta.get_change(&change_id).unwrap_or(Change {
+        id: change_id.clone(),
+        status: ChangeStatus::Open,
+        workspace: Some(name.to_string()),
+        landed_oid: None,
+        landed_rev: None,
+        revisions: Vec::new(),
+    });
+    let rev_no = change.revisions.len() as u32 + 1;
+    change.revisions.push(ChangeRevision {
+        rev: rev_no,
+        base_commit,
+        commit_oid,
+        tree_oid,
+        snapshot_id: snap_id.clone(),
+        changed_paths: changed_paths.clone(),
+        message: commit_obj.message.clone(),
+        author,
+        created_at: ts,
+    });
+    shared.meta.upsert_change(change)?;
+
+    *ws.change_id.write().unwrap() = Some(change_id.clone());
+    // Clear committed paths from staged set.
+    if !amend_msg_only {
+        let mut staged = ws.staged.write().unwrap();
+        if path_filter.is_none() {
+            staged.clear();
+        } else {
+            for p in &changed_paths {
+                staged.remove(p);
+            }
+            if let Some(ref pf) = path_filter {
+                for p in pf {
+                    staged.remove(p.trim_matches('/'));
+                }
+            }
+        }
+        drop(staged);
+        ws.save_staged()?;
+    }
+    clear_merge_head(&ws);
+
+    // Advance workspace base to the newly committed tree so committed edits drop from upper
+    // while uncommitted edits (in partial commits or message-only amend) remain intact in upper!
+    let _ = setbase::set_base(shared, &ws, commit_oid, tree_oid, SyncMode::Keep, false)?;
+
+    // If workspace is attached to a named branch (`target_ref`), advance that branch ref atomically.
+    let target_ref = ws.target_ref.read().unwrap().clone();
+    if let Some(ref tr) = target_ref {
+        let cur_ref = shared.meta.get_ref(tr);
+        let expected = if cur_ref == Some(base_commit) {
+            Some(base_commit)
+        } else {
+            cur_ref
+        };
+        shared.meta.set_ref_cas(
+            tr,
+            expected,
+            commit_oid,
+            name,
+            if amend { "amend" } else { "commit" },
+            json!({ "change_id": change_id, "workspace": name }),
+        )?;
+    }
+
+    Ok(json!({
+        "change_id": change_id,
+        "rev": rev_no,
+        "commit_oid": commit_oid,
+        "tree_oid": tree_oid,
+        "snapshot_id": snap_id,
+        "target_ref": target_ref,
+        "amend": amend,
+        "changed_files": changed_paths,
+        "ms": ms(started),
+    }))
+}
+
+pub(crate) fn op_ws_stage(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let name = req_str(req, "name")?;
+    let all = flag(req, "all");
+    let paths = str_list(req, "paths").unwrap_or_default();
+    let ws = find_ws(shared, name)?;
+    if ws.readonly {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
+    }
+    let ctx = shared.read_ctx();
+    let entries = ws.status(&ctx, false)?;
+    let mut added = Vec::new();
+    {
+        let mut staged = ws.staged.write().unwrap();
+        for e in &entries {
+            if e.kind == StatusKind::SubmoduleModified {
+                continue;
+            }
+            let matched = all
+                || paths.iter().any(|p| {
+                    let c = p.trim_matches('/');
+                    c.is_empty() || c == "." || e.path == c || e.path.starts_with(&format!("{c}/"))
+                });
+            if matched {
+                staged.insert(e.path.clone());
+                added.push(e.path.clone());
+            }
+        }
+    }
+    ws.save_staged()?;
+    let all_staged: Vec<String> = ws.staged.read().unwrap().iter().cloned().collect();
+    Ok(json!({ "added": added, "staged": all_staged }))
+}
+
+pub(crate) fn op_ws_unstage(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let name = req_str(req, "name")?;
+    let all = flag(req, "all");
+    let paths = str_list(req, "paths").unwrap_or_default();
+    let ws = find_ws(shared, name)?;
+    if ws.readonly {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
+    }
+    {
+        let mut staged = ws.staged.write().unwrap();
+        if all || paths.is_empty() {
+            staged.clear();
+        } else {
+            staged.retain(|s| {
+                !paths.iter().any(|p| {
+                    let c = p.trim_matches('/');
+                    c.is_empty() || c == "." || s == c || s.starts_with(&format!("{c}/"))
+                })
+            });
+        }
+    }
+    ws.save_staged()?;
+    let remaining: Vec<String> = ws.staged.read().unwrap().iter().cloned().collect();
+    Ok(json!({ "staged": remaining }))
+}
+
+pub(crate) fn op_ws_restore(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let name = req_str(req, "name")?;
+    let staged_only = flag(req, "staged");
+    let source = opt_str(req, "source");
+    let paths = str_list(req, "paths").unwrap_or_default();
+    if paths.is_empty() {
+        return Err(bad("restore requires one or more paths"));
+    }
+    let ws = find_ws(shared, name)?;
+    if ws.readonly {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
+    }
+
+    if staged_only {
+        return op_ws_unstage(shared, req);
+    }
+
+    let head_root = ws.view.read().unwrap().root;
+    let src_tree = match source {
+        Some(spec) if spec != "HEAD" && spec != "@" => {
+            let oid = resolve_rev_spec(shared, Some(name), spec)?;
+            Some(shared.store.commit_tree(&oid)?)
+        }
+        _ => None,
+    };
+
+    let ctx = shared.read_ctx();
+    let mut ops = Vec::new();
+    let mut restored = Vec::new();
+
+    if let Some(stree) = src_tree {
+        for raw_p in &paths {
+            let clean = raw_p.trim_matches('/');
+            if clean.is_empty() || clean == "." {
+                let mut all_files = Vec::new();
+                shared.store.list_files(&stree, b"", &mut all_files)?;
+                for (fp, e) in all_files {
+                    if e.kind == EntryKind::Module {
+                        continue;
+                    }
+                    let data = shared.store.blob(&e.oid)?.to_vec();
+                    restored.push(String::from_utf8_lossy(&fp).into_owned());
+                    ops.push(OverlayOp::Write {
+                        path: fp,
+                        kind: e.kind,
+                        data,
+                    });
+                }
+                continue;
+            }
+            match shared.store.lookup_path(&stree, clean.as_bytes())? {
+                Some(e) if e.kind == EntryKind::Dir => {
+                    let mut sub = Vec::new();
+                    shared.store.list_files(&e.oid, clean.as_bytes(), &mut sub)?;
+                    for (fp, fe) in sub {
+                        if fe.kind == EntryKind::Module {
+                            continue;
+                        }
+                        let data = shared.store.blob(&fe.oid)?.to_vec();
+                        restored.push(String::from_utf8_lossy(&fp).into_owned());
+                        ops.push(OverlayOp::Write {
+                            path: fp,
+                            kind: fe.kind,
+                            data,
+                        });
+                    }
+                }
+                Some(e) if e.kind != EntryKind::Module => {
+                    let data = shared.store.blob(&e.oid)?.to_vec();
+                    restored.push(clean.to_string());
+                    ops.push(OverlayOp::Write {
+                        path: clean.as_bytes().to_vec(),
+                        kind: e.kind,
+                        data,
+                    });
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("path `{clean}` not found in `{}`", source.unwrap_or("HEAD")),
+                    ));
+                }
+            }
+        }
+    } else {
+        // Restore working tree files back to workspace HEAD (lower tree).
+        let entries = ws.status(&ctx, false)?;
+        let mut target_set: BTreeSet<String> = BTreeSet::new();
+        for raw_p in &paths {
+            let clean = raw_p.trim_matches('/');
+            let mut matched_any = false;
+            for e in &entries {
+                if clean.is_empty()
+                    || clean == "."
+                    || e.path == clean
+                    || e.path.starts_with(&format!("{clean}/"))
+                {
+                    target_set.insert(e.path.clone());
+                    matched_any = true;
+                }
+            }
+            // Also allow explicitly restoring a path that exists in upper/white even if clean/ignored.
+            if !matched_any && !clean.is_empty() && clean != "." {
+                if shared.store.lookup_path(&head_root, clean.as_bytes())?.is_some()
+                    || ws.real(clean.as_bytes()).exists()
+                {
+                    target_set.insert(clean.to_string());
+                }
+            }
+        }
+        for p in target_set {
+            restored.push(p.clone());
+            ops.push(OverlayOp::RevertToLower { path: p.into_bytes() });
+        }
+    }
+
+    setbase::apply_overlay_ops(shared, &ws, &ops)?;
+    {
+        let mut conflicts = ws.conflicts.write().unwrap();
+        let mut staged = ws.staged.write().unwrap();
+        for p in &restored {
+            conflicts.remove(p);
+            staged.remove(p);
+        }
+    }
+    ws.save_conflicts()?;
+    ws.save_staged()?;
+    Ok(json!({ "restored": restored }))
+}
+
+pub(crate) fn op_ws_merge(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let started = Instant::now();
+    let name = req_str(req, "name")?;
+    let rev = req_str(req, "rev")?;
+    let no_commit = flag(req, "no_commit");
+    let ff_only = flag(req, "ff_only");
+    let ws = find_ws(shared, name)?;
+    if ws.readonly {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
+    }
+    let _commit_guard = ws.commit_lock.lock().unwrap();
+    if ws.has_conflicts() {
+        return Err(bad("workspace already has unresolved conflicts; run `giv resolve` first"));
+    }
+    let ctx = shared.read_ctx();
+    let dirty_tracked: Vec<String> = ws
+        .status(&ctx, false)?
+        .into_iter()
+        .filter(|e| matches!(e.kind, StatusKind::Modified | StatusKind::Deleted | StatusKind::Added))
+        .map(|e| e.path)
+        .collect();
+    if !dirty_tracked.is_empty() {
+        return Err(bad(format!(
+            "cannot merge with uncommitted changes ({}); commit or `giv stash push` first",
+            dirty_tracked.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+        )));
+    }
+
+    let (head_oid, head_tree) = {
+        let v = ws.view.read().unwrap();
+        (v.base, v.root)
+    };
+    let theirs_oid = resolve_rev_spec(shared, Some(name), rev)?;
+    let theirs_tree = shared.store.commit_tree(&theirs_oid)?;
+
+    if merge::is_ancestor(&shared.store, &theirs_oid, &head_oid)? {
+        return Ok(json!({
+            "merged": true,
+            "status": "up_to_date",
+            "commit_oid": head_oid,
+            "tree_oid": head_tree,
+            "conflicts": [],
+            "ms": ms(started),
+        }));
+    }
+
+    if merge::is_ancestor(&shared.store, &head_oid, &theirs_oid)? {
+        let _ = setbase::set_base(shared, &ws, theirs_oid, theirs_tree, SyncMode::Keep, false)?;
+        let target_ref = ws.target_ref.read().unwrap().clone();
+        if let Some(ref tr) = target_ref {
+            let cur = shared.meta.get_ref(tr);
+            shared.meta.set_ref_cas(
+                tr,
+                cur,
+                theirs_oid,
+                name,
+                "merge_ff",
+                json!({ "from": head_oid, "to": theirs_oid }),
+            )?;
+        }
+        return Ok(json!({
+            "merged": true,
+            "status": "fast_forward",
+            "commit_oid": theirs_oid,
+            "tree_oid": theirs_tree,
+            "target_ref": target_ref,
+            "conflicts": [],
+            "ms": ms(started),
+        }));
+    }
+
+    if ff_only {
+        return Err(bad("not possible to fast-forward; aborting"));
+    }
+
+    let _tx = shared.store.begin_write_tx();
+    let base_oid = merge::merge_base(&shared.store, &head_oid, &theirs_oid)?;
+    let base_tree = match base_oid {
+        Some(b) => Some(shared.store.commit_tree(&b)?),
+        None => None,
+    };
+    let res = merge::merge_trees(&shared.store, base_tree, Some(head_tree), Some(theirs_tree))?;
+
+    if res.conflicts.is_empty() {
+        if no_commit {
+            let diffs = merge::diff_trees(&shared.store, Some(&head_tree), Some(&res.tree_oid))?;
+            let mut ops = Vec::with_capacity(diffs.len());
+            let mut staged = ws.staged.write().unwrap();
+            for d in diffs {
+                match d.new_oid {
+                    Some(oid) => {
+                        let kind = kind_from_mode(d.new_mode);
+                        if kind == EntryKind::Module {
+                            continue;
+                        }
+                        let data = shared.store.blob(&oid)?.to_vec();
+                        staged.insert(d.path.clone());
+                        ops.push(OverlayOp::Write {
+                            path: d.path.into_bytes(),
+                            kind,
+                            data,
+                        });
+                    }
+                    None => {
+                        staged.insert(d.path.clone());
+                        ops.push(OverlayOp::Delete {
+                            path: d.path.into_bytes(),
+                        });
+                    }
+                }
+            }
+            drop(staged);
+            ws.save_staged()?;
+            setbase::apply_overlay_ops(shared, &ws, &ops)?;
+            write_merge_head(&ws, theirs_oid, rev)?;
+            return Ok(json!({
+                "merged": true,
+                "status": "no_commit",
+                "tree_oid": res.tree_oid,
+                "conflicts": [],
+                "ms": ms(started),
+            }));
+        }
+
+        let ts = now_unix();
+        let author = sanitize_author(opt_str(req, "author").unwrap_or("giv-human <human@giv.local>"), ts);
+        let msg = opt_str(req, "message")
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Merge '{rev}' into {}\n", ws.target_ref.read().unwrap().as_deref().unwrap_or(name)));
+        let msg = if msg.ends_with('\n') { msg } else { format!("{msg}\n") };
+        let merge_c = CommitObj {
+            tree: res.tree_oid,
+            parents: vec![head_oid, theirs_oid],
+            author: author.clone(),
+            committer: author,
+            message: msg,
+            extra_headers: vec![],
+        };
+        let merge_oid = shared.store.write_commit(&merge_c)?;
+        shared.store.sync_slab()?;
+        let _ = setbase::set_base(shared, &ws, merge_oid, res.tree_oid, SyncMode::Keep, false)?;
+        let target_ref = ws.target_ref.read().unwrap().clone();
+        if let Some(ref tr) = target_ref {
+            let cur = shared.meta.get_ref(tr);
+            shared.meta.set_ref_cas(
+                tr,
+                cur,
+                merge_oid,
+                name,
+                "merge",
+                json!({ "ours": head_oid, "theirs": theirs_oid }),
+            )?;
+        }
+        return Ok(json!({
+            "merged": true,
+            "status": "merged",
+            "commit_oid": merge_oid,
+            "tree_oid": res.tree_oid,
+            "target_ref": target_ref,
+            "conflicts": [],
+            "ms": ms(started),
+        }));
+    }
+
+    // Interactive conflict flow: write all clean merged files + standard `<<<<<<<` conflict markers into upper/.
+    let conflict_set: BTreeSet<String> = res.conflicts.iter().map(|c| c.path.clone()).collect();
+    let clean_diffs = merge::diff_trees(&shared.store, Some(&head_tree), Some(&res.tree_oid))?;
+    let mut ops = Vec::new();
+    for d in clean_diffs {
+        if conflict_set.contains(&d.path) {
+            continue;
+        }
+        match d.new_oid {
+            Some(oid) => {
+                let kind = kind_from_mode(d.new_mode);
+                if kind == EntryKind::Module {
+                    continue;
+                }
+                let data = shared.store.blob(&oid)?.to_vec();
+                ops.push(OverlayOp::Write {
+                    path: d.path.into_bytes(),
+                    kind,
+                    data,
+                });
+            }
+            None => ops.push(OverlayOp::Delete {
+                path: d.path.into_bytes(),
+            }),
+        }
+    }
+
+    let mut conflict_entries = Vec::new();
+    for c in &res.conflicts {
+        let pb = c.path.as_bytes();
+        let base = read_tree_blob(shared, base_tree.as_ref(), pb)?;
+        let ours = read_tree_blob(shared, Some(&head_tree), pb)?.map(|(k, id, b)| (k, Some(id), b));
+        let theirs = read_tree_blob(shared, Some(&theirs_tree), pb)?;
+        let (op, ce) = resolve_3way_path_to_overlay(shared, &c.path, base, ours, theirs, "HEAD", rev)?;
+        ops.push(op);
+        if let Some(entry) = ce {
+            conflict_entries.push(entry);
+        }
+    }
+    shared.store.sync_slab()?;
+    setbase::apply_overlay_ops(shared, &ws, &ops)?;
+    {
+        let mut cmap = ws.conflicts.write().unwrap();
+        for ce in &conflict_entries {
+            cmap.insert(ce.path.clone(), ce.clone());
+        }
+    }
+    ws.save_conflicts()?;
+    write_merge_head(&ws, theirs_oid, rev)?;
+
+    Ok(json!({
+        "merged": false,
+        "status": "conflicts",
+        "base": base_oid,
+        "ours": head_oid,
+        "theirs": theirs_oid,
+        "conflicts": conflict_entries,
+        "ms": ms(started),
+    }))
+}
+
+pub(crate) fn op_ws_cherry_pick(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let started = Instant::now();
+    let name = req_str(req, "name")?;
+    let rev = req_str(req, "rev")?;
+    let no_commit = flag(req, "no_commit");
+    let ws = find_ws(shared, name)?;
+    if ws.readonly {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
+    }
+    let _commit_guard = ws.commit_lock.lock().unwrap();
+    if ws.has_conflicts() {
+        return Err(bad("workspace already has unresolved conflicts; run `giv resolve` first"));
+    }
+    let ctx = shared.read_ctx();
+    let dirty_tracked: Vec<String> = ws
+        .status(&ctx, false)?
+        .into_iter()
+        .filter(|e| matches!(e.kind, StatusKind::Modified | StatusKind::Deleted | StatusKind::Added))
+        .map(|e| e.path)
+        .collect();
+    if !dirty_tracked.is_empty() {
+        return Err(bad(format!(
+            "cannot cherry-pick with uncommitted changes ({}); commit or stash first",
+            dirty_tracked.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+        )));
+    }
+
+    let pick_oid = resolve_rev_spec(shared, Some(name), rev)?;
+    let pick_c = shared.store.read_commit(&pick_oid)?;
+    let parent_tree = match pick_c.parents.first() {
+        Some(p) => shared.store.commit_tree(p)?,
+        None => shared.store.empty_tree_oid()?,
+    };
+    let (head_oid, head_tree) = {
+        let v = ws.view.read().unwrap();
+        (v.base, v.root)
+    };
+
+    let _tx = shared.store.begin_write_tx();
+    let res = merge::merge_trees(&shared.store, Some(parent_tree), Some(head_tree), Some(pick_c.tree))?;
+
+    if res.conflicts.is_empty() {
+        if no_commit {
+            let diffs = merge::diff_trees(&shared.store, Some(&head_tree), Some(&res.tree_oid))?;
+            let mut ops = Vec::with_capacity(diffs.len());
+            for d in diffs {
+                match d.new_oid {
+                    Some(oid) => {
+                        let kind = kind_from_mode(d.new_mode);
+                        if kind == EntryKind::Module {
+                            continue;
+                        }
+                        let data = shared.store.blob(&oid)?.to_vec();
+                        ops.push(OverlayOp::Write {
+                            path: d.path.into_bytes(),
+                            kind,
+                            data,
+                        });
+                    }
+                    None => ops.push(OverlayOp::Delete {
+                        path: d.path.into_bytes(),
+                    }),
+                }
+            }
+            setbase::apply_overlay_ops(shared, &ws, &ops)?;
+            return Ok(json!({
+                "cherry_picked": true,
+                "status": "no_commit",
+                "picked": pick_oid,
+                "tree_oid": res.tree_oid,
+                "conflicts": [],
+                "ms": ms(started),
+            }));
+        }
+
+        let ts = now_unix();
+        let committer = sanitize_author(opt_str(req, "author").unwrap_or(&pick_c.committer), ts);
+        let new_c = CommitObj {
+            tree: res.tree_oid,
+            parents: vec![head_oid],
+            author: pick_c.author.clone(),
+            committer,
+            message: pick_c.message.clone(),
+            extra_headers: strip_invalid_rewritten_headers(pick_c.extra_headers),
+        };
+        let new_oid = shared.store.write_commit(&new_c)?;
+        shared.store.sync_slab()?;
+        let _ = setbase::set_base(shared, &ws, new_oid, res.tree_oid, SyncMode::Keep, false)?;
+        let target_ref = ws.target_ref.read().unwrap().clone();
+        if let Some(ref tr) = target_ref {
+            let cur = shared.meta.get_ref(tr);
+            shared.meta.set_ref_cas(
+                tr,
+                cur,
+                new_oid,
+                name,
+                "cherry_pick",
+                json!({ "picked": pick_oid }),
+            )?;
+        }
+        return Ok(json!({
+            "cherry_picked": true,
+            "picked": pick_oid,
+            "commit_oid": new_oid,
+            "tree_oid": res.tree_oid,
+            "target_ref": target_ref,
+            "conflicts": [],
+            "ms": ms(started),
+        }));
+    }
+
+    // Conflict path: write clean hunks + conflict markers into upper/.
+    let conflict_set: BTreeSet<String> = res.conflicts.iter().map(|c| c.path.clone()).collect();
+    let clean_diffs = merge::diff_trees(&shared.store, Some(&head_tree), Some(&res.tree_oid))?;
+    let mut ops = Vec::new();
+    for d in clean_diffs {
+        if conflict_set.contains(&d.path) {
+            continue;
+        }
+        match d.new_oid {
+            Some(oid) => {
+                let kind = kind_from_mode(d.new_mode);
+                if kind == EntryKind::Module {
+                    continue;
+                }
+                let data = shared.store.blob(&oid)?.to_vec();
+                ops.push(OverlayOp::Write {
+                    path: d.path.into_bytes(),
+                    kind,
+                    data,
+                });
+            }
+            None => ops.push(OverlayOp::Delete {
+                path: d.path.into_bytes(),
+            }),
+        }
+    }
+
+    let mut conflict_entries = Vec::new();
+    let label = format!("{} ({})", pick_oid.short(8), pick_c.subject());
+    for c in &res.conflicts {
+        let pb = c.path.as_bytes();
+        let base = read_tree_blob(shared, Some(&parent_tree), pb)?;
+        let ours = read_tree_blob(shared, Some(&head_tree), pb)?.map(|(k, id, b)| (k, Some(id), b));
+        let theirs = read_tree_blob(shared, Some(&pick_c.tree), pb)?;
+        let (op, ce) = resolve_3way_path_to_overlay(shared, &c.path, base, ours, theirs, "HEAD", &label)?;
+        ops.push(op);
+        if let Some(entry) = ce {
+            conflict_entries.push(entry);
+        }
+    }
+    shared.store.sync_slab()?;
+    setbase::apply_overlay_ops(shared, &ws, &ops)?;
+    {
+        let mut cmap = ws.conflicts.write().unwrap();
+        for ce in &conflict_entries {
+            cmap.insert(ce.path.clone(), ce.clone());
+        }
+    }
+    ws.save_conflicts()?;
+
+    Ok(json!({
+        "cherry_picked": false,
+        "picked": pick_oid,
+        "conflicts": conflict_entries,
+        "ms": ms(started),
+    }))
+}
+
+pub(crate) fn op_ws_resolve(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let name = req_str(req, "name")?;
+    let ws = find_ws(shared, name)?;
+    if ws.readonly {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
+    }
+    let list_only = flag(req, "list");
+    let all = flag(req, "all");
+    let force = flag(req, "force");
+    let side = opt_str(req, "side"); // None / "merged" | "ours" | "theirs"
+    let paths = str_list(req, "paths").unwrap_or_default();
+
+    if list_only || (paths.is_empty() && !all) {
+        return Ok(json!({ "conflicts": ws.list_conflicts() }));
+    }
+
+    let targets: Vec<ConflictEntry> = {
+        let cmap = ws.conflicts.read().unwrap();
+        if all {
+            cmap.values().cloned().collect()
+        } else {
+            let mut out = Vec::new();
+            for p in &paths {
+                let c = p.trim_matches('/');
+                if let Some(ce) = cmap.get(c) {
+                    out.push(ce.clone());
+                } else {
+                    for (k, ce) in cmap.iter() {
+                        if k.starts_with(&format!("{c}/")) {
+                            out.push(ce.clone());
+                        }
+                    }
+                }
+            }
+            out
+        }
+    };
+
+    if targets.is_empty() {
+        return Ok(json!({ "resolved": [], "remaining": ws.list_conflicts() }));
+    }
+
+    let mut ops = Vec::new();
+    let mut resolved = Vec::new();
+    for ce in &targets {
+        match side {
+            Some("ours") => {
+                if let Some(oid) = ce.ours {
+                    let data = shared.store.blob(&oid)?.to_vec();
+                    ops.push(OverlayOp::Write {
+                        path: ce.path.as_bytes().to_vec(),
+                        kind: EntryKind::File,
+                        data,
+                    });
+                } else {
+                    ops.push(OverlayOp::Delete {
+                        path: ce.path.as_bytes().to_vec(),
+                    });
+                }
+            }
+            Some("theirs") => {
+                if let Some(oid) = ce.theirs {
+                    let data = shared.store.blob(&oid)?.to_vec();
+                    ops.push(OverlayOp::Write {
+                        path: ce.path.as_bytes().to_vec(),
+                        kind: EntryKind::File,
+                        data,
+                    });
+                } else {
+                    ops.push(OverlayOp::Delete {
+                        path: ce.path.as_bytes().to_vec(),
+                    });
+                }
+            }
+            None | Some("merged") => {
+                if !force {
+                    let real = ws.real(ce.path.as_bytes());
+                    if let Ok(md) = fs::symlink_metadata(&real) {
+                        if md.is_file() {
+                            let bytes = fs::read(&real)?;
+                            if has_conflict_markers(&bytes) {
+                                return Err(bad(format!(
+                                    "`{}` still contains conflict markers (`<<<<<<<` / `=======` / `>>>>>>>`); edit it first or pass --force / --ours / --theirs",
+                                    ce.path
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+            Some(other) => return Err(bad(format!("unknown resolve side `{other}` (expected ours, theirs, or merged)"))),
+        }
+        resolved.push(ce.path.clone());
+    }
+
+    if !ops.is_empty() {
+        setbase::apply_overlay_ops(shared, &ws, &ops)?;
+    }
+    {
+        let mut cmap = ws.conflicts.write().unwrap();
+        for p in &resolved {
+            cmap.remove(p);
+        }
+    }
+    ws.save_conflicts()?;
+    {
+        let mut staged = ws.staged.write().unwrap();
+        if !staged.is_empty() {
+            for p in &resolved {
+                staged.insert(p.clone());
+            }
+        }
+    }
+    ws.save_staged()?;
+
+    Ok(json!({ "resolved": resolved, "remaining": ws.list_conflicts() }))
+}
+
+pub(crate) fn op_ws_stash_push(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let started = Instant::now();
+    let name = req_str(req, "name")?;
+    let ws = find_ws(shared, name)?;
+    if ws.readonly {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
+    }
+    let _commit_guard = ws.commit_lock.lock().unwrap();
+    if ws.has_conflicts() {
+        return Err(bad("cannot stash while workspace has unresolved conflicts"));
+    }
+    let paths = str_list(req, "paths").filter(|v| !v.is_empty());
+    let keep_index = flag(req, "keep_index");
+    let message = opt_str(req, "message")
+        .filter(|m| !m.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let base = ws.view.read().unwrap().base;
+            format!("WIP on {name} at {}", base.short(8))
+        });
+
+    let _tx = shared.store.begin_write_tx();
+    let ctx = shared.read_ctx();
+    let snap = ws.snapshot_filtered_in_tx(
+        &ctx,
+        &shared.meta,
+        Some(format!("stash: {message}")),
+        true,
+        paths.as_deref(),
+        true,
+    )?;
+    if snap.changes.is_empty() {
+        return Ok(json!({
+            "stashed": false,
+            "message": "no local changes to save",
+            "ms": ms(started),
+        }));
+    }
+
+    let stash = shared.meta.push_stash(StashEntry {
+        id: String::new(),
+        workspace: name.to_string(),
+        base_commit: snap.base_commit,
+        base_tree: snap.base_tree,
+        snapshot_id: snap.id.clone(),
+        message,
+        created_at: now_unix(),
+    })?;
+
+    let mut ops = Vec::with_capacity(snap.changes.len());
+    let mut changed_paths = Vec::with_capacity(snap.changes.len());
+    let staged_keep: BTreeSet<String> = if keep_index {
+        ws.staged.read().unwrap().clone()
+    } else {
+        BTreeSet::new()
+    };
+    for d in &snap.changes {
+        let p = match d {
+            SnapshotDelta::Set { path, .. } | SnapshotDelta::Delete { path } => path,
+        };
+        changed_paths.push(p.clone());
+        if !staged_keep.contains(p) {
+            ops.push(OverlayOp::RevertToLower {
+                path: p.as_bytes().to_vec(),
+            });
+        }
+    }
+    setbase::apply_overlay_ops(shared, &ws, &ops)?;
+    if !keep_index {
+        let mut staged = ws.staged.write().unwrap();
+        for p in &changed_paths {
+            staged.remove(p);
+        }
+        drop(staged);
+        ws.save_staged()?;
+    }
+
+    Ok(json!({
+        "stashed": true,
+        "stash": stash,
+        "changed_files": changed_paths,
+        "ms": ms(started),
+    }))
+}
+
+pub(crate) fn op_ws_stash_list(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let ws = opt_str(req, "name").or_else(|| opt_str(req, "workspace"));
+    let list = shared.meta.list_stashes(ws);
+    let items: Vec<Value> = list
+        .into_iter()
+        .enumerate()
+        .map(|(idx, s)| {
+            json!({
+                "index": idx,
+                "ref": format!("stash@{{{idx}}}"),
+                "id": s.id,
+                "workspace": s.workspace,
+                "base_commit": s.base_commit,
+                "snapshot_id": s.snapshot_id,
+                "message": s.message,
+                "created_at": s.created_at,
+            })
+        })
+        .collect();
+    Ok(json!({ "stashes": items }))
+}
+
+pub(crate) fn op_ws_stash_apply(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let started = Instant::now();
+    let name = req_str(req, "name")?;
+    let spec = opt_str(req, "stash");
+    let pop = flag(req, "pop");
+    let ws = find_ws(shared, name)?;
+    if ws.readonly {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
+    }
+    let _commit_guard = ws.commit_lock.lock().unwrap();
+    if ws.has_conflicts() {
+        return Err(bad("cannot apply stash while workspace has unresolved conflicts"));
+    }
+
+    let entry = shared
+        .meta
+        .resolve_stash(spec, Some(name))
+        .or_else(|| shared.meta.resolve_stash(spec, None))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "stash not found"))?;
+    let snap = shared
+        .meta
+        .get_snapshot(&entry.snapshot_id)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("stash snapshot `{}` missing", entry.snapshot_id)))?;
+    let stash_tree = ensure_snapshot_tree(shared, &snap)?;
+    let head_root = ws.view.read().unwrap().root;
+
+    let _tx = shared.store.begin_write_tx();
+    let diffs = merge::diff_trees(&shared.store, Some(&entry.base_tree), Some(&stash_tree))?;
+    let mut ops = Vec::with_capacity(diffs.len());
+    let mut conflict_entries = Vec::new();
+    let mut touched_paths = Vec::with_capacity(diffs.len());
+    let label = format!("stash {}", entry.id);
+
+    for d in &diffs {
+        let pb = d.path.as_bytes();
+        touched_paths.push(d.path.clone());
+        let base = read_tree_blob(shared, Some(&entry.base_tree), pb)?;
+        let theirs = read_tree_blob(shared, Some(&stash_tree), pb)?;
+        let ours = read_live_ws_bytes(shared, &ws, &head_root, pb)?.map(|(k, b)| (k, None, b));
+        let (op, ce) = resolve_3way_path_to_overlay(shared, &d.path, base, ours, theirs, "HEAD", &label)?;
+        ops.push(op);
+        if let Some(c) = ce {
+            conflict_entries.push(c);
+        }
+    }
+    shared.store.sync_slab()?;
+    setbase::apply_overlay_ops(shared, &ws, &ops)?;
+
+    if !conflict_entries.is_empty() {
+        let mut cmap = ws.conflicts.write().unwrap();
+        for c in &conflict_entries {
+            cmap.insert(c.path.clone(), c.clone());
+        }
+        drop(cmap);
+        ws.save_conflicts()?;
+    }
+
+    let popped = if pop && conflict_entries.is_empty() {
+        shared.meta.drop_stash(&entry.id)?
+    } else {
+        false
+    };
+
+    Ok(json!({
+        "applied": conflict_entries.is_empty(),
+        "popped": popped,
+        "stash": entry,
+        "touched_files": touched_paths,
+        "conflicts": conflict_entries,
+        "ms": ms(started),
+    }))
+}
+
+pub(crate) fn op_ws_stash_drop(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let ws = opt_str(req, "name").or_else(|| opt_str(req, "workspace"));
+    let spec = opt_str(req, "stash");
+    let entry = shared
+        .meta
+        .resolve_stash(spec, ws)
+        .or_else(|| shared.meta.resolve_stash(spec, None))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "stash not found"))?;
+    let dropped = shared.meta.drop_stash(&entry.id)?;
+    Ok(json!({ "dropped": dropped, "stash": entry }))
+}
+
+pub(crate) fn op_snap_mount(shared: &Arc<Shared>, req: &Value) -> io::Result<Value> {
+    let mut r = req.clone();
+    if let Some(obj) = r.as_object_mut() {
+        obj.insert("readonly".into(), Value::Bool(true));
+        if !obj.contains_key("name") {
+            let sid = req_str(req, "snapshot")?;
+            obj.insert("name".into(), Value::String(format!("ro-{sid}")));
+        }
+    }
+    op_ws_create(shared, &r)
+}
+
+pub(crate) fn op_snap_get(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let sid = req_str(req, "snapshot")?;
+    let mut snap_opt = shared.meta.get_snapshot(sid);
+    if snap_opt.is_none() && shared.daemon_readonly {
+        let _ = shared.meta.refresh();
+        let _ = shared.store.refresh();
+        snap_opt = shared.meta.get_snapshot(sid);
+    }
+    let snap = snap_opt
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("snapshot `{sid}` not found")))?;
+    let obs = snap
+        .tree_oid
+        .map(|t| shared.meta.query_observations(&t, None))
+        .unwrap_or_default();
+    Ok(json!({ "snapshot": snap, "observations": obs }))
+}
+
+pub(crate) fn op_snap_list(shared: &Shared) -> io::Result<Value> {
+    Ok(json!({ "snapshots": shared.meta.list_snapshots() }))
+}
+
+pub(crate) fn op_snap_materialize(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let started = Instant::now();
+    let dest = PathBuf::from(req_str(req, "dest")?);
+    let threads = req.get("threads").and_then(Value::as_u64).unwrap_or(16) as usize;
+    let tree_oid = if let Some(sid) = opt_str(req, "snapshot") {
+        let snap = shared
+            .meta
+            .get_snapshot(sid)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("snapshot `{sid}` not found")))?;
+        ensure_snapshot_tree(shared, &snap)?
+    } else if let Some(rev) = opt_str(req, "rev") {
+        let oid = resolve_rev_spec(shared, opt_str(req, "workspace"), rev)?;
+        shared.store.commit_tree(&oid)?
+    } else {
+        return Err(bad("snapshot or rev is required"));
+    };
+    pin_ephemeral_root(shared, tree_oid, false);
+    let ctx = shared.read_ctx();
+    let count = crate::workspace::materialize_tree_with_ctx(&ctx, &tree_oid, &dest, threads)?;
+    Ok(json!({ "dest": dest, "tree_oid": tree_oid, "files": count, "ms": ms(started) }))
+}

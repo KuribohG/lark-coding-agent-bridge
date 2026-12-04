@@ -1,0 +1,1081 @@
+//! Human-mode mutating `git` shim handlers (ONLY active when `marker.human == true`
+//! or `GIV_GIT_SHIM_MODE=human`; never reachable from agent workspaces).
+
+use super::{call, detect_git_author, qualify_path, read_repo_config, WorkspaceMarker};
+use serde_json::json;
+use std::fs;
+use std::path::Path;
+
+pub(super) fn handle_add(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i32 {
+    let mut all = false;
+    let mut paths = Vec::new();
+    let mut after_dd = false;
+    for a in args {
+        if after_dd {
+            paths.push(qualify_path(rel_prefix, a));
+            continue;
+        }
+        match a.as_str() {
+            "--" => after_dd = true,
+            "-A" | "--all" | "-u" | "--update" => all = true,
+            _ if a.starts_with('-') => {}
+            p => {
+                let qp = qualify_path(rel_prefix, p);
+                if qp.is_empty() || qp == "." {
+                    all = true;
+                } else {
+                    paths.push(qp);
+                }
+            }
+        }
+    }
+    if !all && paths.is_empty() {
+        eprintln!("Nothing specified, nothing added.");
+        return 0;
+    }
+
+    // Auto-resolve any conflicted paths that the user explicitly `git add`s (matching standard Git workflow).
+    if let Ok(st) = call(marker, json!({ "op": "ws_status", "name": marker.workspace })) {
+        if st["conflicts"].as_array().is_some_and(|a| !a.is_empty()) {
+            let res = call(
+                marker,
+                json!({
+                    "op": "ws_resolve",
+                    "name": marker.workspace,
+                    "all": all,
+                    "paths": paths,
+                }),
+            );
+            if let Err(e) = res {
+                eprintln!("error: {e}");
+                return 1;
+            }
+        }
+    }
+
+    match call(
+        marker,
+        json!({
+            "op": "ws_stage",
+            "name": marker.workspace,
+            "all": all,
+            "paths": paths,
+        }),
+    ) {
+        Ok(_) => 0,
+        Err(e) => {
+            eprintln!("fatal: {e}");
+            128
+        }
+    }
+}
+
+pub(super) fn handle_commit(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i32 {
+    let mut messages: Vec<String> = Vec::new();
+    let mut all = false;
+    let mut amend = false;
+    let mut allow_empty = false;
+    let mut author: Option<String> = None;
+    let mut paths: Vec<String> = Vec::new();
+    let mut after_dd = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if after_dd {
+            paths.push(qualify_path(rel_prefix, a));
+            i += 1;
+            continue;
+        }
+        match a {
+            "--" => after_dd = true,
+            "-m" | "--message" => {
+                if let Some(m) = args.get(i + 1) {
+                    messages.push(m.clone());
+                    i += 1;
+                }
+            }
+            _ if a.starts_with("-m") && a.len() > 2 => messages.push(a[2..].to_string()),
+            _ if a.starts_with("--message=") => messages.push(a["--message=".len()..].to_string()),
+            "-a" | "--all" => all = true,
+            "-am" => {
+                all = true;
+                if let Some(m) = args.get(i + 1) {
+                    messages.push(m.clone());
+                    i += 1;
+                }
+            }
+            "--amend" => amend = true,
+            "--allow-empty" => allow_empty = true,
+            "--no-edit" | "-s" | "--signoff" | "--no-verify" | "-q" | "--quiet" => {}
+            "--author" => {
+                if let Some(au) = args.get(i + 1) {
+                    author = Some(au.clone());
+                    i += 1;
+                }
+            }
+            _ if a.starts_with("--author=") => author = Some(a["--author=".len()..].to_string()),
+            _ if a.starts_with('-') => {}
+            p => paths.push(qualify_path(rel_prefix, p)),
+        }
+        i += 1;
+    }
+
+    let msg = if messages.is_empty() {
+        None
+    } else {
+        Some(messages.join("\n\n"))
+    };
+    if msg.is_none() && !amend {
+        eprintln!("fatal: git commit in giv requires -m <message> (or --amend)");
+        return 1;
+    }
+
+    let author_str = author.unwrap_or_else(detect_git_author);
+    let resp = match call(
+        marker,
+        json!({
+            "op": "ws_commit",
+            "name": marker.workspace,
+            "message": msg,
+            "author": author_str,
+            "all": all,
+            "amend": amend,
+            "allow_empty": allow_empty,
+            "paths": paths,
+        }),
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let oid = resp["commit_oid"].as_str().unwrap_or("");
+    let branch = resp["target_ref"]
+        .as_str()
+        .map(|r| r.strip_prefix("refs/heads/").unwrap_or(r))
+        .unwrap_or("detached HEAD");
+    let count = resp["changed_files"].as_array().map_or(0, Vec::len);
+    println!("[{branch} {}] ({count} file(s) changed)", &oid[..oid.len().min(10)]);
+    0
+}
+
+fn is_local_branch(marker: &WorkspaceMarker, name: &str) -> Option<String> {
+    let full = if name.starts_with("refs/heads/") {
+        name.to_string()
+    } else {
+        format!("refs/heads/{name}")
+    };
+    let refs = call(marker, json!({ "op": "refs" })).ok()?;
+    refs["refs"].as_object()?.contains_key(&full).then_some(full)
+}
+
+pub(super) fn handle_switch(marker: &WorkspaceMarker, args: &[String]) -> i32 {
+    let mut create: Option<String> = None;
+    let mut force_create = false;
+    let mut detach = false;
+    let mut mode = "keep";
+    let mut pos = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-c" | "--create" => {
+                if let Some(b) = args.get(i + 1) {
+                    create = Some(b.clone());
+                    i += 1;
+                }
+            }
+            "-C" | "--force-create" => {
+                force_create = true;
+                if let Some(b) = args.get(i + 1) {
+                    create = Some(b.clone());
+                    i += 1;
+                }
+            }
+            "-d" | "--detach" => detach = true,
+            "-m" | "--merge" => mode = "merge",
+            "-f" | "--force" | "--discard-changes" => mode = "reset",
+            _ if a.starts_with('-') => {}
+            v => pos.push(v.to_string()),
+        }
+        i += 1;
+    }
+
+    if let Some(new_branch) = create {
+        let start = pos.first().map(String::as_str).unwrap_or("HEAD");
+        let full_ref = if new_branch.starts_with("refs/") {
+            new_branch.clone()
+        } else {
+            format!("refs/heads/{new_branch}")
+        };
+        if !force_create && is_local_branch(marker, &new_branch).is_some() {
+            eprintln!("fatal: a branch named '{new_branch}' already exists");
+            return 128;
+        }
+        let oid = match call(
+            marker,
+            json!({ "op": "resolve_rev", "workspace": marker.workspace, "rev": start }),
+        ) {
+            Ok(v) => v["oid"].as_str().unwrap_or("").to_string(),
+            Err(e) => {
+                eprintln!("fatal: {e}");
+                return 128;
+            }
+        };
+        if let Err(e) = call(marker, json!({ "op": "ref_set", "name": full_ref, "oid": oid })) {
+            eprintln!("fatal: {e}");
+            return 128;
+        }
+        let resp = match call(
+            marker,
+            json!({
+                "op": "ws_sync",
+                "name": marker.workspace,
+                "target": oid,
+                "mode": mode,
+                "target_ref": full_ref,
+            }),
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("fatal: {e}");
+                return 128;
+            }
+        };
+        if resp["synced"].as_bool() != Some(true) {
+            eprintln!("error: switch had conflicts: {}", resp["conflicts"]);
+            return 1;
+        }
+        println!("Switched to a new branch '{new_branch}'");
+        return 0;
+    }
+
+    let Some(target) = pos.first() else {
+        eprintln!("fatal: missing branch or commit argument");
+        return 128;
+    };
+    let branch_ref = if detach {
+        None
+    } else {
+        is_local_branch(marker, target)
+    };
+    let resp = match call(
+        marker,
+        json!({
+            "op": "ws_sync",
+            "name": marker.workspace,
+            "target": target,
+            "mode": mode,
+            "target_ref": branch_ref,
+            "detach": detach || branch_ref.is_none(),
+        }),
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("fatal: {e}");
+            return 128;
+        }
+    };
+    if resp["synced"].as_bool() != Some(true) {
+        eprintln!("error: local changes conflict with `{target}`: {}", resp["conflicts"]);
+        return 1;
+    }
+    if let Some(ref br) = branch_ref {
+        println!("Switched to branch '{}'", br.strip_prefix("refs/heads/").unwrap_or(br));
+    } else {
+        let base = resp["base"].as_str().unwrap_or("");
+        println!("HEAD is now at {}", &base[..base.len().min(10)]);
+    }
+    0
+}
+
+pub(super) fn handle_checkout(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i32 {
+    if let Some(dd) = args.iter().position(|a| a == "--") {
+        let before = &args[..dd];
+        let paths: Vec<String> = args[dd + 1..]
+            .iter()
+            .map(|p| qualify_path(rel_prefix, p))
+            .collect();
+        let source = before.iter().find(|a| !a.starts_with('-')).map(String::as_str);
+        return match call(
+            marker,
+            json!({
+                "op": "ws_restore",
+                "name": marker.workspace,
+                "source": source,
+                "paths": paths,
+            }),
+        ) {
+            Ok(_) => 0,
+            Err(e) => {
+                eprintln!("error: {e}");
+                1
+            }
+        };
+    }
+
+    // Rewrite `-b` / `-B` to `switch -c` / `-C`.
+    let mut mapped = Vec::with_capacity(args.len());
+    for a in args {
+        match a.as_str() {
+            "-b" => mapped.push("-c".into()),
+            "-B" => mapped.push("-C".into()),
+            _ => mapped.push(a.clone()),
+        }
+    }
+    handle_switch(marker, &mapped)
+}
+
+pub(super) fn handle_restore(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i32 {
+    let mut staged = false;
+    let mut source: Option<String> = None;
+    let mut paths = Vec::new();
+    let mut after_dd = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if after_dd {
+            paths.push(qualify_path(rel_prefix, a));
+            i += 1;
+            continue;
+        }
+        match a {
+            "--" => after_dd = true,
+            "-S" | "--staged" => staged = true,
+            "-W" | "--worktree" => {}
+            "-s" | "--source" => {
+                if let Some(s) = args.get(i + 1) {
+                    source = Some(s.clone());
+                    i += 1;
+                }
+            }
+            _ if a.starts_with("--source=") => source = Some(a["--source=".len()..].to_string()),
+            _ if a.starts_with('-') => {}
+            p => paths.push(qualify_path(rel_prefix, p)),
+        }
+        i += 1;
+    }
+
+    match call(
+        marker,
+        json!({
+            "op": "ws_restore",
+            "name": marker.workspace,
+            "staged": staged,
+            "source": source,
+            "paths": paths,
+        }),
+    ) {
+        Ok(_) => 0,
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
+pub(super) fn handle_reset(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i32 {
+    let mut hard = false;
+    let mut soft = false;
+    let mut mixed = false;
+    let mut pos = Vec::new();
+    let mut paths = Vec::new();
+    let mut after_dd = false;
+
+    for a in args {
+        if after_dd {
+            paths.push(qualify_path(rel_prefix, a));
+            continue;
+        }
+        match a.as_str() {
+            "--" => after_dd = true,
+            "--hard" => hard = true,
+            "--soft" => soft = true,
+            "--mixed" => mixed = true,
+            "-q" | "--quiet" => {}
+            _ if a.starts_with('-') => {}
+            v => pos.push(v.to_string()),
+        }
+    }
+
+    if !paths.is_empty() {
+        return match call(
+            marker,
+            json!({ "op": "ws_unstage", "name": marker.workspace, "paths": paths }),
+        ) {
+            Ok(_) => 0,
+            Err(e) => {
+                eprintln!("fatal: {e}");
+                128
+            }
+        };
+    }
+
+    // `git reset` with no args -> unstage all (matching Git's default `git reset --mixed HEAD`).
+    if !hard && !soft && pos.is_empty() {
+        return match call(
+            marker,
+            json!({ "op": "ws_unstage", "name": marker.workspace, "all": true }),
+        ) {
+            Ok(_) => 0,
+            Err(e) => {
+                eprintln!("fatal: {e}");
+                128
+            }
+        };
+    }
+
+    // Check if single arg is a path rather than a rev (e.g. `git reset file.txt`).
+    if !hard && !soft && !mixed && pos.len() == 1 {
+        if call(
+            marker,
+            json!({ "op": "resolve_rev", "workspace": marker.workspace, "rev": pos[0] }),
+        )
+        .is_err()
+        {
+            return match call(
+                marker,
+                json!({
+                    "op": "ws_unstage",
+                    "name": marker.workspace,
+                    "paths": [qualify_path(rel_prefix, &pos[0])],
+                }),
+            ) {
+                Ok(_) => 0,
+                Err(e) => {
+                    eprintln!("fatal: {e}");
+                    128
+                }
+            };
+        }
+    }
+
+    let target = pos.first().map(String::as_str).unwrap_or("HEAD");
+    let resolved = match call(
+        marker,
+        json!({ "op": "resolve_rev", "workspace": marker.workspace, "rev": target }),
+    ) {
+        Ok(v) => v["oid"].as_str().unwrap_or("").to_string(),
+        Err(e) => {
+            eprintln!("fatal: {e}");
+            return 128;
+        }
+    };
+    let head_info = call(
+        marker,
+        json!({ "op": "resolve_rev", "workspace": marker.workspace, "rev": "HEAD" }),
+    )
+    .ok();
+    let attached_ref = head_info
+        .as_ref()
+        .and_then(|v| v["target_ref"].as_str())
+        .map(str::to_string);
+
+    let sync_mode = if hard { "reset" } else { "keep" };
+    if let Err(e) = call(
+        marker,
+        json!({
+            "op": "ws_sync",
+            "name": marker.workspace,
+            "target": resolved,
+            "mode": sync_mode,
+        }),
+    ) {
+        eprintln!("fatal: {e}");
+        return 128;
+    }
+    if !soft {
+        let _ = call(
+            marker,
+            json!({ "op": "ws_unstage", "name": marker.workspace, "all": true }),
+        );
+    }
+    if let Some(tr) = attached_ref {
+        if let Err(e) = call(marker, json!({ "op": "ref_set", "name": tr, "oid": resolved })) {
+            eprintln!("fatal: {e}");
+            return 128;
+        }
+    }
+    println!("HEAD is now at {}", &resolved[..resolved.len().min(10)]);
+    0
+}
+
+pub(super) fn handle_branch_write(marker: &WorkspaceMarker, args: &[String]) -> i32 {
+    let mut delete = false;
+    let mut force = false;
+    let mut pos = Vec::new();
+    for a in args {
+        match a.as_str() {
+            "-d" | "--delete" => delete = true,
+            "-D" => {
+                delete = true;
+                force = true;
+            }
+            "-f" | "--force" => force = true,
+            _ if a.starts_with('-') => {}
+            v => pos.push(v.to_string()),
+        }
+    }
+    if delete {
+        let _ = force;
+        for b in pos {
+            let full = if b.starts_with("refs/") {
+                b.clone()
+            } else {
+                format!("refs/heads/{b}")
+            };
+            if let Err(e) = call(marker, json!({ "op": "ref_del", "name": full })) {
+                eprintln!("error: {e}");
+                return 1;
+            }
+            println!("Deleted branch {b}");
+        }
+        return 0;
+    }
+    let Some(name) = pos.first() else {
+        eprintln!("fatal: branch name required");
+        return 128;
+    };
+    let start = pos.get(1).map(String::as_str).unwrap_or("HEAD");
+    if !force && is_local_branch(marker, name).is_some() {
+        eprintln!("fatal: a branch named '{name}' already exists");
+        return 128;
+    }
+    let oid = match call(
+        marker,
+        json!({ "op": "resolve_rev", "workspace": marker.workspace, "rev": start }),
+    ) {
+        Ok(v) => v["oid"].as_str().unwrap_or("").to_string(),
+        Err(e) => {
+            eprintln!("fatal: {e}");
+            return 128;
+        }
+    };
+    let full = if name.starts_with("refs/") {
+        name.clone()
+    } else {
+        format!("refs/heads/{name}")
+    };
+    if let Err(e) = call(marker, json!({ "op": "ref_set", "name": full, "oid": oid })) {
+        eprintln!("fatal: {e}");
+        return 128;
+    }
+    0
+}
+
+pub(super) fn handle_stash(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i32 {
+    let sub = args.first().map(String::as_str).unwrap_or("push");
+    let (action, rest) = match sub {
+        "push" | "save" | "list" | "pop" | "apply" | "drop" => (sub, &args[1..]),
+        _ => ("push", args),
+    };
+    match action {
+        "push" | "save" => {
+            let mut msg: Option<String> = None;
+            let mut keep_index = false;
+            let mut paths = Vec::new();
+            let mut after_dd = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let a = rest[i].as_str();
+                if after_dd {
+                    paths.push(qualify_path(rel_prefix, a));
+                    i += 1;
+                    continue;
+                }
+                match a {
+                    "--" => after_dd = true,
+                    "-m" | "--message" => {
+                        if let Some(m) = rest.get(i + 1) {
+                            msg = Some(m.clone());
+                            i += 1;
+                        }
+                    }
+                    "-k" | "--keep-index" => keep_index = true,
+                    "-u" | "--include-untracked" => {}
+                    _ if a.starts_with('-') => {}
+                    v => {
+                        if action == "save" && msg.is_none() {
+                            msg = Some(v.to_string());
+                        } else {
+                            paths.push(qualify_path(rel_prefix, v));
+                        }
+                    }
+                }
+                i += 1;
+            }
+            match call(
+                marker,
+                json!({
+                    "op": "ws_stash_push",
+                    "name": marker.workspace,
+                    "message": msg,
+                    "keep_index": keep_index,
+                    "paths": paths,
+                }),
+            ) {
+                Ok(v) => {
+                    if v["stashed"].as_bool() == Some(true) {
+                        println!(
+                            "Saved working directory ({}): {}",
+                            v["stash"]["id"].as_str().unwrap_or(""),
+                            v["stash"]["message"].as_str().unwrap_or("")
+                        );
+                    } else {
+                        println!("No local changes to save");
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    1
+                }
+            }
+        }
+        "list" => match call(marker, json!({ "op": "ws_stash_list", "name": marker.workspace })) {
+            Ok(v) => {
+                if let Some(arr) = v["stashes"].as_array() {
+                    for s in arr {
+                        println!(
+                            "{}: {} ({})",
+                            s["ref"].as_str().unwrap_or(""),
+                            s["message"].as_str().unwrap_or(""),
+                            s["id"].as_str().unwrap_or("")
+                        );
+                    }
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                1
+            }
+        },
+        "pop" | "apply" => {
+            let spec = rest.iter().find(|a| !a.starts_with('-')).map(String::as_str);
+            match call(
+                marker,
+                json!({
+                    "op": "ws_stash_apply",
+                    "name": marker.workspace,
+                    "stash": spec,
+                    "pop": action == "pop",
+                }),
+            ) {
+                Ok(v) => {
+                    if v["applied"].as_bool() != Some(true) {
+                        eprintln!("CONFLICT applying stash: {}", v["conflicts"]);
+                        return 1;
+                    }
+                    if v["popped"].as_bool() == Some(true) {
+                        println!("Dropped {}", v["stash"]["id"].as_str().unwrap_or("stash"));
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    1
+                }
+            }
+        }
+        "drop" => {
+            let spec = rest.iter().find(|a| !a.starts_with('-')).map(String::as_str);
+            match call(
+                marker,
+                json!({ "op": "ws_stash_drop", "name": marker.workspace, "stash": spec }),
+            ) {
+                Ok(v) => {
+                    println!("Dropped {}", v["stash"]["id"].as_str().unwrap_or("stash"));
+                    0
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    1
+                }
+            }
+        }
+        _ => 1,
+    }
+}
+
+pub(super) fn handle_cherry_pick(marker: &WorkspaceMarker, args: &[String]) -> i32 {
+    let mut no_commit = false;
+    let mut revs = Vec::new();
+    for a in args {
+        match a.as_str() {
+            "-n" | "--no-commit" => no_commit = true,
+            _ if a.starts_with('-') => {}
+            v => revs.push(v.to_string()),
+        }
+    }
+    if revs.is_empty() {
+        eprintln!("fatal: cherry-pick requires a commit");
+        return 128;
+    }
+    let author = detect_git_author();
+    for rev in revs {
+        match call(
+            marker,
+            json!({
+                "op": "ws_cherry_pick",
+                "name": marker.workspace,
+                "rev": rev,
+                "no_commit": no_commit,
+                "author": author,
+            }),
+        ) {
+            Ok(v) => {
+                if v["cherry_picked"].as_bool() != Some(true) {
+                    eprintln!("CONFLICT during cherry-pick of `{rev}`: {}", v["conflicts"]);
+                    return 1;
+                }
+                if let Some(oid) = v["commit_oid"].as_str() {
+                    println!("Cherry-picked {rev} -> {}", &oid[..oid.len().min(10)]);
+                }
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
+            }
+        }
+    }
+    0
+}
+
+pub(super) fn handle_merge(marker: &WorkspaceMarker, args: &[String]) -> i32 {
+    let mut no_commit = false;
+    let mut ff_only = false;
+    let mut message: Option<String> = None;
+    let mut revs = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--no-commit" => no_commit = true,
+            "--ff-only" => ff_only = true,
+            "-m" => {
+                if let Some(m) = args.get(i + 1) {
+                    message = Some(m.clone());
+                    i += 1;
+                }
+            }
+            "--no-ff" | "--ff" | "--no-edit" => {}
+            _ if a.starts_with('-') => {}
+            v => revs.push(v.to_string()),
+        }
+        i += 1;
+    }
+    let Some(rev) = revs.first() else {
+        eprintln!("fatal: merge requires a branch or commit");
+        return 128;
+    };
+    let author = detect_git_author();
+    match call(
+        marker,
+        json!({
+            "op": "ws_merge",
+            "name": marker.workspace,
+            "rev": rev,
+            "no_commit": no_commit,
+            "ff_only": ff_only,
+            "message": message,
+            "author": author,
+        }),
+    ) {
+        Ok(v) => {
+            if v["merged"].as_bool() != Some(true) {
+                eprintln!("Automatic merge failed; fix conflicts and run `giv resolve` / `git add`, then commit.");
+                if let Some(arr) = v["conflicts"].as_array() {
+                    for c in arr {
+                        eprintln!("  CONFLICT ({}): {}", c["reason"].as_str().unwrap_or(""), c["path"].as_str().unwrap_or(""));
+                    }
+                }
+                return 1;
+            }
+            println!(
+                "Merge status: {} ({})",
+                v["status"].as_str().unwrap_or("merged"),
+                v["commit_oid"].as_str().map(|s| &s[..s.len().min(10)]).unwrap_or("")
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
+pub(super) fn handle_push(marker: &WorkspaceMarker, args: &[String]) -> i32 {
+    let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
+    let cfg = read_repo_config(marker);
+    let base_git = cfg
+        .as_ref()
+        .and_then(|v| v.get("base_git_dir"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let remote_url = cfg
+        .as_ref()
+        .and_then(|v| v.get("git_remote"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+
+    let head_ref = call(
+        marker,
+        json!({ "op": "resolve_rev", "workspace": marker.workspace, "rev": "HEAD" }),
+    )
+    .ok()
+    .and_then(|v| v["target_ref"].as_str().map(str::to_string))
+    .unwrap_or_else(|| "refs/heads/main".into());
+
+    let normalize_ref = |s: &str| -> String {
+        if s.starts_with("refs/") {
+            s.to_string()
+        } else {
+            format!("refs/heads/{s}")
+        }
+    };
+    let (src_ref, target_ref) = match pos.get(1) {
+        Some(spec) => {
+            if let Some((s, d)) = spec.split_once(':') {
+                let src = if s.is_empty() || s == "HEAD" {
+                    head_ref.clone()
+                } else {
+                    normalize_ref(s)
+                };
+                let dst = if d.is_empty() {
+                    src.clone()
+                } else {
+                    normalize_ref(d)
+                };
+                (src, dst)
+            } else {
+                let r = if *spec == "HEAD" {
+                    head_ref.clone()
+                } else {
+                    normalize_ref(spec)
+                };
+                (r.clone(), r)
+            }
+        }
+        None => (head_ref.clone(), head_ref.clone()),
+    };
+
+    if let Some(git_dir) = base_git {
+        match call(
+            marker,
+            json!({
+                "op": "export_git",
+                "git_path": git_dir,
+                "src_ref": src_ref,
+                "dst_ref": target_ref,
+            }),
+        ) {
+            Ok(v) => {
+                println!(
+                    "Exported {} -> {} ({} commit(s))",
+                    src_ref,
+                    target_ref,
+                    v["export"]["exported_commits"].as_u64().unwrap_or(0)
+                );
+                return 0;
+            }
+            Err(e) => {
+                eprintln!("error: push/export failed: {e}");
+                return 1;
+            }
+        }
+    }
+    if let Some(url) = remote_url {
+        match call(
+            marker,
+            json!({
+                "op": "sync_remote",
+                "remote_url": url,
+                "src_ref": src_ref,
+                "remote_ref": target_ref,
+            }),
+        ) {
+            Ok(_) => {
+                println!("Pushed {src_ref} -> {url} ({target_ref})");
+                return 0;
+            }
+            Err(e) => {
+                eprintln!("error: push failed: {e}");
+                return 1;
+            }
+        }
+    }
+    eprintln!("fatal: no base_git_dir or git_remote configured for this giv repo");
+    128
+}
+
+pub(super) fn handle_fetch(marker: &WorkspaceMarker, args: &[String]) -> i32 {
+    let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
+    let cfg = read_repo_config(marker);
+    let Some(base_git) = cfg
+        .as_ref()
+        .and_then(|v| v.get("base_git_dir"))
+        .and_then(|v| v.as_str())
+    else {
+        eprintln!("fatal: no base_git_dir configured for fetch");
+        return 128;
+    };
+    let src_ref = pos.get(1).map(|s| s.as_str()).unwrap_or("HEAD");
+    let dst_ref = if src_ref == "HEAD" {
+        "refs/remotes/origin/HEAD".to_string()
+    } else if src_ref.starts_with("refs/") {
+        src_ref.to_string()
+    } else {
+        format!("refs/remotes/origin/{src_ref}")
+    };
+    match call(
+        marker,
+        json!({
+            "op": "import_git",
+            "git_path": base_git,
+            "src_ref": src_ref,
+            "dst_ref": dst_ref,
+            "copy_objects": false,
+            "import_tags": true,
+        }),
+    ) {
+        Ok(v) => {
+            println!(
+                "Fetched {} -> {} ({} tag(s))",
+                src_ref,
+                dst_ref,
+                v["imported_tags"].as_u64().unwrap_or(0)
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("error: fetch failed: {e}");
+            1
+        }
+    }
+}
+
+pub(super) fn handle_pull(marker: &WorkspaceMarker, args: &[String]) -> i32 {
+    let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
+    let cfg = read_repo_config(marker);
+    let Some(base_git) = cfg
+        .as_ref()
+        .and_then(|v| v.get("base_git_dir"))
+        .and_then(|v| v.as_str())
+    else {
+        eprintln!("fatal: no base_git_dir configured for pull");
+        return 128;
+    };
+    let src_ref = pos.get(1).map(|s| s.as_str()).unwrap_or("HEAD");
+    let tmp_ref = "refs/remotes/origin/FETCH_HEAD";
+    if let Err(e) = call(
+        marker,
+        json!({
+            "op": "import_git",
+            "git_path": base_git,
+            "src_ref": src_ref,
+            "dst_ref": tmp_ref,
+            "copy_objects": false,
+            "import_tags": true,
+        }),
+    ) {
+        eprintln!("error: pull fetch failed: {e}");
+        return 1;
+    }
+    handle_merge(marker, &[tmp_ref.to_string()])
+}
+
+pub(super) fn handle_mv(
+    ws_root: &Path,
+    rel_prefix: &str,
+    marker: &WorkspaceMarker,
+    args: &[String],
+) -> i32 {
+    let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
+    if pos.len() != 2 {
+        eprintln!("usage: git mv <source> <destination>");
+        return 128;
+    }
+    let src_rel = qualify_path(rel_prefix, pos[0]);
+    let dst_rel = qualify_path(rel_prefix, pos[1]);
+    let src = ws_root.join(&src_rel);
+    let dst = ws_root.join(&dst_rel);
+    let final_dst = if dst.is_dir() {
+        match src.file_name() {
+            Some(n) => dst.join(n),
+            None => dst,
+        }
+    } else {
+        dst
+    };
+    if let Err(e) = fs::rename(&src, &final_dst) {
+        eprintln!("fatal: mv failed: {e}");
+        return 128;
+    }
+    // If workspace uses explicit staging, stage both sides.
+    if let Ok(st) = call(marker, json!({ "op": "ws_status", "name": marker.workspace })) {
+        if st["staged"].as_array().is_some_and(|a| !a.is_empty()) {
+            let final_rel = final_dst
+                .strip_prefix(ws_root)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or(dst_rel);
+            let _ = call(
+                marker,
+                json!({ "op": "ws_stage", "name": marker.workspace, "paths": [src_rel, final_rel] }),
+            );
+        }
+    }
+    0
+}
+
+pub(super) fn handle_rm(
+    ws_root: &Path,
+    rel_prefix: &str,
+    marker: &WorkspaceMarker,
+    args: &[String],
+) -> i32 {
+    let recursive = args.iter().any(|a| a == "-r" || a == "-rf" || a == "-fr");
+    let cached = args.iter().any(|a| a == "--cached");
+    let pos: Vec<String> = args
+        .iter()
+        .filter(|a| !a.starts_with('-'))
+        .map(|p| qualify_path(rel_prefix, p))
+        .collect();
+    if pos.is_empty() {
+        eprintln!("usage: git rm [-r] <path...>");
+        return 128;
+    }
+    if cached {
+        let _ = call(
+            marker,
+            json!({ "op": "ws_unstage", "name": marker.workspace, "paths": pos }),
+        );
+        return 0;
+    }
+    for p in &pos {
+        let full = ws_root.join(p);
+        let res = if full.is_dir() && recursive {
+            fs::remove_dir_all(&full)
+        } else {
+            fs::remove_file(&full)
+        };
+        if let Err(e) = res {
+            eprintln!("fatal: rm '{p}' failed: {e}");
+            return 128;
+        }
+    }
+    if let Ok(st) = call(marker, json!({ "op": "ws_status", "name": marker.workspace })) {
+        if st["staged"].as_array().is_some_and(|a| !a.is_empty()) {
+            let _ = call(
+                marker,
+                json!({ "op": "ws_stage", "name": marker.workspace, "paths": pos }),
+            );
+        }
+    }
+    0
+}

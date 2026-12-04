@@ -65,13 +65,20 @@ impl IgnoreRules {
 
         // Collect all live `.gitignore` texts keyed by base_dir ("" for root, "a/b" for a/b/.gitignore).
         let mut by_dir: BTreeMap<String, String> = BTreeMap::new();
+        let empty_sub = crate::submodule::SubmoduleRegistry::empty();
+        let empty_lfs = crate::lfs::LfsStore::empty();
+        let ctx = crate::workspace::ReadCtx {
+            store,
+            submodules: &empty_sub,
+            lfs: &empty_lfs,
+        };
         for (base_dir, blob_oid) in store.gitignore_files(&view.root)?.iter() {
             let rel = if base_dir.is_empty() {
                 ".gitignore".to_string()
             } else {
                 format!("{base_dir}/.gitignore")
             };
-            match view.find(store, rel.as_bytes())? {
+            match view.find(&ctx, rel.as_bytes())? {
                 None => continue, // Deleted/whited out (or ancestor dir removed).
                 Some(Found::Upper { dir: false, .. }) => {
                     if let Some(up) = upper_dir {

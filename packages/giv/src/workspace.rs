@@ -6,12 +6,14 @@
 
 use crate::admission;
 use crate::ignore::IgnoreRules;
+use crate::lfs::{self, LfsStore};
 use crate::meta::{now_unix, MetaStore, Snapshot, SnapshotDelta};
 use crate::oid::Oid;
 use crate::store::{sync_dir, EntryKind, ObjectStore, Tree, TreePatch};
+use crate::submodule::SubmoduleRegistry;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{CString, OsStr};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -100,11 +102,91 @@ pub fn write_whole(path: &Path, data: &[u8]) -> io::Result<()> {
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Lightweight borrow bundle providing zero-overhead access to the main `ObjectStore`,
+/// read-only `SubmoduleRegistry`, and `LfsStore`.
+#[derive(Clone, Copy)]
+pub struct ReadCtx<'a> {
+    pub store: &'a ObjectStore,
+    pub submodules: &'a SubmoduleRegistry,
+    pub lfs: &'a LfsStore,
+}
+
+impl<'a> ReadCtx<'a> {
+    pub fn tree(&self, store_id: u16, oid: &Oid) -> io::Result<Arc<Tree>> {
+        if store_id == 0 {
+            self.store.tree(oid)
+        } else {
+            let sub = self
+                .submodules
+                .store(store_id)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("submodule store #{store_id} missing")))?;
+            sub.tree(oid)
+        }
+    }
+
+    pub fn blob(&self, store_id: u16, oid: &Oid) -> io::Result<Arc<Vec<u8>>> {
+        if store_id == 0 {
+            self.store.blob(oid)
+        } else {
+            let sub = self
+                .submodules
+                .store(store_id)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("submodule store #{store_id} missing")))?;
+            sub.blob(oid)
+        }
+    }
+
+    pub fn enrich_entry(
+        &self,
+        root_tree: &Oid,
+        store_id: u16,
+        rel_path: &[u8],
+        kind: EntryKind,
+        oid: Oid,
+        size: u64,
+    ) -> Low {
+        if store_id == 0 && matches!(kind, EntryKind::File | EntryKind::Exec) {
+            if let Some(ptr) = self.lfs.resolve_pointer(self.store, root_tree, rel_path, &oid, size) {
+                return Low {
+                    kind,
+                    oid,
+                    size: ptr.size,
+                    store_id: 0,
+                    lfs: true,
+                };
+            }
+        }
+        Low {
+            kind,
+            oid,
+            size,
+            store_id,
+            lfs: false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Low {
     pub kind: EntryKind,
     pub oid: Oid,
     pub size: u64,
+    /// `0` = main `ObjectStore`; `1..` = read-only submodule store index in `SubmoduleRegistry`.
+    pub store_id: u16,
+    /// True iff this blob is a Git LFS pointer backed by a local file in `LfsStore` (`size` = real file size).
+    pub lfs: bool,
+}
+
+impl Low {
+    pub fn main(kind: EntryKind, oid: Oid, size: u64) -> Self {
+        Low {
+            kind,
+            oid,
+            size,
+            store_id: 0,
+            lfs: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -125,7 +207,7 @@ impl Found {
 }
 
 pub enum Listing {
-    Tree(Arc<Tree>, HashSet<Box<[u8]>>),
+    Tree(u16, Arc<Tree>, HashSet<Box<[u8]>>),
     Merged(Vec<(Box<[u8]>, Found)>),
 }
 
@@ -133,14 +215,14 @@ impl Listing {
     #[allow(dead_code)]
     pub fn len(&self) -> usize {
         match self {
-            Listing::Tree(t, _) => t.entries.len(),
+            Listing::Tree(_, t, _) => t.entries.len(),
             Listing::Merged(v) => v.len(),
         }
     }
 
     pub fn get(&self, index: usize) -> Option<(&[u8], Found)> {
         match self {
-            Listing::Tree(tree, hidden) => {
+            Listing::Tree(store_id, tree, hidden) => {
                 let entry = tree.entries.get(index)?;
                 if hidden.contains(&entry.name) {
                     return None;
@@ -151,6 +233,8 @@ impl Listing {
                         kind: entry.kind,
                         oid: entry.oid,
                         size: entry.size,
+                        store_id: *store_id,
+                        lfs: false,
                     }),
                 ))
             }
@@ -186,21 +270,20 @@ impl View {
         }
     }
 
-    pub fn find(&self, store: &ObjectStore, path: &[u8]) -> io::Result<Option<Found>> {
+    pub fn find(&self, ctx: &ReadCtx<'_>, path: &[u8]) -> io::Result<Option<Found>> {
         if path.is_empty() {
             return Ok(Some(Found::Upper {
                 dir: true,
-                under: Some(Low {
-                    kind: EntryKind::Dir,
-                    oid: self.root,
-                    size: 0,
-                }),
+                under: Some(Low::main(EntryKind::Dir, self.root, 0)),
             }));
         }
         if path == MARKER_NAME {
             return Ok(Some(Found::GivMarker));
         }
-        let (mut low, mut up, mut start) = (Some(store.tree(&self.root)?), true, 0);
+        let mut cur_store: u16 = 0;
+        let mut cur_root_tree = self.root;
+        let mut sub_prefix_len: usize = 0;
+        let (mut low, mut up, mut start) = (Some(ctx.store.tree(&self.root)?), true, 0usize);
         loop {
             let end = path[start..]
                 .iter()
@@ -208,14 +291,45 @@ impl View {
                 .map_or(path.len(), |i| start + i);
             let (dir, name) = (&path[..start.saturating_sub(1)], &path[start..end]);
             let deleted = self.white.get(dir).is_some_and(|names| names.contains(name));
-            let under = match (&low, deleted) {
+            let mut under = match (&low, deleted) {
                 (Some(tree), false) => tree.get(name).map(|e| Low {
                     kind: e.kind,
                     oid: e.oid,
                     size: e.size,
+                    store_id: cur_store,
+                    lfs: false,
                 }),
                 _ => None,
             };
+
+            // Mount-through read-only submodule trees when traversing a `160000` gitlink entry.
+            if let Some(Low {
+                kind: EntryKind::Module,
+                oid: mod_commit,
+                ..
+            }) = under
+            {
+                let mod_rel = &path[sub_prefix_len..end];
+                if let Some((sub_id, sub_tree)) = ctx.submodules.resolve_module_tree(
+                    ctx.store,
+                    &cur_root_tree,
+                    cur_store,
+                    mod_rel,
+                    mod_commit,
+                )? {
+                    under = Some(Low {
+                        kind: EntryKind::Dir,
+                        oid: sub_tree,
+                        size: 0,
+                        store_id: sub_id,
+                        lfs: false,
+                    });
+                    cur_store = sub_id;
+                    cur_root_tree = sub_tree;
+                    sub_prefix_len = (end + 1).min(path.len());
+                }
+            }
+
             let above = if up {
                 self.upper.get(dir).and_then(|names| names.get(name)).copied()
             } else {
@@ -234,19 +348,28 @@ impl View {
                         Some(Low {
                             kind: EntryKind::Dir,
                             oid,
+                            store_id,
                             ..
-                        }) => Some(store.tree(&oid)?),
+                        }) => Some(ctx.tree(store_id, &oid)?),
                         _ => None,
                     };
                 }
                 (None, Some(entry)) => {
                     if last {
-                        return Ok(Some(Found::Lower(entry)));
+                        let enriched = ctx.enrich_entry(
+                            &self.root,
+                            entry.store_id,
+                            path,
+                            entry.kind,
+                            entry.oid,
+                            entry.size,
+                        );
+                        return Ok(Some(Found::Lower(enriched)));
                     }
                     if entry.kind != EntryKind::Dir {
                         return Ok(None);
                     }
-                    low = Some(store.tree(&entry.oid)?);
+                    low = Some(ctx.tree(entry.store_id, &entry.oid)?);
                     up = false;
                 }
                 (None, None) => return Ok(None),
@@ -266,17 +389,46 @@ impl View {
         out
     }
 
-    pub fn list(&self, store: &ObjectStore, path: &[u8], found: &Found) -> io::Result<Option<Listing>> {
+    pub fn list(&self, ctx: &ReadCtx<'_>, path: &[u8], found: &Found) -> io::Result<Option<Listing>> {
         let deleted = self.white.get(path);
+        let lfs_active = ctx
+            .lfs
+            .rules_for_tree(ctx.store, &self.root)
+            .is_ok_and(|r| r.is_active());
         match found {
             Found::Lower(Low {
                 kind: EntryKind::Dir,
                 oid,
+                store_id,
                 ..
-            }) => Ok(Some(Listing::Tree(
-                store.tree(oid)?,
-                deleted.cloned().unwrap_or_default(),
-            ))),
+            }) => {
+                let tree = ctx.tree(*store_id, oid)?;
+                if !lfs_active || *store_id != 0 {
+                    Ok(Some(Listing::Tree(
+                        *store_id,
+                        tree,
+                        deleted.cloned().unwrap_or_default(),
+                    )))
+                } else {
+                    let mut items = Vec::with_capacity(tree.entries.len());
+                    for entry in &tree.entries {
+                        if deleted.is_some_and(|names| names.contains(&entry.name)) {
+                            continue;
+                        }
+                        let child_path = join(path, &entry.name);
+                        let low = ctx.enrich_entry(
+                            &self.root,
+                            0,
+                            &child_path,
+                            entry.kind,
+                            entry.oid,
+                            entry.size,
+                        );
+                        items.push((entry.name.clone(), Found::Lower(low)));
+                    }
+                    Ok(Some(Listing::Merged(items)))
+                }
+            }
             Found::Lower(Low {
                 kind: EntryKind::Module,
                 ..
@@ -287,24 +439,30 @@ impl View {
                 if let Some(Low {
                     kind: EntryKind::Dir,
                     oid,
+                    store_id,
                     ..
                 }) = under
                 {
-                    let tree = store.tree(oid)?;
+                    let tree = ctx.tree(*store_id, oid)?;
                     for entry in &tree.entries {
                         if deleted.is_some_and(|names| names.contains(&entry.name))
                             || above.is_some_and(|names| names.contains_key(&entry.name))
                         {
                             continue;
                         }
-                        items.push((
-                            entry.name.clone(),
-                            Found::Lower(Low {
+                        let low = if lfs_active && *store_id == 0 {
+                            let child_path = join(path, &entry.name);
+                            ctx.enrich_entry(&self.root, 0, &child_path, entry.kind, entry.oid, entry.size)
+                        } else {
+                            Low {
                                 kind: entry.kind,
                                 oid: entry.oid,
                                 size: entry.size,
-                            }),
-                        ));
+                                store_id: *store_id,
+                                lfs: false,
+                            }
+                        };
+                        items.push((entry.name.clone(), Found::Lower(low)));
                     }
                 }
                 for (name, &dir) in above.into_iter().flatten() {
@@ -708,11 +866,23 @@ pub struct WorkspaceMeta {
     pub root: Oid,
     pub generation: u64,
     pub readonly: bool,
+    #[serde(default)]
+    pub human: bool,
     pub change_id: Option<String>,
     pub snapshot_id: Option<String>,
     pub target_ref: Option<String>,
     #[serde(default)]
     pub token: Option<String>,
+}
+
+/// Persisted conflict record for interactive human conflict resolution (`conflicts.json`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ConflictEntry {
+    pub path: String,
+    pub reason: String,
+    pub base: Option<Oid>,
+    pub ours: Option<Oid>,
+    pub theirs: Option<Oid>,
 }
 
 /// Generates a 128-bit random per-workspace capability token (`ws_<32-hex>`).
@@ -750,6 +920,7 @@ pub struct Workspace {
     pub dir: PathBuf,
     pub upper_dir: PathBuf,
     pub readonly: bool,
+    pub human: bool,
     pub persist: bool,
     pub token: String,
     pub marker_bytes: Vec<u8>,
@@ -760,6 +931,8 @@ pub struct Workspace {
     pub change_id: RwLock<Option<String>>,
     pub snapshot_id: RwLock<Option<String>>,
     pub target_ref: RwLock<Option<String>>,
+    pub staged: RwLock<BTreeSet<String>>,
+    pub conflicts: RwLock<BTreeMap<String, ConflictEntry>>,
     pub gate: RwLock<()>,
     pub copy: Mutex<()>,
     pub commit_lock: Mutex<()>,
@@ -773,6 +946,7 @@ pub enum StatusKind {
     Added,
     Deleted,
     Untracked,
+    SubmoduleModified,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -782,6 +956,10 @@ pub struct StatusEntry {
     pub executable: bool,
     #[serde(default)]
     pub ignored: bool,
+    #[serde(default)]
+    pub staged: bool,
+    #[serde(default)]
+    pub conflicted: bool,
 }
 
 impl Workspace {
@@ -793,6 +971,7 @@ impl Workspace {
         base: Oid,
         root: Oid,
         readonly: bool,
+        human: bool,
         persist: bool,
         change_id: Option<String>,
         snapshot_id: Option<String>,
@@ -817,6 +996,7 @@ impl Workspace {
             dir,
             upper_dir,
             readonly,
+            human,
             persist,
             token,
             marker_bytes,
@@ -827,6 +1007,8 @@ impl Workspace {
             change_id: RwLock::new(change_id),
             snapshot_id: RwLock::new(snapshot_id),
             target_ref: RwLock::new(target_ref),
+            staged: RwLock::new(BTreeSet::new()),
+            conflicts: RwLock::new(BTreeMap::new()),
             gate: RwLock::new(()),
             copy: Mutex::new(()),
             commit_lock: Mutex::new(()),
@@ -841,7 +1023,7 @@ impl Workspace {
     pub fn open(
         dir: PathBuf,
         slot: u64,
-        marker_fn: impl Fn(&str, bool, &str) -> Vec<u8>,
+        marker_fn: impl Fn(&str, bool, bool, &str) -> Vec<u8>,
         paths: Arc<Paths>,
     ) -> io::Result<(Workspace, Option<serde_json::Value>)> {
         let meta: WorkspaceMeta = serde_json::from_slice(&fs::read(dir.join("meta.json"))?).map_err(io::Error::other)?;
@@ -914,6 +1096,15 @@ impl Workspace {
             .flatten()
             .and_then(|b| serde_json::from_slice(&b).ok());
 
+        let staged: BTreeSet<String> = fs::read(dir.join("staged.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let conflicts: BTreeMap<String, ConflictEntry> = fs::read(dir.join("conflicts.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+
         let mut generated_token = false;
         let token = match meta.token.filter(|t| !t.is_empty()) {
             Some(t) => t,
@@ -922,13 +1113,14 @@ impl Workspace {
                 generate_token(&meta.name, slot)
             }
         };
-        let marker_bytes = marker_fn(&meta.name, meta.readonly, &token);
+        let marker_bytes = marker_fn(&meta.name, meta.readonly, meta.human, &token);
         let ws = Workspace {
             name: meta.name,
             slot,
             dir,
             upper_dir,
             readonly: meta.readonly,
+            human: meta.human,
             persist: true,
             token,
             marker_bytes,
@@ -939,6 +1131,8 @@ impl Workspace {
             change_id: RwLock::new(meta.change_id),
             snapshot_id: RwLock::new(meta.snapshot_id),
             target_ref: RwLock::new(meta.target_ref),
+            staged: RwLock::new(staged),
+            conflicts: RwLock::new(conflicts),
             gate: RwLock::new(()),
             copy: Mutex::new(()),
             commit_lock: Mutex::new(()),
@@ -1026,6 +1220,7 @@ impl Workspace {
             root: view.root,
             generation: view.generation,
             readonly: self.readonly,
+            human: self.human,
             change_id: self.change_id.read().unwrap().clone(),
             snapshot_id: self.snapshot_id.read().unwrap().clone(),
             target_ref: self.target_ref.read().unwrap().clone(),
@@ -1033,6 +1228,42 @@ impl Workspace {
         };
         let bytes = serde_json::to_vec(&meta).map_err(io::Error::other)?;
         write_whole(&self.dir.join("meta.json"), &bytes)
+    }
+
+    pub fn save_staged(&self) -> io::Result<()> {
+        if !self.persist || self.readonly {
+            return Ok(());
+        }
+        let path = self.dir.join("staged.json");
+        let staged = self.staged.read().unwrap();
+        if staged.is_empty() {
+            let _ = fs::remove_file(&path);
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec(&*staged).map_err(io::Error::other)?;
+        write_whole(&path, &bytes)
+    }
+
+    pub fn save_conflicts(&self) -> io::Result<()> {
+        if !self.persist || self.readonly {
+            return Ok(());
+        }
+        let path = self.dir.join("conflicts.json");
+        let conflicts = self.conflicts.read().unwrap();
+        if conflicts.is_empty() {
+            let _ = fs::remove_file(&path);
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec(&*conflicts).map_err(io::Error::other)?;
+        write_whole(&path, &bytes)
+    }
+
+    pub fn has_conflicts(&self) -> bool {
+        !self.conflicts.read().unwrap().is_empty()
+    }
+
+    pub fn list_conflicts(&self) -> Vec<ConflictEntry> {
+        self.conflicts.read().unwrap().values().cloned().collect()
     }
 
     pub fn ensure_dirs(&self, dir: &[u8]) -> io::Result<()> {
@@ -1095,19 +1326,19 @@ impl Workspace {
 
     pub fn materialize(
         &self,
-        store: &ObjectStore,
+        ctx: &ReadCtx<'_>,
         low: &Low,
         dest: &Path,
         writable: bool,
         mtime_nanos: u64,
     ) -> io::Result<()> {
-        let blob = store.blob(&low.oid)?;
         let tmp = dest.with_file_name(format!(
             ".giv-tmp-m-{}-{}",
             std::process::id(),
             TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         if low.kind == EntryKind::Link {
+            let blob = ctx.blob(low.store_id, &low.oid)?;
             std::os::unix::fs::symlink(OsStr::from_bytes(&blob), &tmp)?;
             fs::rename(&tmp, dest)?;
             return Ok(());
@@ -1129,7 +1360,22 @@ impl Workspace {
                 .truncate(true)
                 .mode(mode)
                 .open(&tmp)?;
-            f.write_all(&blob)?;
+            if low.lfs {
+                let raw_ptr = ctx.blob(low.store_id, &low.oid)?;
+                if let Some(ptr) = lfs::parse_pointer(&raw_ptr) {
+                    if let Some(src_path) = ctx.lfs.object_path(&ptr.sha256) {
+                        let mut src = File::open(src_path)?;
+                        io::copy(&mut src, &mut f)?;
+                    } else {
+                        f.write_all(&raw_ptr)?;
+                    }
+                } else {
+                    f.write_all(&raw_ptr)?;
+                }
+            } else {
+                let blob = ctx.blob(low.store_id, &low.oid)?;
+                f.write_all(&blob)?;
+            }
             // Explicitly set permissions so daemon process umask does not strip mode bits.
             f.set_permissions(fs::Permissions::from_mode(mode))?;
         }
@@ -1149,22 +1395,49 @@ impl Workspace {
     }
 
     /// Computes O(changed) workspace status directly from the in-memory overlay (`upper` + `white`).
-    pub fn status(&self, store: &ObjectStore, include_ignored: bool) -> io::Result<Vec<StatusEntry>> {
+    pub fn status(&self, ctx: &ReadCtx<'_>, include_ignored: bool) -> io::Result<Vec<StatusEntry>> {
         let _gate = self.gate.read().unwrap();
-        self.status_locked(store, include_ignored)
+        self.status_locked(ctx, include_ignored)
     }
 
     /// Like [`Self::status`], when the caller already holds `self.gate`.
-    pub fn status_locked(&self, store: &ObjectStore, include_ignored: bool) -> io::Result<Vec<StatusEntry>> {
+    pub fn status_locked(&self, ctx: &ReadCtx<'_>, include_ignored: bool) -> io::Result<Vec<StatusEntry>> {
         let view = self.view.read().unwrap();
         if self.readonly {
             return Ok(Vec::new());
         }
+        let store = ctx.store;
         let ig = IgnoreRules::load_view(store, &view, Some(&self.upper_dir))?;
+        let lfs_rules = ctx.lfs.rules_for_tree(store, &view.root)?;
+        let staged_set = self.staged.read().unwrap();
+        let conflict_map = self.conflicts.read().unwrap();
         let mut entries: BTreeMap<String, StatusEntry> = BTreeMap::new();
 
         // 1. Deleted paths from whiteouts (if they existed in base tree).
         for wp in view.whites() {
+            if let Some((mod_path, mod_commit)) = ctx.submodules.find_enclosing_module(store, &view.root, &wp)? {
+                if wp.len() > mod_path.len() {
+                    let sub_rel = &wp[mod_path.len() + 1..];
+                    if let Some((sub_id, sub_tree)) =
+                        ctx.submodules.resolve_module_tree(store, &view.root, 0, &mod_path, mod_commit)?
+                    {
+                        if let Some(sub_store) = ctx.submodules.store(sub_id) {
+                            if sub_store.lookup_path(&sub_tree, sub_rel)?.is_some() {
+                                let mp = String::from_utf8_lossy(&mod_path).into_owned();
+                                entries.entry(mp.clone()).or_insert(StatusEntry {
+                                    path: mp,
+                                    kind: StatusKind::SubmoduleModified,
+                                    executable: false,
+                                    ignored: false,
+                                    staged: false,
+                                    conflicted: false,
+                                });
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
             let Some(base_entry) = store.lookup_path(&view.root, &wp)? else {
                 continue;
             };
@@ -1176,6 +1449,8 @@ impl Workspace {
                     entries.insert(
                         s.clone(),
                         StatusEntry {
+                            staged: staged_set.contains(&s),
+                            conflicted: conflict_map.contains_key(&s),
                             path: s,
                             kind: StatusKind::Deleted,
                             executable: false,
@@ -1188,6 +1463,8 @@ impl Workspace {
                 entries.insert(
                     s.clone(),
                     StatusEntry {
+                        staged: staged_set.contains(&s),
+                        conflicted: conflict_map.contains_key(&s),
                         path: s,
                         kind: StatusKind::Deleted,
                         executable: false,
@@ -1207,6 +1484,32 @@ impl Workspace {
             let Ok(meta) = fs::symlink_metadata(&real) else {
                 continue;
             };
+            if let Some((mod_path, mod_commit)) = ctx.submodules.find_enclosing_module(store, &view.root, &up_path)? {
+                if up_path.len() > mod_path.len() {
+                    let sub_rel = &up_path[mod_path.len() + 1..];
+                    if let Some((sub_id, sub_tree)) =
+                        ctx.submodules.resolve_module_tree(store, &view.root, 0, &mod_path, mod_commit)?
+                    {
+                        if let Some(sub_store) = ctx.submodules.store(sub_id) {
+                            if let Some(sub_e) = sub_store.lookup_path(&sub_tree, sub_rel)? {
+                                if !same_blob_content(&sub_store, &real, &meta, sub_e.kind, &sub_e.oid, sub_e.size)? {
+                                    let mp = String::from_utf8_lossy(&mod_path).into_owned();
+                                    entries.entry(mp.clone()).or_insert(StatusEntry {
+                                        path: mp,
+                                        kind: StatusKind::SubmoduleModified,
+                                        executable: false,
+                                        ignored: false,
+                                        staged: false,
+                                        conflicted: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    // Untracked/build files inside a read-only submodule stay local and never pollute parent status.
+                    continue;
+                }
+            }
             let base_entry = store.lookup_path(&view.root, &up_path)?;
             let tracked = base_entry.is_some();
             let is_ignored = !tracked && ig.is_ignored(&rel, false);
@@ -1214,9 +1517,17 @@ impl Workspace {
                 continue;
             }
             if meta.file_type().is_symlink() {
+                if let Some(base_e) = &base_entry {
+                    if same_blob_content(store, &real, &meta, base_e.kind, &base_e.oid, base_e.size)? {
+                        entries.remove(&rel);
+                        continue;
+                    }
+                }
                 entries.insert(
                     rel.clone(),
                     StatusEntry {
+                        staged: staged_set.contains(&rel),
+                        conflicted: conflict_map.contains_key(&rel),
                         path: rel,
                         kind: if tracked {
                             StatusKind::Modified
@@ -1234,7 +1545,16 @@ impl Workspace {
             }
             let executable = (meta.mode() & 0o100) != 0;
             if let Some(base_e) = base_entry {
-                if same_blob_content(store, &real, &meta, base_e.kind, &base_e.oid, base_e.size)? {
+                let is_lfs = lfs_rules.matches(&up_path);
+                if same_blob_content_with_lfs(
+                    store,
+                    &real,
+                    &meta,
+                    base_e.kind,
+                    &base_e.oid,
+                    base_e.size,
+                    is_lfs,
+                )? {
                     // Content reverted to base -> clean.
                     entries.remove(&rel);
                     continue;
@@ -1242,6 +1562,8 @@ impl Workspace {
                 entries.insert(
                     rel.clone(),
                     StatusEntry {
+                        staged: staged_set.contains(&rel),
+                        conflicted: conflict_map.contains_key(&rel),
                         path: rel,
                         kind: StatusKind::Modified,
                         executable,
@@ -1252,6 +1574,8 @@ impl Workspace {
                 entries.insert(
                     rel.clone(),
                     StatusEntry {
+                        staged: staged_set.contains(&rel),
+                        conflicted: conflict_map.contains_key(&rel),
                         path: rel,
                         kind: StatusKind::Untracked,
                         executable,
@@ -1269,27 +1593,31 @@ impl Workspace {
     /// newly written blobs via `store.begin_write_tx()` until `meta_store.put_snapshot()` publishes.
     pub fn snapshot(
         &self,
-        store: &ObjectStore,
+        ctx: &ReadCtx<'_>,
         meta_store: &MetaStore,
         label: Option<String>,
         compute_tree: bool,
     ) -> io::Result<Snapshot> {
-        let _tx = store.begin_write_tx();
-        self.snapshot_in_tx(store, meta_store, label, compute_tree)
+        let _tx = ctx.store.begin_write_tx();
+        self.snapshot_filtered_in_tx(ctx, meta_store, label, compute_tree, None, true)
     }
 
     /// Like [`Self::snapshot`], when the caller already holds an active `store.begin_write_tx()`.
-    pub fn snapshot_in_tx(
+    /// Supports optional `path_filter` (for partial / staged-only commits) and submodule safety checks.
+    pub fn snapshot_filtered_in_tx(
         &self,
-        store: &ObjectStore,
+        ctx: &ReadCtx<'_>,
         meta_store: &MetaStore,
         label: Option<String>,
         compute_tree: bool,
+        path_filter: Option<&[String]>,
+        ignore_submodules: bool,
     ) -> io::Result<Snapshot> {
         let _gate = self.gate.write().unwrap();
         let view = self.view.read().unwrap();
         let base_commit = view.base;
         let base_tree = view.root;
+        let store = ctx.store;
 
         if self.readonly {
             return meta_store.put_snapshot(Snapshot {
@@ -1304,12 +1632,42 @@ impl Workspace {
             });
         }
 
+        let matches_filter = |rel: &str| -> bool {
+            let Some(filters) = path_filter else {
+                return true;
+            };
+            filters.iter().any(|f| {
+                let c = f.trim_matches('/');
+                c.is_empty() || c == "." || rel == c || rel.starts_with(&format!("{c}/"))
+            })
+        };
+
         let ig = IgnoreRules::load_view(store, &view, Some(&self.upper_dir))?;
+        let lfs_rules = ctx.lfs.rules_for_tree(store, &base_tree)?;
         let mut delta_map: BTreeMap<String, SnapshotDelta> = BTreeMap::new();
         let mut patches: Vec<TreePatch> = Vec::new();
+        let mut dirty_submodules: BTreeSet<String> = BTreeSet::new();
 
         // Collect deletions.
         for wp in view.whites() {
+            if let Some((mod_path, mod_commit)) = ctx.submodules.find_enclosing_module(store, &base_tree, &wp)? {
+                if wp.len() > mod_path.len() {
+                    if !ignore_submodules {
+                        let sub_rel = &wp[mod_path.len() + 1..];
+                        if let Some((sub_id, sub_tree)) =
+                            ctx.submodules.resolve_module_tree(store, &base_tree, 0, &mod_path, mod_commit)?
+                        {
+                            if ctx.submodules.store(sub_id).is_some_and(|s| s.lookup_path(&sub_tree, sub_rel).ok().flatten().is_some()) {
+                                let mp = String::from_utf8_lossy(&mod_path).into_owned();
+                                if matches_filter(&mp) {
+                                    dirty_submodules.insert(mp);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
             let Some(base_e) = store.lookup_path(&base_tree, &wp)? else {
                 continue;
             };
@@ -1318,20 +1676,53 @@ impl Workspace {
                 store.list_files(&base_e.oid, &wp, &mut sub)?;
                 for (fp, _) in sub {
                     let s = String::from_utf8_lossy(&fp).into_owned();
-                    delta_map.insert(s.clone(), SnapshotDelta::Delete { path: s });
+                    if matches_filter(&s) {
+                        delta_map.insert(s.clone(), SnapshotDelta::Delete { path: s });
+                    }
                 }
             } else {
                 let s = String::from_utf8_lossy(&wp).into_owned();
-                delta_map.insert(s.clone(), SnapshotDelta::Delete { path: s });
+                if matches_filter(&s) {
+                    delta_map.insert(s.clone(), SnapshotDelta::Delete { path: s });
+                }
             }
         }
 
-        // Collect modified/added files from upper.
+        // Collect modified/added files (including tracked symlinks & LFS objects) from upper.
         for (up_path, is_dir) in view.uppers() {
             if is_dir {
                 continue;
             }
             let rel = String::from_utf8_lossy(&up_path).into_owned();
+            if let Some((mod_path, mod_commit)) = ctx.submodules.find_enclosing_module(store, &base_tree, &up_path)? {
+                if up_path.len() > mod_path.len() {
+                    if !ignore_submodules {
+                        let real = self.real(&up_path);
+                        if let Ok(meta) = fs::symlink_metadata(&real) {
+                            let sub_rel = &up_path[mod_path.len() + 1..];
+                            if let Some((sub_id, sub_tree)) =
+                                ctx.submodules.resolve_module_tree(store, &base_tree, 0, &mod_path, mod_commit)?
+                            {
+                                if let Some(sub_store) = ctx.submodules.store(sub_id) {
+                                    if let Some(sub_e) = sub_store.lookup_path(&sub_tree, sub_rel)? {
+                                        if !same_blob_content(&sub_store, &real, &meta, sub_e.kind, &sub_e.oid, sub_e.size)? {
+                                            let mp = String::from_utf8_lossy(&mod_path).into_owned();
+                                            if matches_filter(&mp) {
+                                                dirty_submodules.insert(mp);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Never patch files inside a 160000 submodule directory into the parent repo tree!
+                    continue;
+                }
+            }
+            if !matches_filter(&rel) {
+                continue;
+            }
             let real = self.real(&up_path);
             let Ok(meta) = fs::symlink_metadata(&real) else {
                 continue;
@@ -1341,52 +1732,96 @@ impl Workspace {
             if !tracked && ig.is_ignored(&rel, false) {
                 continue;
             }
-            // Admission rule: untracked/ignored symlinks were skipped above; tracked/non-ignored symlinks are rejected!
             if meta.file_type().is_symlink() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("admission rejected: tracked symlink `{rel}` is not allowed in giv (add it to .gitignore if local-only)"),
-                ));
+                if let Some(base_e) = &base_entry {
+                    if same_blob_content(store, &real, &meta, base_e.kind, &base_e.oid, base_e.size)? {
+                        delta_map.remove(&rel);
+                        continue;
+                    }
+                }
+                let target = fs::read_link(&real)?;
+                let target_bytes = target.as_os_str().as_bytes();
+                let blob_oid = store.write_blob(target_bytes)?;
+                let size = target_bytes.len() as u64;
+                delta_map.insert(
+                    rel.clone(),
+                    SnapshotDelta::Set {
+                        path: rel,
+                        executable: false,
+                        symlink: true,
+                        oid: blob_oid,
+                        size,
+                    },
+                );
+                continue;
             }
             if !meta.is_file() {
                 continue;
             }
             let executable = (meta.mode() & 0o100) != 0;
+            let is_lfs = lfs_rules.matches(&up_path);
             if let Some(base_e) = &base_entry {
-                if same_blob_content(store, &real, &meta, base_e.kind, &base_e.oid, base_e.size)? {
+                if same_blob_content_with_lfs(
+                    store,
+                    &real,
+                    &meta,
+                    base_e.kind,
+                    &base_e.oid,
+                    base_e.size,
+                    is_lfs,
+                )? {
                     delta_map.remove(&rel);
                     continue;
                 }
             }
-            let mut f = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&real)?;
-            if !f.metadata()?.file_type().is_file() {
-                continue;
-            }
-            let mut bytes = Vec::with_capacity(meta.len() as usize);
-            f.read_to_end(&mut bytes)?;
-            if up_path.ends_with(b"/.gitattributes") || up_path == b".gitattributes" {
-                let violations = admission::check_attributes_bytes(&rel, &bytes);
-                if !violations.is_empty() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("admission rejected: {}: {}", violations[0].path, violations[0].reason),
-                    ));
+            let (blob_oid, size) = if is_lfs {
+                let ptr = ctx.lfs.store_file(&real)?;
+                let ptr_bytes = lfs::format_pointer(&ptr.sha256, ptr.size);
+                let oid = store.write_blob(&ptr_bytes)?;
+                (oid, ptr_bytes.len() as u64)
+            } else {
+                let mut f = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(&real)?;
+                if !f.metadata()?.file_type().is_file() {
+                    continue;
                 }
-            }
-            let blob_oid = store.write_blob(&bytes)?;
-            let size = bytes.len() as u64;
+                let mut bytes = Vec::with_capacity(meta.len() as usize);
+                f.read_to_end(&mut bytes)?;
+                if up_path.ends_with(b"/.gitattributes") || up_path == b".gitattributes" {
+                    let violations = admission::check_attributes_bytes(&rel, &bytes);
+                    if !violations.is_empty() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("admission rejected: {}: {}", violations[0].path, violations[0].reason),
+                        ));
+                    }
+                }
+                let oid = store.write_blob(&bytes)?;
+                (oid, bytes.len() as u64)
+            };
             delta_map.insert(
                 rel.clone(),
                 SnapshotDelta::Set {
                     path: rel,
                     executable,
+                    symlink: false,
                     oid: blob_oid,
                     size,
                 },
             );
+        }
+
+        if !dirty_submodules.is_empty() {
+            let list: Vec<String> = dirty_submodules.into_iter().collect();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "read-only submodule(s) have modified tracked files: {} (revert them, commit inside the submodule repo, or pass --ignore-submodules / specific parent paths)",
+                    list.join(", ")
+                ),
+            ));
         }
 
         let changes: Vec<SnapshotDelta> = delta_map.into_values().collect();
@@ -1396,11 +1831,18 @@ impl Workspace {
                     SnapshotDelta::Set {
                         path,
                         executable,
+                        symlink,
                         oid,
                         size,
                     } => patches.push(TreePatch::Set {
                         path: path.as_bytes().to_vec(),
-                        kind: if *executable { EntryKind::Exec } else { EntryKind::File },
+                        kind: if *symlink {
+                            EntryKind::Link
+                        } else if *executable {
+                            EntryKind::Exec
+                        } else {
+                            EntryKind::File
+                        },
                         oid: *oid,
                         size: *size,
                     }),
@@ -1429,18 +1871,58 @@ impl Workspace {
 }
 
 pub fn same_blob_content(
-    _store: &ObjectStore,
+    store: &ObjectStore,
     real: &Path,
     meta: &fs::Metadata,
     kind: EntryKind,
     oid: &Oid,
     size: u64,
 ) -> io::Result<bool> {
-    if !matches!(kind, EntryKind::File | EntryKind::Exec) || !meta.is_file() || meta.len() != size {
+    same_blob_content_with_lfs(store, real, meta, kind, oid, size, false)
+}
+
+pub fn same_blob_content_with_lfs(
+    store: &ObjectStore,
+    real: &Path,
+    meta: &fs::Metadata,
+    kind: EntryKind,
+    oid: &Oid,
+    size: u64,
+    is_lfs: bool,
+) -> io::Result<bool> {
+    if kind == EntryKind::Link {
+        if !meta.file_type().is_symlink() {
+            return Ok(false);
+        }
+        let target = fs::read_link(real)?;
+        let tb = target.as_os_str().as_bytes();
+        if tb.len() as u64 != size {
+            return Ok(false);
+        }
+        let mut hash = Sha1::new();
+        hash.update(format!("blob {}\0", tb.len()).as_bytes());
+        hash.update(tb);
+        return Ok(hash.finalize()[..] == oid.as_bytes()[..]);
+    }
+    if !matches!(kind, EntryKind::File | EntryKind::Exec) || !meta.is_file() {
         return Ok(false);
     }
     let exec = (meta.mode() & 0o100) != 0;
     if exec != (kind == EntryKind::Exec) {
+        return Ok(false);
+    }
+    if is_lfs && (64..=1024).contains(&size) {
+        if let Ok(raw) = store.blob(oid) {
+            if let Some(ptr) = lfs::parse_pointer(&raw) {
+                if meta.len() != ptr.size {
+                    return Ok(false);
+                }
+                let (actual_sha, _) = lfs::sha256_file(real)?;
+                return Ok(actual_sha == ptr.sha256);
+            }
+        }
+    }
+    if meta.len() != size {
         return Ok(false);
     }
     let mut hash = Sha1::new();
@@ -1463,23 +1945,55 @@ pub fn same_blob_content(
     Ok(hash.finalize()[..] == oid.as_bytes()[..])
 }
 
-/// Materializes an immutable tree into `dest` in parallel (for remote HFAI / hermetic builds).
-pub fn materialize_tree(store: &ObjectStore, root_tree: &Oid, dest: &Path, threads: usize) -> io::Result<usize> {
+/// Materializes an immutable tree into `dest` in parallel (for remote HFAI / hermetic builds),
+/// expanding initialized submodules and local LFS objects transparently when present.
+pub fn materialize_tree_with_ctx(
+    ctx: &ReadCtx<'_>,
+    root_tree: &Oid,
+    dest: &Path,
+    threads: usize,
+) -> io::Result<usize> {
+    materialize_tree_rec(ctx, 0, root_tree, dest, threads)
+}
+
+fn materialize_tree_rec(
+    ctx: &ReadCtx<'_>,
+    store_id: u16,
+    root_tree: &Oid,
+    dest: &Path,
+    threads: usize,
+) -> io::Result<usize> {
     fs::create_dir_all(dest)?;
+    let sub_arc = if store_id == 0 {
+        None
+    } else {
+        ctx.submodules.store(store_id)
+    };
+    let store: &ObjectStore = sub_arc.as_deref().unwrap_or(ctx.store);
     let mut files = Vec::new();
     store.list_files(root_tree, b"", &mut files)?;
 
-    // Create all parent directories upfront to avoid parallel mkdir races.
     let mut dirs: HashSet<Vec<u8>> = HashSet::new();
-    for (path, _) in &files {
+    let mut modules: Vec<(Vec<u8>, Oid)> = Vec::new();
+    for (path, entry) in &files {
         let parent = split(path).0;
         if !parent.is_empty() {
             dirs.insert(parent.to_vec());
+        }
+        if entry.kind == EntryKind::Module {
+            modules.push((path.clone(), entry.oid));
         }
     }
     for d in &dirs {
         fs::create_dir_all(dest.join(OsStr::from_bytes(d)))?;
     }
+
+    let lfs_rules = if store_id == 0 {
+        ctx.lfs.rules_for_tree(store, root_tree)?
+    } else {
+        Arc::new(lfs::LfsRules::empty())
+    };
+    let lfs_active = lfs_rules.is_active();
 
     let workers = threads.clamp(1, 32).min(files.len().max(1));
     let chunk = files.len().div_ceil(workers).max(1);
@@ -1487,6 +2001,7 @@ pub fn materialize_tree(store: &ObjectStore, root_tree: &Oid, dest: &Path, threa
         let handles: Vec<_> = files
             .chunks(chunk)
             .map(|part| {
+                let lfs_rules_ref = &lfs_rules;
                 scope.spawn(move || {
                     for (path, entry) in part {
                         let out = dest.join(OsStr::from_bytes(path));
@@ -1494,20 +2009,37 @@ pub fn materialize_tree(store: &ObjectStore, root_tree: &Oid, dest: &Path, threa
                             make_dir(&out, true)?;
                             continue;
                         }
-                        let data = store.blob(&entry.oid)?;
                         if entry.kind == EntryKind::Link {
+                            let data = store.blob(&entry.oid)?;
                             std::os::unix::fs::symlink(OsStr::from_bytes(&data), &out)?;
-                        } else {
-                            let mode = if entry.kind == EntryKind::Exec { 0o755 } else { 0o644 };
-                            let mut f = OpenOptions::new()
-                                .create(true)
-                                .write(true)
-                                .truncate(true)
-                                .mode(mode)
-                                .open(&out)?;
-                            f.write_all(&data)?;
-                            f.set_permissions(fs::Permissions::from_mode(mode))?;
+                            continue;
                         }
+                        let mode = if entry.kind == EntryKind::Exec { 0o755 } else { 0o644 };
+                        if lfs_active && lfs_rules_ref.matches(path) {
+                            if let Some(ptr) = ctx.lfs.resolve_pointer(store, root_tree, path, &entry.oid, entry.size) {
+                                if let Some(src_path) = ctx.lfs.object_path(&ptr.sha256) {
+                                    let mut src = File::open(src_path)?;
+                                    let mut f = OpenOptions::new()
+                                        .create(true)
+                                        .write(true)
+                                        .truncate(true)
+                                        .mode(mode)
+                                        .open(&out)?;
+                                    io::copy(&mut src, &mut f)?;
+                                    f.set_permissions(fs::Permissions::from_mode(mode))?;
+                                    continue;
+                                }
+                            }
+                        }
+                        let data = store.blob(&entry.oid)?;
+                        let mut f = OpenOptions::new()
+                            .create(true)
+                            .write(true)
+                            .truncate(true)
+                            .mode(mode)
+                            .open(&out)?;
+                        f.write_all(&data)?;
+                        f.set_permissions(fs::Permissions::from_mode(mode))?;
                     }
                     Ok(())
                 })
@@ -1521,7 +2053,17 @@ pub fn materialize_tree(store: &ObjectStore, root_tree: &Oid, dest: &Path, threa
     for r in results {
         r?;
     }
-    Ok(files.len())
+
+    let mut total = files.len();
+    for (mod_path, mod_commit) in modules {
+        if let Some((child_id, child_tree)) =
+            ctx.submodules.resolve_module_tree(ctx.store, root_tree, store_id, &mod_path, mod_commit)?
+        {
+            let sub_dest = dest.join(OsStr::from_bytes(&mod_path));
+            total += materialize_tree_rec(ctx, child_id, &child_tree, &sub_dest, threads)?;
+        }
+    }
+    Ok(total)
 }
 
 #[cfg(test)]
@@ -1535,7 +2077,7 @@ mod tests {
             let mut n1 = Nodes::new(1, paths.clone());
             let id_a = n1.enter(b"src/alpha.rs");
             // Orphan the natural key for `src/alpha.rs`, then re-insert `src/alpha.rs` so linear probing assigns a non-natural key!
-            n1.set_orphan(id_a, Orphan::Blob(Low { kind: EntryKind::File, oid: Oid::ZERO, size: 0 }));
+            n1.set_orphan(id_a, Orphan::Blob(Low::main(EntryKind::File, Oid::ZERO, 0)));
             let id_a2 = n1.enter(b"src/alpha.rs");
             assert_ne!(id_a, id_a2);
             assert_eq!(n1.peek(b"src/alpha.rs"), Some(id_a2));

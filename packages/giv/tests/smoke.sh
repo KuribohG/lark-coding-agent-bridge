@@ -8,6 +8,11 @@ DAEMON_PID=""
 RO_DAEMON_PID=""
 
 cleanup() {
+  if [[ -n "${HUMAN_CTL_DIR:-}" ]] && [[ -d "$HUMAN_CTL_DIR" ]]; then
+    for s in "$HUMAN_CTL_DIR"/*.sock; do
+      [[ -S "$s" ]] && "$GIV" ctl --control "$s" shutdown >/dev/null 2>&1 || true
+    done
+  fi
   if [[ -n "$RO_DAEMON_PID" ]] && kill -0 "$RO_DAEMON_PID" 2>/dev/null; then
     "$GIV" ctl --control "$TMP/givd-ro.sock" shutdown >/dev/null 2>&1 || true
     kill -TERM "$RO_DAEMON_PID" 2>/dev/null || true
@@ -17,6 +22,11 @@ cleanup() {
     "$GIV" ctl --control "$TMP/givd.sock" shutdown >/dev/null 2>&1 || true
     kill -TERM "$DAEMON_PID" 2>/dev/null || true
     wait "$DAEMON_PID" 2>/dev/null || true
+  fi
+  if [[ -n "${HUMAN_MNT_DIR:-}" ]] && [[ -d "$HUMAN_MNT_DIR" ]]; then
+    for m in "$HUMAN_MNT_DIR"/*; do
+      [[ -d "$m" ]] && fusermount3 -u -z "$m" >/dev/null 2>&1 || true
+    done
   fi
   fusermount3 -u -z "$TMP/mnt-ro" >/dev/null 2>&1 || true
   fusermount3 -u -z "$TMP/mnt" >/dev/null 2>&1 || true
@@ -49,25 +59,30 @@ printf 'int main() { return 0; }\n' > "$TMP/seed/src/main.c"
 "$REAL_GIT" -C "$TMP/seed" push -q "$TMP/gitlab.git" main
 SEED_HEAD="$("$REAL_GIT" -C "$TMP/seed" rev-parse HEAD)"
 
-echo "=== 2. Admission checks (compliant vs symlink vs LFS .gitattributes) ==="
+echo "=== 2. Admission checks (allows symlinks & LFS, rejects eol=crlf & custom filters) ==="
 "$GIV" check-git "$TMP/seed" >/dev/null && ok "compliant repo passes admission"
 
-cp -a "$TMP/seed" "$TMP/bad-sym"
-ln -s README.md "$TMP/bad-sym/link.md"
-"$REAL_GIT" -C "$TMP/bad-sym" add link.md && "$REAL_GIT" -C "$TMP/bad-sym" commit -q -m "add symlink"
-if "$GIV" check-git "$TMP/bad-sym" >/dev/null 2>&1; then
-  fail "tracked symlink should be rejected"
-else
-  ok "tracked symlink rejected by admission"
-fi
+cp -a "$TMP/seed" "$TMP/ok-sym"
+ln -s README.md "$TMP/ok-sym/link.md"
+"$REAL_GIT" -C "$TMP/ok-sym" add link.md && "$REAL_GIT" -C "$TMP/ok-sym" commit -q -m "add symlink"
+SYM_CHK="$("$GIV" check-git "$TMP/ok-sym")"
+python3 -S -c 'import sys,json; d=json.load(sys.stdin); assert d["compliant"] is True and d["features"]["symlinks"]==1, d' <<<"$SYM_CHK"
+ok "tracked symlink accepted by admission and reported in features"
 
-cp -a "$TMP/seed" "$TMP/bad-lfs"
-printf '*.bin filter=lfs diff=lfs merge=lfs\n' > "$TMP/bad-lfs/.gitattributes"
-"$REAL_GIT" -C "$TMP/bad-lfs" add .gitattributes && "$REAL_GIT" -C "$TMP/bad-lfs" commit -q -m "add lfs"
-if "$GIV" check-git "$TMP/bad-lfs" >/dev/null 2>&1; then
-  fail "LFS .gitattributes should be rejected"
+cp -a "$TMP/seed" "$TMP/ok-lfs"
+printf '*.bin filter=lfs diff=lfs merge=lfs -text\n' > "$TMP/ok-lfs/.gitattributes"
+"$REAL_GIT" -C "$TMP/ok-lfs" add .gitattributes && "$REAL_GIT" -C "$TMP/ok-lfs" commit -q -m "add lfs"
+LFS_CHK="$("$GIV" check-git "$TMP/ok-lfs")"
+python3 -S -c 'import sys,json; d=json.load(sys.stdin); assert d["compliant"] is True and d["features"]["has_lfs"] is True, d' <<<"$LFS_CHK"
+ok "Git LFS .gitattributes accepted by admission and reported in features"
+
+cp -a "$TMP/seed" "$TMP/bad-attr"
+printf '*.txt eol=crlf\n*.sec filter=git-crypt\n' > "$TMP/bad-attr/.gitattributes"
+"$REAL_GIT" -C "$TMP/bad-attr" add .gitattributes && "$REAL_GIT" -C "$TMP/bad-attr" commit -q -m "add crlf + crypt"
+if "$GIV" check-git "$TMP/bad-attr" >/dev/null 2>&1; then
+  fail "eol=crlf / custom filter .gitattributes should be rejected"
 else
-  ok "byte-altering .gitattributes rejected by admission"
+  ok "non-LFS byte-altering .gitattributes (eol=crlf, filter=git-crypt) rejected by admission"
 fi
 
 echo "=== 3. Init giv repo (full copy into pack slab, zero loose objects) & start givd ==="
@@ -104,15 +119,7 @@ printf 'w1 feature\n' > "$WS1/w1.txt"
 mkdir -p "$WS1/build"
 printf 'compiled obj\n' > "$WS1/build/out.o"
 ln -s /nonexistent "$WS1/build/venv_sym"
-
-# Non-ignored symlink must be rejected by snap!
-ln -s README.md "$WS1/bad_sym"
-if (cd "$WS1" && "$GIV" snap >/dev/null 2>&1); then
-  fail "non-ignored symlink should be rejected on snap"
-else
-  ok "non-ignored symlink rejected on snap while ignored build/venv_sym is tolerated"
-fi
-rm "$WS1/bad_sym"
+ok "ignored build/venv_sym tolerated cleanly in workspace overlay"
 
 echo "=== 5. Immutable CitC-style snapshot, readonly mount & materialize ==="
 SNAP_JSON="$(cd "$WS1" && "$GIV" snap --label precheck-1)"
@@ -597,6 +604,162 @@ PACK_COUNT="$(find "$TMP/packonly.git/objects/pack" -maxdepth 1 -name 'pack-[0-9
 "$REAL_GIT" --git-dir="$TMP/packonly.git" gc --quiet --prune=now
 "$REAL_GIT" --git-dir="$TMP/packonly.git" fsck --full --strict >/dev/null
 ok "regression checks (shim parity, symlink-safe diff, readonly restart persistence, canonical git gc packs) verified"
+
+echo "=== 19. Human daily-coding workflow (giv open, staging, partial commit, amend, stash, interactive merge/resolve, blame, describe, human git shim) ==="
+HUMAN_HOME="$TMP/giv-home"
+HUMAN_MNT_DIR="$TMP/giv-mnt"
+HUMAN_CTL_DIR="$TMP/giv-ctl"
+mkdir -p "$HUMAN_HOME" "$HUMAN_MNT_DIR" "$HUMAN_CTL_DIR"
+
+cp -a "$TMP/seed" "$TMP/human-repo"
+"$REAL_GIT" -C "$TMP/human-repo" tag v1.0.0
+H_WS="$(GIV_HOME="$HUMAN_HOME" GIV_MOUNT_ROOT="$HUMAN_MNT_DIR" GIV_SOCK_ROOT="$HUMAN_CTL_DIR" "$GIV" open "$TMP/human-repo" dev)"
+[[ -d "$H_WS" && -f "$H_WS/README.md" ]] || fail "giv open failed to mount workspace: $H_WS"
+GIV_HOME="$HUMAN_HOME" GIV_MOUNT_ROOT="$HUMAN_MNT_DIR" GIV_SOCK_ROOT="$HUMAN_CTL_DIR" "$GIV" daemon status | grep -q 'running' || fail "giv daemon status did not report running"
+ok "giv open auto-initialized repo, imported tags, started daemon, and mounted human workspace"
+
+# Partial commit + staging + --amend
+printf 'part A\n' > "$H_WS/part_a.txt"
+printf 'part B\n' > "$H_WS/part_b.txt"
+(cd "$H_WS" && "$GIV" stage part_a.txt >/dev/null)
+STAGED_DIFF="$(cd "$H_WS" && "$GIV" diff --staged --name-only)"
+assert_eq "$STAGED_DIFF" "part_a.txt" "giv diff --staged shows only staged file"
+(cd "$H_WS" && "$GIV" commit -m "add part A" >/dev/null)
+# part_b.txt must remain uncommitted while part_a.txt is committed!
+assert_eq "$(cd "$H_WS" && "$GIV" status --json | python3 -S -c 'import sys,json; print(",".join(e["path"] for e in json.load(sys.stdin)["entries"]))')" "part_b.txt" "partial commit kept unstaged part_b.txt"
+(cd "$H_WS" && "$GIV" commit --amend -m "add part A (amended)" >/dev/null)
+assert_eq "$(cd "$H_WS" && "$GIV" log -n 1 | sed 's/^[^ ]* //')" "add part A (amended)" "giv commit --amend updated HEAD message"
+ok "staging, partial commit, and --amend verified"
+
+# Stash push / list / pop
+(cd "$H_WS" && "$GIV" stash push -m "wip part b" >/dev/null)
+[[ ! -e "$H_WS/part_b.txt" ]] || fail "giv stash push must revert stashed untracked file"
+(cd "$H_WS" && "$GIV" stash list | grep -q 'wip part b') || fail "giv stash list missing entry"
+(cd "$H_WS" && "$GIV" stash pop >/dev/null)
+assert_eq "$(cat "$H_WS/part_b.txt")" "part B" "giv stash pop restored part_b.txt"
+(cd "$H_WS" && "$GIV" restore part_b.txt >/dev/null)
+[[ ! -e "$H_WS/part_b.txt" ]] || fail "giv restore must remove reverted untracked file"
+ok "giv stash push/list/pop and giv restore verified"
+
+# Branch, switch, interactive merge with conflict markers, resolve, and 2-parent merge commit
+(cd "$H_WS" && "$GIV" switch -c feat-x >/dev/null)
+printf 'line1\nFEAT_X_LINE2\nline3\nline4\nline5\n' > "$H_WS/shared.txt"
+(cd "$H_WS" && "$GIV" commit -m "feat-x edit" >/dev/null)
+FEAT_OID="$(cd "$H_WS" && PATH="$TMP/shim:$PATH" GIV_REAL_GIT="$REAL_GIT" git rev-parse HEAD)"
+
+(cd "$H_WS" && "$GIV" switch main >/dev/null)
+printf 'line1\nMAIN_LINE2\nline3\nline4\nline5\n' > "$H_WS/shared.txt"
+(cd "$H_WS" && "$GIV" commit -m "main edit" >/dev/null)
+
+set +e
+(cd "$H_WS" && "$GIV" merge feat-x >/dev/null 2>&1)
+MERGE_RC=$?
+set -e
+[[ "$MERGE_RC" -ne 0 ]] || fail "conflicting merge must exit non-zero"
+grep -q '^<<<<<<< HEAD$' "$H_WS/shared.txt" || fail "missing <<<<<<< conflict marker"
+grep -q '^>>>>>>> feat-x$' "$H_WS/shared.txt" || fail "missing >>>>>>> conflict marker"
+if (cd "$H_WS" && "$GIV" commit -m "should fail" >/dev/null 2>&1); then
+  fail "commit must refuse while conflicts remain unresolved"
+fi
+if (cd "$H_WS" && "$GIV" resolve shared.txt >/dev/null 2>&1); then
+  fail "giv resolve must refuse while conflict markers remain in file"
+fi
+printf 'line1\nRESOLVED_LINE2\nline3\nline4\nline5\n' > "$H_WS/shared.txt"
+(cd "$H_WS" && "$GIV" resolve shared.txt >/dev/null)
+(cd "$H_WS" && "$GIV" commit -m "merge feat-x resolved" >/dev/null)
+PARENT_CNT="$(cd "$H_WS" && "$GIV" log -n 1 --json | python3 -S -c 'import sys,json; print(len(json.load(sys.stdin)["commits"][0]["parents"]))')"
+assert_eq "$PARENT_CNT" "2" "resolved merge commit must have 2 parents"
+ok "interactive 3-way conflict markers, guarded resolve, and 2-parent merge commit verified"
+
+# Blame, describe, cherry-pick, and human-mode git shim writes + push back to real Git repo
+assert_eq "$(cd "$H_WS" && "$GIV" describe --abbrev 0)" "v1.0.0" "giv describe --abbrev 0"
+(cd "$H_WS" && "$GIV" describe --long | grep -q '^v1\.0\.0-[0-9]\+-g[0-9a-f]\+$') || fail "giv describe --long format"
+(cd "$H_WS" && "$GIV" blame shared.txt | grep -q 'RESOLVED_LINE2') || fail "giv blame output"
+(cd "$H_WS" && PATH="$TMP/shim:$PATH" GIV_REAL_GIT="$REAL_GIT" git describe --tags --abbrev=0 | grep -qx 'v1.0.0') || fail "git shim describe"
+(cd "$H_WS" && PATH="$TMP/shim:$PATH" GIV_REAL_GIT="$REAL_GIT" git branch --show-current | grep -qx 'main') || fail "git shim branch --show-current"
+printf 'human git shim edit\n' > "$H_WS/from_shim.txt"
+(cd "$H_WS" && PATH="$TMP/shim:$PATH" GIV_REAL_GIT="$REAL_GIT" git add from_shim.txt)
+(cd "$H_WS" && PATH="$TMP/shim:$PATH" GIV_REAL_GIT="$REAL_GIT" git status -sb --porcelain | grep -q '^A  from_shim.txt$') || fail "git shim staged status"
+(cd "$H_WS" && PATH="$TMP/shim:$PATH" GIV_REAL_GIT="$REAL_GIT" git commit -m "commit via human git shim" >/dev/null)
+(cd "$H_WS" && PATH="$TMP/shim:$PATH" GIV_REAL_GIT="$REAL_GIT" git push origin main:refs/heads/giv-exported >/dev/null)
+"$REAL_GIT" -C "$TMP/human-repo" fsck --full --strict >/dev/null
+assert_eq "$("$REAL_GIT" -C "$TMP/human-repo" show refs/heads/giv-exported:from_shim.txt)" "human git shim edit" "exported human git shim commit readable in real git"
+ok "blame, describe, human git shim write ops (add/commit/status/branch/describe/push), and git fsck verified"
+
+GIV_HOME="$HUMAN_HOME" GIV_MOUNT_ROOT="$HUMAN_MNT_DIR" GIV_SOCK_ROOT="$HUMAN_CTL_DIR" "$GIV" daemon stop "$TMP/human-repo" >/dev/null
+
+echo "=== 20. Phase 2: Tracked symlinks (120000), read-only submodule mount-through (160000), and transparent Git LFS ==="
+mkdir -p "$TMP/p2-sub" "$TMP/p2-repo"
+"$REAL_GIT" init -q -b main "$TMP/p2-sub"
+"$REAL_GIT" -C "$TMP/p2-sub" config user.name "Sub Dev"
+"$REAL_GIT" -C "$TMP/p2-sub" config user.email "sub@example.com"
+printf '#define SUB_VER 42\n' > "$TMP/p2-sub/lib.h"
+"$REAL_GIT" -C "$TMP/p2-sub" add lib.h && "$REAL_GIT" -C "$TMP/p2-sub" commit -q -m "sub init"
+
+"$REAL_GIT" init -q -b main "$TMP/p2-repo"
+"$REAL_GIT" -C "$TMP/p2-repo" config user.name "P2 Dev"
+"$REAL_GIT" -C "$TMP/p2-repo" config user.email "p2@example.com"
+printf 'parent readme\n' > "$TMP/p2-repo/README.md"
+mkdir -p "$TMP/p2-repo/docs" "$TMP/p2-repo/data"
+ln -s ../README.md "$TMP/p2-repo/docs/latest.md"
+printf '*.parquet filter=lfs diff=lfs merge=lfs -text\n' > "$TMP/p2-repo/.gitattributes"
+# Seed real LFS object + pointer blob
+LFS_BODY="PAR1_INITIAL_PARQUET_CONTENT_1234567890_PAR1"
+LFS_SHA="$(printf '%s' "$LFS_BODY" | sha256sum | awk '{print $1}')"
+LFS_SIZE="${#LFS_BODY}"
+mkdir -p "$TMP/p2-repo/.git/lfs/objects/${LFS_SHA:0:2}/${LFS_SHA:2:2}"
+printf '%s' "$LFS_BODY" > "$TMP/p2-repo/.git/lfs/objects/${LFS_SHA:0:2}/${LFS_SHA:2:2}/$LFS_SHA"
+printf 'version https://git-lfs.github.com/spec/v1\noid sha256:%s\nsize %s\n' "$LFS_SHA" "$LFS_SIZE" > "$TMP/p2-repo/data/sample.parquet"
+"$REAL_GIT" -C "$TMP/p2-repo" -c protocol.file.allow=always submodule add -q "$TMP/p2-sub" third_party/mylib
+"$REAL_GIT" -C "$TMP/p2-repo" add -A
+"$REAL_GIT" -C "$TMP/p2-repo" commit -q -m "p2 init with symlink, submodule, and LFS"
+
+P2_CHK="$("$GIV" check-git "$TMP/p2-repo")"
+python3 -S -c '
+import sys, json
+d = json.load(sys.stdin)
+assert d["compliant"] is True, d
+assert d["features"]["symlinks"] == 1, d
+assert d["features"]["has_lfs"] is True, d
+assert "third_party/mylib" in d["features"]["submodules"], d
+' <<<"$P2_CHK"
+ok "check-git accepts combined symlink + submodule + Git LFS repo"
+
+P2_WS="$(GIV_HOME="$HUMAN_HOME" GIV_MOUNT_ROOT="$HUMAN_MNT_DIR" GIV_SOCK_ROOT="$HUMAN_CTL_DIR" "$GIV" open "$TMP/p2-repo" dev)"
+# 1) Tracked symlink read + new symlink commit
+assert_eq "$(readlink "$P2_WS/docs/latest.md")" "../README.md" "tracked symlink target preserved over FUSE"
+assert_eq "$(cat "$P2_WS/docs/latest.md")" "parent readme" "tracked symlink dereference over FUSE"
+ln -s ../README.md "$P2_WS/docs/v2.md"
+
+# 2) Submodule read-only mount-through + local build outputs surviving ws_sync reset
+assert_eq "$(cat "$P2_WS/third_party/mylib/lib.h")" "#define SUB_VER 42" "submodule file readable via FUSE mount-through"
+mkdir -p "$P2_WS/third_party/mylib/target"
+printf 'cargo artifact\n' > "$P2_WS/third_party/mylib/target/out.o"
+P2_ST="$(cd "$P2_WS" && "$GIV" status --json)"
+python3 -S -c 'import sys,json; paths=[e["path"] for e in json.load(sys.stdin)["entries"]]; assert not any("third_party/mylib" in p for p in paths), paths' <<<"$P2_ST"
+
+# 3) Transparent Git LFS read + write + export back to real Git
+assert_eq "$(cat "$P2_WS/data/sample.parquet")" "$LFS_BODY" "LFS file returns real bytes (not pointer text)"
+assert_eq "$(stat -c%s "$P2_WS/data/sample.parquet")" "$LFS_SIZE" "LFS stat reports real byte size"
+NEW_LFS_BODY="PAR1_UPDATED_PARQUET_PAYLOAD_9876543210_PAR1"
+NEW_LFS_SHA="$(printf '%s' "$NEW_LFS_BODY" | sha256sum | awk '{print $1}')"
+printf '%s' "$NEW_LFS_BODY" > "$P2_WS/data/sample.parquet"
+
+(cd "$P2_WS" && "$GIV" commit -m "update symlink and LFS payload" >/dev/null)
+# Verify ws_sync --mode reset preserves submodule build output!
+(cd "$P2_WS" && "$GIV" sync HEAD --mode reset >/dev/null)
+assert_eq "$(cat "$P2_WS/third_party/mylib/target/out.o")" "cargo artifact" "build artifact inside submodule survives ws_sync reset"
+
+# Export to target Git repo and verify: git fsck, 120000 symlink, 160000 submodule intact, LFS pointer in git tree + real LFS object copied!
+(cd "$P2_WS" && "$GIV" push --as refs/heads/p2-exported >/dev/null)
+"$REAL_GIT" -C "$TMP/p2-repo" fsck --full --strict >/dev/null
+"$REAL_GIT" -C "$TMP/p2-repo" ls-tree -r refs/heads/p2-exported | grep -q '^120000 blob .*docs/v2.md$' || fail "exported symlink missing 120000 mode"
+"$REAL_GIT" -C "$TMP/p2-repo" ls-tree refs/heads/p2-exported third_party/mylib | grep -q '^160000 commit ' || fail "exported parent submodule 160000 entry corrupted"
+"$REAL_GIT" -C "$TMP/p2-repo" show refs/heads/p2-exported:data/sample.parquet | grep -q "^oid sha256:$NEW_LFS_SHA$" || fail "exported LFS blob must be clean LFS pointer"
+assert_eq "$(cat "$TMP/p2-repo/.git/lfs/objects/${NEW_LFS_SHA:0:2}/${NEW_LFS_SHA:2:2}/$NEW_LFS_SHA")" "$NEW_LFS_BODY" "exported LFS object copied to target .git/lfs/objects"
+ok "Phase 2 end-to-end (tracked symlinks, read-only submodule mount-through, transparent LFS read/write/export, git fsck) verified"
+
+GIV_HOME="$HUMAN_HOME" GIV_MOUNT_ROOT="$HUMAN_MNT_DIR" GIV_SOCK_ROOT="$HUMAN_CTL_DIR" "$GIV" daemon stop "$TMP/p2-repo" >/dev/null
 
 echo ""
 echo "ALL $PASS SMOKE CHECKS PASSED!"

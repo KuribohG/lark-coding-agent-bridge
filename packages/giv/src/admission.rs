@@ -1,9 +1,11 @@
 //! Repository admission policy verifier.
 //!
-//! Enforces the settled giv repository contract on the active tree (not history):
-//! - No submodule entries (`160000`)
-//! - No tracked symlinks (`120000`) — untracked/ignored symlinks in workspaces are tolerated
-//! - No byte-transforming `.gitattributes` rules (`filter=`, `eol=crlf`, `ident`, `working-tree-encoding=`)
+//! Enforces the giv repository contract on the active tree (not history):
+//! - Regular files, executables, directories, tracked symlinks (`120000`), and submodules (`160000`)
+//!   are supported natively (submodules are mounted read-only via `SubmoduleRegistry`, LFS objects
+//!   are served transparently via `LfsStore`).
+//! - Byte-transforming `.gitattributes` rules other than `filter=lfs` (`filter=<other>`, `eol=crlf`,
+//!   `ident`, `working-tree-encoding=`) are rejected because they break 1:1 raw blob parity.
 
 use crate::oid::Oid;
 use crate::store::{EntryKind, ObjectStore};
@@ -16,7 +18,15 @@ pub struct Violation {
     pub reason: String,
 }
 
-/// Checks `.gitattributes` bytes for byte-altering attributes that break 1:1 raw blob parity.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct TreeFeatures {
+    pub submodules: Vec<String>,
+    pub symlinks: usize,
+    pub has_lfs: bool,
+}
+
+/// Checks `.gitattributes` bytes for unsupported byte-altering attributes.
+/// `filter=lfs` is supported natively by `LfsStore`; other filters/encodings/CRLF transforms are rejected.
 pub fn check_attributes_bytes(rel_path: &str, data: &[u8]) -> Vec<Violation> {
     let mut out = Vec::new();
     let text = String::from_utf8_lossy(data);
@@ -27,7 +37,7 @@ pub fn check_attributes_bytes(rel_path: &str, data: &[u8]) -> Vec<Violation> {
         }
         for tok in line.split_whitespace().skip(1) {
             let lower = tok.to_ascii_lowercase();
-            let bad = lower.starts_with("filter=")
+            let bad = (lower.starts_with("filter=") && lower != "filter=lfs")
                 || lower == "ident"
                 || lower == "eol=crlf"
                 || lower.starts_with("working-tree-encoding=");
@@ -42,11 +52,31 @@ pub fn check_attributes_bytes(rel_path: &str, data: &[u8]) -> Vec<Violation> {
     out
 }
 
+/// Returns true if `.gitattributes` bytes declare any `filter=lfs` pattern.
+pub fn has_lfs_attribute(data: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(data);
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line
+            .split_whitespace()
+            .skip(1)
+            .any(|tok| tok.eq_ignore_ascii_case("filter=lfs"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Verifies an entire tree stored in `ObjectStore` against giv admission rules.
 #[allow(dead_code)]
 pub fn verify_tree(store: &ObjectStore, root_tree: &Oid) -> io::Result<Vec<Violation>> {
     let mut violations = Vec::new();
-    walk_tree(store, root_tree, b"", &mut violations)?;
+    let mut features = TreeFeatures::default();
+    walk_tree(store, root_tree, b"", &mut violations, &mut features)?;
     Ok(violations)
 }
 
@@ -55,6 +85,7 @@ fn walk_tree(
     tree_oid: &Oid,
     prefix: &[u8],
     out: &mut Vec<Violation>,
+    features: &mut TreeFeatures,
 ) -> io::Result<()> {
     let tree = store.tree(tree_oid)?;
     for entry in &tree.entries {
@@ -67,23 +98,20 @@ fn walk_tree(
         let rel = String::from_utf8_lossy(&path).into_owned();
         match entry.kind {
             EntryKind::Module => {
-                out.push(Violation {
-                    path: rel,
-                    reason: "submodule entry (160000) is not supported in giv".into(),
-                });
+                features.submodules.push(rel);
             }
             EntryKind::Link => {
-                out.push(Violation {
-                    path: rel,
-                    reason: "tracked symlink (120000) is not supported in giv".into(),
-                });
+                features.symlinks += 1;
             }
             EntryKind::Dir => {
-                walk_tree(store, &entry.oid, &path, out)?;
+                walk_tree(store, &entry.oid, &path, out, features)?;
             }
             EntryKind::File | EntryKind::Exec => {
                 if entry.name.as_ref() == b".gitattributes" {
                     let bytes = store.blob(&entry.oid)?;
+                    if has_lfs_attribute(&bytes) {
+                        features.has_lfs = true;
+                    }
                     out.extend(check_attributes_bytes(&rel, &bytes));
                 }
             }
@@ -97,13 +125,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_lfs_and_crlf_allows_merge_driver() {
-        let ok = check_attributes_bytes(".gitattributes", b"*.json merge=regen\n*.c text\n");
-        assert!(ok.is_empty());
+    fn allows_lfs_and_merge_driver_rejects_crlf_ident_and_custom_filters() {
+        let ok = check_attributes_bytes(
+            ".gitattributes",
+            b"*.json merge=regen\n*.c text\n*.parquet filter=lfs diff=lfs merge=lfs -text\n",
+        );
+        assert!(ok.is_empty(), "unexpected violations: {ok:?}");
+        assert!(has_lfs_attribute(b"*.parquet filter=lfs diff=lfs\n"));
+        assert!(!has_lfs_attribute(b"*.c text\n"));
+
         let bad = check_attributes_bytes(
             ".gitattributes",
-            b"*.parquet filter=lfs diff=lfs merge=lfs\n*.bat eol=crlf\n",
+            b"*.bin filter=crypt\n*.bat eol=crlf\n*.txt ident\n*.win working-tree-encoding=UTF-16\n",
         );
-        assert_eq!(bad.len(), 2);
+        assert_eq!(bad.len(), 4);
     }
 }

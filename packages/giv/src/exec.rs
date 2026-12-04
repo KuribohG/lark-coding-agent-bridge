@@ -16,9 +16,11 @@
 
 use crate::daemon::rpc_call;
 use crate::git_shim;
+use crate::lfs::LfsStore;
 use crate::meta::{now_unix, process_nonce, MetaStore, Observation};
 use crate::store::ObjectStore;
-use crate::workspace::materialize_tree;
+use crate::submodule::SubmoduleRegistry;
+use crate::workspace::{materialize_tree_with_ctx, ReadCtx};
 use serde_json::{json, Value};
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -232,6 +234,13 @@ pub fn run_exec(opts: ExecOptions) -> io::Result<i32> {
     let meta = MetaStore::open_readonly(&repo_dir)?;
     let base_git = meta.config().base_git_dir.map(PathBuf::from);
     let store = ObjectStore::open_readonly(&repo_dir.join("objects"), base_git.as_deref())?;
+    let submodules = SubmoduleRegistry::open(Some(&repo_dir), base_git.as_deref());
+    let lfs = LfsStore::open(Some(&repo_dir), base_git.as_deref());
+    let read_ctx = ReadCtx {
+        store: &store,
+        submodules: &submodules,
+        lfs: &lfs,
+    };
 
     let (commit_oid, tree_oid, snapshot_id) = if let Some(sid) = &opts.snapshot_id {
         let snap = meta.get_snapshot(sid).ok_or_else(|| {
@@ -446,14 +455,14 @@ pub fn run_exec(opts: ExecOptions) -> io::Result<i32> {
                     guard.daemon_sock = None;
                     guard.ws_name = None;
                     let src_dir = tmp_root.join("src");
-                    materialize_tree(&store, &tree_oid, &src_dir, opts.threads)?;
+                    materialize_tree_with_ctx(&read_ctx, &tree_oid, &src_dir, opts.threads)?;
                     (src_dir, "materialize")
                 }
                 Err(e) => return Err(e),
             }
         } else {
             let src_dir = tmp_root.join("src");
-            materialize_tree(&store, &tree_oid, &src_dir, opts.threads)?;
+            materialize_tree_with_ctx(&read_ctx, &tree_oid, &src_dir, opts.threads)?;
             (src_dir, "materialize")
         }
     };

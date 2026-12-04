@@ -103,12 +103,26 @@ pub enum SnapshotDelta {
     Set {
         path: String,
         executable: bool,
+        #[serde(default)]
+        symlink: bool,
         oid: Oid,
         size: u64,
     },
     Delete {
         path: String,
     },
+}
+
+/// A named stash backed by an immutable snapshot (O(changed), zero loose objects).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StashEntry {
+    pub id: String,
+    pub workspace: String,
+    pub base_commit: Oid,
+    pub base_tree: Oid,
+    pub snapshot_id: String,
+    pub message: String,
+    pub created_at: i64,
 }
 
 /// CitC-style immutable snapshot: globally readable by any local or remote worker/verifier.
@@ -200,6 +214,8 @@ enum MetaEvent {
     PutSnapshot { snapshot: Snapshot },
     SetSnapshotTree { id: String, tree_oid: Oid },
     UpsertChange { change: Change },
+    PushStash { stash: StashEntry },
+    DropStash { id: String },
     RecordObs { obs: Observation },
     SetExported { oid: Oid },
 }
@@ -221,6 +237,7 @@ struct State {
     rev_to_oid: BTreeMap<u64, Oid>,
     snapshots: HashMap<String, Snapshot>,
     changes: BTreeMap<String, Change>,
+    stashes: Vec<StashEntry>,
     ops: VecDeque<OpRecord>,
     last_op_id: u64,
     /// Legacy observations loaded from `events.jsonl` (`RecordObs`); new file-backed observations live under `meta/obs/`.
@@ -429,6 +446,7 @@ impl MetaStore {
                 st.rev_to_oid.clear();
                 st.snapshots.clear();
                 st.changes.clear();
+                st.stashes.clear();
                 st.obs_by_tree.clear();
                 st.events_offset = 0;
                 st.events_ino = cur_ino;
@@ -658,6 +676,10 @@ impl MetaStore {
         if let Some(oid) = st.refs.get(&full_head) {
             return Some(*oid);
         }
+        let full_tag = format!("refs/tags/{spec}");
+        if let Some(oid) = st.refs.get(&full_tag) {
+            return Some(*oid);
+        }
         if let Some(ch) = st.changes.get(spec) {
             return ch.landed_oid.or_else(|| ch.latest().map(|r| r.commit_oid));
         }
@@ -723,6 +745,51 @@ impl MetaStore {
             }
         }
         Ok((op_id, st.main_rev))
+    }
+
+    /// Atomically imports many refs (e.g. `refs/tags/*`) in a single buffered append + single `sync_data()`,
+    /// avoiding O(N) fsync overhead during repository onboarding.
+    pub fn set_refs_batch(&self, refs: &[(String, Oid)]) -> io::Result<usize> {
+        if self.readonly {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "meta store is read-only"));
+        }
+        if refs.is_empty() {
+            return Ok(0);
+        }
+        let mut st = self.state.write().unwrap();
+        let mut buf = String::new();
+        let mut applied = Vec::new();
+        for (name, oid) in refs {
+            if st.refs.get(name) == Some(oid) {
+                continue;
+            }
+            let ev = MetaEvent::SetRef {
+                name: name.clone(),
+                oid: *oid,
+                main_rev: None,
+            };
+            buf.push_str(&serde_json::to_string(&ev).map_err(io::Error::other)?);
+            buf.push('\n');
+            applied.push(ev);
+        }
+        if applied.is_empty() {
+            return Ok(0);
+        }
+        let events_path = self.meta_dir.join("events.jsonl");
+        let mut file = OpenOptions::new().create(true).append(true).open(&events_path)?;
+        let orig_len = file.metadata().map_or(0, |m| m.len());
+        let bytes = buf.as_bytes();
+        if let Err(e) = file.write_all(bytes) {
+            let _ = file.set_len(orig_len);
+            return Err(e);
+        }
+        file.sync_data()?;
+        st.events_offset += bytes.len() as u64;
+        let count = applied.len();
+        for ev in applied {
+            apply_event(&mut st, ev);
+        }
+        Ok(count)
     }
 
     pub fn record_op(
@@ -943,6 +1010,74 @@ impl MetaStore {
         Ok(())
     }
 
+    pub fn push_stash(&self, mut stash: StashEntry) -> io::Result<StashEntry> {
+        if self.readonly {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "meta store is read-only"));
+        }
+        if stash.id.is_empty() {
+            let seq = META_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            stash.id = make_id(
+                "stash",
+                &[
+                    stash.workspace.as_bytes(),
+                    stash.snapshot_id.as_bytes(),
+                    &nanos.to_le_bytes(),
+                    &seq.to_le_bytes(),
+                ],
+            );
+        }
+        let mut st = self.state.write().unwrap();
+        let ev = MetaEvent::PushStash { stash: stash.clone() };
+        st.events_offset += append_jsonl(&self.meta_dir.join("events.jsonl"), &ev)?;
+        apply_event(&mut st, ev);
+        Ok(stash)
+    }
+
+    /// Lists stashes newest-first (`stash@{0}` is index 0).
+    pub fn list_stashes(&self, workspace: Option<&str>) -> Vec<StashEntry> {
+        let st = self.state.read().unwrap();
+        st.stashes
+            .iter()
+            .rev()
+            .filter(|s| workspace.is_none_or(|w| s.workspace == w))
+            .cloned()
+            .collect()
+    }
+
+    /// Resolves a stash by ID (`stash_...`), `stash@{N}`, or numeric index `N` (0 = newest).
+    pub fn resolve_stash(&self, spec: Option<&str>, workspace: Option<&str>) -> Option<StashEntry> {
+        let list = self.list_stashes(workspace);
+        let Some(raw) = spec else {
+            return list.into_iter().next();
+        };
+        if let Some(found) = list.iter().find(|s| s.id == raw) {
+            return Some(found.clone());
+        }
+        let idx_str = raw
+            .strip_prefix("stash@{")
+            .and_then(|s| s.strip_suffix('}'))
+            .unwrap_or(raw);
+        let idx = idx_str.parse::<usize>().ok()?;
+        list.into_iter().nth(idx)
+    }
+
+    pub fn drop_stash(&self, id: &str) -> io::Result<bool> {
+        if self.readonly {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "meta store is read-only"));
+        }
+        let mut st = self.state.write().unwrap();
+        if !st.stashes.iter().any(|s| s.id == id) {
+            return Ok(false);
+        }
+        let ev = MetaEvent::DropStash { id: id.to_string() };
+        st.events_offset += append_jsonl(&self.meta_dir.join("events.jsonl"), &ev)?;
+        apply_event(&mut st, ev);
+        Ok(true)
+    }
+
     pub fn op_log(&self, limit: usize) -> Vec<OpRecord> {
         let st = self.state.read().unwrap();
         st.ops.iter().rev().take(limit).cloned().collect()
@@ -1089,6 +1224,9 @@ impl MetaStore {
         for snap in snaps {
             push_ev(&MetaEvent::PutSnapshot { snapshot: snap.clone() })?;
         }
+        for stash in &st.stashes {
+            push_ev(&MetaEvent::PushStash { stash: stash.clone() })?;
+        }
         for list in st.obs_by_tree.values() {
             for obs in list {
                 let file_path = self.obs_dir_for_tree(&obs.tree_oid).join(format!("{}.json", obs.id));
@@ -1219,6 +1357,9 @@ fn select_pruneable_snapshots(
             }
         }
     }
+    for s in &st.stashes {
+        pinned.insert(s.snapshot_id.clone());
+    }
     let mut ranked: Vec<(String, i64)> = st
         .snapshots
         .values()
@@ -1272,6 +1413,13 @@ fn apply_event(st: &mut State, ev: MetaEvent) {
         }
         MetaEvent::UpsertChange { change } => {
             st.changes.insert(change.id.clone(), change);
+        }
+        MetaEvent::PushStash { stash } => {
+            st.stashes.retain(|s| s.id != stash.id);
+            st.stashes.push(stash);
+        }
+        MetaEvent::DropStash { id } => {
+            st.stashes.retain(|s| s.id != id);
         }
         MetaEvent::RecordObs { obs } => {
             st.obs_by_tree.entry(obs.tree_oid).or_default().push(obs);
@@ -1436,13 +1584,13 @@ mod tests {
 
     #[test]
     fn meta_recovery_truncates_torn_utf8_preserves_deleted_default_ref_and_gc_skips_closed_drafts() {
-        use crate::store::{EntryKind, ObjectStore};
+        use crate::store::EntryKind;
         let dir = std::env::temp_dir().join(format!("giv-meta-hardening-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let obj_dir = dir.join("objects");
         let meta_dir = dir.join("meta");
         fs::create_dir_all(&obj_dir).unwrap();
-        let store = ObjectStore::open(&obj_dir, None).unwrap();
+        let store = crate::store::ObjectStore::open(&obj_dir, None).unwrap();
         let empty = store.empty_tree_oid().unwrap();
         let b1 = store.write_blob(b"rev1-draft\n").unwrap();
         let b2 = store.write_blob(b"rev2-landed\n").unwrap();
@@ -1545,6 +1693,86 @@ mod tests {
         assert_eq!(found[0].id, "obs_early");
         assert_eq!(found.last().unwrap().id, "obs_late");
         assert_eq!(found.last().unwrap().status, "pass");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stash_persistence_pins_snapshot_and_survives_checkpoint() {
+        let dir = std::env::temp_dir().join(format!("giv-meta-stash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let obj_dir = dir.join("objects");
+        let store = crate::store::ObjectStore::open(&obj_dir, None).unwrap();
+        let empty = store.empty_tree_oid().unwrap();
+        let b_stash = store.write_blob(b"stashed work\n").unwrap();
+        let t_stash = store
+            .patch_tree(
+                empty,
+                &[crate::store::TreePatch::Set {
+                    path: b"wip.txt".to_vec(),
+                    kind: crate::store::EntryKind::File,
+                    oid: b_stash,
+                    size: 13,
+                }],
+            )
+            .unwrap();
+        let base_c = store
+            .write_commit(&crate::store::CommitObj {
+                tree: empty,
+                parents: vec![],
+                author: "a <a@b> 1700000000 +0000".into(),
+                committer: "a <a@b> 1700000000 +0000".into(),
+                message: "base\n".into(),
+                extra_headers: vec![],
+            })
+            .unwrap();
+
+        let meta = MetaStore::init(&dir, RepoConfig::default()).unwrap();
+        meta.set_ref_cas("refs/heads/main", None, base_c, "t", "init", serde_json::json!({}))
+            .unwrap();
+        let snap = meta
+            .put_snapshot(Snapshot {
+                id: String::new(),
+                base_commit: base_c,
+                base_tree: empty,
+                tree_oid: Some(t_stash),
+                changes: vec![SnapshotDelta::Set {
+                    path: "wip.txt".into(),
+                    executable: false,
+                    symlink: false,
+                    oid: b_stash,
+                    size: 13,
+                }],
+                workspace: "main".into(),
+                label: Some("stash: wip".into()),
+                created_at: 10, // very old timestamp so TTL prune would drop it unless pinned by stash!
+            })
+            .unwrap();
+        let stash = meta
+            .push_stash(StashEntry {
+                id: String::new(),
+                workspace: "main".into(),
+                base_commit: base_c,
+                base_tree: empty,
+                snapshot_id: snap.id.clone(),
+                message: "wip".into(),
+                created_at: 10,
+            })
+            .unwrap();
+
+        // Meta compaction with 1s TTL must keep the snapshot because stash pins it!
+        meta.compact_meta(Some(1), Some(0)).unwrap();
+        assert!(meta.get_snapshot(&snap.id).is_some(), "stash must pin its snapshot during meta compact");
+        let reach = meta.reachable_slab_oids_with_extras(&store, &[], &[]).unwrap();
+        assert!(reach.contains(&b_stash), "stash must pin its slab blobs during GC");
+
+        // Reopen and verify stash survives checkpoint and drops cleanly.
+        drop(meta);
+        let reopened = MetaStore::open(&dir).unwrap();
+        let resolved = reopened.resolve_stash(Some("stash@{0}"), Some("main")).expect("stash present");
+        assert_eq!(resolved.id, stash.id);
+        assert!(reopened.drop_stash(&stash.id).unwrap());
+        assert!(reopened.list_stashes(None).is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

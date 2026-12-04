@@ -631,6 +631,166 @@ fn merge_blobs_3way(base: &[u8], ours: &[u8], theirs: &[u8]) -> BlobMerge {
     BlobMerge::Clean(out)
 }
 
+/// Interactive 3-way line-level merge that emits standard Git conflict markers
+/// (`<<<<<<<`, `=======`, `>>>>>>>`) for overlapping hunks while cleanly merging
+/// all non-overlapping hunks in the same file. Only invoked for opt-in human flows
+/// (never on the agent `graft`/`land` hot path).
+pub fn merge_blobs_3way_marked(
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+    ours_label: &str,
+    theirs_label: &str,
+) -> (Vec<u8>, bool) {
+    match merge_blobs_3way(base, ours, theirs) {
+        BlobMerge::Clean(merged) => return (merged, false),
+        BlobMerge::Conflict => {}
+    }
+    if is_binary(base) || is_binary(ours) || is_binary(theirs) {
+        return (ours.to_vec(), true);
+    }
+    let b_lines = split_lines(base);
+    let o_lines = split_lines(ours);
+    let t_lines = split_lines(theirs);
+    let o_hunks = diff_hunks(&b_lines, &o_lines);
+    let t_hunks = diff_hunks(&b_lines, &t_lines);
+
+    let push_ensure_nl = |out: &mut Vec<u8>| {
+        if !out.is_empty() && !out.ends_with(b"\n") {
+            out.push(b'\n');
+        }
+    };
+
+    let mut out = Vec::with_capacity(ours.len() + theirs.len() + 128);
+    let mut pos = 0usize;
+    let (mut oi, mut ti) = (0usize, 0usize);
+    let mut had_conflict = false;
+
+    while oi < o_hunks.len() || ti < t_hunks.len() {
+        match (o_hunks.get(oi), t_hunks.get(ti)) {
+            (Some(o), Some(t)) if o.a_start <= t.a_end && t.a_start <= o.a_end => {
+                if o.a_start == t.a_start && o.a_end == t.a_end && o.b_lines == t.b_lines {
+                    for line in &b_lines[pos..o.a_start] {
+                        out.extend_from_slice(line);
+                    }
+                    for line in &o.b_lines {
+                        out.extend_from_slice(line);
+                    }
+                    pos = o.a_end;
+                    oi += 1;
+                    ti += 1;
+                    continue;
+                }
+                // Merge a maximal overlapping cluster of hunks from both sides.
+                let cluster_start = o.a_start.min(t.a_start);
+                let mut cluster_end = o.a_end.max(t.a_end);
+                let o_start_idx = oi;
+                let t_start_idx = ti;
+                oi += 1;
+                ti += 1;
+                loop {
+                    let mut grew = false;
+                    while oi < o_hunks.len() && o_hunks[oi].a_start <= cluster_end {
+                        cluster_end = cluster_end.max(o_hunks[oi].a_end);
+                        oi += 1;
+                        grew = true;
+                    }
+                    while ti < t_hunks.len() && t_hunks[ti].a_start <= cluster_end {
+                        cluster_end = cluster_end.max(t_hunks[ti].a_end);
+                        ti += 1;
+                        grew = true;
+                    }
+                    if !grew {
+                        break;
+                    }
+                }
+
+                for line in &b_lines[pos..cluster_start] {
+                    out.extend_from_slice(line);
+                }
+                let reconstruct = |hunks: &[EditHunk<'_>]| -> Vec<u8> {
+                    let mut side = Vec::new();
+                    let mut cur = cluster_start;
+                    for h in hunks {
+                        for line in &b_lines[cur..h.a_start] {
+                            side.extend_from_slice(line);
+                        }
+                        for line in &h.b_lines {
+                            side.extend_from_slice(line);
+                        }
+                        cur = h.a_end;
+                    }
+                    for line in &b_lines[cur..cluster_end] {
+                        side.extend_from_slice(line);
+                    }
+                    side
+                };
+                let ours_side = reconstruct(&o_hunks[o_start_idx..oi]);
+                let theirs_side = reconstruct(&t_hunks[t_start_idx..ti]);
+                if ours_side == theirs_side {
+                    out.extend_from_slice(&ours_side);
+                } else {
+                    had_conflict = true;
+                    push_ensure_nl(&mut out);
+                    out.extend_from_slice(format!("<<<<<<< {ours_label}\n").as_bytes());
+                    out.extend_from_slice(&ours_side);
+                    push_ensure_nl(&mut out);
+                    out.extend_from_slice(b"=======\n");
+                    out.extend_from_slice(&theirs_side);
+                    push_ensure_nl(&mut out);
+                    out.extend_from_slice(format!(">>>>>>> {theirs_label}\n").as_bytes());
+                }
+                pos = cluster_end;
+            }
+            (Some(o), Some(t)) if o.a_start < t.a_start => {
+                for line in &b_lines[pos..o.a_start] {
+                    out.extend_from_slice(line);
+                }
+                for line in &o.b_lines {
+                    out.extend_from_slice(line);
+                }
+                pos = o.a_end;
+                oi += 1;
+            }
+            (Some(_), Some(t)) => {
+                for line in &b_lines[pos..t.a_start] {
+                    out.extend_from_slice(line);
+                }
+                for line in &t.b_lines {
+                    out.extend_from_slice(line);
+                }
+                pos = t.a_end;
+                ti += 1;
+            }
+            (Some(o), None) => {
+                for line in &b_lines[pos..o.a_start] {
+                    out.extend_from_slice(line);
+                }
+                for line in &o.b_lines {
+                    out.extend_from_slice(line);
+                }
+                pos = o.a_end;
+                oi += 1;
+            }
+            (None, Some(t)) => {
+                for line in &b_lines[pos..t.a_start] {
+                    out.extend_from_slice(line);
+                }
+                for line in &t.b_lines {
+                    out.extend_from_slice(line);
+                }
+                pos = t.a_end;
+                ti += 1;
+            }
+            (None, None) => break,
+        }
+    }
+    for line in &b_lines[pos..] {
+        out.extend_from_slice(line);
+    }
+    (out, had_conflict)
+}
+
 /// Renders a standard unified diff (`git diff` format) between two blobs.
 pub fn unified_diff(path: &str, old_bytes: Option<&[u8]>, new_bytes: Option<&[u8]>, context: usize) -> String {
     let old_b = old_bytes.unwrap_or(b"");
@@ -984,6 +1144,208 @@ pub fn rev_walk(
     Ok(out)
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct BlameLine {
+    pub commit: Oid,
+    pub author: String,
+    pub timestamp: i64,
+    pub line_no: usize,
+    pub orig_line_no: usize,
+    pub text: String,
+}
+
+fn author_name_and_ts(raw: &str) -> (String, i64) {
+    let name = raw
+        .split_once('<')
+        .map(|(n, _)| n.trim())
+        .unwrap_or(raw.trim())
+        .to_string();
+    let mut parts = raw.split_whitespace().rev();
+    let _tz = parts.next();
+    let ts = parts
+        .next()
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    (name, ts)
+}
+
+/// Computes line-level `git blame` attribution directly from `ObjectStore` (pure read-only, zero FUSE cost).
+pub fn blame_file(
+    store: &ObjectStore,
+    tip_commit: &Oid,
+    path: &[u8],
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+    max_commits: usize,
+) -> io::Result<Vec<BlameLine>> {
+    let tip_c = store.read_commit(tip_commit)?;
+    let entry = store
+        .lookup_path(&tip_c.tree, path)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no such path `{}` in {}", String::from_utf8_lossy(path), tip_commit.short(12))))?;
+    let tip_blob = store.blob(&entry.oid)?;
+    let tip_lines = split_lines(&tip_blob);
+    let total = tip_lines.len();
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+    let lo = start_line.unwrap_or(1).max(1).min(total);
+    let hi = end_line.unwrap_or(total).max(lo).min(total);
+
+    let mut result: Vec<Option<BlameLine>> = vec![None; total];
+    // Active unattributed lines: `(final_0based_idx, current_0based_idx_in_cur_blob)`.
+    let mut active: Vec<(usize, usize)> = ((lo - 1)..hi).map(|i| (i, i)).collect();
+
+    let mut cur_oid = *tip_commit;
+    let mut cur_commit = tip_c;
+    let mut cur_blob_oid = entry.oid;
+    let mut cur_blob_bytes = tip_blob.clone();
+
+    for _ in 0..max_commits {
+        if active.is_empty() {
+            break;
+        }
+        let (author_name, ts) = author_name_and_ts(&cur_commit.author);
+        let Some(&parent_oid) = cur_commit.parents.first() else {
+            // Root commit: attribute all remaining lines here.
+            for (final_idx, cur_idx) in active.drain(..) {
+                result[final_idx] = Some(BlameLine {
+                    commit: cur_oid,
+                    author: author_name.clone(),
+                    timestamp: ts,
+                    line_no: final_idx + 1,
+                    orig_line_no: cur_idx + 1,
+                    text: String::from_utf8_lossy(tip_lines[final_idx])
+                        .trim_end_matches(&['\r', '\n'][..])
+                        .to_string(),
+                });
+            }
+            break;
+        };
+
+        let parent_commit = store.read_commit(&parent_oid)?;
+        let parent_entry = store.lookup_path(&parent_commit.tree, path)?;
+        match parent_entry {
+            None => {
+                // File was introduced in `cur_oid`.
+                for (final_idx, cur_idx) in active.drain(..) {
+                    result[final_idx] = Some(BlameLine {
+                        commit: cur_oid,
+                        author: author_name.clone(),
+                        timestamp: ts,
+                        line_no: final_idx + 1,
+                        orig_line_no: cur_idx + 1,
+                        text: String::from_utf8_lossy(tip_lines[final_idx])
+                            .trim_end_matches(&['\r', '\n'][..])
+                            .to_string(),
+                    });
+                }
+                break;
+            }
+            Some(pe) if pe.oid == cur_blob_oid => {
+                // Unchanged in this commit; keep walking without diffing.
+                cur_oid = parent_oid;
+                cur_commit = parent_commit;
+            }
+            Some(pe) => {
+                let parent_blob = store.blob(&pe.oid)?;
+                let p_lines = split_lines(&parent_blob);
+                let c_lines = split_lines(&cur_blob_bytes);
+                let matches = diff_matches(&p_lines, &c_lines);
+                let mut cur_to_parent: HashMap<usize, usize> = HashMap::with_capacity(matches.len());
+                for (pi, ci) in matches {
+                    cur_to_parent.insert(ci, pi);
+                }
+                let mut next_active = Vec::with_capacity(active.len());
+                for (final_idx, cur_idx) in active {
+                    if let Some(&pi) = cur_to_parent.get(&cur_idx) {
+                        next_active.push((final_idx, pi));
+                    } else {
+                        result[final_idx] = Some(BlameLine {
+                            commit: cur_oid,
+                            author: author_name.clone(),
+                            timestamp: ts,
+                            line_no: final_idx + 1,
+                            orig_line_no: cur_idx + 1,
+                            text: String::from_utf8_lossy(tip_lines[final_idx])
+                                .trim_end_matches(&['\r', '\n'][..])
+                                .to_string(),
+                        });
+                    }
+                }
+                active = next_active;
+                cur_oid = parent_oid;
+                cur_commit = parent_commit;
+                cur_blob_oid = pe.oid;
+                cur_blob_bytes = parent_blob;
+            }
+        }
+    }
+
+    // If history cap was reached, attribute any leftovers to `cur_oid`.
+    if !active.is_empty() {
+        let (author_name, ts) = author_name_and_ts(&cur_commit.author);
+        for (final_idx, cur_idx) in active {
+            result[final_idx] = Some(BlameLine {
+                commit: cur_oid,
+                author: author_name.clone(),
+                timestamp: ts,
+                line_no: final_idx + 1,
+                orig_line_no: cur_idx + 1,
+                text: String::from_utf8_lossy(tip_lines[final_idx])
+                    .trim_end_matches(&['\r', '\n'][..])
+                    .to_string(),
+            });
+        }
+    }
+
+    Ok(result.into_iter().flatten().collect())
+}
+
+/// Computes `git describe --tags` for `tip` given `refs/tags/<name> -> commit_oid` pairs.
+pub fn describe_commit(
+    store: &ObjectStore,
+    tag_map: &HashMap<Oid, Vec<String>>,
+    tip: &Oid,
+    abbrev: usize,
+    long: bool,
+) -> io::Result<Option<String>> {
+    if tag_map.is_empty() {
+        return Ok(None);
+    }
+    let mut visited: HashSet<Oid> = HashSet::new();
+    let mut queue: std::collections::VecDeque<(Oid, usize)> = std::collections::VecDeque::new();
+    visited.insert(*tip);
+    queue.push_back((*tip, 0));
+    let mut steps = 0usize;
+
+    while let Some((cur, dist)) = queue.pop_front() {
+        if let Some(tags) = tag_map.get(&cur) {
+            if let Some(tag) = tags.first() {
+                if abbrev == 0 && !long {
+                    return Ok(Some(tag.clone()));
+                }
+                if dist == 0 && !long {
+                    return Ok(Some(tag.clone()));
+                }
+                let n = abbrev.max(7).min(40);
+                return Ok(Some(format!("{tag}-{dist}-g{}", tip.short(n))));
+            }
+        }
+        steps += 1;
+        if steps > 100_000 {
+            break;
+        }
+        if let Ok(c) = store.read_commit(&cur) {
+            for p in c.parents {
+                if visited.insert(p) {
+                    queue.push_back((p, dist + 1));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1095,6 +1457,99 @@ mod tests {
         let b2 = mk(vec![b_branch, a_branch], 1020, "b2");
         let a2 = mk(vec![a_branch], 1030, "a2");
         assert_eq!(merge_base(&store, &a2, &b2).unwrap(), Some(a_branch));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn marked_merge_blame_and_describe() {
+        // Marked 3-way merge cleanly merges non-overlapping hunks while marking overlaps.
+        let base = b"top\nmid1\nmid2\nmid3\nbot\n";
+        let ours = b"TOP_OURS\nmid1\nmid2_OURS\nmid3\nbot\n";
+        let theirs = b"top\nmid1\nmid2_THEIRS\nmid3\nBOT_THEIRS\n";
+        let (merged, conflicted) = merge_blobs_3way_marked(base, ours, theirs, "HEAD", "feat");
+        assert!(conflicted);
+        let text = String::from_utf8(merged).unwrap();
+        assert!(text.contains("TOP_OURS\n"), "{text}");
+        assert!(text.contains("BOT_THEIRS\n"), "{text}");
+        assert!(text.contains("<<<<<<< HEAD\nmid2_OURS\n=======\nmid2_THEIRS\n>>>>>>> feat\n"), "{text}");
+
+        // Blame and describe over a 3-commit history with a tag on commit #1.
+        let tmp = std::env::temp_dir().join(format!("giv-merge-blame-desc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = ObjectStore::open(&tmp, None).unwrap();
+        let empty = store.empty_tree_oid().unwrap();
+        let mk_commit = |tree: Oid, parents: Vec<Oid>, author: &str, ts: i64, msg: &str| {
+            store
+                .write_commit(&crate::store::CommitObj {
+                    tree,
+                    parents,
+                    author: format!("{author} <{author}@x> {ts} +0000"),
+                    committer: format!("{author} <{author}@x> {ts} +0000"),
+                    message: format!("{msg}\n"),
+                    extra_headers: vec![],
+                })
+                .unwrap()
+        };
+
+        let b1 = store.write_blob(b"line1\nline2\nline3\n").unwrap();
+        let t1 = store
+            .patch_tree(
+                empty,
+                &[crate::store::TreePatch::Set {
+                    path: b"f.txt".to_vec(),
+                    kind: EntryKind::File,
+                    oid: b1,
+                    size: 18,
+                }],
+            )
+            .unwrap();
+        let c1 = mk_commit(t1, vec![], "Alice", 1000, "c1");
+
+        let b2 = store.write_blob(b"line1\nLINE2_BOB\nline3\n").unwrap();
+        let t2 = store
+            .patch_tree(
+                t1,
+                &[crate::store::TreePatch::Set {
+                    path: b"f.txt".to_vec(),
+                    kind: EntryKind::File,
+                    oid: b2,
+                    size: 22,
+                }],
+            )
+            .unwrap();
+        let c2 = mk_commit(t2, vec![c1], "Bob", 2000, "c2");
+
+        let b3 = store.write_blob(b"line1\nLINE2_BOB\nline3\nline4_carol\n").unwrap();
+        let t3 = store
+            .patch_tree(
+                t2,
+                &[crate::store::TreePatch::Set {
+                    path: b"f.txt".to_vec(),
+                    kind: EntryKind::File,
+                    oid: b3,
+                    size: 34,
+                }],
+            )
+            .unwrap();
+        let c3 = mk_commit(t3, vec![c2], "Carol", 3000, "c3");
+
+        let blamed = blame_file(&store, &c3, b"f.txt", None, None, 100).unwrap();
+        assert_eq!(blamed.len(), 4);
+        assert_eq!(blamed[0].author, "Alice");
+        assert_eq!(blamed[1].author, "Bob");
+        assert_eq!(blamed[2].author, "Alice");
+        assert_eq!(blamed[3].author, "Carol");
+
+        let mut tags = HashMap::new();
+        tags.insert(c1, vec!["v1.0.0".to_string()]);
+        assert_eq!(describe_commit(&store, &tags, &c1, 7, false).unwrap().as_deref(), Some("v1.0.0"));
+        assert_eq!(
+            describe_commit(&store, &tags, &c3, 0, false).unwrap().as_deref(),
+            Some("v1.0.0")
+        );
+        let desc = describe_commit(&store, &tags, &c3, 7, true).unwrap().unwrap();
+        assert_eq!(desc, format!("v1.0.0-2-g{}", c3.short(7)));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

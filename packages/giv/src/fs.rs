@@ -6,11 +6,13 @@
 //! - No `.git` file, no Git index, no `index.lock`; hidden lookup-only `.giv-ws` marker
 //! - First-class read-only snapshot mounts (zero upper dir, EROFS on writes)
 
+use crate::lfs::{self, LfsStore};
 use crate::meta::MetaStore;
 use crate::oid::Oid;
 use crate::store::{EntryKind, ObjectStore};
+use crate::submodule::SubmoduleRegistry;
 use crate::workspace::{
-    join, natural, split, Found, Low, Orphan, Paths, Workspace, FILE_NANOS, FILE_TIME, HASH_BITS, HIDDEN,
+    join, natural, split, Found, Low, Orphan, Paths, ReadCtx, Workspace, FILE_NANOS, FILE_TIME, HASH_BITS, HIDDEN,
 };
 use fuser::{
     Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, InitFlags, KernelConfig,
@@ -225,6 +227,8 @@ impl Default for MaintenanceConfig {
 pub struct Shared {
     pub repo_dir: PathBuf,
     pub store: ObjectStore,
+    pub submodules: SubmoduleRegistry,
+    pub lfs: LfsStore,
     pub meta: MetaStore,
     pub state: PathBuf,
     pub mount: PathBuf,
@@ -268,6 +272,14 @@ pub enum Count {
 }
 
 impl Shared {
+    pub fn read_ctx(&self) -> ReadCtx<'_> {
+        ReadCtx {
+            store: &self.store,
+            submodules: &self.submodules,
+            lfs: &self.lfs,
+        }
+    }
+
     pub fn wait_loaded(&self) {
         let (lock, cv) = &self.loaded;
         let mut g = lock.lock().unwrap();
@@ -282,14 +294,19 @@ impl Shared {
         cv.notify_all();
     }
 
-    pub fn marker_json(&self, ws_name: &str, readonly: bool, token: &str) -> Vec<u8> {
-        let sock = self.worker_control.as_ref().unwrap_or(&self.control);
+    pub fn marker_json(&self, ws_name: &str, readonly: bool, human: bool, token: &str) -> Vec<u8> {
+        let sock = if human {
+            &self.control
+        } else {
+            self.worker_control.as_ref().unwrap_or(&self.control)
+        };
         let mut bytes = serde_json::json!({
             "socket": sock.to_string_lossy(),
             "workspace": ws_name,
             "repo": self.repo_dir.to_string_lossy(),
             "mount": self.mount.to_string_lossy(),
             "readonly": readonly,
+            "human": human,
             "token": token,
         })
         .to_string()
@@ -408,11 +425,7 @@ impl Shared {
                 perm: 0o444,
                 ..self.lower_attr(
                     id,
-                    &Low {
-                        kind: EntryKind::File,
-                        oid: crate::oid::Oid::ZERO,
-                        size: ws.marker_bytes.len() as u64,
-                    },
+                    &Low::main(EntryKind::File, crate::oid::Oid::ZERO, ws.marker_bytes.len() as u64),
                     0,
                     FILE_NANOS,
                     true,
@@ -434,7 +447,8 @@ impl Shared {
 
     fn find(&self, ws: &Workspace, path: &[u8]) -> Res<(Option<Found>, u64)> {
         let view = ws.view.read().unwrap();
-        Ok((view.find(&self.store, path)?, view.generation))
+        let ctx = self.read_ctx();
+        Ok((view.find(&ctx, path)?, view.generation))
     }
 
     fn stat(&self, ws: &Workspace, path: &[u8], id: u64) -> Res<FileAttr> {
@@ -460,12 +474,13 @@ impl Shared {
         let dir = self.path(ws, parent)?;
         let path = join(&dir, name);
         let view = ws.view.read().unwrap();
-        match view.find(&self.store, &dir)? {
+        let ctx = self.read_ctx();
+        match view.find(&ctx, &dir)? {
             Some(f) if f.is_dir() => {}
             Some(_) => return Err(Errno::ENOTDIR),
             None => return Err(Errno::ENOENT),
         }
-        if view.find(&self.store, &path)?.is_some() {
+        if view.find(&ctx, &path)?.is_some() {
             return Err(Errno::EEXIST);
         }
         Ok(path)
@@ -487,9 +502,24 @@ impl Shared {
             return Ok(());
         }
         ws.ensure_dirs(split(path).0)?;
-        ws.materialize(&self.store, low, &ws.real(path), true, ws.modified(path))?;
+        let ctx = self.read_ctx();
+        ws.materialize(&ctx, low, &ws.real(path), true, ws.modified(path))?;
         ws.view.write().unwrap().add_upper(path, false);
         Ok(())
+    }
+
+    fn read_lower_data(&self, low: &Low) -> Res<Data> {
+        let ctx = self.read_ctx();
+        if low.lfs {
+            let raw = ctx.blob(low.store_id, &low.oid)?;
+            if let Some(ptr) = lfs::parse_pointer(&raw) {
+                if let Ok(f) = self.lfs.open_object(&ptr.sha256) {
+                    return Ok(Data::File(f));
+                }
+            }
+            return Ok(Data::Blob(raw));
+        }
+        Ok(Data::Blob(ctx.blob(low.store_id, &low.oid)?))
     }
 
     fn file(&self, ws: &Workspace, id: u64, write: bool) -> Res<Data> {
@@ -508,12 +538,13 @@ impl Shared {
                     let _one = ws.copy.lock().unwrap();
                     if matches!(ws.nodes.lock().unwrap().at(id), Some((_, Some(Orphan::Blob(_))))) {
                         let p = ws.orphan_path(id);
-                        ws.materialize(&self.store, &low, &p, true, ws.modified(&path))?;
+                        let ctx = self.read_ctx();
+                        ws.materialize(&ctx, &low, &p, true, ws.modified(&path))?;
                         ws.nodes.lock().unwrap().set_orphan(id, Orphan::File(Arc::new(p)));
                     }
                     continue;
                 }
-                Some(Orphan::Blob(low)) => return Ok(Data::Blob(self.store.blob(&low.oid)?)),
+                Some(Orphan::Blob(low)) => return self.read_lower_data(&low),
                 None => match self.find(ws, &path)?.0 {
                     None => return Err(Errno::ENOENT),
                     Some(Found::GivMarker) if write => return Err(Errno::EACCES),
@@ -523,7 +554,7 @@ impl Shared {
                         self.copy_up(ws, &path, &low)?;
                         continue;
                     }
-                    Some(Found::Lower(low)) => return Ok(Data::Blob(self.store.blob(&low.oid)?)),
+                    Some(Found::Lower(low)) => return self.read_lower_data(&low),
                     Some(Found::Upper { .. }) => {
                         self.files
                             .get(id, write, self.late_times, &self.dirty_mtime, || ws.real(&path))
@@ -635,11 +666,15 @@ impl Mount {
         let (path, orphan) = ws.nodes.lock().unwrap().at(id).ok_or_else(stale)?;
         match orphan {
             Some(Orphan::Gone) => Err(stale()),
-            Some(Orphan::Blob(low)) if low.kind == EntryKind::Link => Ok(shared.store.blob(&low.oid)?.to_vec()),
+            Some(Orphan::Blob(low)) if low.kind == EntryKind::Link => {
+                Ok(shared.read_ctx().blob(low.store_id, &low.oid)?.to_vec())
+            }
             Some(Orphan::File(kept)) => Ok(fs::read_link(&**kept)?.into_os_string().into_vec()),
             Some(_) => Err(Errno::EINVAL),
             None => match shared.find(&ws, &path)?.0 {
-                Some(Found::Lower(low)) if low.kind == EntryKind::Link => Ok(shared.store.blob(&low.oid)?.to_vec()),
+                Some(Found::Lower(low)) if low.kind == EntryKind::Link => {
+                    Ok(shared.read_ctx().blob(low.store_id, &low.oid)?.to_vec())
+                }
                 Some(Found::Upper { .. }) => Ok(fs::read_link(ws.real(&path))?.into_os_string().into_vec()),
                 Some(_) => Err(Errno::EINVAL),
                 None => Err(Errno::ENOENT),
@@ -674,7 +709,8 @@ impl Mount {
                     Some((_, Some(Orphan::File(kept)))) => kept.to_path_buf(),
                     Some((_, Some(Orphan::Blob(_)))) => {
                         let p = ws.orphan_path(id);
-                        ws.materialize(&shared.store, &low, &p, true, ws.modified(&path))?;
+                        let ctx = shared.read_ctx();
+                        ws.materialize(&ctx, &low, &p, true, ws.modified(&path))?;
                         ws.nodes.lock().unwrap().set_orphan(id, Orphan::File(Arc::new(p.clone())));
                         p
                     }
@@ -782,7 +818,8 @@ impl Mount {
         }
         if dir {
             let view = ws.view.read().unwrap();
-            if !view.list(&shared.store, &path, &found)?.is_none_or(|l| l.is_empty()) {
+            let ctx = shared.read_ctx();
+            if !view.list(&ctx, &path, &found)?.is_none_or(|l| l.is_empty()) {
                 return Err(Errno::ENOTEMPTY);
             }
         }
@@ -879,7 +916,8 @@ impl Mount {
                     return Err(Errno::ENOTDIR);
                 }
                 let view = ws.view.read().unwrap();
-                if !view.list(&shared.store, &to, target)?.is_none_or(|l| l.is_empty()) {
+                let ctx = shared.read_ctx();
+                if !view.list(&ctx, &to, target)?.is_none_or(|l| l.is_empty()) {
                     return Err(Errno::ENOTEMPTY);
                 }
             }
@@ -910,7 +948,10 @@ impl Mount {
             _ => None,
         };
         let move_res = match &source {
-            Found::Lower(low) => ws.materialize(&shared.store, low, &ws.real(&to), false, ws.modified(&from)),
+            Found::Lower(low) => {
+                let ctx = shared.read_ctx();
+                ws.materialize(&ctx, low, &ws.real(&to), false, ws.modified(&from))
+            }
             _ => fs::rename(ws.real(&from), ws.real(&to)),
         };
         if let Err(e) = move_res {
@@ -975,8 +1016,9 @@ impl Mount {
         let path = shared.path(&ws, id)?;
         let (found, listing, gen) = {
             let view = ws.view.read().unwrap();
-            let found = view.find(&shared.store, &path)?.ok_or(Errno::ENOENT)?;
-            let listing = view.list(&shared.store, &path, &found)?.ok_or(Errno::ENOTDIR)?;
+            let ctx = shared.read_ctx();
+            let found = view.find(&ctx, &path)?.ok_or(Errno::ENOENT)?;
+            let listing = view.list(&ctx, &path, &found)?.ok_or(Errno::ENOTDIR)?;
             (found, listing, view.generation)
         };
         // Note: `.giv-ws` is intentionally omitted from readdir so source trees stay 100% clean.
@@ -987,11 +1029,7 @@ impl Mount {
                 1 => (
                     b"..",
                     split(&path).0.to_vec(),
-                    Found::Lower(Low {
-                        kind: EntryKind::Dir,
-                        oid: crate::oid::Oid::ZERO,
-                        size: 0,
-                    }),
+                    Found::Lower(Low::main(EntryKind::Dir, crate::oid::Oid::ZERO, 0)),
                 ),
                 _ => match listing.get(index - fixed) {
                     Some((n, f)) => (n, join(&path, n), f),

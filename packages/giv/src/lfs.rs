@@ -1,0 +1,573 @@
+//! Transparent Git LFS object reader & writer (`filter=lfs` in `.gitattributes`).
+//!
+//! Zero-overhead on repositories without LFS: a single root `.gitattributes` check per
+//! `root_tree` caches `LfsRules::empty()` (`is_active() == false`), so non-LFS repositories
+//! never inspect blobs or hit disk for LFS.
+//!
+//! For LFS repositories (such as `3fs-vnext` with `*.parquet filter=lfs`):
+//! - Reads stream directly via `pread` from `<repo>/lfs/objects` or `<base_git>/lfs/objects`
+//!   without loading multi-hundred-MB files into the in-memory blob cache.
+//! - Writes hash the file with SHA-256, store the payload atomically under `<repo>/lfs/objects`,
+//!   and commit the canonical Git LFS v1 pointer blob into the Git tree.
+
+use crate::oid::Oid;
+use crate::store::{EntryKind, ObjectStore};
+use crate::submodule::resolve_git_dirs;
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+const MAX_POINTER_BYTES: u64 = 1024;
+const MIN_POINTER_BYTES: u64 = 64;
+const LFS_HEADER: &[u8] = b"version https://git-lfs.github.com/spec/v1\n";
+const OPEN_LFS_CACHE_CAP: usize = 64;
+
+static LFS_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LfsPointer {
+    pub sha256: String,
+    pub size: u64,
+}
+
+/// Parses a canonical Git LFS v1 pointer file.
+pub fn parse_pointer(data: &[u8]) -> Option<LfsPointer> {
+    if (data.len() as u64) > MAX_POINTER_BYTES || !data.starts_with(LFS_HEADER) {
+        return None;
+    }
+    let text = std::str::from_utf8(data).ok()?;
+    let mut sha256: Option<String> = None;
+    let mut size: Option<u64> = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("oid sha256:") {
+            let hex = rest.trim();
+            if hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                sha256 = Some(hex.to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("size ") {
+            if let Ok(n) = rest.trim().parse::<u64>() {
+                size = Some(n);
+            }
+        }
+    }
+    Some(LfsPointer {
+        sha256: sha256?,
+        size: size?,
+    })
+}
+
+/// Formats a canonical Git LFS v1 pointer blob.
+pub fn format_pointer(sha256: &str, size: u64) -> Vec<u8> {
+    format!("version https://git-lfs.github.com/spec/v1\noid sha256:{sha256}\nsize {size}\n").into_bytes()
+}
+
+/// Parsed `filter=lfs` rules from `.gitattributes`.
+#[derive(Clone, Debug, Default)]
+pub struct LfsRules {
+    patterns: Vec<(String, bool)>, // (pattern, is_lfs) in order; last match wins
+}
+
+impl LfsRules {
+    pub fn empty() -> Self {
+        Self { patterns: Vec::new() }
+    }
+
+    pub fn from_attributes_bytes(data: &[u8]) -> Self {
+        let mut patterns = Vec::new();
+        let text = String::from_utf8_lossy(data);
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut parts = line.split_whitespace();
+            let Some(pat) = parts.next() else { continue };
+            let mut lfs_state: Option<bool> = None;
+            for tok in parts {
+                if tok.eq_ignore_ascii_case("filter=lfs") {
+                    lfs_state = Some(true);
+                } else if tok.eq_ignore_ascii_case("-filter") || tok.eq_ignore_ascii_case("!filter") {
+                    lfs_state = Some(false);
+                }
+            }
+            if let Some(enabled) = lfs_state {
+                patterns.push((pat.to_string(), enabled));
+            }
+        }
+        Self { patterns }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.patterns.iter().any(|(_, enabled)| *enabled)
+    }
+
+    pub fn matches(&self, rel_path: &[u8]) -> bool {
+        if !self.is_active() {
+            return false;
+        }
+        let path_str = String::from_utf8_lossy(rel_path);
+        let basename = path_str.rsplit('/').next().unwrap_or(path_str.as_ref());
+        let mut matched = false;
+        for (pat, enabled) in &self.patterns {
+            let target = if pat.contains('/') {
+                path_str.as_ref()
+            } else {
+                basename
+            };
+            if glob_match(pat.trim_start_matches('/'), target) {
+                matched = *enabled;
+            }
+        }
+        matched
+    }
+}
+
+fn glob_match(pat: &str, text: &str) -> bool {
+    let p = pat.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_p: Option<usize> = None;
+    let mut star_t = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_t = ti;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Pure-Rust streaming SHA-256 (FIPS 180-4) so `giv` needs zero extra Cargo dependencies.
+pub struct Sha256 {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bits: u64,
+}
+
+impl Sha256 {
+    const INIT: [u32; 8] = [
+        0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
+        0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
+    ];
+
+    const K: [u32; 64] = [
+        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4, 0xab1c_5ed5,
+        0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174,
+        0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f, 0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da,
+        0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7, 0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967,
+        0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc, 0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85,
+        0xa2bf_e8a1, 0xa81a_664b, 0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070,
+        0x19a4_c116, 0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
+        0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
+    ];
+
+    pub fn new() -> Self {
+        Self {
+            h: Self::INIT,
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bits: 0,
+        }
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_bits = self.total_bits.wrapping_add((data.len() as u64) * 8);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                self.compress(&block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let block: [u8; 64] = data[..64].try_into().unwrap();
+            self.compress(&block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(Self::K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        let add = [a, b, c, d, e, f, g, h];
+        for i in 0..8 {
+            self.h[i] = self.h[i].wrapping_add(add[i]);
+        }
+    }
+
+    pub fn finalize_hex(mut self) -> String {
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..].fill(0);
+            let block = self.buf;
+            self.compress(&block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&self.total_bits.to_be_bytes());
+        let block = self.buf;
+        self.compress(&block);
+
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(64);
+        for word in self.h {
+            for b in word.to_be_bytes() {
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+        }
+        out
+    }
+}
+
+pub fn sha256_file(path: &Path) -> io::Result<(String, u64)> {
+    let mut f = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((hasher.finalize_hex(), total))
+}
+
+/// Shared Git LFS store attached to `givd` / `materialize`.
+pub struct LfsStore {
+    write_root: Option<PathBuf>,
+    read_roots: Vec<PathBuf>,
+    rules_cache: RwLock<HashMap<Oid, Arc<LfsRules>>>,
+    open_cache: Mutex<(HashMap<String, (Arc<File>, u64)>, u64)>,
+}
+
+impl LfsStore {
+    pub fn empty() -> Self {
+        Self {
+            write_root: None,
+            read_roots: Vec::new(),
+            rules_cache: RwLock::new(HashMap::new()),
+            open_cache: Mutex::new((HashMap::new(), 0)),
+        }
+    }
+
+    pub fn open(repo_dir: Option<&Path>, base_git_dir: Option<&Path>) -> Self {
+        let mut read_roots = Vec::new();
+        let write_root = repo_dir.map(|r| r.join("lfs").join("objects"));
+        if let Some(ref wr) = write_root {
+            read_roots.push(wr.clone());
+        }
+        if let Some(bg) = base_git_dir {
+            let (common, _) = resolve_git_dirs(bg);
+            if let Some(cg) = common {
+                let p = cg.join("lfs").join("objects");
+                if !read_roots.contains(&p) {
+                    read_roots.push(p);
+                }
+            }
+        }
+        Self {
+            write_root,
+            read_roots,
+            rules_cache: RwLock::new(HashMap::new()),
+            open_cache: Mutex::new((HashMap::new(), 0)),
+        }
+    }
+
+    /// Loads & caches `.gitattributes` `filter=lfs` rules for `root_tree` (O(1) when absent).
+    pub fn rules_for_tree(&self, store: &ObjectStore, root_tree: &Oid) -> io::Result<Arc<LfsRules>> {
+        if let Some(cached) = self.rules_cache.read().unwrap().get(root_tree) {
+            return Ok(cached.clone());
+        }
+        let rules = match store.lookup_path(root_tree, b".gitattributes")? {
+            Some(entry) if matches!(entry.kind, EntryKind::File | EntryKind::Exec) => {
+                let bytes = store.blob(&entry.oid)?;
+                Arc::new(LfsRules::from_attributes_bytes(&bytes))
+            }
+            _ => Arc::new(LfsRules::empty()),
+        };
+        let mut cache = self.rules_cache.write().unwrap();
+        if cache.len() > 4096 {
+            cache.clear();
+        }
+        cache.insert(*root_tree, rules.clone());
+        Ok(rules)
+    }
+
+    pub fn object_path(&self, sha256: &str) -> Option<PathBuf> {
+        if sha256.len() != 64 {
+            return None;
+        }
+        let a = &sha256[0..2];
+        let b = &sha256[2..4];
+        for root in &self.read_roots {
+            let cand = root.join(a).join(b).join(sha256);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        None
+    }
+
+    /// Resolves an LFS pointer blob if `root_tree` uses `filter=lfs`, `rel_path` matches,
+    /// the blob is a valid LFS pointer, AND the real LFS object is present locally.
+    pub fn resolve_pointer(
+        &self,
+        store: &ObjectStore,
+        root_tree: &Oid,
+        rel_path: &[u8],
+        blob_oid: &Oid,
+        blob_size: u64,
+    ) -> Option<LfsPointer> {
+        if !(MIN_POINTER_BYTES..=MAX_POINTER_BYTES).contains(&blob_size) {
+            return None;
+        }
+        let rules = self.rules_for_tree(store, root_tree).ok()?;
+        if !rules.matches(rel_path) {
+            return None;
+        }
+        let raw = store.blob(blob_oid).ok()?;
+        let ptr = parse_pointer(&raw)?;
+        self.object_path(&ptr.sha256)?;
+        Some(ptr)
+    }
+
+    /// Opens a read-only handle to the backing LFS object file (cached in bounded LRU).
+    pub fn open_object(&self, sha256: &str) -> io::Result<Arc<File>> {
+        {
+            let mut guard = self.open_cache.lock().unwrap();
+            guard.1 += 1;
+            let tick = guard.1;
+            if let Some((f, used)) = guard.0.get_mut(sha256) {
+                *used = tick;
+                return Ok(f.clone());
+            }
+        }
+        let path = self.object_path(sha256).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("LFS object sha256:{sha256} not found in local cache"),
+            )
+        })?;
+        let file = Arc::new(File::open(path)?);
+        let mut guard = self.open_cache.lock().unwrap();
+        guard.1 += 1;
+        let tick = guard.1;
+        guard.0.insert(sha256.to_string(), (file.clone(), tick));
+        if guard.0.len() > OPEN_LFS_CACHE_CAP {
+            if let Some(oldest) = guard
+                .0
+                .iter()
+                .filter(|(k, _)| k.as_str() != sha256)
+                .min_by_key(|(_, (_, u))| *u)
+                .map(|(k, _)| k.clone())
+            {
+                guard.0.remove(&oldest);
+            }
+        }
+        Ok(file)
+    }
+
+    /// Stores a local file into `<repo>/lfs/objects/<aa>/<bb>/<sha256>` atomically and returns its pointer.
+    pub fn store_file(&self, src_path: &Path) -> io::Result<LfsPointer> {
+        let write_root = self.write_root.as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::PermissionDenied, "LFS store is read-only")
+        })?;
+        let (sha256, size) = sha256_file(src_path)?;
+        if self.object_path(&sha256).is_some() {
+            return Ok(LfsPointer { sha256, size });
+        }
+        let dir = write_root.join(&sha256[0..2]).join(&sha256[2..4]);
+        fs::create_dir_all(&dir)?;
+        let final_path = dir.join(&sha256);
+        let tmp = dir.join(format!(
+            ".lfs-tmp-{}-{}",
+            std::process::id(),
+            LFS_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        {
+            let mut src = File::open(src_path)?;
+            let mut dst = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp)?;
+            io::copy(&mut src, &mut dst)?;
+            dst.sync_all()?;
+        }
+        fs::rename(&tmp, &final_path)?;
+        Ok(LfsPointer { sha256, size })
+    }
+
+    /// Copies any locally written LFS objects from `<repo>/lfs/objects` into `<target_git>/lfs/objects`.
+    pub fn copy_objects_to_git(&self, target_git: &Path) -> io::Result<usize> {
+        let Some(ref src_root) = self.write_root else {
+            return Ok(0);
+        };
+        if !src_root.is_dir() {
+            return Ok(0);
+        }
+        let (common, _) = resolve_git_dirs(target_git);
+        let Some(cg) = common else {
+            return Ok(0);
+        };
+        let dst_root = cg.join("lfs").join("objects");
+        let mut copied = 0usize;
+        for e1 in fs::read_dir(src_root)? {
+            let e1 = e1?;
+            if !e1.file_type()?.is_dir() {
+                continue;
+            }
+            let n1 = e1.file_name();
+            for e2 in fs::read_dir(e1.path())? {
+                let e2 = e2?;
+                if !e2.file_type()?.is_dir() {
+                    continue;
+                }
+                let n2 = e2.file_name();
+                for obj in fs::read_dir(e2.path())? {
+                    let obj = obj?;
+                    if !obj.file_type()?.is_file() {
+                        continue;
+                    }
+                    let name = obj.file_name();
+                    if name.to_string_lossy().starts_with('.') {
+                        continue;
+                    }
+                    let dst_dir = dst_root.join(&n1).join(&n2);
+                    let dst = dst_dir.join(&name);
+                    if dst.exists() {
+                        continue;
+                    }
+                    fs::create_dir_all(&dst_dir)?;
+                    let tmp = dst_dir.join(format!(
+                        ".lfs-exp-{}-{}",
+                        std::process::id(),
+                        LFS_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+                    ));
+                    fs::copy(obj.path(), &tmp)?;
+                    fs::rename(&tmp, &dst)?;
+                    copied += 1;
+                }
+            }
+        }
+        Ok(copied)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_matches_nist_vectors() {
+        let h_empty = Sha256::new().finalize_hex();
+        assert_eq!(h_empty, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+
+        let mut h = Sha256::new();
+        h.update(b"abc");
+        assert_eq!(
+            h.finalize_hex(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn pointer_roundtrip_and_rules_matching() {
+        let raw = format_pointer("2e61b44b0d9b849f4bdb557135776e9e0e2b18e9a86f338997fa5353ee485561", 46092832);
+        let ptr = parse_pointer(&raw).expect("valid lfs pointer");
+        assert_eq!(ptr.size, 46092832);
+        assert_eq!(ptr.sha256, "2e61b44b0d9b849f4bdb557135776e9e0e2b18e9a86f338997fa5353ee485561");
+        assert!(parse_pointer(b"hello world\n").is_none());
+
+        let rules = LfsRules::from_attributes_bytes(b"*.parquet filter=lfs diff=lfs merge=lfs -text\n");
+        assert!(rules.is_active());
+        assert!(rules.matches(b"tools/kvcache_sim/data/raw_logs.parquet"));
+        assert!(!rules.matches(b"src/main.cc"));
+    }
+
+    #[test]
+    fn store_file_open_and_copy_to_git_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!("giv-lfs-rt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let giv_repo = tmp.join("repo.giv");
+        let git_repo = tmp.join("target.git");
+        fs::create_dir_all(&giv_repo).unwrap();
+        fs::create_dir_all(git_repo.join("objects")).unwrap();
+        fs::write(git_repo.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        let src_file = tmp.join("sample.parquet");
+        let payload = b"PAR1binary-payload-0123456789PAR1";
+        fs::write(&src_file, payload).unwrap();
+
+        let lfs = LfsStore::open(Some(&giv_repo), None);
+        let ptr = lfs.store_file(&src_file).unwrap();
+        assert_eq!(ptr.size, payload.len() as u64);
+        assert!(lfs.object_path(&ptr.sha256).is_some());
+
+        let mut f = lfs.open_object(&ptr.sha256).unwrap();
+        let mut read_back = Vec::new();
+        f.read_to_end(&mut read_back).unwrap();
+        assert_eq!(read_back, payload);
+
+        let copied = lfs.copy_objects_to_git(&git_repo).unwrap();
+        assert_eq!(copied, 1);
+        let exported = git_repo
+            .join("lfs/objects")
+            .join(&ptr.sha256[0..2])
+            .join(&ptr.sha256[2..4])
+            .join(&ptr.sha256);
+        assert_eq!(fs::read(exported).unwrap(), payload);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

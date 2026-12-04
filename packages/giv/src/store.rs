@@ -900,6 +900,17 @@ impl ObjectStore {
         Self::open_mode(objects_dir, base_git_dir, true)
     }
 
+    /// Strict read-only open backed solely by an existing Git repository (used for read-only submodule ODBs).
+    pub fn open_git_readonly(git_dir: &Path) -> io::Result<ObjectStore> {
+        Self::open_mode_with_slots(
+            Path::new(""),
+            Some(git_dir),
+            true,
+            slots_for_min(128),
+            128,
+        )
+    }
+
     fn open_mode(objects_dir: &Path, base_git_dir: Option<&Path>, readonly: bool) -> io::Result<ObjectStore> {
         Self::open_mode_with_slots(
             objects_dir,
@@ -2437,6 +2448,7 @@ impl ObjectStore {
         }
     }
 
+    #[allow(dead_code)]
     pub fn retain_trees(&self, roots: &[Oid]) {
         let mut keep = HashSet::new();
         let mut stack = roots.to_vec();

@@ -1,0 +1,791 @@
+//! Core repository, daemon server, snapshot, commit, landing, observation, and plumbing CLI commands.
+
+use super::{die, discover_ctx, get_opt, has_flag, parse_opt, parse_opt_some, positional, rpc_call_ctx};
+use crate::daemon::{self, rpc_call};
+use crate::exec;
+use crate::fs as giv_fs;
+use crate::git_bridge;
+use crate::git_shim;
+use crate::lfs::LfsStore;
+use crate::meta::{self, MetaStore, RepoConfig};
+use crate::store::{self, ObjectStore};
+use crate::submodule::SubmoduleRegistry;
+use crate::workspace::{self, ReadCtx};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::process::exit;
+
+struct Logger;
+
+impl log::Log for Logger {
+    fn enabled(&self, md: &log::Metadata) -> bool {
+        md.level()
+            <= if md.target().starts_with("fuser") {
+                log::Level::Error
+            } else {
+                log::Level::Info
+            }
+    }
+
+    fn log(&self, record: &log::Record) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        if record.target().starts_with("fuser")
+            && record.args().to_string().starts_with("Failed to send FUSE reply: No such file")
+        {
+            return;
+        }
+        eprintln!("givd {:5} {}", record.level(), record.args());
+    }
+
+    fn flush(&self) {}
+}
+
+pub(crate) fn cmd_init(args: &[String]) {
+    let from_git = get_opt(args, "--from-git").map(PathBuf::from);
+    let src_ref = get_opt(args, "--ref").unwrap_or("HEAD");
+    let copy_objects = has_flag(args, "--copy");
+    let skip_admission = has_flag(args, "--skip-admission");
+    let pos = positional(args, &["--from-git", "--ref"]);
+    let repo_dir = PathBuf::from(pos.first().unwrap_or_else(|| die("init requires <giv-repo>")));
+
+    let base_git_dir = if !copy_objects {
+        from_git
+            .as_ref()
+            .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()).to_string_lossy().into_owned())
+    } else {
+        None
+    };
+
+    if let Some(ref git_repo) = from_git {
+        if !skip_admission {
+            let (_, violations, _) =
+                git_bridge::check_git_admission_detailed(git_repo, src_ref).unwrap_or_else(|e| die(e));
+            if !violations.is_empty() {
+                let preview: Vec<String> = violations
+                    .iter()
+                    .take(5)
+                    .map(|v| format!("{}: {}", v.path, v.reason))
+                    .collect();
+                die(format!(
+                    "admission check failed ({} violation(s)): {}",
+                    violations.len(),
+                    preview.join("; ")
+                ));
+            }
+        }
+    }
+
+    let git_remote = from_git
+        .as_ref()
+        .and_then(|g| git_bridge::read_origin_remote_url(g));
+
+    let cfg = RepoConfig {
+        base_git_dir: base_git_dir.clone(),
+        git_remote,
+        ..Default::default()
+    };
+    let meta = MetaStore::init(&repo_dir, cfg).unwrap_or_else(|e| die(e));
+    let store = ObjectStore::open(&repo_dir.join("objects"), base_git_dir.as_deref().map(Path::new))
+        .unwrap_or_else(|e| die(e));
+
+    if let Some(git_repo) = from_git {
+        let rep = git_bridge::import_from_git(
+            &store,
+            &meta,
+            &git_repo,
+            src_ref,
+            "refs/heads/main",
+            copy_objects,
+            true,
+        )
+        .unwrap_or_else(|e| die(e));
+        let _ = git_bridge::import_tags_from_git(&meta, &git_repo);
+        println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+    } else {
+        let empty_tree = store.empty_tree_oid().unwrap_or_else(|e| die(e));
+        let ts = meta::now_unix();
+        let c = store::CommitObj {
+            tree: empty_tree,
+            parents: vec![],
+            author: format!("giv <giv@local> {ts} +0000"),
+            committer: format!("giv <giv@local> {ts} +0000"),
+            message: "initial empty commit\n".into(),
+            extra_headers: vec![],
+        };
+        let cid = store.write_commit(&c).unwrap_or_else(|e| die(e));
+        store.sync_slab().unwrap_or_else(|e| die(e));
+        meta.set_ref_cas("refs/heads/main", None, cid, "init", "init", json!({}))
+            .unwrap_or_else(|e| die(e));
+        println!("{}", json!({ "repo": repo_dir, "main": cid, "tree": empty_tree }));
+    }
+}
+
+pub(crate) fn cmd_check_git(args: &[String]) {
+    let ref_spec = get_opt(args, "--ref").unwrap_or("HEAD");
+    let pos = positional(args, &["--ref"]);
+    let git_repo = PathBuf::from(pos.first().unwrap_or_else(|| die("check-git requires <git-repo>")));
+    let (commit, violations, features) =
+        git_bridge::check_git_admission_detailed(&git_repo, ref_spec).unwrap_or_else(|e| die(e));
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "repo": git_repo,
+            "ref": ref_spec,
+            "commit": commit,
+            "compliant": violations.is_empty(),
+            "features": features,
+            "violations": violations,
+        }))
+        .unwrap()
+    );
+    if !violations.is_empty() {
+        exit(1);
+    }
+}
+
+pub(crate) fn cmd_import_git(args: &[String]) {
+    let repo_dir = PathBuf::from(get_opt(args, "--repo").unwrap_or_else(|| die("--repo required")));
+    let from_git = PathBuf::from(get_opt(args, "--from-git").unwrap_or_else(|| die("--from-git required")));
+    let src_ref = get_opt(args, "--ref").unwrap_or("HEAD");
+    let dst_ref = get_opt(args, "--as").unwrap_or("refs/heads/main");
+    let copy = has_flag(args, "--copy");
+    let skip_adm = has_flag(args, "--skip-admission");
+    let meta = MetaStore::open(&repo_dir).unwrap_or_else(|e| die(e));
+    let base_git = meta.config().base_git_dir;
+    let store = ObjectStore::open(&repo_dir.join("objects"), base_git.as_deref().map(Path::new))
+        .unwrap_or_else(|e| die(e));
+    let rep = git_bridge::import_from_git(&store, &meta, &from_git, src_ref, dst_ref, copy, skip_adm)
+        .unwrap_or_else(|e| die(e));
+    if has_flag(args, "--tags") {
+        let _ = git_bridge::import_tags_from_git(&meta, &from_git);
+    }
+    println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+}
+
+pub(crate) fn cmd_export_git(args: &[String]) {
+    let repo_dir = PathBuf::from(get_opt(args, "--repo").unwrap_or_else(|| die("--repo required")));
+    let to_git = PathBuf::from(get_opt(args, "--to-git").unwrap_or_else(|| die("--to-git required")));
+    let src_ref = get_opt(args, "--ref").unwrap_or("refs/heads/main");
+    let dst_ref = get_opt(args, "--as").unwrap_or("refs/heads/main");
+    let meta = MetaStore::open(&repo_dir).unwrap_or_else(|e| die(e));
+    let base_git = meta.config().base_git_dir;
+    let store = ObjectStore::open(&repo_dir.join("objects"), base_git.as_deref().map(Path::new))
+        .unwrap_or_else(|e| die(e));
+    let real_git = git_shim::find_real_git();
+    let rep = git_bridge::export_to_git(&store, &meta, &to_git, src_ref, dst_ref, &real_git)
+        .unwrap_or_else(|e| die(e));
+    let lfs = LfsStore::open(Some(&repo_dir), base_git.as_deref().map(Path::new));
+    let _ = lfs.copy_objects_to_git(&to_git);
+    println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+}
+
+pub(crate) fn cmd_sync_remote(args: &[String]) {
+    let repo_dir = PathBuf::from(get_opt(args, "--repo").unwrap_or_else(|| die("--repo required")));
+    let remote_url = get_opt(args, "--remote").unwrap_or_else(|| die("--remote required"));
+    let src_ref = get_opt(args, "--ref").unwrap_or("refs/heads/main");
+    let remote_ref = get_opt(args, "--remote-ref").unwrap_or("refs/heads/main");
+    let meta = MetaStore::open(&repo_dir).unwrap_or_else(|e| die(e));
+    let base_git = meta.config().base_git_dir;
+    let store = ObjectStore::open(&repo_dir.join("objects"), base_git.as_deref().map(Path::new))
+        .unwrap_or_else(|e| die(e));
+    let real_git = git_shim::find_real_git();
+    let rep = git_bridge::sync_remote(&store, &meta, &repo_dir, remote_url, src_ref, remote_ref, &real_git)
+        .unwrap_or_else(|e| die(e));
+    println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+}
+
+pub(crate) fn cmd_materialize(args: &[String]) {
+    let repo_dir = PathBuf::from(get_opt(args, "--repo").unwrap_or_else(|| die("--repo required")));
+    let snapshot_id = get_opt(args, "--snapshot");
+    let rev = get_opt(args, "--rev");
+    let threads: usize = parse_opt(args, "--threads", 16);
+    let pos = positional(args, &["--repo", "--snapshot", "--rev", "--threads"]);
+    let dest = PathBuf::from(pos.first().unwrap_or_else(|| die("materialize requires <dest>")));
+    let meta = MetaStore::open_readonly(&repo_dir).unwrap_or_else(|e| die(e));
+    let base_git = meta.config().base_git_dir;
+    let store = ObjectStore::open_readonly(&repo_dir.join("objects"), base_git.as_deref().map(Path::new))
+        .unwrap_or_else(|e| die(e));
+    let submodules = SubmoduleRegistry::open(Some(&repo_dir), base_git.as_deref().map(Path::new));
+    let lfs = LfsStore::open(Some(&repo_dir), base_git.as_deref().map(Path::new));
+    let tree_oid = if let Some(sid) = snapshot_id {
+        let snap = meta
+            .get_snapshot(sid)
+            .unwrap_or_else(|| die(format!("snapshot `{sid}` not found")));
+        snap.tree_oid
+            .unwrap_or_else(|| die(format!("snapshot `{sid}` has no materialized tree_oid")))
+    } else if let Some(r) = rev {
+        let oid = meta
+            .resolve_named(r)
+            .or_else(|| store.resolve_oid_prefix(r).ok().flatten())
+            .unwrap_or_else(|| die(format!("unknown revision `{r}`")));
+        store.commit_tree(&oid).unwrap_or_else(|e| die(e))
+    } else {
+        die("materialize requires --snapshot <sid> or --rev <rev>")
+    };
+    let ctx = ReadCtx {
+        store: &store,
+        submodules: &submodules,
+        lfs: &lfs,
+    };
+    let count = workspace::materialize_tree_with_ctx(&ctx, &tree_oid, &dest, threads).unwrap_or_else(|e| die(e));
+    println!("{}", json!({ "dest": dest, "tree_oid": tree_oid, "files": count }));
+}
+
+pub(crate) fn cmd_compact(args: &[String]) {
+    let gc = has_flag(args, "--gc");
+    let grace_secs: u64 = parse_opt(args, "--grace-secs", 0);
+    let prune_age: Option<u64> = parse_opt_some(args, "--prune-snapshots-older-than");
+    let keep_snaps: Option<usize> = parse_opt_some(args, "--keep-snapshots");
+    let do_meta = has_flag(args, "--compact-meta") || prune_age.is_some() || keep_snaps.is_some();
+    if let Some(repo) = get_opt(args, "--repo") {
+        let repo_dir = PathBuf::from(repo);
+        let ro_meta = MetaStore::open_readonly(&repo_dir).unwrap_or_else(|e| die(e));
+        let base_git = ro_meta.config().base_git_dir;
+        drop(ro_meta);
+        let store = ObjectStore::open(&repo_dir.join("objects"), base_git.as_deref().map(Path::new))
+            .unwrap_or_else(|e| die(e));
+        let meta = MetaStore::open(&repo_dir).unwrap_or_else(|e| die(e));
+        let meta_rep = if do_meta {
+            Some(meta.compact_meta(prune_age, keep_snaps).unwrap_or_else(|e| die(e)))
+        } else {
+            None
+        };
+        let rep = if gc {
+            let keep = meta.reachable_slab_oids(&store).unwrap_or_else(|e| die(e));
+            store.compact(Some(&keep), grace_secs).unwrap_or_else(|e| die(e))
+        } else {
+            store.compact(None, grace_secs).unwrap_or_else(|e| die(e))
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "compact": rep, "meta_compact": meta_rep })).unwrap()
+        );
+        return;
+    }
+    let ctx = discover_ctx(args);
+    let resp = rpc_call_ctx(
+        &ctx,
+        json!({
+            "op": "compact",
+            "gc": gc,
+            "grace_secs": grace_secs,
+            "compact_meta": do_meta,
+            "prune_snapshots_older_than": prune_age,
+            "keep_snapshots": keep_snaps,
+        }),
+    )
+    .unwrap_or_else(|e| die(e));
+    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+}
+
+pub(crate) fn cmd_daemon_serve(args: &[String]) {
+    let _ = log::set_logger(&Logger);
+    log::set_max_level(log::LevelFilter::Info);
+    let repo = PathBuf::from(get_opt(args, "--repo").unwrap_or_else(|| die("--repo required")));
+    let state = PathBuf::from(get_opt(args, "--state").unwrap_or_else(|| die("--state required")));
+    let control = PathBuf::from(get_opt(args, "--control").unwrap_or_else(|| die("--control required")));
+    let worker_control = get_opt(args, "--worker-control").map(PathBuf::from);
+    let threads: usize = parse_opt(args, "--threads", 64);
+    let readonly = has_flag(args, "--readonly");
+    let mut maintenance = giv_fs::MaintenanceConfig::default();
+    if let Some(v) = parse_opt_some(args, "--gc-interval-secs") {
+        maintenance.gc_interval_secs = v;
+    }
+    if let Some(v) = parse_opt_some(args, "--snapshot-ttl-secs") {
+        maintenance.snapshot_ttl_secs = v;
+    }
+    if let Some(v) = parse_opt_some(args, "--keep-snapshots") {
+        maintenance.keep_snapshots = v;
+    }
+    if let Some(v) = parse_opt_some(args, "--compact-grace-secs") {
+        maintenance.compact_grace_secs = v;
+    }
+    if let Some(v) = parse_opt_some(args, "--auto-compact-segments") {
+        maintenance.auto_compact_segments = v;
+    }
+    if let Some(v) = parse_opt_some::<u64>(args, "--auto-compact-events-mb") {
+        maintenance.auto_compact_events_bytes = v.saturating_mul(1 << 20);
+    }
+    if let Some(v) = parse_opt_some(args, "--max-rss-mb") {
+        maintenance.max_rss_mb = v;
+    }
+    let pos = positional(
+        args,
+        &[
+            "--repo",
+            "--state",
+            "--control",
+            "--worker-control",
+            "--threads",
+            "--gc-interval-secs",
+            "--snapshot-ttl-secs",
+            "--keep-snapshots",
+            "--compact-grace-secs",
+            "--auto-compact-segments",
+            "--auto-compact-events-mb",
+            "--max-rss-mb",
+        ],
+    );
+    let mount = PathBuf::from(pos.first().unwrap_or_else(|| die("daemon requires <mountpoint>")));
+    if let Err(e) = daemon::run_daemon(repo, state, control, worker_control, mount, threads, readonly, maintenance) {
+        die(e);
+    }
+}
+
+pub(crate) fn cmd_ctl(args: &[String]) {
+    let control = PathBuf::from(get_opt(args, "--control").unwrap_or_else(|| die("--control required")));
+    let pos = positional(args, &["--control"]);
+    let op = pos.first().unwrap_or_else(|| die("ctl requires <op>"));
+    let mut map = serde_json::Map::new();
+    map.insert("op".into(), Value::String(op.clone()));
+    let string_keys = [
+        "name", "workspace", "rev", "rev_a", "rev_b", "a", "b", "oid", "expected", "base", "onto", "head",
+        "target", "target_ref", "branch", "commit", "message", "author", "label", "token", "snapshot",
+        "change", "status", "mode", "src_ref", "dst_ref", "remote_ref", "git_path", "remote_url", "dest",
+        "spec", "path", "tree", "actor", "diff_filter", "landed_oid", "stash", "side", "source",
+    ];
+    for kv in &pos[1..] {
+        let Some((k, v)) = kv.split_once('=') else {
+            die(format!("expected key=value, got `{kv}`"));
+        };
+        let parsed = if string_keys.contains(&k) {
+            Value::String(v.to_string())
+        } else if v == "true" {
+            Value::Bool(true)
+        } else if v == "false" {
+            Value::Bool(false)
+        } else if v.starts_with('[') || v.starts_with('{') {
+            serde_json::from_str(v).unwrap_or_else(|_| Value::String(v.to_string()))
+        } else if let Ok(n) = v.parse::<u64>() {
+            if v.len() <= 16 {
+                Value::Number(n.into())
+            } else {
+                Value::String(v.to_string())
+            }
+        } else {
+            Value::String(v.to_string())
+        };
+        map.insert(k.to_string(), parsed);
+    }
+    let resp = rpc_call(&control, &Value::Object(map)).unwrap_or_else(|e| die(e));
+    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+}
+
+pub(crate) fn cmd_status(args: &[String]) {
+    let ctx = discover_ctx(args);
+    let ws = ctx.ws.clone().unwrap_or_else(|| die("workspace not detected"));
+    let resp = rpc_call_ctx(
+        &ctx,
+        json!({ "op": "ws_status", "name": ws, "include_ignored": has_flag(args, "--ignored") }),
+    )
+    .unwrap_or_else(|e| die(e));
+    if has_flag(args, "--json") {
+        println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+        return;
+    }
+    let branch = resp["target_ref"]
+        .as_str()
+        .map(|r| r.strip_prefix("refs/heads/").unwrap_or(r))
+        .unwrap_or("-");
+    println!(
+        "workspace={} branch={} base={} change={}",
+        ws,
+        branch,
+        resp["base"].as_str().unwrap_or("").get(..12).unwrap_or(""),
+        resp["change_id"].as_str().unwrap_or("-")
+    );
+    if let Some(arr) = resp["entries"].as_array() {
+        if arr.is_empty() {
+            println!("clean");
+        } else {
+            for e in arr {
+                let tag = if e["conflicted"].as_bool() == Some(true) {
+                    "[CONFLICT]"
+                } else if e["staged"].as_bool() == Some(true) {
+                    "[staged]  "
+                } else {
+                    "          "
+                };
+                println!(
+                    "  {tag} {:18} {}",
+                    e["kind"].as_str().unwrap_or(""),
+                    e["path"].as_str().unwrap_or("")
+                );
+            }
+        }
+    }
+}
+
+pub(crate) fn cmd_diff(args: &[String]) {
+    let ctx = discover_ctx(args);
+    let mode = if has_flag(args, "--name-only") {
+        "name_only"
+    } else if has_flag(args, "--name-status") {
+        "name_status"
+    } else if has_flag(args, "--stat") {
+        "stat"
+    } else {
+        "patch"
+    };
+    let staged = has_flag(args, "--staged") || has_flag(args, "--cached");
+    let pos = positional(args, &["--control", "--ws", "--token"]);
+    let mut req = json!({ "op": "diff", "workspace": ctx.ws, "mode": mode, "staged": staged });
+    if let Some(a) = pos.first() {
+        req["rev_a"] = json!(a);
+    }
+    if let Some(b) = pos.get(1) {
+        req["rev_b"] = json!(b);
+    }
+    let resp = rpc_call_ctx(&ctx, req).unwrap_or_else(|e| die(e));
+    print!("{}", resp["text"].as_str().unwrap_or(""));
+}
+
+pub(crate) fn cmd_snap(args: &[String]) {
+    if let Some(sub) = args.first().map(String::as_str) {
+        if sub == "show" {
+            let rest = &args[1..];
+            let pos = positional(rest, &["--repo", "--control", "--ws", "--token"]);
+            let sid = pos.first().unwrap_or_else(|| die("snap show requires <snap_id>"));
+            if let Some(repo) = get_opt(rest, "--repo") {
+                let meta = MetaStore::open_readonly(Path::new(repo)).unwrap_or_else(|e| die(e));
+                let snap = meta
+                    .get_snapshot(sid)
+                    .unwrap_or_else(|| die(format!("snapshot `{sid}` not found")));
+                let obs = snap
+                    .tree_oid
+                    .map(|t| meta.query_observations(&t, None))
+                    .unwrap_or_default();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "snapshot": snap, "observations": obs })).unwrap()
+                );
+                return;
+            }
+            let ctx = discover_ctx(rest);
+            let resp = rpc_call_ctx(&ctx, json!({ "op": "snap_get", "snapshot": sid }))
+                .unwrap_or_else(|e| die(e));
+            println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            return;
+        }
+        if sub == "list" {
+            let rest = &args[1..];
+            if let Some(repo) = get_opt(rest, "--repo") {
+                let meta = MetaStore::open_readonly(Path::new(repo)).unwrap_or_else(|e| die(e));
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "snapshots": meta.list_snapshots() })).unwrap()
+                );
+                return;
+            }
+            let ctx = discover_ctx(rest);
+            let resp = rpc_call_ctx(&ctx, json!({ "op": "snap_list" })).unwrap_or_else(|e| die(e));
+            println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            return;
+        }
+    }
+    let ctx = discover_ctx(args);
+    let ws = ctx.ws.clone().unwrap_or_else(|| die("workspace not detected"));
+    let resp = rpc_call_ctx(
+        &ctx,
+        json!({
+            "op": "ws_snap",
+            "name": ws,
+            "label": get_opt(args, "--label"),
+            "compute_tree": !has_flag(args, "--no-tree"),
+        }),
+    )
+    .unwrap_or_else(|e| die(e));
+    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+}
+
+pub(crate) fn cmd_exec(args: &[String]) {
+    let sep = args.iter().position(|a| a == "--");
+    let (opt_args, cmd_args) = match sep {
+        Some(idx) => (&args[..idx], args[idx + 1..].to_vec()),
+        None => die("exec requires `-- <command> [args...]`"),
+    };
+    if cmd_args.is_empty() {
+        die("exec requires a command after `--`");
+    }
+
+    let repo_dir = if let Some(r) = get_opt(opt_args, "--repo") {
+        PathBuf::from(r)
+    } else if let Some(dsock) = get_opt(opt_args, "--daemon-socket") {
+        let st = rpc_call(Path::new(dsock), &json!({ "op": "stat" })).unwrap_or_else(|e| die(e));
+        st["repo"]
+            .as_str()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| die("daemon stat did not report repo path"))
+    } else {
+        let ctx = discover_ctx(opt_args);
+        let st = rpc_call_ctx(&ctx, json!({ "op": "stat" })).unwrap_or_else(|e| die(e));
+        st["repo"]
+            .as_str()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| die("daemon stat did not report repo path"))
+    };
+
+    let mode = exec::ExecMode::parse(get_opt(opt_args, "--mode").unwrap_or("auto")).unwrap_or_else(|e| die(e));
+    let threads: usize = parse_opt(opt_args, "--threads", 16);
+
+    let opts = exec::ExecOptions {
+        repo_dir,
+        snapshot_id: get_opt(opt_args, "--snapshot").map(str::to_string),
+        rev: get_opt(opt_args, "--rev").map(str::to_string),
+        mode,
+        daemon_socket: get_opt(opt_args, "--daemon-socket").map(PathBuf::from),
+        writable: has_flag(opt_args, "--writable"),
+        cache_target: get_opt(opt_args, "--cache-target").map(str::to_string),
+        skip_if_cached: has_flag(opt_args, "--skip-if-cached"),
+        record_obs: has_flag(opt_args, "--record-obs"),
+        json_output: has_flag(opt_args, "--json"),
+        threads,
+        command: cmd_args,
+    };
+
+    match exec::run_exec(opts) {
+        Ok(code) => exit(code),
+        Err(e) => die(e),
+    }
+}
+
+pub(crate) fn cmd_commit(args: &[String]) {
+    let ctx = discover_ctx(args);
+    let ws = ctx.ws.clone().unwrap_or_else(|| die("workspace not detected"));
+    let amend = has_flag(args, "--amend");
+    let msg = get_opt(args, "-m").or_else(|| get_opt(args, "--message"));
+    if msg.is_none() && !amend {
+        die("commit requires -m <message> (or --amend)");
+    }
+    let author = get_opt(args, "--author").map(str::to_string).or_else(|| {
+        if ctx.human {
+            Some(git_shim::detect_git_author())
+        } else {
+            None
+        }
+    });
+    let paths = positional(args, &["--control", "--ws", "--token", "-m", "--message", "--author"]);
+    let resp = rpc_call_ctx(
+        &ctx,
+        json!({
+            "op": "ws_commit",
+            "name": ws,
+            "message": msg,
+            "author": author,
+            "new_change": has_flag(args, "--new"),
+            "amend": amend,
+            "all": has_flag(args, "--all") || has_flag(args, "-a"),
+            "allow_empty": has_flag(args, "--allow-empty"),
+            "ignore_submodules": has_flag(args, "--ignore-submodules"),
+            "paths": paths,
+        }),
+    )
+    .unwrap_or_else(|e| die(e));
+    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+}
+
+pub(crate) fn cmd_sync(args: &[String]) {
+    let ctx = discover_ctx(args);
+    let ws = ctx.ws.clone().unwrap_or_else(|| die("workspace not detected"));
+    let pos = positional(args, &["--control", "--ws", "--token", "--mode"]);
+    let target = pos.first().map(String::as_str).unwrap_or("main");
+    let mode = get_opt(args, "--mode").unwrap_or("keep");
+    let resp = rpc_call_ctx(
+        &ctx,
+        json!({ "op": "ws_sync", "name": ws, "target": target, "mode": mode }),
+    )
+    .unwrap_or_else(|e| die(e));
+    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+}
+
+pub(crate) fn cmd_land(args: &[String]) {
+    let ctx = discover_ctx(args);
+    let pos = positional(args, &["--control", "--ws", "--token", "--target"]);
+    if pos.is_empty() {
+        die("land requires one or more change IDs or commit OIDs");
+    }
+    let resp = rpc_call_ctx(
+        &ctx,
+        json!({
+            "op": "land",
+            "changes": pos,
+            "target": get_opt(args, "--target"),
+            "dry_run": has_flag(args, "--dry-run"),
+        }),
+    )
+    .unwrap_or_else(|e| die(e));
+    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+}
+
+pub(crate) fn cmd_revert(args: &[String]) {
+    let ctx = discover_ctx(args);
+    let pos = positional(args, &["--control", "--ws", "--token", "--target"]);
+    let rev = pos.first().unwrap_or_else(|| die("revert requires <rev>"));
+    let resp = rpc_call_ctx(
+        &ctx,
+        json!({ "op": "revert", "rev": rev, "target": get_opt(args, "--target") }),
+    )
+    .unwrap_or_else(|e| die(e));
+    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+}
+
+pub(crate) fn cmd_changes(args: &[String]) {
+    let ctx = discover_ctx(args);
+    let resp = rpc_call_ctx(&ctx, json!({ "op": "change_list", "status": get_opt(args, "--status") }))
+        .unwrap_or_else(|e| die(e));
+    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+}
+
+pub(crate) fn cmd_log(args: &[String]) {
+    let ctx = discover_ctx(args);
+    let limit: u64 = parse_opt(args, "-n", 20);
+    let pos = positional(args, &["--control", "--ws", "--token", "-n"]);
+    let rev = pos.first().map(String::as_str).unwrap_or("HEAD");
+    let resp = rpc_call_ctx(
+        &ctx,
+        json!({ "op": "log", "workspace": ctx.ws, "rev": rev, "limit": limit }),
+    )
+    .unwrap_or_else(|e| die(e));
+    if has_flag(args, "--json") {
+        println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+        return;
+    }
+    if let Some(arr) = resp["commits"].as_array() {
+        for c in arr {
+            let oid = c["oid"].as_str().unwrap_or("");
+            println!("{} {}", &oid[..oid.len().min(12)], c["subject"].as_str().unwrap_or(""));
+        }
+    }
+}
+
+pub(crate) fn cmd_obs(args: &[String]) {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let rest = if args.len() > 1 { &args[1..] } else { &[] };
+
+    if let Some(repo) = get_opt(rest, "--repo") {
+        let repo_dir = PathBuf::from(repo);
+        let meta = MetaStore::open_readonly(&repo_dir).unwrap_or_else(|e| die(e));
+        let base_git = meta.config().base_git_dir.map(PathBuf::from);
+        let store = ObjectStore::open_readonly(&repo_dir.join("objects"), base_git.as_deref())
+            .unwrap_or_else(|e| die(e));
+        let resolve_tree = || -> crate::oid::Oid {
+            if let Some(t) = get_opt(rest, "--tree") {
+                crate::oid::Oid::from_hex(t).unwrap_or_else(|e| die(e))
+            } else if let Some(sid) = get_opt(rest, "--snapshot") {
+                let snap = meta
+                    .get_snapshot(sid)
+                    .unwrap_or_else(|| die(format!("snapshot `{sid}` not found")));
+                snap.tree_oid
+                    .unwrap_or_else(|| die(format!("snapshot `{sid}` has no tree_oid")))
+            } else {
+                let rev = get_opt(rest, "--rev").unwrap_or("main");
+                let cid = meta
+                    .resolve_named(rev)
+                    .or_else(|| store.resolve_oid_prefix(rev).ok().flatten())
+                    .unwrap_or_else(|| die(format!("revision `{rev}` not found")));
+                store.commit_tree(&cid).unwrap_or_else(|e| die(e))
+            }
+        };
+        match sub {
+            "record" => {
+                let target = get_opt(rest, "--target").unwrap_or_else(|| die("--target required"));
+                let status = get_opt(rest, "--status").unwrap_or_else(|| die("--status required"));
+                let duration_ms: u64 = parse_opt(rest, "--duration-ms", 0);
+                let tree_oid = resolve_tree();
+                let ts = meta::now_unix();
+                let ts_ms = meta::now_unix_ms();
+                let obs = meta::Observation {
+                    id: meta::make_obs_id(&tree_oid, target),
+                    tree_oid,
+                    snapshot_id: get_opt(rest, "--snapshot").map(str::to_string),
+                    change_id: get_opt(rest, "--change").map(str::to_string),
+                    target: target.to_string(),
+                    status: status.to_string(),
+                    duration_ms,
+                    recorded_at: ts,
+                    recorded_at_ms: ts_ms,
+                    meta: Value::Null,
+                };
+                let saved = meta.record_observation(obs).unwrap_or_else(|e| die(e));
+                println!("{}", serde_json::to_string_pretty(&json!({ "observation": saved })).unwrap());
+            }
+            "query" => {
+                let tree_oid = resolve_tree();
+                let list = meta.query_observations(&tree_oid, get_opt(rest, "--target"));
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "tree_oid": tree_oid, "observations": list })).unwrap()
+                );
+            }
+            _ => die("usage: giv obs record|query ..."),
+        }
+        return;
+    }
+
+    let ctx = discover_ctx(rest);
+    match sub {
+        "record" => {
+            let target = get_opt(rest, "--target").unwrap_or_else(|| die("--target required"));
+            let status = get_opt(rest, "--status").unwrap_or_else(|| die("--status required"));
+            let duration_ms: u64 = parse_opt(rest, "--duration-ms", 0);
+            let resp = rpc_call_ctx(
+                &ctx,
+                json!({
+                    "op": "obs_record",
+                    "workspace": ctx.ws,
+                    "target": target,
+                    "status": status,
+                    "duration_ms": duration_ms,
+                    "snapshot": get_opt(rest, "--snapshot"),
+                    "change": get_opt(rest, "--change"),
+                    "rev": get_opt(rest, "--rev"),
+                    "tree": get_opt(rest, "--tree"),
+                }),
+            )
+            .unwrap_or_else(|e| die(e));
+            println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+        }
+        "query" => {
+            let resp = rpc_call_ctx(
+                &ctx,
+                json!({
+                    "op": "obs_query",
+                    "workspace": ctx.ws,
+                    "snapshot": get_opt(rest, "--snapshot"),
+                    "rev": get_opt(rest, "--rev").unwrap_or("HEAD"),
+                    "tree": get_opt(rest, "--tree"),
+                    "target": get_opt(rest, "--target"),
+                }),
+            )
+            .unwrap_or_else(|e| die(e));
+            println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+        }
+        _ => die("usage: giv obs record|query ..."),
+    }
+}
+
+pub(crate) fn cmd_op_log(args: &[String]) {
+    let ctx = discover_ctx(args);
+    let limit: u64 = parse_opt(args, "-n", 20);
+    let resp = rpc_call_ctx(&ctx, json!({ "op": "op_log", "limit": limit })).unwrap_or_else(|e| die(e));
+    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+}
+
+pub(crate) fn cmd_undo(args: &[String]) {
+    let ctx = discover_ctx(args);
+    let pos = positional(args, &["--control", "--ws", "--token"]);
+    let op_id = pos.first().map(|s| {
+        s.parse::<u64>()
+            .unwrap_or_else(|_| die(format!("invalid op_id `{s}` (expected positive integer)")))
+    });
+    let resp = rpc_call_ctx(&ctx, json!({ "op": "undo", "op_id": op_id })).unwrap_or_else(|e| die(e));
+    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+}
+
+pub(crate) fn cmd_stat(args: &[String]) {
+    let ctx = discover_ctx(args);
+    let resp = rpc_call_ctx(&ctx, json!({ "op": "stat" })).unwrap_or_else(|e| die(e));
+    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+}

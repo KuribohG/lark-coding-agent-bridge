@@ -1,0 +1,496 @@
+//! Repository-wide VCS, landing, merge-tree, graft, Git bridge, and compaction RPC handlers.
+
+use super::{
+    bad, flag, ms, opt_str, pin_ephemeral_root, reachable_with_workspaces, req_str, resolve_rev_spec,
+    strip_invalid_rewritten_headers,
+};
+use crate::fs::Shared;
+use crate::git_bridge;
+use crate::merge;
+use crate::meta::{now_unix, Change, ChangeRevision, ChangeStatus};
+use crate::oid::Oid;
+use crate::store::CommitObj;
+use serde_json::{json, Value};
+use std::io;
+use std::path::PathBuf;
+use std::time::Instant;
+
+pub(crate) fn op_change_list(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let status = match opt_str(req, "status") {
+        Some("open") => Some(ChangeStatus::Open),
+        Some("landed") => Some(ChangeStatus::Landed),
+        Some("abandoned") => Some(ChangeStatus::Abandoned),
+        _ => None,
+    };
+    Ok(json!({ "changes": shared.meta.list_changes(status) }))
+}
+
+pub(crate) fn op_change_show(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let cid = req_str(req, "change")?;
+    let ch = shared
+        .meta
+        .get_change(cid)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("change `{cid}` not found")))?;
+    Ok(json!({ "change": ch }))
+}
+
+pub(crate) fn op_change_close(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let status = match opt_str(req, "status").unwrap_or("abandoned") {
+        "landed" => ChangeStatus::Landed,
+        "abandoned" => ChangeStatus::Abandoned,
+        other => return Err(bad(format!("invalid close status `{other}` (expected landed or abandoned)"))),
+    };
+    if let Some(ws_name) = opt_str(req, "workspace") {
+        let closed = shared.meta.close_workspace_changes(ws_name, status)?;
+        return Ok(json!({ "closed": closed }));
+    }
+    let cid = req_str(req, "change")?;
+    let mut ch = shared
+        .meta
+        .get_change(cid)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("change `{cid}` not found")))?;
+    ch.status = status;
+    if let Some(oid_s) = opt_str(req, "landed_oid") {
+        ch.landed_oid = Some(Oid::from_hex(oid_s)?);
+    }
+    shared.meta.upsert_change(ch.clone())?;
+    Ok(json!({ "change": ch, "closed": 1 }))
+}
+
+pub(crate) fn op_merge_tree(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let started = Instant::now();
+    let _tx = shared.store.begin_write_tx();
+    let resolve_tree = |key: &str| -> io::Result<Oid> {
+        let spec = req_str(req, key)?;
+        let oid = resolve_rev_spec(shared, None, spec)?;
+        match shared.store.object_header(&oid)?.0 {
+            crate::oid::ObjKind::Tree => Ok(oid),
+            crate::oid::ObjKind::Commit => shared.store.commit_tree(&oid),
+            k => Err(bad(format!("{key} resolved to {k:?}, expected commit or tree"))),
+        }
+    };
+    let base = resolve_tree("base")?;
+    let ours = resolve_tree("ours")?;
+    let theirs = resolve_tree("theirs")?;
+    let res = merge::merge_trees(&shared.store, Some(base), Some(ours), Some(theirs))?;
+    shared.store.sync_slab()?;
+    pin_ephemeral_root(shared, res.tree_oid, false);
+    Ok(json!({
+        "tree_oid": res.tree_oid,
+        "clean": res.conflicts.is_empty(),
+        "conflicts": res.conflicts,
+        "ms": ms(started),
+    }))
+}
+
+/// Replays linear commits `base..head` onto `onto` purely in memory + pack-only slab.
+pub(crate) fn op_graft(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let started = Instant::now();
+    let _tx = shared.store.begin_write_tx();
+    let onto = resolve_rev_spec(shared, None, req_str(req, "onto")?)?;
+    let base = resolve_rev_spec(shared, None, req_str(req, "base")?)?;
+    let head = resolve_rev_spec(shared, None, req_str(req, "head")?)?;
+
+    if base == head {
+        let tree = shared.store.commit_tree(&onto)?;
+        return Ok(json!({
+            "linear": true,
+            "head": onto,
+            "tree": tree,
+            "commits": 0,
+            "ms": ms(started),
+        }));
+    }
+
+    let mut chain: Vec<(Oid, CommitObj)> = Vec::new();
+    let mut cur = head;
+    while cur != base {
+        if chain.len() >= 10_000 {
+            return Ok(json!({ "linear": false, "reason": "chain exceeds 10000 commits", "ms": ms(started) }));
+        }
+        let c = shared.store.read_commit(&cur)?;
+        if c.parents.len() != 1 {
+            return Ok(json!({ "linear": false, "reason": "non-linear or root commit in range", "ms": ms(started) }));
+        }
+        let next = c.parents[0];
+        chain.push((cur, c));
+        cur = next;
+    }
+    chain.reverse();
+
+    if base == onto {
+        let tree = shared.store.commit_tree(&head)?;
+        return Ok(json!({
+            "linear": true,
+            "head": head,
+            "tree": tree,
+            "commits": chain.len(),
+            "ms": ms(started),
+        }));
+    }
+
+    let mut tip = onto;
+    let mut tip_tree = shared.store.commit_tree(&onto)?;
+    let mut parent_tree = shared.store.commit_tree(&base)?;
+    let mut replayed = 0usize;
+
+    for (_old_oid, c) in chain {
+        let merged = merge::merge_trees(&shared.store, Some(parent_tree), Some(tip_tree), Some(c.tree))?;
+        if !merged.conflicts.is_empty() {
+            let detail = merged
+                .conflicts
+                .iter()
+                .map(|cf| format!("CONFLICT ({}): {}", cf.reason, cf.path))
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Ok(json!({
+                "linear": true,
+                "conflict": detail,
+                "conflicts": merged.conflicts,
+                "ms": ms(started),
+            }));
+        }
+        if merged.tree_oid != tip_tree || c.tree == parent_tree {
+            let new_c = CommitObj {
+                tree: merged.tree_oid,
+                parents: vec![tip],
+                author: c.author,
+                committer: c.committer,
+                message: c.message,
+                extra_headers: strip_invalid_rewritten_headers(c.extra_headers),
+            };
+            tip = shared.store.write_commit(&new_c)?;
+            tip_tree = merged.tree_oid;
+            replayed += 1;
+        }
+        parent_tree = c.tree;
+    }
+    if replayed > 0 {
+        shared.store.sync_slab()?;
+        pin_ephemeral_root(shared, tip, true);
+    }
+
+    Ok(json!({
+        "linear": true,
+        "head": tip,
+        "tree": tip_tree,
+        "commits": replayed,
+        "ms": ms(started),
+    }))
+}
+
+pub(crate) fn op_ref_set(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let name = req_str(req, "name")?;
+    let target = opt_str(req, "oid")
+        .or_else(|| opt_str(req, "rev"))
+        .ok_or_else(|| bad("oid or rev is required"))?;
+    let oid = resolve_rev_spec(shared, opt_str(req, "workspace"), target)?;
+    let expected = match opt_str(req, "expected") {
+        Some(e) => Some(resolve_rev_spec(shared, opt_str(req, "workspace"), e)?),
+        None => None,
+    };
+    let actor = opt_str(req, "actor").unwrap_or("admin");
+    let (op_id, main_rev) = shared
+        .meta
+        .set_ref_cas(name, expected, oid, actor, "ref_set", json!({}))?;
+    Ok(json!({ "name": name, "oid": oid, "op_id": op_id, "main_rev": main_rev }))
+}
+
+pub(crate) fn op_ref_del(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let name = req_str(req, "name")?;
+    let actor = opt_str(req, "actor").unwrap_or("admin");
+    let deleted = shared.meta.delete_ref(name, actor)?;
+    Ok(json!({ "name": name, "deleted": deleted }))
+}
+
+/// Atomically stacks and lands one or more `ChangeId`s onto `target` ref purely in memory + pack slab.
+pub(crate) fn op_land(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let started = Instant::now();
+    let _tx = shared.store.begin_write_tx();
+    let target_ref = opt_str(req, "target")
+        .map(str::to_string)
+        .unwrap_or_else(|| shared.meta.default_ref());
+    let dry_run = flag(req, "dry_run");
+    let items: Vec<String> = req
+        .get("changes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| bad("changes array is required"))?
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    if items.is_empty() {
+        return Err(bad("changes must not be empty"));
+    }
+
+    let orig_tip = shared
+        .meta
+        .get_ref(&target_ref)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("target ref `{target_ref}` not found")))?;
+    let mut cur_tip = orig_tip;
+    let mut cur_tree = shared.store.commit_tree(&cur_tip)?;
+
+    let mut landed_entries = Vec::new();
+    let mut skipped_conflicts = Vec::new();
+    let mut updated_changes: Vec<Change> = Vec::new();
+
+    for spec in &items {
+        let mut ch_opt = shared.meta.get_change(spec);
+        let (src_commit_oid, src_tree, src_base_tree) = if let Some(ch) = &ch_opt {
+            let latest = ch
+                .latest()
+                .ok_or_else(|| bad(format!("change {} has no revisions", ch.id)))?;
+            let base_t = shared.store.commit_tree(&latest.base_commit)?;
+            (latest.commit_oid, latest.tree_oid, base_t)
+        } else {
+            let oid = resolve_rev_spec(shared, None, spec)?;
+            let c = shared.store.read_commit(&oid)?;
+            let bt = match c.parents.first() {
+                Some(p) => shared.store.commit_tree(p)?,
+                None => shared.store.empty_tree_oid()?,
+            };
+            (oid, c.tree, bt)
+        };
+
+        let merged = merge::merge_trees(&shared.store, Some(src_base_tree), Some(cur_tree), Some(src_tree))?;
+        if !merged.conflicts.is_empty() {
+            skipped_conflicts.push(json!({
+                "id": spec,
+                "commit_oid": src_commit_oid,
+                "conflicts": merged.conflicts,
+            }));
+            continue;
+        }
+        if merged.tree_oid == cur_tree {
+            if let Some(ch) = ch_opt.as_mut() {
+                if !dry_run {
+                    ch.status = ChangeStatus::Landed;
+                    ch.landed_oid = Some(cur_tip);
+                    updated_changes.push(ch.clone());
+                }
+            }
+            landed_entries.push(json!({
+                "id": spec,
+                "commit_oid": cur_tip,
+                "tree_oid": cur_tree,
+                "noop": true,
+            }));
+            continue;
+        }
+        let orig_c = shared.store.read_commit(&src_commit_oid)?;
+        let prev_tip = cur_tip;
+        let new_commit_oid = if orig_c.parents.as_slice() == [cur_tip] && orig_c.tree == merged.tree_oid {
+            src_commit_oid
+        } else {
+            let grafted = CommitObj {
+                tree: merged.tree_oid,
+                parents: vec![cur_tip],
+                author: orig_c.author,
+                committer: orig_c.committer,
+                message: orig_c.message,
+                extra_headers: strip_invalid_rewritten_headers(orig_c.extra_headers),
+            };
+            shared.store.write_commit(&grafted)?
+        };
+        cur_tip = new_commit_oid;
+        cur_tree = merged.tree_oid;
+
+        if let Some(ch) = ch_opt.as_mut() {
+            if !dry_run {
+                ch.status = ChangeStatus::Landed;
+                ch.landed_oid = Some(new_commit_oid);
+                if new_commit_oid != src_commit_oid {
+                    let next_rev = (ch.revisions.len() as u32) + 1;
+                    let last = ch.latest().unwrap().clone();
+                    ch.revisions.push(ChangeRevision {
+                        rev: next_rev,
+                        base_commit: prev_tip,
+                        commit_oid: new_commit_oid,
+                        tree_oid: merged.tree_oid,
+                        snapshot_id: last.snapshot_id,
+                        changed_paths: last.changed_paths,
+                        message: last.message,
+                        author: last.author,
+                        created_at: now_unix(),
+                    });
+                }
+                updated_changes.push(ch.clone());
+            }
+        }
+        landed_entries.push(json!({
+            "id": spec,
+            "commit_oid": new_commit_oid,
+            "tree_oid": merged.tree_oid,
+            "rebased": new_commit_oid != src_commit_oid,
+        }));
+    }
+
+    shared.store.sync_slab()?;
+
+    let mut main_rev = shared.meta.main_rev();
+    if dry_run && cur_tip != orig_tip {
+        pin_ephemeral_root(shared, cur_tip, true);
+    } else if !dry_run {
+        if cur_tip != orig_tip {
+            let (_, rev) = shared.meta.set_ref_cas(
+                &target_ref,
+                Some(orig_tip),
+                cur_tip,
+                "land",
+                "land",
+                json!({ "landed": landed_entries.len(), "conflicts": skipped_conflicts.len() }),
+            )?;
+            main_rev = rev;
+        }
+        for mut ch in updated_changes {
+            ch.landed_rev = Some(main_rev);
+            shared.meta.upsert_change(ch)?;
+        }
+    }
+
+    Ok(json!({
+        "target": target_ref,
+        "dry_run": dry_run,
+        "from_oid": orig_tip,
+        "to_oid": cur_tip,
+        "tree_oid": cur_tree,
+        "main_rev": main_rev,
+        "landed": landed_entries,
+        "conflicts": skipped_conflicts,
+        "ms": ms(started),
+    }))
+}
+
+pub(crate) fn op_revert(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let _tx = shared.store.begin_write_tx();
+    let target_ref = opt_str(req, "target")
+        .map(str::to_string)
+        .unwrap_or_else(|| shared.meta.default_ref());
+    let spec = req_str(req, "rev")?;
+    let bad_oid = resolve_rev_spec(shared, None, spec)?;
+    let bad_c = shared.store.read_commit(&bad_oid)?;
+    let parent_tree = match bad_c.parents.first() {
+        Some(p) => shared.store.commit_tree(p)?,
+        None => shared.store.empty_tree_oid()?,
+    };
+    let tip_oid = shared
+        .meta
+        .get_ref(&target_ref)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("target ref `{target_ref}` not found")))?;
+    let tip_tree = shared.store.commit_tree(&tip_oid)?;
+
+    let res = merge::merge_trees(&shared.store, Some(bad_c.tree), Some(tip_tree), Some(parent_tree))?;
+    if !res.conflicts.is_empty() {
+        return Ok(json!({ "reverted": false, "conflicts": res.conflicts }));
+    }
+    let ts = now_unix();
+    let revert_c = CommitObj {
+        tree: res.tree_oid,
+        parents: vec![tip_oid],
+        author: format!("giv-revert <revert@giv.local> {ts} +0000"),
+        committer: format!("giv-revert <revert@giv.local> {ts} +0000"),
+        message: format!("Revert \"{}\"\n\nThis reverts commit {bad_oid}.\n", bad_c.subject()),
+        extra_headers: vec![],
+    };
+    let new_oid = shared.store.write_commit(&revert_c)?;
+    shared.store.sync_slab()?;
+    let (_, rev) = shared.meta.set_ref_cas(
+        &target_ref,
+        Some(tip_oid),
+        new_oid,
+        "revert",
+        "revert",
+        json!({ "reverted": bad_oid }),
+    )?;
+    Ok(json!({
+        "reverted": true,
+        "reverted_oid": bad_oid,
+        "commit_oid": new_oid,
+        "main_rev": rev,
+    }))
+}
+
+pub(crate) fn op_import_git(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let _tx = shared.store.begin_write_tx();
+    let git_path = PathBuf::from(req_str(req, "git_path")?);
+    let src_ref = opt_str(req, "src_ref").unwrap_or("HEAD");
+    let dst_ref = opt_str(req, "dst_ref")
+        .map(str::to_string)
+        .unwrap_or_else(|| shared.meta.default_ref());
+    let copy = req.get("copy_objects").and_then(Value::as_bool).unwrap_or(true);
+    let skip_adm = flag(req, "skip_admission");
+    let rep = git_bridge::import_from_git(&shared.store, &shared.meta, &git_path, src_ref, &dst_ref, copy, skip_adm)?;
+    let imported_tags = if flag(req, "import_tags") {
+        git_bridge::import_tags_from_git(&shared.meta, &git_path).unwrap_or(0)
+    } else {
+        0
+    };
+    Ok(json!({ "import": rep, "imported_tags": imported_tags }))
+}
+
+pub(crate) fn op_export_git(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let git_path = PathBuf::from(req_str(req, "git_path")?);
+    let objects_only = flag(req, "objects_only");
+    let dst_ref = opt_str(req, "dst_ref").unwrap_or("refs/heads/main");
+    let real_git = crate::git_shim::find_real_git();
+    let rep = if let Some(commit_spec) = opt_str(req, "commit") {
+        let oid = resolve_rev_spec(shared, opt_str(req, "workspace"), commit_spec)?;
+        let opt_ref = if objects_only { None } else { Some(dst_ref) };
+        git_bridge::export_commit_to_git(&shared.store, &git_path, oid, opt_ref, &real_git)?
+    } else {
+        let src_ref = opt_str(req, "src_ref")
+            .map(str::to_string)
+            .unwrap_or_else(|| shared.meta.default_ref());
+        git_bridge::export_to_git(&shared.store, &shared.meta, &git_path, &src_ref, dst_ref, &real_git)?
+    };
+    let lfs_copied = shared.lfs.copy_objects_to_git(&git_path).unwrap_or(0);
+    Ok(json!({ "export": rep, "lfs_copied": lfs_copied }))
+}
+
+pub(crate) fn op_sync_remote(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let remote_url = match opt_str(req, "remote_url") {
+        Some(u) if !u.is_empty() => u.to_string(),
+        _ => shared
+            .meta
+            .config()
+            .git_remote
+            .ok_or_else(|| bad("remote_url is required (no git_remote configured in repo)"))?,
+    };
+    let src_ref = opt_str(req, "src_ref")
+        .map(str::to_string)
+        .unwrap_or_else(|| shared.meta.default_ref());
+    let remote_ref = opt_str(req, "remote_ref").unwrap_or("refs/heads/main");
+    let real_git = crate::git_shim::find_real_git();
+    let rep = git_bridge::sync_remote(
+        &shared.store,
+        &shared.meta,
+        &shared.repo_dir,
+        &remote_url,
+        &src_ref,
+        remote_ref,
+        &real_git,
+    )?;
+    Ok(json!({ "sync": rep }))
+}
+
+pub(crate) fn op_compact(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let gc = flag(req, "gc");
+    let grace_secs = req.get("grace_secs").and_then(Value::as_u64).unwrap_or(0);
+    let prune_age = req.get("prune_snapshots_older_than").and_then(Value::as_u64);
+    let keep_snaps = req.get("keep_snapshots").and_then(Value::as_u64).map(|n| n as usize);
+    let do_meta = flag(req, "compact_meta") || prune_age.is_some() || keep_snaps.is_some();
+
+    let meta_rep = if do_meta {
+        Some(shared.meta.compact_meta(prune_age, keep_snaps)?)
+    } else {
+        None
+    };
+
+    let rep = if gc {
+        let gc_guard = shared.store.begin_gc_scan();
+        let reachable = reachable_with_workspaces(shared)?;
+        shared.store.compact_guarded(reachable, gc_guard, grace_secs)?
+    } else {
+        shared.store.compact(None, grace_secs)?
+    };
+    Ok(json!({ "compact": rep, "meta_compact": meta_rep }))
+}

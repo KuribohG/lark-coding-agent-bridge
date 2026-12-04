@@ -150,21 +150,28 @@ pub fn resolve_git_ref(git_path: &Path, ref_spec: &str) -> io::Result<(gix::Repo
     Ok((repo, oid))
 }
 
-/// Checks whether a Git repo's target tree passes giv admission rules.
-pub fn check_git_admission(git_path: &Path, ref_spec: &str) -> io::Result<(Oid, Vec<admission::Violation>)> {
+/// Checks whether a Git repo's target tree passes giv admission rules and returns detected repo features.
+pub fn check_git_admission_detailed(
+    git_path: &Path,
+    ref_spec: &str,
+) -> io::Result<(Oid, Vec<admission::Violation>, admission::TreeFeatures)> {
     let (repo, commit_oid) = resolve_git_ref(git_path, ref_spec)?;
     let commit = repo.find_commit(gix::ObjectId::from(commit_oid)).map_err(other)?;
     let root_tree = Oid::from(commit.tree_id().map_err(other)?.detach());
     let mut violations = Vec::new();
-    check_gix_tree(&repo, gix::ObjectId::from(root_tree), b"", &mut violations)?;
-    Ok((commit_oid, violations))
+    let mut features = admission::TreeFeatures::default();
+    check_gix_tree(&repo, gix::ObjectId::from(root_tree), b"", &mut violations, &mut features)?;
+    Ok((commit_oid, violations, features))
 }
+
+/// Checks whether a Git repo's target tree passes giv admission rules (with feature summary).
 
 fn check_gix_tree(
     repo: &gix::Repository,
     tree_id: gix::ObjectId,
     prefix: &[u8],
     out: &mut Vec<admission::Violation>,
+    features: &mut admission::TreeFeatures,
 ) -> io::Result<()> {
     let obj = repo.find_object(tree_id).map_err(other)?;
     let tree = obj.try_into_tree().map_err(other)?;
@@ -178,24 +185,51 @@ fn check_gix_tree(
         path.extend_from_slice(e.filename.as_ref());
         let rel = String::from_utf8_lossy(&path).into_owned();
         match ObjectStore::gix_kind(e.mode.kind()) {
-            EntryKind::Module => out.push(admission::Violation {
-                path: rel,
-                reason: "submodule entry (160000) is not supported in giv".into(),
-            }),
-            EntryKind::Link => out.push(admission::Violation {
-                path: rel,
-                reason: "tracked symlink (120000) is not supported in giv".into(),
-            }),
-            EntryKind::Dir => check_gix_tree(repo, e.oid.to_owned(), &path, out)?,
+            EntryKind::Module => features.submodules.push(rel),
+            EntryKind::Link => features.symlinks += 1,
+            EntryKind::Dir => check_gix_tree(repo, e.oid.to_owned(), &path, out, features)?,
             EntryKind::File | EntryKind::Exec => {
                 if &*e.filename == b".gitattributes" {
                     let blob = repo.find_object(e.oid.to_owned()).map_err(other)?;
+                    if admission::has_lfs_attribute(&blob.data) {
+                        features.has_lfs = true;
+                    }
                     out.extend(admission::check_attributes_bytes(&rel, &blob.data));
                 }
             }
         }
     }
     Ok(())
+}
+
+/// Imports `refs/tags/*` (peeling annotated tags to commit OIDs) from a Git repository into `MetaStore`.
+/// Used on onboarding (`giv init --from-git`) so `giv describe` / `git describe --tags` work immediately.
+pub fn import_tags_from_git(meta: &MetaStore, git_path: &Path) -> io::Result<usize> {
+    let repo = open_git_repo(git_path)?;
+    let refs = repo.references().map_err(other)?;
+    let iter = refs.prefixed("refs/tags/").map_err(other)?;
+    let mut batch: Vec<(String, Oid)> = Vec::new();
+    for r in iter {
+        let Ok(mut reference) = r else { continue };
+        let name = reference.name().as_bstr().to_string();
+        if meta.get_ref(&name).is_some() {
+            continue;
+        }
+        let Ok(id) = reference.peel_to_id() else { continue };
+        let Ok(obj) = repo.find_object(id.detach()) else { continue };
+        let Ok(commit) = obj.peel_to_commit() else { continue };
+        let cid = Oid::from(commit.id);
+        batch.push((name, cid));
+    }
+    meta.set_refs_batch(&batch)
+}
+
+/// Reads `remote.origin.url` from a source Git repository if configured.
+pub fn read_origin_remote_url(git_path: &Path) -> Option<String> {
+    let repo = open_git_repo(git_path).ok()?;
+    let cfg = repo.config_snapshot();
+    cfg.string("remote.origin.url")
+        .map(|v| String::from_utf8_lossy(v.as_ref()).into_owned())
 }
 
 /// Imports commits & reachable objects from `git_path` (`src_ref`) into `store` + `meta` (`dst_ref`).
@@ -216,7 +250,8 @@ pub fn import_from_git(
 
     if !skip_admission {
         let mut violations = Vec::new();
-        check_gix_tree(&repo, gix::ObjectId::from(root_tree), b"", &mut violations)?;
+        let mut features = admission::TreeFeatures::default();
+        check_gix_tree(&repo, gix::ObjectId::from(root_tree), b"", &mut violations, &mut features)?;
         if !violations.is_empty() {
             let preview: Vec<String> = violations
                 .iter()
