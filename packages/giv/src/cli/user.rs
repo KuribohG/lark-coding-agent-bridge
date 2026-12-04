@@ -1283,3 +1283,52 @@ pub(crate) fn cmd_pull(args: &[String]) {
         std::process::exit(1);
     }
 }
+
+pub(crate) fn cmd_sparse(args: &[String]) {
+    let ctx = discover_ctx(args);
+    let ws = ctx.ws.as_deref().unwrap_or_else(|| die("--ws required"));
+    let sub = args.first().map(String::as_str).unwrap_or("show");
+    let (mode, rest) = match sub {
+        "show" | "set" | "add" | "clear" => (sub, &args[1..]),
+        _ => ("show", args),
+    };
+    let mut include = Vec::new();
+    let mut exclude = Vec::new();
+    let mut in_exclude = false;
+    let mut i = 0;
+    while i < rest.len() {
+        let a = rest[i].as_str();
+        match a {
+            "--exclude" | "-x" => {
+                in_exclude = true;
+            }
+            "--include" | "-i" => {
+                in_exclude = false;
+            }
+            "--control" | "--ws" | "--token" => {
+                i += 1;
+            }
+            s if s.starts_with('-') => {}
+            p => {
+                if in_exclude {
+                    exclude.push(p.to_string());
+                } else {
+                    include.push(p.to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+    let resp = rpc_call_ctx(
+        &ctx,
+        json!({
+            "op": "ws_sparse",
+            "name": ws,
+            "mode": mode,
+            "include": include,
+            "exclude": exclude,
+        }),
+    )
+    .unwrap_or_else(|e| die(e));
+    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+}

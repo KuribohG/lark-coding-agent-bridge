@@ -140,10 +140,16 @@ pub(crate) fn op_ls_files(shared: &Shared, req: &Value) -> io::Result<Value> {
 
     let mut out_set: BTreeSet<String> = BTreeSet::new();
     if cached {
-        let root = ws.view.read().unwrap().root;
+        let (root, sparse) = {
+            let v = ws.view.read().unwrap();
+            (v.root, v.sparse.clone())
+        };
         let mut raw_files = Vec::new();
         shared.store.list_files(&root, b"", &mut raw_files)?;
         for (p, _) in raw_files {
+            if sparse.as_ref().is_some_and(|sp| !sp.allows_path(&p, false)) {
+                continue;
+            }
             let s = String::from_utf8_lossy(&p).into_owned();
             if matches_prefix(&s) {
                 out_set.insert(s);
@@ -827,6 +833,7 @@ pub(crate) fn op_stat(shared: &Shared, is_worker: bool) -> io::Result<Value> {
         "open_files": shared.files.len(),
         "paths_held": shared.paths.len(),
         "late_times": shared.late_times,
+        "writeback": shared.writeback,
         "readonly": shared.daemon_readonly,
         "rss_kb": rss_kb,
         "meta": { "refs": refs, "changes": changes, "snapshots": snapshots, "ops": ops },

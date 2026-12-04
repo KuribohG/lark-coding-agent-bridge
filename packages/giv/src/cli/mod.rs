@@ -32,6 +32,7 @@ usage:
     giv resolve [--list] [--ours|--theirs] [--all] [--force] [<path...>]
     giv blame [-L <start>,<end>] [--rev <r>] <path>
     giv describe [--abbrev <n>] [--long] [--always] [--dirty] [<rev>]
+    giv sparse [show | set <path...> [--exclude <path...>] | add <path...> [--exclude <path...>] | clear]
     giv push [--to-git <path> | --remote <url>] [--ref <src>] [--as <dst>]
     giv pull [--from-git <path>] [--ref <src>]
 
@@ -217,6 +218,7 @@ pub fn run(args: &[String]) {
         "resolve" => user::cmd_resolve(rest),
         "blame" => user::cmd_blame(rest),
         "describe" => user::cmd_describe(rest),
+        "sparse" => user::cmd_sparse(rest),
         "push" => user::cmd_push(rest),
         "pull" => user::cmd_pull(rest),
 

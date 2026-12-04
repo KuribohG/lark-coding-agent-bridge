@@ -249,6 +249,8 @@ pub struct Shared {
     /// Whether the state filesystem exhibits delayed mtime settling (e.g. hf3fs); when true,
     /// written upper files are synced before reporting attributes so incremental builds (ninja) never see mtime jumps.
     pub late_times: bool,
+    /// Enable kernel FUSE_WRITEBACK_CACHE (paired with per-file inode generation orphaning on set_base).
+    pub writeback: bool,
     pub dirty_mtime: Mutex<HashSet<u64>>,
     pub daemon_readonly: bool,
     pub maintenance: MaintenanceConfig,
@@ -412,7 +414,7 @@ impl Shared {
             crtime: modified,
             kind: kind_of(meta),
             perm: (meta.mode() & 0o7777) as u16,
-            nlink: 1,
+            nlink: if meta.is_dir() { 2 } else { meta.nlink().max(1) as u32 },
             uid: meta.uid(),
             gid: meta.gid(),
             rdev: meta.rdev() as u32,
@@ -837,6 +839,16 @@ impl Mount {
             }
             Found::Upper { under, .. } => {
                 let real = ws.real(&path);
+                let has_remaining_alias = !dir && ws.nodes.lock().unwrap().unlink_alias(&path);
+                if has_remaining_alias {
+                    fs::remove_file(&real)?;
+                    let mut view = ws.view.write().unwrap();
+                    view.remove_upper(&path);
+                    if under.is_some() {
+                        ws.delete(&mut view, &path)?;
+                    }
+                    return Ok(());
+                }
                 let kept = match ws.nodes.lock().unwrap().peek(&path) {
                     Some(id) if !dir => Some(Arc::new(ws.orphan_path(id))),
                     _ => None,
@@ -910,9 +922,6 @@ impl Mount {
             if crate::workspace::within(&to, &from) {
                 return Err(Errno::EINVAL);
             }
-            if !matches!(source, Found::Upper { dir: true, under: None }) {
-                return Err(Errno::EXDEV);
-            }
             if let Some(target) = &target {
                 if !target.is_dir() {
                     return Err(Errno::ENOTDIR);
@@ -923,11 +932,117 @@ impl Mount {
                     return Err(Errno::ENOTEMPTY);
                 }
             }
+            if matches!(source, Found::Upper { dir: true, under: None }) {
+                ws.ensure_dirs(split(&to).0)?;
+                fs::rename(ws.real(&from), ws.real(&to))?;
+                let mut view = ws.view.write().unwrap();
+                view.remove_upper(&to);
+                view.rename_tree(&from, &to);
+                if target.as_ref().is_some_and(covered) {
+                    ws.delete(&mut view, &to)?;
+                }
+                let mut nodes = ws.nodes.lock().unwrap();
+                nodes.orphan(&to, Orphan::Gone);
+                nodes.rename_tree(&from, &to);
+                return Ok(());
+            }
+            // Lower-backed directory rename: materialize lower subtree into `upper/<to>`, move any
+            // existing upper entries from `<from>` into `<to>`, and whiteout `<from>` cleanly (no EXDEV!).
+            let mut entries_to_move: Vec<(Vec<u8>, Option<Low>, bool)> = Vec::new();
+            {
+                let view = ws.view.read().unwrap();
+                let ctx = shared.read_ctx();
+                fn collect_dir(
+                    view: &crate::workspace::View,
+                    ctx: &ReadCtx<'_>,
+                    cur: &[u8],
+                    found: &Found,
+                    out: &mut Vec<(Vec<u8>, Option<Low>, bool)>,
+                ) -> io::Result<()> {
+                    let Some(listing) = view.list(ctx, cur, found)? else {
+                        return Ok(());
+                    };
+                    for i in 0..listing.len() {
+                        let Some((name, child_found)) = listing.get(i) else {
+                            continue;
+                        };
+                        let child_path = join(cur, name);
+                        match child_found {
+                            Found::GivMarker => {}
+                            Found::Lower(low) if low.kind.is_dir() => {
+                                out.push((child_path.clone(), Some(low), true));
+                                collect_dir(view, ctx, &child_path, &child_found, out)?;
+                            }
+                            Found::Lower(low) => {
+                                out.push((child_path, Some(low), false));
+                            }
+                            Found::Upper { dir: true, .. } => {
+                                out.push((child_path.clone(), None, true));
+                                collect_dir(view, ctx, &child_path, &child_found, out)?;
+                            }
+                            Found::Upper { dir: false, .. } => {
+                                out.push((child_path, None, false));
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                collect_dir(&view, &ctx, &from, &source, &mut entries_to_move)?;
+            }
             ws.ensure_dirs(split(&to).0)?;
-            fs::rename(ws.real(&from), ws.real(&to))?;
+            let to_real = ws.real(&to);
+            if target.is_some() && to_real.exists() {
+                let _ = fs::remove_dir(&to_real);
+            }
+            crate::workspace::make_dir(&to_real, true)?;
+            let ctx = shared.read_ctx();
+            let mut added_upper: Vec<(Vec<u8>, bool)> = vec![(to.clone(), true)];
+            for (src_p, low_opt, is_dir) in &entries_to_move {
+                let suffix = &src_p[from.len()..];
+                let mut dst_p = Vec::with_capacity(to.len() + suffix.len());
+                dst_p.extend_from_slice(&to);
+                dst_p.extend_from_slice(suffix);
+                let dst_real = ws.real(&dst_p);
+                if *is_dir {
+                    crate::workspace::make_dir(&dst_real, true)?;
+                    added_upper.push((dst_p, true));
+                } else {
+                    if let Some(p) = dst_real.parent() {
+                        crate::workspace::make_dir(p, true)?;
+                    }
+                    if let Some(low) = low_opt {
+                        ws.materialize(&ctx, low, &dst_real, false, ws.modified(src_p))?;
+                    } else {
+                        let src_real = ws.real(src_p);
+                        if src_real.exists() || fs::symlink_metadata(&src_real).is_ok() {
+                            fs::rename(&src_real, &dst_real)?;
+                        }
+                    }
+                    added_upper.push((dst_p, false));
+                }
+            }
+            // Remove leftover upper directory tree at `from` if any existed.
+            let from_real = ws.real(&from);
+            if from_real.exists() {
+                let _ = fs::remove_dir_all(&from_real);
+            }
             let mut view = ws.view.write().unwrap();
             view.remove_upper(&to);
-            view.rename_tree(&from, &to);
+            // Strip any old upper/white entries under `from`.
+            let old_uppers: Vec<Vec<u8>> = view
+                .uppers()
+                .into_iter()
+                .filter(|(p, _)| crate::workspace::within(p, &from))
+                .map(|(p, _)| p)
+                .collect();
+            for p in old_uppers {
+                view.remove_upper(&p);
+            }
+            view.remove_upper(&from);
+            for (p, is_dir) in added_upper {
+                view.add_upper(&p, is_dir);
+            }
+            ws.delete(&mut view, &from)?;
             if target.as_ref().is_some_and(covered) {
                 ws.delete(&mut view, &to)?;
             }
@@ -974,6 +1089,47 @@ impl Mount {
         }
         nodes.rename(&from, &to);
         Ok(())
+    }
+
+    fn link_in(&self, ino: u64, new_parent: u64, new_name: &[u8]) -> Res<(FileAttr, u64)> {
+        let shared = &self.0;
+        if new_parent == 1 {
+            return Err(Errno::EPERM);
+        }
+        if ino >> HASH_BITS != new_parent >> HASH_BITS {
+            return Err(Errno::EXDEV);
+        }
+        let ws = shared.workspace(ino)?;
+        if ws.readonly {
+            return Err(Errno::EROFS);
+        }
+        let _gate = ws.gate.read().unwrap();
+        let _one = ws.copy.lock().unwrap();
+        let src_path = shared.path(&ws, ino)?;
+        let dst_path = shared.vacant(&ws, new_parent, new_name)?;
+        let src_found = shared.find(&ws, &src_path)?.0.ok_or(Errno::ENOENT)?;
+        match src_found {
+            Found::GivMarker => return Err(Errno::EPERM),
+            f if f.is_dir() => return Err(Errno::EPERM),
+            Found::Lower(low) => {
+                ws.ensure_dirs(split(&src_path).0)?;
+                let ctx = shared.read_ctx();
+                ws.materialize(&ctx, &low, &ws.real(&src_path), true, ws.modified(&src_path))?;
+                ws.view.write().unwrap().add_upper(&src_path, false);
+            }
+            Found::Upper { .. } => {}
+        }
+        ws.ensure_dirs(split(&dst_path).0)?;
+        fs::hard_link(ws.real(&src_path), ws.real(&dst_path))?;
+        ws.view.write().unwrap().add_upper(&dst_path, false);
+        let gen = ws
+            .nodes
+            .lock()
+            .unwrap()
+            .link_path(ino, &dst_path)
+            .ok_or_else(stale)?;
+        let attr = shared.upper_attr(ino, &fs::symlink_metadata(ws.real(&dst_path))?);
+        Ok((attr, gen))
     }
 
     fn list(
@@ -1072,13 +1228,19 @@ impl Mount {
 
 impl Filesystem for Mount {
     fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
-        for flag in [
+        let mut flags = vec![
             InitFlags::FUSE_DO_READDIRPLUS,
             InitFlags::FUSE_PARALLEL_DIROPS,
             InitFlags::FUSE_CACHE_SYMLINKS,
             InitFlags::FUSE_NO_OPENDIR_SUPPORT,
-            InitFlags::FUSE_NO_OPEN_SUPPORT,
-        ] {
+        ];
+        if self.0.writeback && !self.0.daemon_readonly {
+            flags.push(InitFlags::FUSE_WRITEBACK_CACHE);
+            flags.push(InitFlags::FUSE_HANDLE_KILLPRIV);
+        } else {
+            flags.push(InitFlags::FUSE_NO_OPEN_SUPPORT);
+        }
+        for flag in flags {
             let _ = config.add_capabilities(flag);
         }
         let _ = config.set_max_readahead(1 << 20);
@@ -1090,7 +1252,14 @@ impl Filesystem for Mount {
         self.0.count(Count::Lookup);
         let ttl = if parent.0 == 1 { BRIEF } else { KEEP };
         match self.lookup_in(parent.0, name.as_bytes()) {
-            Ok(attr) => reply.entry(&ttl, &attr, Generation(0)),
+            Ok(attr) => {
+                let gen = self
+                    .0
+                    .workspace(attr.ino.0)
+                    .map(|ws| ws.nodes.lock().unwrap().gen_of(attr.ino.0))
+                    .unwrap_or(0);
+                reply.entry(&ttl, &attr, Generation(gen));
+            }
             Err(e) if e == Errno::ENOENT && parent.0 != 1 => {
                 reply.entry(&KEEP, &self.0.directory(0, 0, 0), Generation(0))
             }
@@ -1222,8 +1391,26 @@ impl Filesystem for Mount {
         answer!(r, reply, |()| reply.ok())
     }
 
+    fn link(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        newparent: INodeNo,
+        newname: &OsStr,
+        reply: ReplyEntry,
+    ) {
+        self.0.count(Count::Change);
+        answer!(self.link_in(ino.0, newparent.0, newname.as_bytes()), reply, |(a, gen)| {
+            reply.entry(&KEEP, &a, Generation(gen))
+        })
+    }
+
     fn open(&self, _req: &Request, _id: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
-        reply.error(Errno::ENOSYS);
+        if self.0.writeback && !self.0.daemon_readonly {
+            reply.opened(FileHandle(0), FopenFlags::FOPEN_KEEP_CACHE);
+        } else {
+            reply.error(Errno::ENOSYS);
+        }
     }
 
     fn read(
@@ -1294,7 +1481,24 @@ impl Filesystem for Mount {
     }
 
     fn flush(&self, _req: &Request, _id: INodeNo, _fh: FileHandle, _owner: LockOwner, reply: ReplyEmpty) {
-        reply.error(Errno::ENOSYS);
+        if self.0.writeback && !self.0.daemon_readonly {
+            reply.ok();
+        } else {
+            reply.error(Errno::ENOSYS);
+        }
+    }
+
+    fn release(
+        &self,
+        _req: &Request,
+        _id: INodeNo,
+        _fh: FileHandle,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        _flush: bool,
+        reply: ReplyEmpty,
+    ) {
+        reply.ok();
     }
 
     fn fsync(&self, _req: &Request, id: INodeNo, _fh: FileHandle, data_only: bool, reply: ReplyEmpty) {
@@ -1325,8 +1529,13 @@ impl Filesystem for Mount {
     fn readdirplus(&self, _req: &Request, id: INodeNo, _fh: FileHandle, offset: u64, mut reply: ReplyDirectoryPlus) {
         self.0.count(Count::List);
         let ttl = if id.0 == 1 { BRIEF } else { KEEP };
+        let ws_opt = if id.0 == 1 { None } else { self.0.workspace(id.0).ok() };
         let r = self.list(id.0, offset, true, |node, next, name, attr| {
-            reply.add(INodeNo(node), next, OsStr::from_bytes(name), &ttl, attr, Generation(0))
+            let gen = ws_opt
+                .as_ref()
+                .map(|ws| ws.nodes.lock().unwrap().gen_of(node))
+                .unwrap_or(0);
+            reply.add(INodeNo(node), next, OsStr::from_bytes(name), &ttl, attr, Generation(gen))
         });
         answer!(r, reply, |()| reply.ok())
     }
@@ -1378,7 +1587,17 @@ impl Filesystem for Mount {
         });
         match made {
             Ok(attr) => {
-                reply.created(&KEEP, &attr, Generation(0), FileHandle(0), FopenFlags::empty());
+                let gen = self
+                    .0
+                    .workspace(attr.ino.0)
+                    .map(|ws| ws.nodes.lock().unwrap().gen_of(attr.ino.0))
+                    .unwrap_or(0);
+                let fopen = if self.0.writeback && !self.0.daemon_readonly {
+                    FopenFlags::FOPEN_KEEP_CACHE
+                } else {
+                    FopenFlags::empty()
+                };
+                reply.created(&KEEP, &attr, Generation(gen), FileHandle(0), fopen);
             }
             Err(e) => reply.error(e),
         }

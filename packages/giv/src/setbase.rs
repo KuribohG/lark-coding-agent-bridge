@@ -493,13 +493,24 @@ pub fn set_base(
     let _ = fs::remove_file(&pending);
 
     // Flush/clear pending dirty_mtime entries for this workspace slot and orphan retyped nodes
-    // so the kernel never reuses a cached inode with a stale S_IFMT or symlink target.
+    // (and under FUSE_WRITEBACK_CACHE, EVERY content-changed node!) so the kernel never reuses
+    // a cached inode with a stale S_IFMT, symlink target, i_size, or mtime.
     {
         let mut dirty = shared.dirty_mtime.lock().unwrap();
         dirty.retain(|id| (id >> HASH_BITS) != ws.slot);
     }
     let mut orphaned_inodes = Vec::new();
-    if !changes.retyped.is_empty() {
+    if shared.writeback {
+        let mut nodes = ws.nodes.lock().unwrap();
+        let all_changed: Vec<Vec<u8>> = changes.paths.iter().cloned().collect();
+        for p in &all_changed {
+            changes.names.insert(p.clone());
+            if let Some(id) = nodes.orphan(p, Orphan::Gone) {
+                shared.files.close(id);
+                orphaned_inodes.push(id);
+            }
+        }
+    } else if !changes.retyped.is_empty() {
         let mut nodes = ws.nodes.lock().unwrap();
         for p in &changes.retyped {
             if let Some(id) = nodes.orphan(p, Orphan::Gone) {
@@ -815,7 +826,12 @@ pub fn apply_overlay_ops(shared: &Shared, ws: &Workspace, ops: &[OverlayOp]) -> 
                 }
                 view.remove_white(path);
                 view.add_upper(path, false);
-                if let Some(id) = ws.nodes.lock().unwrap().peek(path) {
+                let maybe_id = if shared.writeback {
+                    ws.nodes.lock().unwrap().orphan(path, Orphan::Gone)
+                } else {
+                    ws.nodes.lock().unwrap().peek(path)
+                };
+                if let Some(id) = maybe_id {
                     shared.files.close(id);
                     extra_inodes.push(id);
                 }
@@ -846,7 +862,7 @@ pub fn apply_overlay_ops(shared: &Shared, ws: &Workspace, ops: &[OverlayOp]) -> 
                 view.remove_upper(path);
                 view.remove_white(path);
                 let in_lower = lookup_hit(&shared.store, &root, path)? != Hit::None;
-                let maybe_id = if in_lower {
+                let maybe_id = if in_lower && !shared.writeback {
                     ws.nodes.lock().unwrap().peek(path)
                 } else {
                     ws.nodes.lock().unwrap().orphan(path, Orphan::Gone)

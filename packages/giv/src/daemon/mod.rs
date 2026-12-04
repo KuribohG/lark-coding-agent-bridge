@@ -447,6 +447,15 @@ pub fn run_daemon(
     let lfs = LfsStore::open(Some(&repo_dir), base_git.as_deref());
     let path_index = Arc::new(PathIndex::open(&repo_dir, daemon_readonly)?);
     let late_times = detect_late_times(&state_dir);
+    let writeback = if daemon_readonly {
+        false
+    } else {
+        match std::env::var("GIV_WRITEBACK").ok().as_deref() {
+            Some("0" | "false" | "off") => false,
+            Some("1" | "true" | "on") => true,
+            _ => true,
+        }
+    };
 
     let shared = Arc::new(Shared {
         repo_dir,
@@ -470,6 +479,7 @@ pub fn run_daemon(
         listed: AtomicU64::new(now_unix().max(0) as u64),
         requests: Default::default(),
         late_times,
+        writeback,
         dirty_mtime: Mutex::new(Default::default()),
         daemon_readonly,
         maintenance,
@@ -1112,6 +1122,7 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
         "ws_stash_list" => ws_ops::op_ws_stash_list(shared, req),
         "ws_stash_apply" => ws_ops::op_ws_stash_apply(shared, req),
         "ws_stash_drop" => ws_ops::op_ws_stash_drop(shared, req),
+        "ws_sparse" => ws_ops::op_ws_sparse(shared, req),
         "snap_mount" => ws_ops::op_snap_mount(shared, req),
         "snap_get" => ws_ops::op_snap_get(shared, req),
         "snap_list" => ws_ops::op_snap_list(shared),

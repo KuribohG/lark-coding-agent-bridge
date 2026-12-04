@@ -249,10 +249,78 @@ impl Listing {
 
 type Names = BTreeMap<Box<[u8]>, bool>;
 
+/// Per-workspace CitC-style sparse client view (`sparse.json`): filters visible paths in FUSE,
+/// `ls-files`, and `status` while preserving out-of-view subtrees untouched on `commit`/`sync`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SparseSpec {
+    /// Allowed path prefixes (empty = include all paths unless excluded).
+    #[serde(default)]
+    pub include: Vec<String>,
+    /// Excluded path prefixes (always hidden, takes precedence over `include`).
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
+impl SparseSpec {
+    pub fn normalized(mut self) -> Self {
+        let norm = |v: Vec<String>| -> Vec<String> {
+            let mut out: Vec<String> = v
+                .into_iter()
+                .map(|s| s.trim().trim_matches('/').to_string())
+                .filter(|s| !s.is_empty() && s != ".")
+                .collect();
+            out.sort();
+            out.dedup();
+            out
+        };
+        self.include = norm(self.include);
+        self.exclude = norm(self.exclude);
+        self
+    }
+
+    pub fn is_active(&self) -> bool {
+        !self.include.is_empty() || !self.exclude.is_empty()
+    }
+
+    pub fn allows_path(&self, rel: &[u8], is_dir: bool) -> bool {
+        if rel.is_empty() || !self.is_active() {
+            return true;
+        }
+        let s = String::from_utf8_lossy(rel);
+        for ex in &self.exclude {
+            if s == ex.as_str()
+                || (s.len() > ex.len() && s.starts_with(ex.as_str()) && s.as_bytes()[ex.len()] == b'/')
+            {
+                return false;
+            }
+        }
+        if self.include.is_empty() {
+            return true;
+        }
+        for inc in &self.include {
+            if s == inc.as_str()
+                || (s.len() > inc.len() && s.starts_with(inc.as_str()) && s.as_bytes()[inc.len()] == b'/')
+            {
+                return true;
+            }
+            // Directories strictly above an included prefix stay visible so traversal reaches it.
+            if is_dir
+                && inc.len() > s.len()
+                && inc.starts_with(s.as_ref())
+                && inc.as_bytes()[s.len()] == b'/'
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 pub struct View {
     pub base: Oid,
     pub root: Oid,
     pub generation: u64,
+    pub sparse: Option<SparseSpec>,
     upper: HashMap<Box<[u8]>, Names>,
     white: HashMap<Box<[u8]>, HashSet<Box<[u8]>>>,
 }
@@ -265,8 +333,16 @@ impl View {
             base,
             root,
             generation,
+            sparse: None,
             upper,
             white: HashMap::new(),
+        }
+    }
+
+    pub fn sparse_allows(&self, path: &[u8], is_dir: bool) -> bool {
+        match &self.sparse {
+            Some(sp) if sp.is_active() => sp.allows_path(path, is_dir),
+            _ => true,
         }
     }
 
@@ -338,6 +414,9 @@ impl View {
             let last = end == path.len();
             match (above, under) {
                 (Some(is_dir), _) => {
+                    if !self.sparse_allows(&path[..end], is_dir) {
+                        return Ok(None);
+                    }
                     if last {
                         return Ok(Some(Found::Upper { dir: is_dir, under }));
                     }
@@ -355,6 +434,9 @@ impl View {
                     };
                 }
                 (None, Some(entry)) => {
+                    if !self.sparse_allows(&path[..end], entry.kind.is_dir()) {
+                        return Ok(None);
+                    }
                     if last {
                         let enriched = ctx.enrich_entry(
                             &self.root,
@@ -391,6 +473,7 @@ impl View {
 
     pub fn list(&self, ctx: &ReadCtx<'_>, path: &[u8], found: &Found) -> io::Result<Option<Listing>> {
         let deleted = self.white.get(path);
+        let sparse_active = self.sparse.as_ref().is_some_and(SparseSpec::is_active);
         let lfs_active = ctx
             .lfs
             .rules_for_tree(ctx.store, &self.root)
@@ -403,7 +486,7 @@ impl View {
                 ..
             }) => {
                 let tree = ctx.tree(*store_id, oid)?;
-                if !lfs_active || *store_id != 0 {
+                if (!lfs_active || *store_id != 0) && !sparse_active {
                     Ok(Some(Listing::Tree(
                         *store_id,
                         tree,
@@ -416,14 +499,27 @@ impl View {
                             continue;
                         }
                         let child_path = join(path, &entry.name);
-                        let low = ctx.enrich_entry(
-                            &self.root,
-                            0,
-                            &child_path,
-                            entry.kind,
-                            entry.oid,
-                            entry.size,
-                        );
+                        if sparse_active && !self.sparse_allows(&child_path, entry.kind.is_dir()) {
+                            continue;
+                        }
+                        let low = if lfs_active && *store_id == 0 {
+                            ctx.enrich_entry(
+                                &self.root,
+                                0,
+                                &child_path,
+                                entry.kind,
+                                entry.oid,
+                                entry.size,
+                            )
+                        } else {
+                            Low {
+                                kind: entry.kind,
+                                oid: entry.oid,
+                                size: entry.size,
+                                store_id: *store_id,
+                                lfs: false,
+                            }
+                        };
                         items.push((entry.name.clone(), Found::Lower(low)));
                     }
                     Ok(Some(Listing::Merged(items)))
@@ -450,8 +546,11 @@ impl View {
                         {
                             continue;
                         }
+                        let child_path = join(path, &entry.name);
+                        if sparse_active && !self.sparse_allows(&child_path, entry.kind.is_dir()) {
+                            continue;
+                        }
                         let low = if lfs_active && *store_id == 0 {
-                            let child_path = join(path, &entry.name);
                             ctx.enrich_entry(&self.root, 0, &child_path, entry.kind, entry.oid, entry.size)
                         } else {
                             Low {
@@ -466,6 +565,12 @@ impl View {
                     }
                 }
                 for (name, &dir) in above.into_iter().flatten() {
+                    if sparse_active {
+                        let child_path = join(path, name);
+                        if !self.sparse_allows(&child_path, dir) {
+                            continue;
+                        }
+                    }
                     items.push((name.clone(), Found::Upper { dir, under: None }));
                 }
                 Ok(Some(Listing::Merged(items)))
@@ -654,15 +759,19 @@ impl Paths {
 
 struct Node {
     refs: u64,
+    gen: u64,
     orphan: Option<Orphan>,
 }
 
 pub struct Nodes {
     slot: u64,
     paths: Arc<Paths>,
+    next_gen: u64,
     nodes: HashMap<u64, Node>,
     renamed: HashMap<u64, Vec<u8>>,
     by_path: HashMap<Vec<u8>, u64>,
+    /// Multi-path hard-link aliases for inodes linked at >= 2 paths.
+    aliases: HashMap<u64, Vec<Vec<u8>>>,
 }
 
 impl Nodes {
@@ -672,20 +781,27 @@ impl Nodes {
             slot << HASH_BITS,
             Node {
                 refs: 1,
+                gen: 1,
                 orphan: None,
             },
         );
         Nodes {
             slot,
             paths,
+            next_gen: 2,
             nodes,
             renamed: HashMap::new(),
             by_path: HashMap::new(),
+            aliases: HashMap::new(),
         }
     }
 
     pub fn root_id(&self) -> u64 {
         self.slot << HASH_BITS
+    }
+
+    pub fn gen_of(&self, id: u64) -> u64 {
+        self.nodes.get(&id).map_or(0, |n| n.gen)
     }
 
     pub fn enter(&mut self, path: &[u8]) -> u64 {
@@ -712,10 +828,12 @@ impl Nodes {
         let held = |key: u64| nodes.contains_key(&(slot_prefix | key));
         let key = self.paths.key(path, taken, Some(&held)).unwrap();
         let id = slot_prefix | key;
+        let gen = self.next_gen;
+        self.next_gen += 1;
         self.nodes
             .entry(id)
             .and_modify(|n| n.refs += 1)
-            .or_insert(Node { refs: 1, orphan: None });
+            .or_insert(Node { refs: 1, gen, orphan: None });
         // Whenever linear probing assigned a non-natural key, record the direct mapping so
         // `Paths::release` on an earlier probed-past key can never break `peek(path)` chains.
         if key != natural(path) {
@@ -723,6 +841,48 @@ impl Nodes {
             self.by_path.insert(path.to_vec(), id);
         }
         id
+    }
+
+    /// Registers an additional hard-link path alias pointing to existing inode `id`.
+    pub fn link_path(&mut self, id: u64, new_path: &[u8]) -> Option<u64> {
+        let orig = self.at(id)?.0;
+        let gen = {
+            let n = self.nodes.get_mut(&id)?;
+            n.refs += 1;
+            n.gen
+        };
+        self.by_path.insert(orig.clone(), id);
+        self.by_path.insert(new_path.to_vec(), id);
+        self.renamed.entry(id).or_insert_with(|| orig.clone());
+        let list = self.aliases.entry(id).or_insert_with(|| vec![orig]);
+        if !list.iter().any(|p| p.as_slice() == new_path) {
+            list.push(new_path.to_vec());
+        }
+        Some(gen)
+    }
+
+    /// Unlinks one path of a hard-linked inode. Returns `true` if the inode still has >= 1
+    /// remaining live hard-link path (so the caller should NOT orphan the inode).
+    pub fn unlink_alias(&mut self, path: &[u8]) -> bool {
+        let Some(&id) = self.by_path.get(path) else {
+            return false;
+        };
+        let Some(list) = self.aliases.get_mut(&id) else {
+            return false;
+        };
+        list.retain(|p| p.as_slice() != path);
+        self.by_path.remove(path);
+        if list.is_empty() {
+            self.aliases.remove(&id);
+            return false;
+        }
+        let survivor = list[0].clone();
+        self.renamed.insert(id, survivor.clone());
+        self.by_path.insert(survivor, id);
+        if list.len() == 1 {
+            self.aliases.remove(&id);
+        }
+        true
     }
 
     pub fn peek(&self, path: &[u8]) -> Option<u64> {
@@ -837,6 +997,11 @@ impl Nodes {
         let node = self.nodes.remove(&id)?;
         if let Some(old) = self.renamed.remove(&id) {
             self.by_path.remove(&old);
+        }
+        if let Some(al) = self.aliases.remove(&id) {
+            for p in al {
+                self.by_path.remove(&p);
+            }
         }
         self.paths.release(id & HASH_MASK);
         Some(node.orphan)
@@ -1143,6 +1308,14 @@ impl Workspace {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
+        if let Ok(sp_bytes) = fs::read(dir.join("sparse.json")) {
+            if let Ok(sp) = serde_json::from_slice::<SparseSpec>(&sp_bytes) {
+                let norm = sp.normalized();
+                if norm.is_active() {
+                    view.sparse = Some(norm);
+                }
+            }
+        }
 
         let mut generated_token = false;
         let token = match meta.token.filter(|t| !t.is_empty()) {
@@ -1267,6 +1440,23 @@ impl Workspace {
         };
         let bytes = serde_json::to_vec(&meta).map_err(io::Error::other)?;
         write_whole(&self.dir.join("meta.json"), &bytes)
+    }
+
+    pub fn save_sparse(&self, spec: Option<&SparseSpec>) -> io::Result<()> {
+        if !self.persist {
+            return Ok(());
+        }
+        let path = self.dir.join("sparse.json");
+        match spec {
+            Some(sp) if sp.is_active() => {
+                let raw = serde_json::to_vec_pretty(sp).map_err(io::Error::other)?;
+                write_whole(&path, &raw)
+            }
+            _ => {
+                let _ = fs::remove_file(&path);
+                Ok(())
+            }
+        }
     }
 
     pub fn save_staged(&self) -> io::Result<()> {
@@ -1454,6 +1644,9 @@ impl Workspace {
 
         // 1. Deleted paths from whiteouts (if they existed in base tree).
         for wp in view.whites() {
+            if !view.sparse_allows(&wp, false) && !view.sparse_allows(&wp, true) {
+                continue;
+            }
             if let Some((mod_path, mod_commit)) = ctx.submodules.find_enclosing_module(store, &view.root, &wp)? {
                 if wp.len() > mod_path.len() {
                     let sub_rel = &wp[mod_path.len() + 1..];
@@ -1523,7 +1716,7 @@ impl Workspace {
 
         // 2. Modified/added/untracked files in upper overlay.
         for (up_path, is_dir) in view.uppers() {
-            if is_dir {
+            if is_dir || !view.sparse_allows(&up_path, false) {
                 continue;
             }
             let rel = String::from_utf8_lossy(&up_path).into_owned();
@@ -1900,7 +2093,7 @@ impl Workspace {
                                 ));
                             }
                         }
-                        let oid = store.write_blob(&bytes)?;
+                        let oid = store.write_blob_with_base(&bytes, base_e.as_ref().map(|b| &b.oid))?;
                         (oid, bytes.len() as u64)
                     };
                     staged.insert(
@@ -2492,6 +2685,44 @@ mod tests {
             assert_eq!(n1.at(id_a2).unwrap().0, b"src/alpha.rs");
         }
         // Dropping `Nodes` must release every remaining path ref in `Paths` (0 leaked entries).
+        assert_eq!(paths.len(), 0);
+    }
+
+    #[test]
+    fn sparse_spec_filters_files_and_keeps_ancestor_dirs() {
+        let sp = SparseSpec {
+            include: vec!["packages/giv/".into(), "docs/readme.md".into()],
+            exclude: vec!["packages/giv/tests".into()],
+        }
+        .normalized();
+        assert!(sp.is_active());
+        assert!(sp.allows_path(b"packages", true));
+        assert!(!sp.allows_path(b"packages", false));
+        assert!(sp.allows_path(b"packages/giv", true));
+        assert!(sp.allows_path(b"packages/giv/src/fs.rs", false));
+        assert!(!sp.allows_path(b"packages/giv/tests", true));
+        assert!(!sp.allows_path(b"packages/giv/tests/smoke.sh", false));
+        assert!(!sp.allows_path(b"packages/other", true));
+        assert!(sp.allows_path(b"docs", true));
+        assert!(sp.allows_path(b"docs/readme.md", false));
+        assert!(!sp.allows_path(b"docs/other.md", false));
+    }
+
+    #[test]
+    fn nodes_hard_link_aliases_preserve_survivor_on_unlink() {
+        let paths = Arc::new(Paths::default());
+        {
+            let mut n = Nodes::new(1, paths.clone());
+            let id = n.enter(b"a.txt");
+            assert!(n.link_path(id, b"b.txt").is_some());
+            assert_eq!(n.peek(b"a.txt"), Some(id));
+            assert_eq!(n.peek(b"b.txt"), Some(id));
+            assert!(n.unlink_alias(b"a.txt"));
+            assert_eq!(n.peek(b"a.txt"), None);
+            assert_eq!(n.peek(b"b.txt"), Some(id));
+            assert_eq!(n.at(id).unwrap().0, b"b.txt");
+            assert!(!n.unlink_alias(b"b.txt"));
+        }
         assert_eq!(paths.len(), 0);
     }
 }

@@ -2650,3 +2650,113 @@ pub(crate) fn op_ws_clean(shared: &Shared, req: &Value) -> io::Result<Value> {
         "ms": ms(started),
     }))
 }
+
+/// Gets or updates per-workspace CitC-style sparse client view (`sparse.json`) and invalidates
+/// affected FUSE dentries live.
+pub(crate) fn op_ws_sparse(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let started = Instant::now();
+    let name = req_str(req, "name")?;
+    let mode = opt_str(req, "mode").unwrap_or("show");
+    let ws = find_ws(shared, name)?;
+
+    if mode == "show" {
+        let view = ws.view.read().unwrap();
+        let sp = view.sparse.clone().unwrap_or_default();
+        return Ok(json!({
+            "workspace": name,
+            "active": sp.is_active(),
+            "include": sp.include,
+            "exclude": sp.exclude,
+            "ms": ms(started),
+        }));
+    }
+
+    let parse_list = |key: &str| -> Vec<String> {
+        req.get(key)
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default()
+    };
+
+    let _gate = ws.gate.write().unwrap();
+    let mut view = ws.view.write().unwrap();
+    let next = match mode {
+        "clear" => None,
+        "set" => {
+            let sp = crate::workspace::SparseSpec {
+                include: parse_list("include"),
+                exclude: parse_list("exclude"),
+            }
+            .normalized();
+            sp.is_active().then_some(sp)
+        }
+        "add" => {
+            let mut sp = view.sparse.clone().unwrap_or_default();
+            sp.include.extend(parse_list("include"));
+            sp.exclude.extend(parse_list("exclude"));
+            let sp = sp.normalized();
+            sp.is_active().then_some(sp)
+        }
+        other => return Err(bad(format!("invalid sparse mode `{other}` (expected show|set|add|clear)"))),
+    };
+    let prev_sparse = view.sparse.clone();
+    view.sparse = next.clone();
+    view.generation += 1;
+    ws.save_sparse(next.as_ref())?;
+
+    // Collect currently held FUSE nodes PLUS root tree entries and old/new sparse boundary names
+    // so both positive and negative kernel dentries are invalidated immediately.
+    let inval_pairs: Vec<(u64, Vec<u8>)> = {
+        let nodes = ws.nodes.lock().unwrap();
+        let mut pairs: Vec<(u64, Vec<u8>)> = nodes
+            .select(|p| !p.is_empty())
+            .into_iter()
+            .filter_map(|(_, p)| {
+                let (dir, child_name) = crate::workspace::split(&p);
+                Some((nodes.peek(dir)?, child_name.to_vec()))
+            })
+            .collect();
+        let root_id = ws.root_id();
+        if let Ok(root_tree) = shared.store.tree(&view.root) {
+            for e in &root_tree.entries {
+                pairs.push((root_id, e.name.to_vec()));
+            }
+        }
+        for sp_opt in [&prev_sparse, &next] {
+            if let Some(sp) = sp_opt {
+                for p in sp.include.iter().chain(sp.exclude.iter()) {
+                    let (dir, child_name) = crate::workspace::split(p.as_bytes());
+                    if let Some(pid) = nodes.peek(dir) {
+                        pairs.push((pid, child_name.to_vec()));
+                    }
+                    if let Some(top) = p.split('/').next() {
+                        pairs.push((root_id, top.as_bytes().to_vec()));
+                    }
+                }
+            }
+        }
+        pairs.sort_unstable();
+        pairs.dedup();
+        pairs
+    };
+    let root_id = ws.root_id();
+    drop(view);
+    drop(_gate);
+
+    if let Some(notifier) = shared.notifier.get() {
+        let _ = notifier.inval_inode(INodeNo(root_id), 0, 0);
+        for (parent_id, child_name) in &inval_pairs {
+            let _ = notifier.inval_entry(INodeNo(*parent_id), OsStr::from_bytes(child_name));
+        }
+    }
+
+    let sp = next.unwrap_or_default();
+    Ok(json!({
+        "workspace": name,
+        "active": sp.is_active(),
+        "include": sp.include,
+        "exclude": sp.exclude,
+        "invalidated": inval_pairs.len(),
+        "ms": ms(started),
+    }))
+}
