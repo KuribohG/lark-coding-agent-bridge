@@ -21,6 +21,7 @@ mod path_index;
 mod setbase;
 mod store;
 mod submodule;
+mod tap;
 mod workspace;
 
 use std::env;

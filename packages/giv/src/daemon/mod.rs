@@ -1194,6 +1194,7 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
         "ws_sparse" => ws_ops::op_ws_sparse(shared, req),
         "ws_history" => ws_ops::op_ws_history(shared, req),
         "ws_rewind" => ws_ops::op_ws_rewind(shared, req),
+        "ws_trace" => ws_ops::op_ws_trace(shared, req),
         "snap_mount" => ws_ops::op_snap_mount(shared, req),
         "snap_get" => ws_ops::op_snap_get(shared, req),
         "snap_list" => ws_ops::op_snap_list(shared),

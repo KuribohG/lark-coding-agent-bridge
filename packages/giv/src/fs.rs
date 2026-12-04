@@ -841,7 +841,13 @@ impl Mount {
         let dir = shared.path(&ws, parent)?;
         let path = join(&dir, name);
         let (found, gen) = shared.find(&ws, &path)?;
-        let found = found.ok_or(Errno::ENOENT)?;
+        let Some(found) = found else {
+            ws.record_missing_path(&path);
+            return Err(Errno::ENOENT);
+        };
+        if !found.is_dir() && !matches!(found, Found::GivMarker | Found::GivVirtual { .. }) {
+            ws.record_read_file(&path);
+        }
         let id = ws.nodes.lock().unwrap().enter(&path);
         shared.attr(&ws, &path, id, &found, gen).inspect_err(|_| {
             ws.nodes.lock().unwrap().forget(id, 1);
@@ -853,6 +859,9 @@ impl Mount {
         let ws = shared.workspace(id)?;
         let _gate = ws.gate.read().unwrap();
         let (path, orphan) = ws.nodes.lock().unwrap().at(id).ok_or_else(stale)?;
+        if orphan.is_none() {
+            ws.record_read_file(&path);
+        }
         match orphan {
             Some(Orphan::Gone) => Err(stale()),
             Some(Orphan::Blob(low)) => Ok(shared.lower_attr(id, &low, 0, ws.modified(&path), ws.readonly)),
@@ -871,6 +880,9 @@ impl Mount {
         let ws = shared.workspace(id)?;
         let _gate = ws.gate.read().unwrap();
         let (path, orphan) = ws.nodes.lock().unwrap().at(id).ok_or_else(stale)?;
+        if orphan.is_none() {
+            ws.record_read_file(&path);
+        }
         match orphan {
             Some(Orphan::Gone) => Err(stale()),
             Some(Orphan::Blob(low)) if low.kind == EntryKind::Link => {
@@ -1448,6 +1460,9 @@ impl Mount {
             let listing = view.list(&ctx, &path, &found)?.ok_or(Errno::ENOTDIR)?;
             (found, listing, view.generation)
         };
+        if offset == 0 {
+            ws.record_listed_dir(&path);
+        }
         // Note: `.giv-ws` is intentionally omitted from readdir so source trees stay 100% clean.
         let fixed = 2;
         for index in offset as usize..fixed + listing.len() {
@@ -1705,6 +1720,13 @@ impl Filesystem for Mount {
     }
 
     fn open(&self, _req: &Request, id: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+        if let Ok(ws) = self.0.workspace(id.0) {
+            if ws.trace_enabled.load(Ordering::Relaxed) {
+                if let Some((path, None)) = ws.nodes.lock().unwrap().at(id.0) {
+                    ws.record_read_file(&path);
+                }
+            }
+        }
         if self.0.writeback && !self.0.daemon_readonly {
             let is_dyn_virt = self
                 .0
@@ -1737,6 +1759,11 @@ impl Filesystem for Mount {
         self.0.count(Count::Read);
         let ws = enter!(self.0, id.0, reply);
         let _gate = ws.gate.read().unwrap();
+        if ws.trace_enabled.load(Ordering::Relaxed) {
+            if let Some((path, None)) = ws.nodes.lock().unwrap().at(id.0) {
+                ws.record_read_file(&path);
+            }
+        }
         match self.0.file(&ws, id.0, false) {
             Ok(Data::Blob(content)) => {
                 let start = (offset as usize).min(content.len());

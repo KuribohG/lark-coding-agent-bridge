@@ -65,7 +65,10 @@ usage:
     giv export-git --repo <giv-repo> --to-git <git-repo> [--ref <giv-ref>] [--as <git-ref>]
     giv sync-remote --repo <giv-repo> --remote <url> [--ref <giv-ref>] [--remote-ref <git-ref>]
     giv materialize --repo <giv-repo> (--snapshot <sid> | --rev <rev>) [--threads <n>] <dest>
-    giv exec [--repo <giv-repo>|--control <sock>] (--snapshot <sid>|--rev <rev>) [--mode auto|fuse|materialize] ... -- <cmd...>
+    giv exec [--repo <giv-repo>|--control <sock>] (--snapshot <sid>|--rev <rev>) [--mode auto|fuse|materialize] [--trace-reads] ... -- <cmd...>
+    giv tap run|list [--repo <giv-repo>] [--snapshot <sid>|--rev <rev>] [--config <path>] [--filter <re>] [--stage <s >] [-j <N>] [--shard i/k] [--no-cache] [--json]
+    giv tap bisect --good <rev> --bad <rev> --target <name> [--repo <giv-repo>] [--config <path>] [--json]
+    giv tap watch [--ref <ref>] [--interval-secs <N>] [--once] [--auto-bisect|--no-auto-bisect] [--auto-revert] [--json]
     giv compact --repo <giv-repo> [--gc] [--grace-secs <secs>] [--compact-meta] ...
     giv daemon --repo <giv-repo> --state <dir> --control <socket> [--worker-control <socket>] [--threads <n>] [--readonly] ... <mountpoint>
     giv ctl --control <socket> <op> [key=value ...]
@@ -373,6 +376,7 @@ pub fn run(args: &[String]) {
         "sync-remote" => ops::cmd_sync_remote(rest),
         "materialize" => ops::cmd_materialize(rest),
         "exec" => ops::cmd_exec(rest),
+        "tap" => ops::cmd_tap(rest),
         "compact" => ops::cmd_compact(rest),
         "ctl" => ops::cmd_ctl(rest),
         "status" => ops::cmd_status(rest),

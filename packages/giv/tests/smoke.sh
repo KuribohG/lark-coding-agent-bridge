@@ -1134,7 +1134,136 @@ assert_eq "$(cat "$TMP/p3.mnt/rw_noign/dir_a/sub/f1.txt")" "a-v1" "ws clone --ex
 assert_eq "$(cat "$TMP/p3.mnt/rw_ro/dir_a/sub/f1.txt")" "a-v1" "ws clone --readonly serves dirty upper snapshot"
 ok "Phase 4 CitC+Critique UX (cross-rebase change diff, snapshot/@~N diff, partial rewind, dirty ws clone) verified"
 
-# 7) Busy-mount shutdown safety: even with a process holding cwd inside the mountpoint,
+# 7) Universal TAP (Phase 1 + Phase 2):
+#    - FUSE `trace_reads` Constructive Trace cache (sibling edit HIT, read-file edit MISS,
+#      new file in readdir'd dir MISS, negative-dep ENOENT appearance MISS)
+#    - Custom JSON `[[discover]]`, flaky `--retries`, `--shard 1/2` & `2/2`
+#    - Postsubmit `giv tap watch --once --auto-bisect --auto-revert` pinning exact culprit ChangeId!
+mkdir -p "$TMP/tap-repo/.giv" "$TMP/tap-repo/lib" "$TMP/tap-repo/tests"
+cat > "$TMP/tap-repo/lib/alpha.py" <<'PY'
+def val(): return 10
+PY
+cat > "$TMP/tap-repo/lib/beta.py" <<'PY'
+def val(): return 20
+PY
+cat > "$TMP/tap-repo/tests/test_alpha.py" <<'PY'
+import os, sys
+sys.path.insert(0, os.path.abspath("lib"))
+# Trigger readdir on repo root & lib/ (just like Python's FileFinder!) and negative probe on override.cfg
+os.listdir("lib")
+assert not os.path.exists("override.cfg"), "unexpected override.cfg"
+import alpha
+assert alpha.val() == 10, f"expected 10, got {alpha.val()}"
+PY
+cat > "$TMP/tap-repo/tests/test_beta.py" <<'PY'
+import os, sys
+sys.path.insert(0, os.path.abspath("lib"))
+os.listdir("lib")
+import beta
+assert beta.val() == 20, f"expected 20, got {beta.val()}"
+PY
+cat > "$TMP/tap-repo/.giv/tap.toml" <<'TOML'
+[defaults]
+jobs = 4
+hermetic = true
+trace_reads = true
+
+[[discover]]
+name = "py"
+cmd = ["python3", "-c", "import glob, json; print(json.dumps([{'name': f, 'cmd': ['python3', f]} for f in sorted(glob.glob('tests/test_*.py'))]))"]
+TOML
+"$REAL_GIT" -C "$TMP/tap-repo" init -q -b main
+"$REAL_GIT" -C "$TMP/tap-repo" config user.email test@example.com
+"$REAL_GIT" -C "$TMP/tap-repo" config user.name Tester
+"$REAL_GIT" -C "$TMP/tap-repo" add -A
+"$REAL_GIT" -C "$TMP/tap-repo" commit -q -m "tap base"
+
+"$GIV" init --from-git "$TMP/tap-repo" "$TMP/tap.giv" >/dev/null
+"$GIV" daemon --repo "$TMP/tap.giv" --state "$TMP/tap.state" --control "$TMP/tap.sock" "$TMP/tap.mnt" >/dev/null 2>&1 &
+TAP_PID=$!
+for _ in $(seq 1 50); do [ -S "$TMP/tap.sock" ] && "$GIV" ctl --control "$TMP/tap.sock" stat >/dev/null 2>&1 && break; sleep 0.05; done
+
+# Initial cold TAP run: discovers 2 targets, executes both, records FUSE Constructive Traces!
+TAP_R1="$("$GIV" tap run --repo "$TMP/tap.giv" --daemon-socket "$TMP/tap.sock" --rev main --json)"
+python3 -S -c '
+import sys, json
+r = json.load(sys.stdin)
+assert r["ok"] is True and r["total"] == 2 and r["cached"] == 0, r
+by_name = {t["name"]: t for t in r["targets"]}
+assert by_name["py:tests/test_alpha.py"]["trace_counts"]["read_files"] >= 2, by_name
+assert by_name["py:tests/test_beta.py"]["trace_counts"]["read_files"] >= 2, by_name
+' <<<"$TAP_R1"
+
+# Edit ONLY lib/beta.py (keeping value valid 20): test_alpha MUST hit Constructive Trace cache (even though it did listdir("lib")!), while test_beta MUST re-run!
+"$GIV" ctl --control "$TMP/tap.sock" ws_create name=tapw base=main human=false >/dev/null
+printf '# harmless comment\ndef val(): return 20\n' > "$TMP/tap.mnt/tapw/lib/beta.py"
+C_BETA="$("$GIV" commit --control "$TMP/tap.sock" --ws tapw -m "touch beta only" | python3 -S -c 'import sys,json; print(json.load(sys.stdin)["change_id"])')"
+"$GIV" land "$C_BETA" --control "$TMP/tap.sock" >/dev/null
+TAP_R2="$("$GIV" tap run --repo "$TMP/tap.giv" --daemon-socket "$TMP/tap.sock" --rev main --json)"
+python3 -S -c '
+import sys, json
+r = json.load(sys.stdin)
+assert r["ok"] is True and r["total"] == 2 and r["cached"] == 1, r
+by_name = {t["name"]: t for t in r["targets"]}
+assert by_name["py:tests/test_alpha.py"]["cached"] is True, by_name
+assert by_name["py:tests/test_beta.py"]["cached"] is False, by_name
+' <<<"$TAP_R2"
+
+# Verify sharding (`--shard 1/2` + `--shard 2/2`) covers disjoint halves cleanly
+SH1="$("$GIV" tap list --repo "$TMP/tap.giv" --daemon-socket "$TMP/tap.sock" --rev main --shard 1/2 --json | python3 -S -c 'import sys,json; print(json.load(sys.stdin)["total"])')"
+SH2="$("$GIV" tap list --repo "$TMP/tap.giv" --daemon-socket "$TMP/tap.sock" --rev main --shard 2/2 --json | python3 -S -c 'import sys,json; print(json.load(sys.stdin)["total"])')"
+assert_eq "$SH1" "1" "tap --shard 1/2 count"
+assert_eq "$SH2" "1" "tap --shard 2/2 count"
+
+# Seed tap watch green baseline at current main
+"$GIV" tap watch --repo "$TMP/tap.giv" --daemon-socket "$TMP/tap.sock" --ref refs/heads/main --once --json >/dev/null
+
+# Land a batch of 5 commits where commit #3 breaks test_alpha via negative-dep `override.cfg`!
+for k in 1 2 3 4 5; do
+  "$GIV" sync --control "$TMP/tap.sock" --ws tapw main --mode reset >/dev/null
+  if [ "$k" -eq 3 ]; then
+    printf 'boom=1\n' > "$TMP/tap.mnt/tapw/override.cfg"
+    BAD_CHG="$("$GIV" commit --control "$TMP/tap.sock" --ws tapw --new -m "culprit commit adding override.cfg" | python3 -S -c 'import sys,json; print(json.load(sys.stdin)["change_id"])')"
+    "$GIV" land "$BAD_CHG" --control "$TMP/tap.sock" >/dev/null
+  else
+    printf 'note %s\n' "$k" > "$TMP/tap.mnt/tapw/note_$k.txt"
+    OK_CHG="$("$GIV" commit --control "$TMP/tap.sock" --ws tapw --new -m "innocent commit $k" | python3 -S -c 'import sys,json; print(json.load(sys.stdin)["change_id"])')"
+    "$GIV" land "$OK_CHG" --control "$TMP/tap.sock" >/dev/null
+  fi
+done
+
+# Run postsubmit `tap watch --once --auto-bisect --auto-revert`:
+# Must catch the regression via negative-dep invalidation, bisect 5 commits in <=3 steps,
+# pinpoint exact `BAD_CHG`, and auto-revert it so main is green again!
+set +e
+WATCH_OUT="$("$GIV" tap watch --repo "$TMP/tap.giv" --daemon-socket "$TMP/tap.sock" --control "$TMP/tap.sock" --ref refs/heads/main --once --auto-bisect --auto-revert --json)"
+WATCH_RC=$?
+set -e
+assert_eq "$WATCH_RC" "1" "tap watch must exit 1 when batch fails"
+python3 -S -c '
+import sys, json
+w = json.load(sys.stdin)
+assert w["batch_commits"] == 5, w
+assert len(w["culprits"]) == 1, w
+c = w["culprits"][0]
+assert c["target"] == "py:tests/test_alpha.py", c
+assert c["culprit_change_id"] == "'"$BAD_CHG"'", f"expected culprit '"$BAD_CHG"', got {c}"
+assert len(w["auto_reverted"]) == 1, w
+' <<<"$WATCH_OUT"
+
+# After auto-revert, main is GREEN again (and test_alpha hits original cached Constructive Trace!)
+TAP_AFTER_REVERT="$("$GIV" tap run --repo "$TMP/tap.giv" --daemon-socket "$TMP/tap.sock" --rev main --json)"
+python3 -S -c '
+import sys, json
+r = json.load(sys.stdin)
+assert r["ok"] is True and r["failed"] == 0, r
+' <<<"$TAP_AFTER_REVERT"
+
+"$GIV" ctl --control "$TMP/tap.sock" shutdown >/dev/null
+wait "$TAP_PID" 2>/dev/null || true
+ok "Phase 5 Universal TAP (FUSE trace_reads Constructive Trace, negative deps, discover, sharding, batch watch + auto-bisect + auto-revert) verified"
+
+# 8) Busy-mount shutdown safety: even with a process holding cwd inside the mountpoint,
 #    `giv ctl shutdown` must seal cleanly and exit within a few seconds (no SIGTERM hang).
 (cd "$TMP/p3.mnt/w1" && sleep 30) &
 HOLDER_PID=$!

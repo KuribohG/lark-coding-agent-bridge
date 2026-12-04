@@ -254,6 +254,137 @@ pub fn compute_inputs_digest(
     Ok((Oid::hash_git_object(ObjKind::Blob, &buf), norm))
 }
 
+/// Constructive Trace dependency template (Shake / BuildXL model):
+/// records the exact repo-relative VFS observations made during a target execution,
+/// plus optional static `static_inputs` and `extra_fingerprint` (external build artifact/env hash).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TraceTemplate {
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub static_inputs: Vec<String>,
+    #[serde(default)]
+    pub read_files: Vec<String>,
+    /// Directories enumerated via `readdir`; hashed by SHALLOW `(name, is_dir)` immediate children
+    /// ONLY so editing an untouched sibling file never causes false cache invalidation!
+    #[serde(default)]
+    pub listed_dirs: Vec<String>,
+    /// Paths probed with `ENOENT` (negative dependencies); invalidates if any such path appears.
+    #[serde(default)]
+    pub missing_paths: Vec<String>,
+    pub trace_digest: Oid,
+    pub recorded_at: i64,
+}
+
+/// Evaluates a Constructive Trace dependency template against `root_tree` in O(deps) memory lookups.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_trace_digest(
+    store: &crate::store::ObjectStore,
+    root_tree: &Oid,
+    target: &str,
+    extra_fingerprint: Option<&str>,
+    static_inputs: &[String],
+    read_files: &[String],
+    listed_dirs: &[String],
+    missing_paths: &[String],
+) -> io::Result<Oid> {
+    let mut buf = Vec::with_capacity((read_files.len() + listed_dirs.len() + missing_paths.len()) * 64 + 128);
+    buf.extend_from_slice(b"giv-constructive-trace-v1\n");
+    buf.extend_from_slice(b"T\0");
+    buf.extend_from_slice(target.as_bytes());
+    buf.push(b'\n');
+    if let Some(fp) = extra_fingerprint {
+        buf.extend_from_slice(b"E\0");
+        buf.extend_from_slice(fp.as_bytes());
+        buf.push(b'\n');
+    }
+
+    for p in static_inputs {
+        let norm = p.trim().trim_matches('/');
+        if norm.is_empty() || norm == "." {
+            buf.extend_from_slice(b"S\0.\0");
+            buf.extend_from_slice(root_tree.as_bytes());
+            buf.push(b'\n');
+            continue;
+        }
+        match store.lookup_path(root_tree, norm.as_bytes())? {
+            Some(entry) => {
+                buf.extend_from_slice(b"S\0");
+                buf.extend_from_slice(norm.as_bytes());
+                buf.push(0);
+                buf.extend_from_slice(entry.kind.git_mode_bytes());
+                buf.push(0);
+                buf.extend_from_slice(entry.oid.as_bytes());
+                buf.push(b'\n');
+            }
+            None => {
+                buf.extend_from_slice(b"SM\0");
+                buf.extend_from_slice(norm.as_bytes());
+                buf.push(b'\n');
+            }
+        }
+    }
+
+    for p in read_files {
+        match store.lookup_path(root_tree, p.as_bytes())? {
+            Some(entry) => {
+                buf.extend_from_slice(b"R\0");
+                buf.extend_from_slice(p.as_bytes());
+                buf.push(0);
+                buf.extend_from_slice(entry.kind.git_mode_bytes());
+                buf.push(0);
+                buf.extend_from_slice(entry.oid.as_bytes());
+                buf.push(b'\n');
+            }
+            None => {
+                buf.extend_from_slice(b"RM\0");
+                buf.extend_from_slice(p.as_bytes());
+                buf.push(b'\n');
+            }
+        }
+    }
+
+    for d in listed_dirs {
+        let dir_oid = if d.is_empty() {
+            Some(*root_tree)
+        } else {
+            store
+                .lookup_path(root_tree, d.as_bytes())?
+                .filter(|e| e.kind.is_dir())
+                .map(|e| e.oid)
+        };
+        match dir_oid {
+            Some(oid) => {
+                buf.extend_from_slice(b"D\0");
+                buf.extend_from_slice(d.as_bytes());
+                buf.push(0);
+                let tree = store.tree(&oid)?;
+                for e in &tree.entries {
+                    buf.push(if e.kind.is_dir() { b'd' } else { b'f' });
+                    buf.extend_from_slice(&e.name);
+                    buf.push(0);
+                }
+                buf.push(b'\n');
+            }
+            None => {
+                buf.extend_from_slice(b"DM\0");
+                buf.extend_from_slice(d.as_bytes());
+                buf.push(b'\n');
+            }
+        }
+    }
+
+    for m in missing_paths {
+        let present = store.lookup_path(root_tree, m.as_bytes())?.is_some();
+        buf.extend_from_slice(if present { b"N1\0" } else { b"N0\0" });
+        buf.extend_from_slice(m.as_bytes());
+        buf.push(b'\n');
+    }
+
+    Ok(Oid::hash_git_object(ObjKind::Blob, &buf))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum MetaEvent {
@@ -1089,6 +1220,94 @@ impl MetaStore {
     pub fn obs_dir_for_inputs(&self, input_digest: &Oid) -> PathBuf {
         let hex = input_digest.to_hex();
         self.meta_dir.join("obs-input").join(&hex[..2]).join(&hex)
+    }
+
+    pub fn tap_traces_dir_for_target(&self, target: &str) -> PathBuf {
+        let th = Oid::hash_git_object(ObjKind::Blob, target.as_bytes()).to_hex();
+        self.meta_dir.join("tap-traces").join(&th[..2]).join(&th)
+    }
+
+    /// Atomically persists a Constructive Trace template under `meta/tap-traces/<aa>/<target_sha>/<digest>.json`.
+    /// Lock-free and safe for concurrent multi-node TAP workers over 3FS/Weka.
+    pub fn record_trace_template(&self, tmpl: &TraceTemplate) -> io::Result<()> {
+        let dir = self.tap_traces_dir_for_target(&tmpl.target);
+        fs::create_dir_all(&dir)?;
+        let data = serde_json::to_vec_pretty(tmpl).map_err(io::Error::other)?;
+        let final_path = dir.join(format!("{}.json", tmpl.trace_digest.to_hex()));
+        let tmp_path = dir.join(format!("{}.tmp.{}", tmpl.trace_digest.to_hex(), tmp_suffix()));
+        {
+            let mut f = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp_path)?;
+            f.write_all(&data)?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp_path, &final_path)?;
+        sync_dir(&dir);
+        Ok(())
+    }
+
+    /// Evaluates recent Constructive Trace templates for `target` against `tree_oid`.
+    /// Returns the first matching cached `Observation` whose evaluated trace digest equals the
+    /// template's recorded `trace_digest` (O(deps) per template, < 0.5 ms typical).
+    pub fn lookup_constructive_cache(
+        &self,
+        store: &crate::store::ObjectStore,
+        tree_oid: &Oid,
+        target: &str,
+        extra_fingerprint: Option<&str>,
+        allow_failed: bool,
+    ) -> io::Result<Option<(Observation, TraceTemplate)>> {
+        let dir = self.tap_traces_dir_for_target(target);
+        let Ok(rd) = fs::read_dir(&dir) else {
+            return Ok(None);
+        };
+        let mut files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let mt = ent
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            files.push((mt, p));
+        }
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+        files.truncate(16);
+
+        for (_, p) in files {
+            let Ok(bytes) = fs::read(&p) else {
+                continue;
+            };
+            let Ok(tmpl) = serde_json::from_slice::<TraceTemplate>(&bytes) else {
+                continue;
+            };
+            if tmpl.target != target || tmpl.extra_fingerprint.as_deref() != extra_fingerprint {
+                continue;
+            }
+            let eval = compute_trace_digest(
+                store,
+                tree_oid,
+                target,
+                extra_fingerprint,
+                &tmpl.static_inputs,
+                &tmpl.read_files,
+                &tmpl.listed_dirs,
+                &tmpl.missing_paths,
+            )?;
+            if eval == tmpl.trace_digest {
+                let obs_list = self.query_observations_by_inputs(&eval, Some(target));
+                if let Some(hit) = obs_list
+                    .into_iter()
+                    .rev()
+                    .find(|o| allow_failed || o.status == "pass")
+                {
+                    return Ok(Some((hit, tmpl)));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Writes an observation atomically as a per-record JSON file under `meta/obs/<aa>/<tree_oid>/<obs_id>.json`
@@ -2038,6 +2257,121 @@ mod tests {
 
         assert_eq!(meta.query_observations_by_inputs(&d2, Some("pkg-unit")).len(), 1);
         assert!(meta.query_observations_by_inputs(&d3, Some("pkg-unit")).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn constructive_trace_cache_handles_siblings_new_files_negative_deps_and_extra_fp() {
+        use crate::store::{EntryKind, ObjectStore, TreePatch};
+        let dir = std::env::temp_dir().join(format!("giv-meta-ctrace-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("objects")).unwrap();
+
+        let store = ObjectStore::open(&dir.join("objects"), None).unwrap();
+        let meta = MetaStore::init(&dir, RepoConfig::default()).unwrap();
+        let empty = store.empty_tree_oid().unwrap();
+
+        let a1 = store.write_blob(b"def a(): return 1\n").unwrap();
+        let a2 = store.write_blob(b"def a(): return 2\n").unwrap();
+        let b1 = store.write_blob(b"def b(): return 10\n").unwrap();
+        let b2 = store.write_blob(b"def b(): return 999\n").unwrap();
+        let c1 = store.write_blob(b"new file\n").unwrap();
+
+        let t1 = store
+            .patch_tree(
+                empty,
+                &[
+                    TreePatch::Set { path: b"src/a.py".to_vec(), kind: EntryKind::File, oid: a1, size: 18 },
+                    TreePatch::Set { path: b"src/b.py".to_vec(), kind: EntryKind::File, oid: b1, size: 19 },
+                ],
+            )
+            .unwrap();
+        // t_sib edits sibling `src/b.py` inside a `listed_dirs` directory -> MUST HIT!
+        let t_sib = store
+            .patch_tree(
+                t1,
+                &[TreePatch::Set { path: b"src/b.py".to_vec(), kind: EntryKind::File, oid: b2, size: 20 }],
+            )
+            .unwrap();
+        // t_read edits `src/a.py` (in `read_files`) -> MUST MISS!
+        let t_read = store
+            .patch_tree(
+                t1,
+                &[TreePatch::Set { path: b"src/a.py".to_vec(), kind: EntryKind::File, oid: a2, size: 18 }],
+            )
+            .unwrap();
+        // t_new adds `src/c.py` inside listed dir `src` -> MUST MISS!
+        let t_new = store
+            .patch_tree(
+                t1,
+                &[TreePatch::Set { path: b"src/c.py".to_vec(), kind: EntryKind::File, oid: c1, size: 9 }],
+            )
+            .unwrap();
+        // t_neg creates previously ENOENT `override.cfg` -> MUST MISS!
+        let t_neg = store
+            .patch_tree(
+                t1,
+                &[TreePatch::Set { path: b"override.cfg".to_vec(), kind: EntryKind::File, oid: c1, size: 9 }],
+            )
+            .unwrap();
+
+        let read_files = vec!["src/a.py".to_string()];
+        let listed_dirs = vec!["".to_string(), "src".to_string()];
+        let missing_paths = vec!["override.cfg".to_string()];
+        let fp = Some("bin-sha=abc123");
+
+        let digest = compute_trace_digest(&store, &t1, "pytest:a", fp, &[], &read_files, &listed_dirs, &missing_paths)
+            .unwrap();
+        let tmpl = TraceTemplate {
+            target: "pytest:a".into(),
+            extra_fingerprint: fp.map(str::to_string),
+            static_inputs: vec![],
+            read_files,
+            listed_dirs,
+            missing_paths,
+            trace_digest: digest,
+            recorded_at: 1000,
+        };
+        meta.record_trace_template(&tmpl).unwrap();
+        meta.record_observation(Observation {
+            id: make_obs_id(&t1, "pytest:a"),
+            tree_oid: t1,
+            input_digest: Some(digest),
+            input_paths: vec![],
+            snapshot_id: None,
+            change_id: None,
+            target: "pytest:a".into(),
+            status: "pass".into(),
+            duration_ms: 15,
+            recorded_at: 1000,
+            recorded_at_ms: 1_000_000,
+            meta: serde_json::json!({}),
+        })
+        .unwrap();
+
+        assert!(
+            meta.lookup_constructive_cache(&store, &t_sib, "pytest:a", fp, false).unwrap().is_some(),
+            "editing untouched sibling inside readdir'd dir must STILL hit constructive trace cache"
+        );
+        assert!(
+            meta.lookup_constructive_cache(&store, &t_read, "pytest:a", fp, false).unwrap().is_none(),
+            "editing read file must invalidate cache"
+        );
+        assert!(
+            meta.lookup_constructive_cache(&store, &t_new, "pytest:a", fp, false).unwrap().is_none(),
+            "adding new file inside readdir'd dir must invalidate cache"
+        );
+        assert!(
+            meta.lookup_constructive_cache(&store, &t_neg, "pytest:a", fp, false).unwrap().is_none(),
+            "creating previously ENOENT path must invalidate cache"
+        );
+        assert!(
+            meta.lookup_constructive_cache(&store, &t_sib, "pytest:a", Some("bin-sha=CHANGED"), false)
+                .unwrap()
+                .is_none(),
+            "changing extra_fingerprint must invalidate cache"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

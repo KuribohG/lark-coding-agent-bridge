@@ -1136,6 +1136,33 @@ pub fn generate_token(name: &str, slot: u64) -> String {
     )
 }
 
+const MAX_TRACE_PATHS: usize = 65_536;
+
+/// Per-workspace FUSE read-set trace collected during TAP/exec runs for language-agnostic
+/// Constructive Trace dependency discovery.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReadTrace {
+    pub read_files: Vec<String>,
+    pub listed_dirs: Vec<String>,
+    pub missing_paths: Vec<String>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+#[derive(Default)]
+pub struct TraceAccumulator {
+    pub read_files: HashSet<Vec<u8>>,
+    pub listed_dirs: HashSet<Vec<u8>>,
+    pub missing_paths: HashSet<Vec<u8>>,
+    pub truncated: bool,
+}
+
+fn is_trace_ignored_path(path: &[u8]) -> bool {
+    path == MARKER_NAME
+        || is_virtual_path(path)
+        || path.split(|&b| b == b'/').any(|seg| seg.starts_with(HIDDEN))
+}
+
 pub struct Workspace {
     pub name: String,
     pub slot: u64,
@@ -1159,6 +1186,8 @@ pub struct Workspace {
     pub dirty_epoch: AtomicU64,
     pub last_write_ts: AtomicU64,
     pub last_snapped_epoch: AtomicU64,
+    pub trace_enabled: AtomicBool,
+    pub trace: Mutex<TraceAccumulator>,
     pub gate: RwLock<()>,
     pub copy: Mutex<()>,
     pub commit_lock: Mutex<()>,
@@ -1245,6 +1274,8 @@ impl Workspace {
             dirty_epoch: AtomicU64::new(0),
             last_write_ts: AtomicU64::new(0),
             last_snapped_epoch: AtomicU64::new(0),
+            trace_enabled: AtomicBool::new(false),
+            trace: Mutex::new(TraceAccumulator::default()),
             gate: RwLock::new(()),
             copy: Mutex::new(()),
             commit_lock: Mutex::new(()),
@@ -1385,6 +1416,8 @@ impl Workspace {
             dirty_epoch: AtomicU64::new(0),
             last_write_ts: AtomicU64::new(0),
             last_snapped_epoch: AtomicU64::new(0),
+            trace_enabled: AtomicBool::new(false),
+            trace: Mutex::new(TraceAccumulator::default()),
             gate: RwLock::new(()),
             copy: Mutex::new(()),
             commit_lock: Mutex::new(()),
@@ -1503,6 +1536,148 @@ impl Workspace {
         self.dirty_epoch.fetch_add(1, Ordering::Relaxed);
         let ts = now_unix().max(0) as u64;
         self.last_write_ts.store(ts, Ordering::Relaxed);
+    }
+
+    pub fn enable_trace(&self, enable: bool, reset: bool) {
+        if reset {
+            let mut tr = self.trace.lock().unwrap();
+            tr.read_files.clear();
+            tr.listed_dirs.clear();
+            tr.missing_paths.clear();
+            tr.truncated = false;
+        }
+        self.trace_enabled.store(enable, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_read_file(&self, path: &[u8]) {
+        if !self.trace_enabled.load(Ordering::Relaxed) || path.is_empty() || is_trace_ignored_path(path) {
+            return;
+        }
+        let mut tr = self.trace.lock().unwrap();
+        if tr.read_files.contains(path) {
+            return;
+        }
+        if tr.read_files.len() >= MAX_TRACE_PATHS {
+            tr.truncated = true;
+            return;
+        }
+        tr.read_files.insert(path.to_vec());
+    }
+
+    #[inline]
+    pub fn record_listed_dir(&self, path: &[u8]) {
+        if !self.trace_enabled.load(Ordering::Relaxed) || is_trace_ignored_path(path) {
+            return;
+        }
+        let mut tr = self.trace.lock().unwrap();
+        if tr.listed_dirs.contains(path) {
+            return;
+        }
+        if tr.listed_dirs.len() >= MAX_TRACE_PATHS {
+            tr.truncated = true;
+            return;
+        }
+        tr.listed_dirs.insert(path.to_vec());
+    }
+
+    #[inline]
+    pub fn record_missing_path(&self, path: &[u8]) {
+        if !self.trace_enabled.load(Ordering::Relaxed) || path.is_empty() || is_trace_ignored_path(path) {
+            return;
+        }
+        let mut tr = self.trace.lock().unwrap();
+        if tr.missing_paths.contains(path) {
+            return;
+        }
+        if tr.missing_paths.len() >= MAX_TRACE_PATHS {
+            tr.truncated = true;
+            return;
+        }
+        tr.missing_paths.insert(path.to_vec());
+    }
+
+    /// Exports the normalized, repo-tree-filtered FUSE read trace for this workspace:
+    /// - `read_files`: only files present in `root` (excludes scratch build artifacts in `upper/`).
+    /// - `listed_dirs`: `""` or directories present in `root`.
+    /// - `missing_paths`: paths absent from `root` whose immediate parent exists in `root`
+    ///   (eliminates noise from probes inside scratch-created dirs like `target/` or `__pycache__/`).
+    pub fn take_trace(&self, store: &ObjectStore, root: &Oid, reset: bool) -> io::Result<ReadTrace> {
+        let (raw_reads, raw_dirs, raw_missing, truncated) = {
+            let mut tr = self.trace.lock().unwrap();
+            let out = if reset {
+                (
+                    std::mem::take(&mut tr.read_files),
+                    std::mem::take(&mut tr.listed_dirs),
+                    std::mem::take(&mut tr.missing_paths),
+                    std::mem::replace(&mut tr.truncated, false),
+                )
+            } else {
+                (
+                    tr.read_files.clone(),
+                    tr.listed_dirs.clone(),
+                    tr.missing_paths.clone(),
+                    tr.truncated,
+                )
+            };
+            out
+        };
+
+        let mut read_files = Vec::new();
+        for p in raw_reads {
+            if let Some(e) = store.lookup_path(root, &p)? {
+                if !e.kind.is_dir() {
+                    if let Ok(s) = String::from_utf8(p) {
+                        read_files.push(s);
+                    }
+                }
+            }
+        }
+        read_files.sort();
+        read_files.dedup();
+
+        let mut listed_dirs = Vec::new();
+        for d in raw_dirs {
+            let valid = if d.is_empty() {
+                true
+            } else {
+                store.lookup_path(root, &d)?.is_some_and(|e| e.kind.is_dir())
+            };
+            if valid {
+                if let Ok(s) = String::from_utf8(d) {
+                    listed_dirs.push(s);
+                }
+            }
+        }
+        listed_dirs.sort();
+        listed_dirs.dedup();
+
+        let mut missing_paths = Vec::new();
+        for m in raw_missing {
+            if store.lookup_path(root, &m)?.is_some() {
+                continue;
+            }
+            let parent = split(&m).0;
+            let parent_in_root = if parent.is_empty() {
+                true
+            } else {
+                store.lookup_path(root, parent)?.is_some_and(|e| e.kind.is_dir())
+            };
+            if parent_in_root {
+                if let Ok(s) = String::from_utf8(m) {
+                    missing_paths.push(s);
+                }
+            }
+        }
+        missing_paths.sort();
+        missing_paths.dedup();
+
+        Ok(ReadTrace {
+            read_files,
+            listed_dirs,
+            missing_paths,
+            truncated,
+        })
     }
 
     pub fn record_auto_snap(&self, entry: AutoSnapEntry) -> io::Result<AutoSnapEntry> {

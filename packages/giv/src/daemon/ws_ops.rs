@@ -481,6 +481,9 @@ pub(crate) fn op_ws_create(shared: &Arc<Shared>, req: &Value) -> io::Result<Valu
         ws.view.write().unwrap().sparse = Some(sp.clone());
         ws.save_sparse(Some(sp))?;
     }
+    if flag(req, "trace_reads") {
+        ws.enable_trace(true, true);
+    }
 
     {
         let mut tbl = shared.table.write().unwrap();
@@ -954,8 +957,31 @@ pub(crate) fn op_ws_sync(shared: &Shared, req: &Value) -> io::Result<Value> {
         .or_else(|| opt_str(req, "branch"))
         .map(normalize_branch_ref);
 
-    let to_commit = resolve_rev_spec(shared, Some(name), &target_spec)?;
-    let new_root = shared.store.commit_tree(&to_commit)?;
+    let (to_commit, new_root) = if let Some(sid) = opt_str(req, "snapshot") {
+        let mut snap_opt = shared.meta.get_snapshot(sid);
+        if snap_opt.is_none() && shared.daemon_readonly {
+            let _ = shared.meta.refresh();
+            let _ = shared.store.refresh();
+            snap_opt = shared.meta.get_snapshot(sid);
+        }
+        let snap = snap_opt
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("snapshot `{sid}` not found")))?;
+        let tree = if shared.daemon_readonly {
+            snap.tree_oid.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("snapshot `{sid}` has no materialized tree_oid"),
+                )
+            })?
+        } else {
+            ensure_snapshot_tree(shared, &snap)?
+        };
+        (snap.base_commit, tree)
+    } else {
+        let to_commit = resolve_rev_spec(shared, Some(name), &target_spec)?;
+        let new_root = shared.store.commit_tree(&to_commit)?;
+        (to_commit, new_root)
+    };
     let old_root = ws.view.read().unwrap().root;
 
     // CitC-style safety snapshot before mutating base/overlay if workspace is dirty.
@@ -3527,5 +3553,33 @@ pub(crate) fn op_ws_rewind(shared: &Shared, req: &Value) -> io::Result<Value> {
         "replayed_changes": replayed,
         "safety_snapshot": safety.map(|s| s.snapshot_id),
         "ms": ms(started),
+    }))
+}
+
+/// Inspects, enables/disables, or resets per-workspace FUSE read-set tracing (`ws_trace`),
+/// returning the repo-tree-filtered `{ read_files, listed_dirs, missing_paths, truncated }`.
+pub(crate) fn op_ws_trace(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let name = req_str(req, "name")?;
+    let ws = find_ws(shared, name)?;
+    let reset = flag(req, "reset");
+    let root = ws.view.read().unwrap().root;
+    let trace = ws.take_trace(&shared.store, &root, reset)?;
+    if let Some(en) = req.get("enable").and_then(Value::as_bool) {
+        ws.enable_trace(en, false);
+    }
+    let enabled = ws.trace_enabled.load(Ordering::Relaxed);
+    Ok(json!({
+        "workspace": name,
+        "enabled": enabled,
+        "root": root,
+        "read_files": trace.read_files,
+        "listed_dirs": trace.listed_dirs,
+        "missing_paths": trace.missing_paths,
+        "truncated": trace.truncated,
+        "counts": {
+            "read_files": trace.read_files.len(),
+            "listed_dirs": trace.listed_dirs.len(),
+            "missing_paths": trace.missing_paths.len(),
+        },
     }))
 }

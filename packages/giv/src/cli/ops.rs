@@ -10,6 +10,7 @@ use crate::lfs::LfsStore;
 use crate::meta::{self, MetaStore, RepoConfig};
 use crate::store::{self, ObjectStore};
 use crate::submodule::SubmoduleRegistry;
+use crate::tap;
 use crate::workspace::{self, ReadCtx};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -571,11 +572,17 @@ pub(crate) fn cmd_exec(args: &[String]) {
         mode,
         daemon_socket: get_opt(opt_args, "--daemon-socket").map(PathBuf::from),
         writable: has_flag(opt_args, "--writable"),
+        trace_reads: has_flag(opt_args, "--trace-reads"),
+        extra_fingerprint: get_opt(opt_args, "--extra-fingerprint").map(str::to_string),
+        workdir_rel: get_opt(opt_args, "--cwd").map(str::to_string),
+        env_vars: Vec::new(),
+        timeout_secs: parse_opt_some(opt_args, "--timeout-secs"),
         cache_target: get_opt(opt_args, "--cache-target").map(str::to_string),
         input_paths,
         skip_if_cached: has_flag(opt_args, "--skip-if-cached"),
         record_obs: has_flag(opt_args, "--record-obs"),
         json_output: has_flag(opt_args, "--json"),
+        capture_output: false,
         threads,
         command: cmd_args,
     };
@@ -583,6 +590,223 @@ pub(crate) fn cmd_exec(args: &[String]) {
     match exec::run_exec(opts) {
         Ok(code) => exit(code),
         Err(e) => die(e),
+    }
+}
+
+fn resolve_tap_repo_and_target(args: &[String]) -> (PathBuf, Option<PathBuf>, Option<String>, Option<String>) {
+    let explicit_snap = get_opt(args, "--snapshot").map(str::to_string);
+    let explicit_rev = get_opt(args, "--rev").map(str::to_string);
+    let explicit_dsock = get_opt(args, "--daemon-socket").map(PathBuf::from);
+
+    if let Some(r) = get_opt(args, "--repo") {
+        return (PathBuf::from(r), explicit_dsock, explicit_snap, explicit_rev);
+    }
+    if let Some(ref ds) = explicit_dsock {
+        let st = rpc_call(ds, &json!({ "op": "stat" })).unwrap_or_else(|e| die(e));
+        let repo = st["repo"]
+            .as_str()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| die("daemon stat did not report repo path"));
+        return (repo, explicit_dsock, explicit_snap, explicit_rev);
+    }
+
+    let ctx = discover_ctx(args);
+    let st = rpc_call_ctx(&ctx, json!({ "op": "stat" })).unwrap_or_else(|e| die(e));
+    let repo = st["repo"]
+        .as_str()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| die("daemon stat did not report repo path"));
+    let admin_sock = st["control"].as_str().map(PathBuf::from);
+
+    if explicit_snap.is_some() || explicit_rev.is_some() {
+        return (repo, admin_sock, explicit_snap, explicit_rev);
+    }
+
+    // Inside a live workspace without --rev/--snapshot: auto-snapshot dirty edits so TAP tests exact WIP!
+    if let Some(ref ws) = ctx.ws {
+        if let Ok(ws_st) = rpc_call_ctx(&ctx, json!({ "op": "ws_status", "name": ws })) {
+            let dirty = ws_st["entries"].as_array().is_some_and(|a| !a.is_empty());
+            if dirty {
+                let snap = rpc_call_ctx(
+                    &ctx,
+                    json!({ "op": "ws_snap", "name": ws, "label": "tap:run", "compute_tree": true }),
+                )
+                .unwrap_or_else(|e| die(e));
+                let sid = snap["snapshot"]["id"].as_str().map(str::to_string);
+                return (repo, admin_sock, sid, None);
+            }
+            if let Some(base) = ws_st["base"].as_str() {
+                return (repo, admin_sock, None, Some(base.to_string()));
+            }
+        }
+    }
+    (repo, admin_sock, None, None)
+}
+
+fn parse_shard_opt(raw: &str) -> (usize, usize) {
+    let Some((a, b)) = raw.split_once('/') else {
+        die(format!("invalid --shard `{raw}` (expected i/k, e.g. 1/4)"));
+    };
+    let idx: usize = a
+        .parse()
+        .unwrap_or_else(|_| die(format!("invalid shard index `{a}`")));
+    let total: usize = b
+        .parse()
+        .unwrap_or_else(|_| die(format!("invalid shard total `{b}`")));
+    if idx == 0 || total == 0 || idx > total {
+        die(format!("--shard must satisfy 1 <= i <= k, got {idx}/{total}"));
+    }
+    (idx, total)
+}
+
+pub(crate) fn cmd_tap(args: &[String]) {
+    let sub = args.first().map(String::as_str).unwrap_or("run");
+    let (action, rest) = match sub {
+        "run" | "list" | "bisect" | "watch" => (sub, &args[1..]),
+        _ => ("run", args),
+    };
+
+    match action {
+        "run" | "list" => {
+            let (repo_dir, daemon_socket, snapshot_id, rev) = resolve_tap_repo_and_target(rest);
+            let mode = exec::ExecMode::parse(get_opt(rest, "--mode").unwrap_or("auto"))
+                .unwrap_or_else(|e| die(e));
+            let jobs: Option<usize> = parse_opt_some(rest, "--jobs").or_else(|| parse_opt_some(rest, "-j"));
+            let shard = get_opt(rest, "--shard").map(parse_shard_opt);
+            let threads: usize = parse_opt(rest, "--threads", 16);
+            let opts = tap::TapRunOptions {
+                repo_dir,
+                snapshot_id,
+                rev,
+                config_path: get_opt(rest, "--config").map(PathBuf::from),
+                daemon_socket,
+                build_dir: get_opt(rest, "--build-dir").map(PathBuf::from),
+                mode,
+                stage: get_opt(rest, "--stage").map(str::to_string),
+                filter: get_opt(rest, "--filter").map(str::to_string),
+                shard,
+                jobs,
+                no_cache: has_flag(rest, "--no-cache"),
+                no_trace: has_flag(rest, "--no-trace"),
+                list_only: action == "list",
+                threads,
+            };
+            let report = tap::run_tap(opts).unwrap_or_else(|e| die(e));
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                tap::print_human_report(&report);
+            }
+            if !report.ok {
+                exit(1);
+            }
+        }
+        "bisect" => {
+            let (repo_dir, daemon_socket, _, _) = resolve_tap_repo_and_target(rest);
+            let good_rev = get_opt(rest, "--good")
+                .unwrap_or_else(|| die("tap bisect requires --good <rev>"))
+                .to_string();
+            let bad_rev = get_opt(rest, "--bad")
+                .unwrap_or_else(|| die("tap bisect requires --bad <rev>"))
+                .to_string();
+            let target_name = get_opt(rest, "--target")
+                .unwrap_or_else(|| die("tap bisect requires --target <name>"))
+                .to_string();
+            let mode = exec::ExecMode::parse(get_opt(rest, "--mode").unwrap_or("auto"))
+                .unwrap_or_else(|e| die(e));
+            let threads: usize = parse_opt(rest, "--threads", 16);
+            let opts = tap::TapBisectOptions {
+                repo_dir,
+                good_rev,
+                bad_rev,
+                target_name,
+                config_path: get_opt(rest, "--config").map(PathBuf::from),
+                daemon_socket,
+                build_dir: get_opt(rest, "--build-dir").map(PathBuf::from),
+                mode,
+                no_cache: has_flag(rest, "--no-cache"),
+                threads,
+            };
+            let rep = tap::run_tap_bisect(opts).unwrap_or_else(|e| die(e));
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+            } else {
+                println!(
+                    "giv tap bisect: target={} culprit={} change={} ({} steps, {} ms)",
+                    rep.target,
+                    rep.culprit_commit.short(12),
+                    rep.culprit_change_id.as_deref().unwrap_or("-"),
+                    rep.steps.len(),
+                    rep.duration_ms
+                );
+                println!("  author : {}", rep.culprit_author);
+                println!("  subject: {}", rep.culprit_subject);
+                println!("  last_ok: {}", rep.last_good_commit.short(12));
+            }
+        }
+        "watch" => {
+            let (repo_dir, daemon_socket, _, _) = resolve_tap_repo_and_target(rest);
+            let admin_control = get_opt(rest, "--control")
+                .map(PathBuf::from)
+                .or_else(|| daemon_socket.clone());
+            let mode = exec::ExecMode::parse(get_opt(rest, "--mode").unwrap_or("auto"))
+                .unwrap_or_else(|e| die(e));
+            let jobs: Option<usize> = parse_opt_some(rest, "--jobs").or_else(|| parse_opt_some(rest, "-j"));
+            let threads: usize = parse_opt(rest, "--threads", 16);
+            let interval_secs: u64 = parse_opt(rest, "--interval-secs", 15);
+            let auto_bisect = !has_flag(rest, "--no-auto-bisect");
+            let json_output = has_flag(rest, "--json");
+            let opts = tap::TapWatchOptions {
+                repo_dir,
+                ref_name: get_opt(rest, "--ref").unwrap_or("refs/heads/main").to_string(),
+                config_path: get_opt(rest, "--config").map(PathBuf::from),
+                daemon_socket,
+                admin_control,
+                build_dir: get_opt(rest, "--build-dir").map(PathBuf::from),
+                state_file: get_opt(rest, "--state-file").map(PathBuf::from),
+                mode,
+                stage: get_opt(rest, "--stage").map(str::to_string),
+                filter: get_opt(rest, "--filter").map(str::to_string),
+                jobs,
+                interval_secs,
+                once: has_flag(rest, "--once"),
+                force: has_flag(rest, "--force"),
+                auto_bisect,
+                auto_revert: has_flag(rest, "--auto-revert"),
+                json_output,
+                threads,
+            };
+            match tap::run_tap_watch(opts) {
+                Ok(Some(tick)) => {
+                    if json_output {
+                        println!("{}", serde_json::to_string_pretty(&tick).unwrap());
+                    } else {
+                        tap::print_human_report(&tick.run);
+                        for c in &tick.culprits {
+                            println!(
+                                "  CULPRIT target={} commit={} change={} subject={}",
+                                c.target,
+                                c.culprit_commit.short(12),
+                                c.culprit_change_id.as_deref().unwrap_or("-"),
+                                c.culprit_subject
+                            );
+                        }
+                    }
+                    if !tick.run.ok {
+                        exit(1);
+                    }
+                }
+                Ok(None) => {
+                    if json_output {
+                        println!("{}", json!({ "idle": true }));
+                    } else {
+                        println!("giv tap watch: ref unchanged (idle)");
+                    }
+                }
+                Err(e) => die(e),
+            }
+        }
+        _ => unreachable!(),
     }
 }
 
