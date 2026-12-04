@@ -374,6 +374,6 @@ describe.skipIf(!mounts)('wsfs workspaces', () => {
     // The key is free for another isolation.
     await git(h.repo, 'config', '--unset', 'core.sparseCheckout');
     expect(await h.op<WorkspaceBinding>('create', 'a', {})).toMatchObject({ status: 'ready' });
-    await expect(h.op('create', 'b', { isolation: 'overlay' })).rejects.toThrow('isolation is "worktree", "clone" or "wsfs"');
+    await expect(h.op('create', 'b', { isolation: 'overlay' })).rejects.toThrow('isolation is "worktree", "clone", "wsfs" or "giv"');
   }, 60_000);
 });

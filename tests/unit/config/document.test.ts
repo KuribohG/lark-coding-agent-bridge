@@ -403,16 +403,17 @@ binaryPath = "/opt/pi"
 [workflow]
 train_directory = "/tmp/trains"
 wsfs_state_directory = "~/wsfs-state"
+giv_repo_directory = "/hf3fs/giv-repos"
 signal_isolation = false
 `);
     const root = documentToRoot(doc);
-    const placement = { trainDirectory: '/tmp/trains', wsfsStateDirectory: '~/wsfs-state', signalIsolation: false };
+    const placement = { trainDirectory: '/tmp/trains', wsfsStateDirectory: '~/wsfs-state', givRepoDirectory: '/hf3fs/giv-repos', signalIsolation: false };
     expect(root.workflow).toEqual(placement);
     for (const profile of Object.values(root.profiles)) expect(profile.workflow).toEqual(placement);
     // A host without messaging credentials resolves the same table.
     expect(resolveExecutionProfile(doc, 'codex', { profile: 'bot' }).workflow).toEqual(placement);
     const written = parse(formatDocument(rootToDocument(root)));
-    expect(written.workflow).toEqual({ train_directory: '/tmp/trains', wsfs_state_directory: '~/wsfs-state', signal_isolation: false });
+    expect(written.workflow).toEqual({ train_directory: '/tmp/trains', wsfs_state_directory: '~/wsfs-state', giv_repo_directory: '/hf3fs/giv-repos', signal_isolation: false });
     for (const profile of Object.values(written.profiles as Record<string, object>)) expect(profile).not.toHaveProperty('workflow');
     // Without the table nothing is written, and nothing is set.
     expect(documentToRoot(parseDocument(source)).workflow).toBeUndefined();
@@ -438,11 +439,13 @@ signal_isolation = false
     const state = view((await loadRootConfig(path))!.profiles.bot!);
     await patchConfig(path, ['workflow', 'train_directory'], '/tmp/elsewhere');
     await patchConfig(path, ['workflow', 'wsfs_state_directory'], '/tmp/state');
+    await patchConfig(path, ['workflow', 'giv_repo_directory'], '/tmp/giv-repos');
     await patchConfig(path, ['workflow', 'signal_isolation'], false);
     expect((await reload(state, path)).pending).toEqual([]);
-    expect(state.profileConfig.workflow).toEqual({ trainDirectory: '/tmp/elsewhere', wsfsStateDirectory: '/tmp/state', signalIsolation: false });
+    expect(state.profileConfig.workflow).toEqual({ trainDirectory: '/tmp/elsewhere', wsfsStateDirectory: '/tmp/state', givRepoDirectory: '/tmp/giv-repos', signalIsolation: false });
     await patchConfig(path, ['workflow', 'train_directory'], undefined);
     await patchConfig(path, ['workflow', 'wsfs_state_directory'], undefined);
+    await patchConfig(path, ['workflow', 'giv_repo_directory'], undefined);
     await patchConfig(path, ['workflow', 'signal_isolation'], undefined);
     expect((await reload(state, path)).pending).toEqual([]);
     expect(state.profileConfig.workflow ?? {}).toEqual({});

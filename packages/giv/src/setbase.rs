@@ -1,0 +1,584 @@
+//! Instant O(changed) workspace base pointer moves (`set_base` / `sync`) with kernel cache invalidation.
+//!
+//! No Git index rewrite, no `index.lock`, no `git reset --hard`. Moving across thousands of commits
+//! only touches files in the workspace's own small upper/whiteout overlay and notifies the kernel of
+//! paths that changed between `old_root` and `new_root`.
+
+use crate::fs::Shared;
+use crate::oid::Oid;
+use crate::store::{EntryKind, ObjectStore};
+use crate::workspace::{natural, same_blob_content, split, write_whole, Low, Orphan, Workspace, HASH_BITS};
+use fuser::INodeNo;
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsStr;
+use std::fs;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SyncMode {
+    /// Tracked changes are dropped to match target; untracked files (e.g. build/) survive.
+    Reset,
+    /// Local changes stay unless the new target already has the exact same content;
+    /// refused with conflict list if target also modified the same path.
+    Keep,
+}
+
+impl SyncMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            SyncMode::Reset => "reset",
+            SyncMode::Keep => "keep",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<SyncMode> {
+        match s {
+            "reset" => Some(SyncMode::Reset),
+            "keep" => Some(SyncMode::Keep),
+            _ => None,
+        }
+    }
+}
+
+pub struct SyncReport {
+    pub dropped: usize,
+    pub kept: usize,
+    pub deleted: usize,
+    pub told: usize,
+    pub held: Duration,
+}
+
+pub enum SyncOutcome {
+    Done(SyncReport),
+    Conflicts(Vec<String>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hit {
+    None,
+    Entry(Low),
+    Blocked,
+}
+
+fn lookup_hit(store: &ObjectStore, root: &Oid, path: &[u8]) -> io::Result<Hit> {
+    let mut tree = store.tree(root)?;
+    let mut start = 0;
+    loop {
+        let end = path[start..]
+            .iter()
+            .position(|&b| b == b'/')
+            .map_or(path.len(), |i| start + i);
+        let Some(e) = tree.get(&path[start..end]) else {
+            return Ok(Hit::None);
+        };
+        let low = Low {
+            kind: e.kind,
+            oid: e.oid,
+            size: e.size,
+        };
+        if end == path.len() {
+            return Ok(Hit::Entry(low));
+        }
+        if low.kind != EntryKind::Dir {
+            return Ok(Hit::Blocked);
+        }
+        tree = store.tree(&low.oid)?;
+        start = end + 1;
+    }
+}
+
+#[derive(Default)]
+struct InvalChanges {
+    paths: HashSet<Vec<u8>>,
+    names: HashSet<Vec<u8>>,
+    subtrees: HashSet<Vec<u8>>,
+    /// Paths whose inode type (`S_IFMT`) or symlink target changed; their old cached FUSE inodes
+    /// must be orphaned so the kernel allocates fresh inodes instead of hitting `make_bad_inode`/`EIO`.
+    retyped: HashSet<Vec<u8>>,
+}
+
+impl InvalChanges {
+    fn content(&mut self, p: &[u8]) {
+        self.paths.insert(p.to_vec());
+    }
+
+    fn name(&mut self, p: &[u8], subtree: bool) {
+        self.paths.insert(p.to_vec());
+        self.names.insert(p.to_vec());
+        if subtree {
+            self.subtrees.insert(p.to_vec());
+        }
+    }
+
+    fn retype(&mut self, p: &[u8], subtree: bool) {
+        self.name(p, subtree);
+        self.retyped.insert(p.to_vec());
+    }
+
+    fn below(&self, path: &[u8]) -> bool {
+        self.subtrees
+            .iter()
+            .any(|dir| crate::workspace::within(path, dir))
+    }
+}
+
+fn diff_trees_inval(
+    store: &ObjectStore,
+    old_root: &Oid,
+    new_root: &Oid,
+    prefix: &mut Vec<u8>,
+    out: &mut InvalChanges,
+    touched_files: &mut Vec<u64>,
+) -> io::Result<()> {
+    if old_root == new_root {
+        return Ok(());
+    }
+    let old_t = store.tree(old_root)?;
+    let new_t = store.tree(new_root)?;
+    let (mut i, mut j) = (0, 0);
+    while i < old_t.entries.len() || j < new_t.entries.len() {
+        let cmp = match (old_t.entries.get(i), new_t.entries.get(j)) {
+            (Some(a), Some(b)) => crate::store::git_tree_cmp(
+                &a.name,
+                a.kind == EntryKind::Dir,
+                &b.name,
+                b.kind == EntryKind::Dir,
+            ),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => break,
+        };
+        let saved = prefix.len();
+        match cmp {
+            std::cmp::Ordering::Equal => {
+                let a = &old_t.entries[i];
+                let b = &new_t.entries[j];
+                if a.oid != b.oid || a.kind != b.kind {
+                    if !prefix.is_empty() {
+                        prefix.push(b'/');
+                    }
+                    prefix.extend_from_slice(&a.name);
+                    if a.kind == EntryKind::Dir && b.kind == EntryKind::Dir {
+                        diff_trees_inval(store, &a.oid, &b.oid, prefix, out, touched_files)?;
+                    } else if matches!(a.kind, EntryKind::File | EntryKind::Exec)
+                        && matches!(b.kind, EntryKind::File | EntryKind::Exec)
+                    {
+                        out.content(prefix);
+                        touched_files.push(natural(prefix));
+                    } else {
+                        // Either S_IFMT changed (file <-> dir <-> symlink) or symlink target changed
+                        // (kernel caches symlinks with FUSE_CACHE_SYMLINKS): orphan old inode + inval_entry.
+                        out.retype(prefix, a.kind == EntryKind::Dir);
+                        if !b.kind.is_dir() {
+                            touched_files.push(natural(prefix));
+                        }
+                    }
+                    prefix.truncate(saved);
+                }
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => {
+                let a = &old_t.entries[i];
+                if !prefix.is_empty() {
+                    prefix.push(b'/');
+                }
+                prefix.extend_from_slice(&a.name);
+                out.name(prefix, a.kind == EntryKind::Dir);
+                prefix.truncate(saved);
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                let b = &new_t.entries[j];
+                if !prefix.is_empty() {
+                    prefix.push(b'/');
+                }
+                prefix.extend_from_slice(&b.name);
+                out.name(prefix, false);
+                if b.kind == EntryKind::Dir {
+                    collect_subtree_files(store, &b.oid, prefix, touched_files)?;
+                } else if !b.kind.is_dir() {
+                    touched_files.push(natural(prefix));
+                }
+                prefix.truncate(saved);
+                j += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_subtree_files(
+    store: &ObjectStore,
+    tree_oid: &Oid,
+    prefix: &mut Vec<u8>,
+    out: &mut Vec<u64>,
+) -> io::Result<()> {
+    let t = store.tree(tree_oid)?;
+    for e in &t.entries {
+        let saved = prefix.len();
+        if !prefix.is_empty() {
+            prefix.push(b'/');
+        }
+        prefix.extend_from_slice(&e.name);
+        if e.kind == EntryKind::Dir {
+            collect_subtree_files(store, &e.oid, prefix, out)?;
+        } else {
+            out.push(natural(prefix));
+        }
+        prefix.truncate(saved);
+    }
+    Ok(())
+}
+
+fn tell_kernel(shared: &Shared, ws: &Workspace, changes: &InvalChanges, extra_inodes: &[u64]) -> usize {
+    let Some(notifier) = shared.notifier.get() else {
+        return 0;
+    };
+    let (nodes, names) = {
+        let nodes = ws.nodes.lock().unwrap();
+        let names: Vec<(u64, Vec<u8>)> = changes
+            .names
+            .iter()
+            .filter_map(|p| {
+                let (dir, name) = split(p);
+                Some((nodes.peek(dir)?, name.to_vec()))
+            })
+            .collect();
+        let mut touched: Vec<u64> = changes
+            .paths
+            .iter()
+            .filter_map(|p| nodes.peek(p))
+            .chain(names.iter().map(|(parent, _)| *parent))
+            .chain(extra_inodes.iter().copied())
+            .collect();
+        if !changes.subtrees.is_empty() {
+            touched.extend(nodes.select(|p| changes.below(p)).into_iter().map(|(id, _)| id));
+        }
+        touched.sort_unstable();
+        touched.dedup();
+        (touched, names)
+    };
+    for id in &nodes {
+        let _ = notifier.inval_inode(INodeNo(*id), 0, 0);
+    }
+    for (parent, name) in &names {
+        let _ = notifier.inval_entry(INodeNo(*parent), OsStr::from_bytes(name));
+    }
+    nodes.len() + names.len()
+}
+
+pub fn set_base(
+    shared: &Shared,
+    ws: &Workspace,
+    to_commit: Oid,
+    new_root: Oid,
+    mode: SyncMode,
+    redo: bool,
+) -> io::Result<SyncOutcome> {
+    if ws.readonly {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
+    }
+    let store = &shared.store;
+    store.load_all_trees(&new_root, shared.threads)?;
+
+    let gate = ws.gate.write().unwrap();
+    if ws.gone.load(Ordering::Relaxed) {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let started = Instant::now();
+    let mut view = ws.view.write().unwrap();
+    let old_root = view.root;
+
+    let (mut dropped, mut kept, mut conflicts) = (Vec::new(), 0usize, Vec::new());
+    let mut unchanged_times: Vec<(u64, u64)> = Vec::new();
+    let mut upper_dirs: Vec<Vec<u8>> = Vec::new();
+
+    for (path, is_dir) in view.uppers() {
+        if is_dir {
+            upper_dirs.push(path);
+            continue;
+        }
+        let old_hit = lookup_hit(store, &old_root, &path)?;
+        let new_hit = lookup_hit(store, &new_root, &path)?;
+        let real = ws.real(&path);
+        let drop = match mode {
+            SyncMode::Reset => old_hit != Hit::None || new_hit != Hit::None,
+            SyncMode::Keep => {
+                // Never drop an upper file under a whited-out ancestor directory in Keep mode,
+                // otherwise the directory whiteout would hide the file after dropping it from upper!
+                let under_white = view.has_whited_ancestor(&path);
+                match new_hit {
+                    Hit::Entry(low)
+                        if !under_white
+                            && !low.kind.is_dir()
+                            && fs::symlink_metadata(&real)
+                                .ok()
+                                .is_some_and(|m| {
+                                    same_blob_content(store, &real, &m, low.kind, &low.oid, low.size).unwrap_or(false)
+                                }) =>
+                    {
+                        true
+                    }
+                    _ if redo || new_hit == old_hit => false,
+                    _ => {
+                        conflicts.push(String::from_utf8_lossy(&path).into_owned());
+                        false
+                    }
+                }
+            }
+        };
+        if drop {
+            if let (Hit::Entry(low), Ok(meta)) = (new_hit, fs::symlink_metadata(&real)) {
+                if !low.kind.is_dir()
+                    && same_blob_content(store, &real, &meta, low.kind, &low.oid, low.size).unwrap_or(false)
+                {
+                    let at = (meta.mtime().max(0) as u64) * 1_000_000_000 + meta.mtime_nsec() as u64;
+                    unchanged_times.push((natural(&path), at));
+                }
+            }
+            dropped.push((path, matches!(new_hit, Hit::Entry(low) if !low.kind.is_dir())));
+        } else {
+            kept += 1;
+        }
+    }
+
+    let gone: HashSet<&[u8]> = dropped.iter().map(|(p, _)| &p[..]).collect();
+    let (mut restored, mut deleted) = (Vec::new(), 0usize);
+    for path in view.whites() {
+        let new_hit = lookup_hit(store, &new_root, &path)?;
+        let old_hit = lookup_hit(store, &old_root, &path)?;
+        let keep = match mode {
+            SyncMode::Reset => false,
+            SyncMode::Keep if !matches!(new_hit, Hit::Entry(_)) || gone.contains(&path[..]) => false,
+            SyncMode::Keep if redo || new_hit == old_hit => true,
+            SyncMode::Keep => {
+                conflicts.push(String::from_utf8_lossy(&path).into_owned());
+                true
+            }
+        };
+        if keep {
+            deleted += 1;
+        } else {
+            restored.push(path);
+        }
+    }
+    if !conflicts.is_empty() {
+        conflicts.sort();
+        return Ok(SyncOutcome::Conflicts(conflicts));
+    }
+
+    // Compute fallible tree diffs BEFORE mutating upper/white so an I/O error leaves workspace untouched.
+    let mut changes = InvalChanges::default();
+    let mut touched_files = Vec::new();
+    diff_trees_inval(store, &old_root, &new_root, &mut Vec::new(), &mut changes, &mut touched_files)?;
+
+    // Also identify any empty upper directories that should be pruned (either shadowed by a non-dir in
+    // `new_root` or left empty in Reset mode when tracked in old/new trees).
+    let mut candidate_empty_dirs: Vec<(Vec<u8>, bool)> = Vec::new();
+    for dir in &upper_dirs {
+        let new_hit = lookup_hit(store, &new_root, dir)?;
+        let old_hit = lookup_hit(store, &old_root, dir)?;
+        let conflicts_with_file = matches!(new_hit, Hit::Blocked)
+            || matches!(new_hit, Hit::Entry(low) if !low.kind.is_dir());
+        let reset_tracked = mode == SyncMode::Reset && (old_hit != Hit::None || new_hit != Hit::None);
+        if conflicts_with_file || reset_tracked {
+            let new_is_dir = matches!(new_hit, Hit::Entry(low) if low.kind.is_dir());
+            candidate_empty_dirs.push((dir.clone(), new_is_dir));
+        }
+    }
+
+    let pending = ws.dir.join("pending.json");
+    write_whole(
+        &pending,
+        serde_json::json!({ "base": to_commit.to_hex(), "root": new_root.to_hex(), "mode": mode.name() })
+            .to_string()
+            .as_bytes(),
+    )?;
+
+    let moved_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+
+    // Drop upper files that now belong to the commit and prune emptied upper dirs.
+    let mut emptied: BTreeMap<usize, HashSet<Vec<u8>>> = BTreeMap::new();
+    let depth = |dir: &[u8]| dir.iter().filter(|&&b| b == b'/').count() + 1;
+    for (path, _) in &dropped {
+        let _ = fs::remove_file(ws.real(path));
+        view.remove_upper(path);
+        let dir = split(path).0;
+        if !dir.is_empty() {
+            emptied.entry(depth(dir)).or_default().insert(dir.to_vec());
+        }
+    }
+    for (dir, _) in &candidate_empty_dirs {
+        emptied.entry(depth(dir)).or_default().insert(dir.clone());
+    }
+    let mut pruned = Vec::new();
+    while let Some((_, level)) = emptied.pop_last() {
+        for dir in level {
+            if view.has_dir(&dir) && view.upper_is_empty(&dir) {
+                if ws.remove_dir(&dir).is_ok() {
+                    view.remove_upper(&dir);
+                    let above = split(&dir).0;
+                    if !above.is_empty() {
+                        emptied.entry(depth(above)).or_default().insert(above.to_vec());
+                    }
+                    pruned.push(dir);
+                }
+            }
+        }
+    }
+
+    if mode == SyncMode::Reset {
+        view.clear_whites();
+    } else {
+        for p in &restored {
+            view.remove_white(p);
+        }
+    }
+    ws.rewrite_whites(&view)?;
+
+    for (p, still) in &dropped {
+        touched_files.push(natural(p));
+        if *still {
+            changes.content(p);
+        } else {
+            changes.name(p, false);
+        }
+    }
+    for p in &restored {
+        touched_files.push(natural(p));
+        changes.name(p, false);
+    }
+    for dir in &pruned {
+        match lookup_hit(store, &new_root, dir).unwrap_or(Hit::None) {
+            Hit::Entry(low) if low.kind.is_dir() => changes.content(dir),
+            _ => changes.retype(dir, false),
+        }
+    }
+
+    let mut time_updates: Vec<(u64, u64)> = touched_files.into_iter().map(|k| (k, moved_at)).collect();
+    time_updates.extend(unchanged_times);
+    ws.retime(&time_updates)?;
+
+    view.base = to_commit;
+    view.root = new_root;
+    view.generation += 1;
+    ws.save(&view)?;
+    let _ = fs::remove_file(&pending);
+
+    // Flush/clear pending dirty_mtime entries for this workspace slot and orphan retyped nodes
+    // so the kernel never reuses a cached inode with a stale S_IFMT or symlink target.
+    {
+        let mut dirty = shared.dirty_mtime.lock().unwrap();
+        dirty.retain(|id| (id >> HASH_BITS) != ws.slot);
+    }
+    let mut orphaned_inodes = Vec::new();
+    if !changes.retyped.is_empty() {
+        let mut nodes = ws.nodes.lock().unwrap();
+        for p in &changes.retyped {
+            if let Some(id) = nodes.orphan(p, Orphan::Gone) {
+                shared.files.close(id);
+                orphaned_inodes.push(id);
+            }
+        }
+    }
+    shared.files.close_slot(ws.slot);
+    let held = started.elapsed();
+    drop(view);
+    drop(gate);
+    let told = tell_kernel(shared, ws, &changes, &orphaned_inodes);
+    Ok(SyncOutcome::Done(SyncReport {
+        dropped: dropped.len(),
+        kept,
+        deleted,
+        told,
+        held,
+    }))
+}
+
+/// Removes non-ignored untracked upper files directly inside `ws` (no FUSE re-entry through the mountpoint)
+/// and invalidates their kernel dentries.
+pub fn clean_untracked(shared: &Shared, ws: &Workspace) -> io::Result<usize> {
+    if ws.readonly {
+        return Ok(0);
+    }
+    let gate = ws.gate.write().unwrap();
+    if ws.gone.load(Ordering::Relaxed) {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let mut view = ws.view.write().unwrap();
+    let ig = crate::ignore::IgnoreRules::load_view(&shared.store, &view, Some(&ws.upper_dir))?;
+    let mut removed = Vec::new();
+    for (path, is_dir) in view.uppers() {
+        if is_dir {
+            continue;
+        }
+        if lookup_hit(&shared.store, &view.root, &path)? != Hit::None {
+            continue;
+        }
+        let rel = String::from_utf8_lossy(&path);
+        if ig.is_ignored(&rel, false) {
+            continue;
+        }
+        removed.push(path);
+    }
+    if removed.is_empty() {
+        return Ok(0);
+    }
+
+    let mut changes = InvalChanges::default();
+    let mut emptied: BTreeMap<usize, HashSet<Vec<u8>>> = BTreeMap::new();
+    let depth = |dir: &[u8]| dir.iter().filter(|&&b| b == b'/').count() + 1;
+    let mut cleaned = 0usize;
+    for path in &removed {
+        let real = ws.real(path);
+        if fs::remove_file(&real).is_ok() || !real.exists() {
+            cleaned += 1;
+        }
+        view.remove_upper(path);
+        let closed_id = {
+            let mut nodes = ws.nodes.lock().unwrap();
+            let id = nodes.peek(path);
+            nodes.orphan(path, crate::workspace::Orphan::Gone);
+            id
+        };
+        if let Some(id) = closed_id {
+            shared.files.close(id);
+        }
+        changes.name(path, false);
+        let dir = split(path).0;
+        if !dir.is_empty() {
+            emptied.entry(depth(dir)).or_default().insert(dir.to_vec());
+        }
+    }
+
+    while let Some((_, level)) = emptied.pop_last() {
+        for dir in level {
+            if view.has_dir(&dir) && view.upper_is_empty(&dir) && ws.remove_dir(&dir).is_ok() {
+                view.remove_upper(&dir);
+                let above = split(&dir).0;
+                if !above.is_empty() {
+                    emptied.entry(depth(above)).or_default().insert(above.to_vec());
+                }
+                match lookup_hit(&shared.store, &view.root, &dir)? {
+                    Hit::Entry(low) if low.kind.is_dir() => changes.content(&dir),
+                    _ => {
+                        ws.nodes.lock().unwrap().orphan(&dir, crate::workspace::Orphan::Gone);
+                        changes.name(&dir, false);
+                    }
+                }
+            }
+        }
+    }
+
+    drop(view);
+    drop(gate);
+    let _ = tell_kernel(shared, ws, &changes, &[]);
+    Ok(cleaned)
+}

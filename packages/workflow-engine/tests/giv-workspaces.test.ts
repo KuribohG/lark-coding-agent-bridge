@@ -1,0 +1,425 @@
+import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { access, mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, it } from 'vitest';
+import { WorkflowKernel } from '../src/engine/kernel';
+import { GivMounts } from '../src/engine/workspace-giv';
+import { workspaceCommand } from '../src/engine/workspace-process';
+import { WorkflowWorkspaces, type WorkspacePlaces } from '../src/engine/workspaces';
+import type { WorkspaceBinding, WorkspaceChange, WorkspaceLanding, WorkspaceSnapshot } from '../src/engine/workspace-types';
+
+const closes: Array<() => Promise<unknown>> = [];
+afterEach(async () => { for (const close of closes.splice(0).reverse()) await close(); });
+const signal = () => new AbortController().signal;
+const run = (command: string, argv: string[], cwd = tmpdir(), env = process.env) =>
+  workspaceCommand(command, argv, cwd, signal(), 60_000, env).catch(() => ({ code: -1, stdout: '', stderr: '' }));
+async function git(cwd: string, ...argv: string[]) {
+  const result = await workspaceCommand('git', argv, cwd, signal());
+  if (result.code) throw new Error(result.stderr || result.stdout);
+  return result.stdout.trim();
+}
+const exists = (path: string) => access(path).then(() => true, () => false);
+async function files(root: string, below = ''): Promise<string[]> {
+  const found: string[] = [];
+  for (const entry of await readdir(join(root, below), { withFileTypes: true }).catch(() => [])) {
+    const path = join(below, entry.name);
+    if (entry.isDirectory()) found.push(...await files(root, path)); else found.push(path);
+  }
+  return found;
+}
+
+const binary = process.env.WORKFLOW_GIV_COMMAND || fileURLToPath(new URL('../../../bin/giv', import.meta.url));
+const mounts = process.platform === 'linux' && existsSync(binary) && existsSync('/dev/fuse')
+  && (await run('fusermount3', ['--version'])).code === 0;
+
+async function fixture(places: WorkspacePlaces = {}) {
+  const dir = await mkdtemp(join(tmpdir(), 'workflow-giv-'));
+  closes.push(() => rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
+  closes.push(async () => {
+    await run('pkill', ['-9', '-f', `giv daemon .*${dir}/`]);
+    const mounted = (await readFile('/proc/self/mountinfo', 'utf8')).split('\n').map(line => line.split(' ')[4] ?? '').filter(path => path.startsWith(dir + '/'));
+    for (const path of mounted) await run('fusermount3', ['-u', '-z', path]);
+  });
+  const repo = join(dir, 'repo'); await mkdir(join(repo, 'src'), { recursive: true });
+  await git(repo, 'init', '-b', 'main'); await git(repo, 'config', 'user.name', 'Source Author'); await git(repo, 'config', 'user.email', 'source@localhost');
+  await writeFile(join(repo, 'shared.txt'), 'baseline\n'); await writeFile(join(repo, 'src/code.txt'), 'code\n'); await writeFile(join(repo, '.gitignore'), 'build/\n');
+  await git(repo, 'add', '.'); await git(repo, 'commit', '-m', 'base');
+  const base = await git(repo, 'rev-parse', 'HEAD');
+  const root = { scopeId: 'scope', profile: 'test', agentKind: 'codex' as const, cwdRealpath: repo, policyFingerprint: 'full', catalogBinding: 'root', modelSettings: {} };
+  const kernel = new WorkflowKernel(':memory:', { resolveRoot: async () => root, execute: async () => ({ status: 'completed' }), wakeMain: async () => {} });
+  closes.push(() => kernel.close());
+  await kernel.call({ kind: 'main', scopeId: 'scope', allowStart: true }, 'run_script', { operationId: 'start', goal: 'test', plan: 'test giv workspaces', script: 'return null;' });
+  const state = kernel.state('scope')!;
+  const open = () => { const manager = new WorkflowWorkspaces(join(dir, 'workspaces.sqlite'), join(dir, 'worktrees'), undefined, {}, places); closes.push(() => manager.close()); return manager; };
+  const manager = open();
+  const ctx = { state, signal: signal() };
+  const op = <T>(kind: string, key: string, args: object = {}) => manager.perform(ctx, { kind, key, ...args }) as Promise<T>;
+  const member = async (name: string) => {
+    const ws = await op<WorkspaceBinding>('create', name, { isolation: 'giv' });
+    const token = manager.begin(ws, name);
+    const workerEnv = { ...process.env, ...(manager.workerEnv(ws) ?? {}) };
+    const shimGit = async (...argv: string[]) => {
+      const res = await workspaceCommand('git', argv, ws.path, signal(), 60_000, workerEnv);
+      if (res.code) throw new Error(res.stderr || res.stdout);
+      return res.stdout.trim();
+    };
+    const givCommit = async (message: string) => {
+      const res = await workspaceCommand(binary, ['commit', '-m', message], ws.path, signal(), 60_000, workerEnv);
+      if (res.code) throw new Error(res.stderr || res.stdout);
+      return JSON.parse(res.stdout) as { change_id: string; commit_oid: string; tree_oid: string };
+    };
+    return {
+      ws,
+      workerEnv,
+      shimGit,
+      land: () => manager.land(ctx, { workspace: ws.id, taskId: name }),
+      idle: () => manager.end(ws, token),
+      own: async () => (await files(join(dir, 'worktrees', state.workflowId, `${ws.path.split('/').at(-2)}.state`, 'ws', ws.id, 'upper'))).sort(),
+      commit: async (file: string, content: string) => {
+        await writeFile(join(ws.path, file), content);
+        const committed = await givCommit(file);
+        return committed.commit_oid;
+      },
+    };
+  };
+  const configure = () => op<WorkspaceLanding>('landing', 'landing-' + randomUUID(), { checks: [{ argv: [process.execPath, '-e', 'process.exit(0)'] }] });
+  return { dir, repo, base, root, state, manager, open, ctx, op, member, configure };
+}
+
+describe.skipIf(!mounts)('giv workspaces', () => {
+  it('serves zero-.git CitC-style workspaces with read-only git shim and isolated overlays', async () => {
+    const h = await fixture();
+    const a = await h.member('a'), b = await h.member('b');
+    expect(a.ws).toMatchObject({ isolation: 'giv', baseCommit: h.base, status: 'ready' });
+    expect(a.ws.path).toMatch(new RegExp(`/worktrees/${h.state.workflowId}/giv-[a-f0-9]{16}/${a.ws.id}$`));
+    expect(b.ws.path.slice(0, b.ws.path.lastIndexOf('/'))).toBe(a.ws.path.slice(0, a.ws.path.lastIndexOf('/')));
+
+    // Zero .git in workspace; hidden .giv-ws is readable on direct lookup and omitted from readdir.
+    expect(await exists(join(a.ws.path, '.git'))).toBe(false);
+    expect((await readdir(a.ws.path))).not.toContain('.giv-ws');
+    expect(await exists(join(a.ws.path, '.giv-ws'))).toBe(true);
+
+    // Lower tree reads cleanly with 0 files copied into upper.
+    expect(await readFile(join(a.ws.path, 'src/code.txt'), 'utf8')).toBe('code\n');
+    expect(await a.own()).toEqual([]);
+
+    // Tier-2 read-only git shim works seamlessly via manager.workerEnv(ws).
+    expect(await a.shimGit('rev-parse', 'HEAD')).toBe(h.base);
+    expect(await a.shimGit('rev-parse', '--show-toplevel')).toBe(a.ws.path);
+    expect(await a.shimGit('rev-parse', '--git-common-dir')).toBe(join(h.repo, '.git'));
+    expect(await a.shimGit('status', '--porcelain')).toBe('');
+    expect(await a.shimGit('count-objects', '-v')).toContain('count: 0');
+    expect(await a.shimGit('grep', '-l', 'baseline')).toBe('shared.txt');
+
+    // Mutating git commands exit with code 2.
+    const blocked = await run('git', ['commit', '-m', 'nope'], a.ws.path, a.workerEnv);
+    expect(blocked.code).toBe(2);
+
+    // Edits and ignored build outputs stay isolated per workspace.
+    await writeFile(join(a.ws.path, 'src/code.txt'), 'changed\n');
+    await mkdir(join(a.ws.path, 'build'));
+    await writeFile(join(a.ws.path, 'build/out.o'), 'obj\n');
+    expect(await a.shimGit('status', '--porcelain')).toBe('M src/code.txt');
+    expect(await a.own()).toEqual(['build/out.o', 'src/code.txt']);
+    expect(await readFile(join(b.ws.path, 'src/code.txt'), 'utf8')).toBe('code\n');
+    expect(await readFile(join(h.repo, 'src/code.txt'), 'utf8')).toBe('code\n');
+  }, 60_000);
+
+  it('lands commits via in-process givd graft + single packfile export with 0 loose objects in source .git', async () => {
+    const h = await fixture();
+    const looseCount = async () => {
+      const all = await files(join(h.repo, '.git', 'objects'));
+      return all.filter(p => /^[0-9a-f]{2}\/[0-9a-f]{38}$/.test(p)).length;
+    };
+    const looseBefore = await looseCount();
+
+    const check = 'const fs=require("fs"),cp=require("child_process");if(fs.existsSync(".git"))process.exit(2);if(!fs.existsSync("src/code.txt"))process.exit(1);if(fs.existsSync("breaks.txt"))process.exit(4);if(!cp.execFileSync("git",["rev-parse","HEAD"],{encoding:"utf8"}).trim())process.exit(3);fs.mkdirSync("build",{recursive:true});fs.writeFileSync("build/checked",process.cwd())';
+    const landing = await h.op<WorkspaceLanding>('landing', 'landing', { checks: [{ argv: [process.execPath, '-e', check] }] });
+    const a = await h.member('a'), b = await h.member('b'), c = await h.member('c');
+    const mount = a.ws.path.slice(0, a.ws.path.lastIndexOf('/'));
+    const train = join(mount, `train-${h.state.workflowId}`);
+
+    const first = await a.commit('a.txt', 'a\n');
+    expect(await a.land()).toMatchObject({ status: 'landed', commits: 1, headCommit: first });
+    expect(await git(h.repo, 'rev-parse', landing.targetRef)).toBe(first);
+    expect(await git(h.repo, 'log', '-1', '--format=%B', first)).toContain('Giv-Change-Id:');
+    await git(h.repo, 'fsck', '--full', '--strict');
+
+    // b started before a landed; its build output survives in-process givd graft + workspace sync.
+    await mkdir(join(b.ws.path, 'build'));
+    await writeFile(join(b.ws.path, 'build/out.o'), 'object\n');
+    const mine = await b.commit('src/code.txt', 'from b\n');
+    // c introduces a breaking file that fails train checks and must NEVER pollute source .git!
+    const badCommit = await c.commit('breaks.txt', 'boom\n');
+    const [second, third] = await Promise.all([b.land(), c.land()]);
+    expect(second).toMatchObject({ status: 'landed', commits: 1 });
+    expect((second as { headCommit: string }).headCommit).not.toBe(mine);
+    expect(third).toMatchObject({ status: 'check_failed' });
+    const thirdHead = (third as { headCommit: string; targetCommit: string }).headCommit;
+    const thirdBase = (third as { targetCommit: string }).targetCommit;
+
+    // Returned unlanded commit lives in givd's pack slab; position() moves c onto it without needing source .git!
+    expect(await h.manager.position(h.ctx, { workspace: c.ws.id, taskId: 'c', commits: `${thirdBase}..${thirdHead}` }))
+      .toEqual({ worktree: 'commits', headCommit: thirdHead });
+    expect(await readFile(join(c.ws.path, 'breaks.txt'), 'utf8')).toBe('boom\n');
+    expect(badCommit.length).toBe(40);
+
+    expect(await git(h.repo, 'rev-parse', `${(second as { headCommit: string }).headCommit}^`)).toBe(first);
+    expect(await b.shimGit('rev-parse', 'HEAD')).toBe(first);
+    expect(await b.shimGit('status', '--porcelain')).toBe('');
+    expect(await readFile(join(b.ws.path, 'a.txt'), 'utf8')).toBe('a\n');
+    expect(await readFile(join(b.ws.path, 'src/code.txt'), 'utf8')).toBe('code\n');
+    expect(await b.own()).toEqual(['build/out.o']);
+
+    // Crucial invariant (Item 2.1): ZERO new loose objects and ZERO work refs written to source .git!
+    expect(await looseCount()).toBe(looseBefore);
+    expect(await git(h.repo, 'for-each-ref', `refs/bridge-workflow/${h.state.workflowId}/work/`)).toBe('');
+    await git(h.repo, 'fsck', '--full', '--strict');
+
+    // The train ran in a zero-.git giv workspace beside the members and kept its build output.
+    expect(await exists(join(train, '.git'))).toBe(false);
+    expect(await readFile(join(train, 'build/checked'), 'utf8')).toBe(train);
+    expect((await git(h.repo, 'ls-tree', '-r', '--name-only', landing.targetRef)).split('\n').sort()).toEqual(['.gitignore', 'a.txt', 'shared.txt', 'src/code.txt']);
+
+    // Cleanup removes workspaces, train, mount, state, repo, and stops givd cleanly.
+    a.idle(); b.idle(); c.idle();
+    for (const member of [a, b, c]) expect(await h.op('cleanup', 'clean-' + member.ws.id, { workspace: member.ws.id })).toMatchObject({ removed: true });
+    expect((await readFile('/proc/self/mountinfo', 'utf8')).includes(mount)).toBe(false);
+    for (const left of [mount, `${mount}.state`, `${mount}.giv`, `${mount}.json`]) expect(await exists(left)).toBe(false);
+    expect((await run('pgrep', ['-f', `giv daemon .*${h.dir}/`])).stdout.trim()).toBe('');
+  }, 60_000);
+
+  it('freezes changes, detects conflicts, and positions workspaces cleanly', async () => {
+    const h = await fixture();
+    const landing = await h.configure();
+    const a = await h.member('a'), b = await h.member('b');
+
+    // Freeze works on a clean giv workspace and exports the change commit to the source repo.
+    const aCommit = await a.commit('shared.txt', 'from a\n');
+    a.idle();
+    const frozen = await h.op<WorkspaceChange>('freeze', 'freeze-a', { workspace: a.ws.id });
+    expect(frozen).toMatchObject({ workspaceId: a.ws.id, baseCommit: h.base, headCommit: aCommit, files: ['shared.txt'] });
+    expect(await git(h.repo, 'rev-parse', `refs/bridge-workflow/${h.state.workflowId}/changes/${frozen.id}`)).toBe(aCommit);
+
+    // Land a and verify conflict on b.
+    const aTok = h.manager.begin(a.ws, 'a');
+    expect(await h.manager.land(h.ctx, { workspace: a.ws.id, taskId: 'a' })).toMatchObject({ status: 'landed' });
+    const bMine = await b.commit('shared.txt', 'from b\n');
+    expect(await b.land()).toMatchObject({ status: 'conflict' });
+    expect(await b.shimGit('rev-parse', 'HEAD')).toBe(bMine);
+    expect(await readFile(join(b.ws.path, 'shared.txt'), 'utf8')).toBe('from b\n');
+
+    // Position moves a clean workspace to the landing branch tip; leaves one with unsubmitted commits alone.
+    expect(await h.manager.position(h.ctx, { workspace: b.ws.id, taskId: 'b' })).toMatchObject({ worktree: 'kept', headCommit: bMine });
+    const c = await h.member('c');
+    const tip = await git(h.repo, 'rev-parse', landing.targetRef);
+    expect(await h.manager.position(h.ctx, { workspace: c.ws.id, taskId: 'c' })).toEqual({ worktree: 'tip', headCommit: tip });
+    expect(await readFile(join(c.ws.path, 'shared.txt'), 'utf8')).toBe('from a\n');
+
+    h.manager.end(a.ws, aTok); b.idle(); c.idle();
+    for (const id of [a.ws.id, b.ws.id, c.ws.id]) expect(await h.op('cleanup', 'clean-' + id, { workspace: id })).toMatchObject({ removed: true });
+  }, 60_000);
+
+  it('recovers uncommitted edits after givd is killed with SIGKILL', async () => {
+    const h = await fixture();
+    const a = await h.member('a');
+    await writeFile(join(a.ws.path, 'draft.txt'), 'survives kill -9\n');
+    expect((await run('pkill', ['-9', '-f', `giv daemon .*${h.dir}/`])).code).toBe(0);
+    await expect.poll(() => readFile(join(a.ws.path, 'draft.txt'), 'utf8').catch((error: NodeJS.ErrnoException) => error.code), { timeout: 10_000 }).toBe('ENOTCONN');
+    const again = h.open();
+    expect(await again.binding(h.root, h.state.workflowId, a.ws.id, signal())).toMatchObject({ id: a.ws.id, status: 'ready' });
+    expect(await readFile(join(a.ws.path, 'draft.txt'), 'utf8')).toBe('survives kill -9\n');
+    expect(await a.shimGit('status', '--porcelain')).toBe('?? draft.txt');
+  }, 60_000);
+
+  it('runs precheck with git shim, enforces protect rules, separates stateRoot/givRepoRoot, and isolates worker.sock', async () => {
+    let states = '';
+    let repos = '';
+    const h = await fixture({ wsfsStateRoot: () => states, givRepoRoot: () => repos });
+    states = join(h.dir, 'states');
+    repos = join(h.dir, 'giv-repos');
+    const seen = join(h.dir, 'precheck.log');
+    await h.op<WorkspaceLanding>('landing', 'landing-' + randomUUID(), {
+      checks: [{ argv: [process.execPath, '-e', 'process.exit(0)'] }],
+      precheck: [{ argv: [process.execPath, '-e', `const fs=require('fs'),cp=require('child_process');const head=cp.execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim();fs.appendFileSync(${JSON.stringify(seen)},head+'\\n');if(fs.existsSync('bad.txt'))process.exit(3)`] }],
+      protect: [{ paths: ['protected/**'] }],
+    });
+    const a = await h.member('a');
+    const mount = a.ws.path.slice(0, a.ws.path.lastIndexOf('/'));
+    const mountLeaf = mount.slice(mount.lastIndexOf('/') + 1);
+    const customState = join(states, h.state.workflowId, mountLeaf, 'state');
+    const customRepo = join(repos, h.state.workflowId, mountLeaf, 'repo');
+    await writeFile(join(a.ws.path, 'note.txt'), 'kept\n');
+    expect(await readFile(join(customState, 'ws', a.ws.id, 'upper', 'note.txt'), 'utf8')).toBe('kept\n');
+    expect(await exists(join(customRepo, 'config.json'))).toBe(true);
+    expect(await exists(join(states, h.state.workflowId, mountLeaf, 'repo'))).toBe(false);
+    expect(await exists(`${mount}.state`)).toBe(false);
+    // Verify .giv-ws exposes scoped worker.sock + capability token (not admin.sock) and rejects admin/cross-ws RPCs.
+    const marker = JSON.parse(await readFile(join(a.ws.path, '.giv-ws'), 'utf8')) as { socket: string; token: string; workspace: string };
+    expect(marker.socket).toMatch(/\.worker\.sock$/);
+    expect(marker.token).toMatch(/^ws_/);
+    const deniedShutdown = await run(binary, ['ctl', '--control', marker.socket, 'shutdown', `token=${marker.token}`]);
+    expect(deniedShutdown.code).not.toBe(0);
+    await rm(join(a.ws.path, 'note.txt'));
+
+    // Protected path is rejected before precheck.
+    await mkdir(join(a.ws.path, 'protected'), { recursive: true });
+    await a.commit('protected/rule.txt', 'secret\n');
+    expect(await a.land()).toMatchObject({ status: 'rejected', files: ['protected/rule.txt'] });
+
+    // Precheck runs with Tier-2 git shim on PATH and rejects bad.txt.
+    const b = await h.member('b');
+    const deniedCross = await run(binary, ['ctl', '--control', marker.socket, 'ws_status', `name=${b.ws.id}`, `token=${marker.token}`]);
+    expect(deniedCross.code).not.toBe(0);
+    await b.commit('bad.txt', 'x\n');
+    expect(await b.land()).toMatchObject({ status: 'check_failed' });
+    expect((await readFile(seen, 'utf8')).trim().length).toBeGreaterThanOrEqual(40);
+
+    a.idle(); b.idle();
+    for (const member of [a, b]) expect(await h.op('cleanup', 'clean-' + member.ws.id, { workspace: member.ws.id })).toMatchObject({ removed: true });
+  }, 60_000);
+
+  it('captures immutable CitC snap_id on dirty workspace, mounts readonly review, runs giv exec, and records precheck/train obs', async () => {
+    const h = await fixture();
+    const envLog = join(h.dir, 'snap-env.jsonl');
+    const logEnvScript = `const fs=require('fs');fs.appendFileSync(${JSON.stringify(envLog)},JSON.stringify({phase:process.argv[1],repo:process.env.GIV_REPO,snap:process.env.GIV_SNAPSHOT_ID,tree:process.env.GIV_TREE_OID,commit:process.env.GIV_COMMIT_OID})+'\\n')`;
+    await h.op<WorkspaceLanding>('landing', 'landing-' + randomUUID(), {
+      precheck: [{ argv: [process.execPath, '-e', logEnvScript, 'precheck'] }],
+      checks: [{ argv: [process.execPath, '-e', logEnvScript, 'train'] }],
+    });
+
+    const a = await h.member('a');
+    // Dirty uncommitted edit captured into an immutable CitC snap_id while worker keeps editing!
+    await writeFile(join(a.ws.path, 'wip.txt'), 'v1 snapshot\n');
+    const snap = await h.op<WorkspaceSnapshot>('snapshot', 'snap-a1', { workspace: a.ws.id, label: 'wip-1' });
+    expect(snap.snapshotId).toMatch(/^snap_/);
+    expect(snap.changedFiles).toEqual(['wip.txt']);
+    expect(await exists(join(snap.repoPath, 'config.json'))).toBe(true);
+
+    // Worker continues modifying wip.txt in place; the captured snap_id stays immutable.
+    await writeFile(join(a.ws.path, 'wip.txt'), 'v2 later edit\n');
+
+    // Mount snap_id directly as a read-only review workspace.
+    const revWs = await h.op<WorkspaceBinding>('create', 'rev-snap', { snapshot: snap.id });
+    expect(revWs).toMatchObject({ isolation: 'giv', kind: 'review', snapshotId: snap.snapshotId, status: 'ready' });
+    expect(await readFile(join(revWs.path, 'wip.txt'), 'utf8')).toBe('v1 snapshot\n');
+    await expect(writeFile(join(revWs.path, 'wip.txt'), 'hack\n')).rejects.toThrow();
+
+    // Run `giv exec` directly against snap.repoPath + snap.snapshotId (no daemon socket needed!) + verify cross-node cache hit.
+    const exec1 = await run(binary, [
+      'exec', '--repo', snap.repoPath, '--snapshot', snap.snapshotId,
+      '--mode', 'materialize', '--cache-target', 'wf-snap-unit', '--json',
+      '--', process.execPath, '-e', 'const fs=require("fs");if(fs.readFileSync("wip.txt","utf8")!=="v1 snapshot\\n")process.exit(1)',
+    ]);
+    expect(exec1.code).toBe(0);
+    const r1 = JSON.parse(exec1.stdout) as { cached: boolean; status: string; mode: string; tree_oid: string };
+    expect(r1).toMatchObject({ cached: false, status: 'pass', mode: 'materialize', tree_oid: snap.treeOid });
+
+    const exec2 = await run(binary, [
+      'exec', '--repo', snap.repoPath, '--snapshot', snap.snapshotId,
+      '--mode', 'materialize', '--cache-target', 'wf-snap-unit', '--skip-if-cached', '--json',
+      '--', process.execPath, '-e', 'process.exit(99)',
+    ]);
+    expect(exec2.code).toBe(0);
+    expect(JSON.parse(exec2.stdout)).toMatchObject({ cached: true, status: 'pass', exit_code: 0 });
+
+    // Commit and land: verify precheck & train automatically received GIV_REPO/GIV_SNAPSHOT_ID/GIV_TREE_OID and wrote atomic obs!
+    await a.commit('wip.txt', 'v2 committed\n');
+    expect(await a.land()).toMatchObject({ status: 'landed', commits: 1 });
+    const records = (await readFile(envLog, 'utf8')).trim().split('\n').map(l => JSON.parse(l) as { phase: string; repo: string; snap: string; tree: string; commit: string });
+    const pre = records.find(r => r.phase === 'precheck');
+    const trn = records.find(r => r.phase === 'train');
+    expect(pre?.repo).toBe(snap.repoPath);
+    expect(pre?.snap).toMatch(/^snap_/);
+    expect(trn?.repo).toBe(snap.repoPath);
+    expect(trn?.snap).toMatch(/^snap_/);
+
+    // Wait briefly for fire-and-forget obsRecord RPC to flush, then query via standalone `giv obs query --repo`.
+    await expect.poll(async () => {
+      const q = await run(binary, ['obs', 'query', '--repo', snap.repoPath, '--tree', trn!.tree]);
+      const obs = (JSON.parse(q.stdout) as { observations: Array<{ status: string; target: string }> }).observations;
+      return obs.filter(o => o.status === 'pass' && (o.target.startsWith('precheck:') || o.target.startsWith('train:'))).length;
+    }, { timeout: 5_000 }).toBeGreaterThanOrEqual(2);
+
+    a.idle();
+    for (const id of [revWs.id, a.ws.id]) expect(await h.op('cleanup', 'clean-' + id, { workspace: id })).toMatchObject({ removed: true });
+  }, 60_000);
+
+  it('refuses non-compliant repositories before recording and validates isolation names', async () => {
+    const h = await fixture();
+    await symlink('shared.txt', join(h.repo, 'link.txt'));
+    await git(h.repo, 'add', 'link.txt');
+    await git(h.repo, 'commit', '-m', 'add tracked symlink');
+    await expect(h.op('create', 'a', { isolation: 'giv' })).rejects.toThrow('admission check failed');
+    // Key remains free for another isolation or compliant base commit.
+    expect(await h.op<WorkspaceBinding>('create', 'a', { isolation: 'giv', base: h.base })).toMatchObject({ status: 'ready', baseCommit: h.base });
+    await expect(h.op('create', 'b', { isolation: 'overlay' })).rejects.toThrow('isolation is "worktree", "clone", "wsfs" or "giv"');
+  }, 60_000);
+
+  it('preserves repo.giv on retire when user snapshots exist and confines worker.sock in a dedicated w-<hex> dir', async () => {
+    const h = await fixture();
+    const a = await h.member('a');
+    await writeFile(join(a.ws.path, 'saved.txt'), 'snap-payload\n');
+    const marker = JSON.parse(await readFile(join(a.ws.path, '.giv-ws'), 'utf8')) as { socket: string };
+    expect(basename(dirname(marker.socket))).toMatch(/^w-[0-9a-f]{16}$/);
+    expect(marker.socket).toMatch(/\.worker\.sock$/);
+
+    const snap = await h.op<WorkspaceSnapshot>('snapshot', 'snap-keep', { workspace: a.ws.id, label: 'keep-after-retire' });
+    a.idle();
+    expect(await h.op('cleanup', 'clean-a', { workspace: a.ws.id })).toMatchObject({ removed: true });
+
+    // Daemon stopped & mount removed, yet snap.repoPath stays intact so snapshots remain usable!
+    expect((await run('pgrep', ['-f', `giv daemon .*${h.dir}/`])).stdout.trim()).toBe('');
+    expect(await exists(join(snap.repoPath, 'config.json'))).toBe(true);
+
+    // Can still mount a brand-new readonly review workspace directly from the preserved snapshot!
+    const rev = await h.op<WorkspaceBinding>('create', 'rev-after-retire', { snapshot: snap.id });
+    expect(await readFile(join(rev.path, 'saved.txt'), 'utf8')).toBe('snap-payload\n');
+    expect(await h.op('cleanup', 'clean-rev', { workspace: rev.id })).toMatchObject({ removed: true });
+  }, 60_000);
+
+  it('pins grafted check_failed commits across givd GC+restart and propagates abort errors in GivMounts', async () => {
+    const h = await fixture();
+    const check = 'const fs=require("fs");if(fs.existsSync("bad.txt"))process.exit(4)';
+    await h.op<WorkspaceLanding>('landing', 'landing-' + randomUUID(), { checks: [{ argv: [process.execPath, '-e', check] }] });
+    const a = await h.member('a'), c = await h.member('c');
+
+    await a.commit('ok.txt', 'ok\n');
+    const badRaw = await c.commit('bad.txt', 'boom\n');
+    const [rA, rC] = await Promise.all([a.land(), c.land()]);
+    expect(rA).toMatchObject({ status: 'landed' });
+    expect(rC).toMatchObject({ status: 'check_failed' });
+    const failedHead = (rC as { headCommit: string; targetCommit: string }).headCommit;
+    const failedBase = (rC as { headCommit: string; targetCommit: string }).targetCommit;
+    // Grafted commit differs from c's original commit when stacked on top of a.
+    expect(failedHead.length).toBe(40);
+    expect(badRaw.length).toBe(40);
+
+    // Run GC compaction with grace_secs=0 and kill -9 givd to verify `failedHead` is pinned by a ref!
+    const mount = c.ws.path.slice(0, c.ws.path.lastIndexOf('/'));
+    const place = JSON.parse(await readFile(`${mount}.json`, 'utf8')) as { control: string };
+    const comp = await run(binary, ['ctl', '--control', place.control, 'compact', 'gc=true', 'grace_secs=0']);
+    expect(comp.code).toBe(0);
+    expect((await run('pkill', ['-9', '-f', `giv daemon .*${h.dir}/`])).code).toBe(0);
+    await expect.poll(() => readFile(join(c.ws.path, 'shared.txt'), 'utf8').catch((e: NodeJS.ErrnoException) => e.code), { timeout: 10_000 }).toBe('ENOTCONN');
+
+    // After restart + GC, position() must still find and check out the grafted failed commit!
+    expect(await h.manager.position(h.ctx, { workspace: c.ws.id, taskId: 'c', commits: `${failedBase}..${failedHead}` }))
+      .toEqual({ worktree: 'commits', headCommit: failedHead });
+    expect(await readFile(join(c.ws.path, 'bad.txt'), 'utf8')).toBe('boom\n');
+
+    // Verify GivMounts.isAncestor / hasCommit propagate abort errors rather than silently returning false.
+    const mountsClient = new GivMounts(join(h.dir, 'worktrees'), { spawn: (cmd, argv, opts) => { throw new Error(`unexpected spawn ${cmd} ${argv.join(' ')} ${String(opts)}`); }, killTree: () => {} });
+    const aborted = new AbortController();
+    aborted.abort(new Error('caller cancelled'));
+    await expect(mountsClient.isAncestor(c.ws, h.base, failedHead, aborted.signal)).rejects.toThrow('caller cancelled');
+    await expect(mountsClient.hasCommit(c.ws, failedHead, aborted.signal)).rejects.toThrow('caller cancelled');
+    mountsClient.close();
+
+    a.idle(); c.idle();
+    for (const id of [a.ws.id, c.ws.id]) expect(await h.op('cleanup', 'clean-' + id, { workspace: id })).toMatchObject({ removed: true });
+  }, 60_000);
+});

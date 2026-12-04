@@ -28,16 +28,19 @@ const LINGER_RETRY_MAX_MS = 60_000;
 /** What a worker is told about the managed checkout it runs in. */
 function workspaceInstructions(workspace: WorkspaceBinding, landingRef: string | undefined): string {
   const clone = workspace.isolation === 'clone';
-  const place = clone ? 'clone' : 'worktree';
+  const giv = workspace.isolation === 'giv';
+  const place = clone ? 'clone' : giv ? 'giv workspace' : 'worktree';
   const branch = landingRef?.replace('refs/heads/', '');
   return `\nManaged ${place}: ${workspace.path}\nBaseline: ${workspace.baseCommit}\n`
     + (clone
       ? `This is a Git repository of your own: its branches, index, stash and locks are separate from the original checkout and from other members. The original checkout is the remote ${CLONE_REMOTE}; do not push to it. Work only in this clone. `
-      : 'Work only in this worktree; do not modify the original checkout or other worktrees. ')
+      : giv
+        ? 'This is a zero-.git giv FUSE workspace backed by an append-only pack-slab object store (0 loose objects): files are read on demand and only your edits/builds are stored locally. `git` on PATH is a read-only shim (status, diff, log, show, rev-parse, ls-files, grep, archive, count-objects, check-ignore); mutating git commands exit with code 2 (nested `git init` inside build/scratch dirs still passes through to real git). Use `giv commit -m "<message>"` (plus `giv status`, `giv diff`, `giv snap`) to record your changes; do not modify the original checkout or other workspaces. If every file suddenly fails with "Transport endpoint is not connected", the filesystem daemon is restarting with nothing lost: wait a moment, cd in again and continue. '
+        : 'Work only in this worktree; do not modify the original checkout or other worktrees. ')
     + (workspace.isolation === 'wsfs' ? 'Its files are read from the Git object database as you open them, and only what you change or build is stored: everything works as in a plain checkout, but there are no hard links (copy instead), and a directory that holds committed files is not renamed in place: mv copies it, and git mv fails with "Invalid cross-device link", so move such a directory with mv and stage both paths (git add -A <old> <new>); a single file moves with git mv as usual. If every file suddenly fails with "Transport endpoint is not connected", the filesystem is being restarted and nothing is lost: wait a minute, cd into the directory again and go on. ' : '')
-    + (workspace.kind === 'review' ? 'Review the frozen HEAD; leave all tracked and untracked files unchanged.' : 'Commit intended changes before returning. Leave no untracked files or unfinished Git operations.')
+    + (workspace.kind === 'review' ? 'Review the frozen HEAD; leave all tracked and untracked files unchanged.' : giv ? 'Record intended changes with `giv commit -m "..."` before returning. Leave no uncommitted or untracked non-ignored files.' : 'Commit intended changes before returning. Leave no untracked files or unfinished Git operations.')
     + (branch ? `\nLanding branch: ${branch} (created by the first landing)${clone ? `, in the original checkout; \`git fetch ${CLONE_REMOTE}\` brings it here as ${CLONE_REMOTE}/${branch}` : ''}. submit_work rebases your commits onto it and hands them to the landing queue, which checks them together with other members' waiting work and lands them; it leaves this ${place} at the branch head, with what others landed and without the commits you handed over. `
-      + (clone ? '' : `Do not switch this worktree to that branch (git checkout or git switch ${branch}): it is the queue's to move, and the queue detaches a worktree it finds on it. To see what has landed use git log ${branch}, git show ${branch}:<path> or git checkout --detach ${branch}. `)
+      + (clone || giv ? '' : `Do not switch this worktree to that branch (git checkout or git switch ${branch}): it is the queue's to move, and the queue detaches a worktree it finds on it. To see what has landed use git log ${branch}, git show ${branch}:<path> or git checkout --detach ${branch}. `)
       + 'Submit each item as soon as its own check passes, in small commits: work that waits drifts from the branch and conflicts more.' : '');
 }
 const jsonFormatRetryPrompt = (problem: string) => `Your last final answer cannot be used as the result of the script: ${problem.slice(0, 1500)}. Do not run the task or any tool again. Give the content of that answer once more in the JSON structure the task asks for (matching its JSON Schema exactly when it has one), as a final answer that holds this one JSON value and nothing else: no code fence and no other text.`;
@@ -61,8 +64,10 @@ export interface WorkflowRuntimeDeps extends WorkerExecutionPolicy {
    * trains beside the members' worktrees.
    */
   trainRoot?: () => string | undefined;
-  /** Where wsfs workspaces keep what they change; undefined leaves it beside their mount. */
+  /** Where wsfs/giv workspaces keep local upper overlays; undefined leaves it beside their mount. */
   wsfsStateRoot?: () => string | undefined;
+  /** Where giv pack-slab repositories live (e.g. shared 3FS for cross-node snap_id); falls back to wsfsStateRoot when absent. */
+  givRepoRoot?: () => string | undefined;
   runner: WorkerRunner;
   getTimeoutMinutes?(root: WorkflowRoot): number;
   /** Silence after which a running worker with no tool in flight is presumed hung; 0 disables the watchdog. */
@@ -493,7 +498,8 @@ export class WorkflowRuntime {
           ...(hostTools ? { workflowTools: { definitions: workflowToolDefinitions('worker'),
             call: (method: string, args: Record<string, unknown>) => this.call(caller, method, args) } } : {}),
           sessionKey: `workflow:${workflow.workflowId}:${session.sessionRef}`,
-          root: workflow.root, execution: pinned, role: session.role, prompt, env: scratch ? { ...binding.env, ...scratch.env } : binding.env,
+          root: workflow.root, execution: pinned, role: session.role, prompt,
+          env: { ...binding.env, ...scratch?.env, ...(workspace ? manager!.workerEnv(workspace) : {}) },
           validateBeforeRun: async () => {
             request.onAdmitted();
             const admitted = await this.resolveWorker(workflow.root, selection);
@@ -680,7 +686,7 @@ export class WorkflowRuntime {
     if (!this.workspaces) {
       this.workspaces = new WorkflowWorkspaces(this.deps.path === ':memory:' ? ':memory:' : this.deps.path + '.workspaces.sqlite',
         this.deps.workspaceRoot ?? join(dirname(this.deps.path), 'worktrees'), this.deps.processes, {},
-        { trainRoot: () => this.deps.trainRoot?.(), wsfsStateRoot: () => this.deps.wsfsStateRoot?.() });
+        { trainRoot: () => this.deps.trainRoot?.(), wsfsStateRoot: () => this.deps.wsfsStateRoot?.(), givRepoRoot: () => this.deps.givRepoRoot?.() });
       // A member that was held back for its worktree is scheduled as soon as the worktree is ready, or stopped for its failure.
       this.workspaces.watch(() => this.requestAdmission());
     }

@@ -10,8 +10,10 @@ import { signalCellsAvailable, type SignalCell } from '../platform/signal-cell';
 export interface WorkflowMachineSettings {
   /** The landing queues' own worktrees are made below this directory; beside the members' worktrees when absent. */
   trainDirectory?: string;
-  /** wsfs workspaces keep what they change below this directory; beside their mount when absent. */
+  /** wsfs/giv workspaces keep local upper overlays below this directory; beside their mount when absent. */
   wsfsStateDirectory?: string;
+  /** giv pack-slab repositories live below this directory (e.g. shared 3FS for cross-node snap_id); falls back to wsfs_state_directory when absent. */
+  givRepoDirectory?: string;
   /** false starts workers without a signal cell (see platform/signal-cell); they are confined when absent. */
   signalIsolation?: boolean;
   /**
@@ -21,7 +23,11 @@ export interface WorkflowMachineSettings {
   workerSandbox?: ExecSandboxSettings;
 }
 
-const DIRECTORIES = { train_directory: 'trainDirectory', wsfs_state_directory: 'wsfsStateDirectory' } as const;
+const DIRECTORIES = {
+  train_directory: 'trainDirectory',
+  wsfs_state_directory: 'wsfsStateDirectory',
+  giv_repo_directory: 'givRepoDirectory',
+} as const;
 const SANDBOX_KEYS = ['enabled', 'require_landlock', 'allow_tcp', 'read_write', 'read_only'];
 
 /** Validates the TOML `[workflow]` table and converts it to settings. */
@@ -55,6 +61,7 @@ export function workflowTable(settings: WorkflowMachineSettings): Record<string,
   return {
     ...(settings.trainDirectory ? { train_directory: settings.trainDirectory } : {}),
     ...(settings.wsfsStateDirectory ? { wsfs_state_directory: settings.wsfsStateDirectory } : {}),
+    ...(settings.givRepoDirectory ? { giv_repo_directory: settings.givRepoDirectory } : {}),
     ...(settings.signalIsolation !== undefined ? { signal_isolation: settings.signalIsolation } : {}),
     ...(settings.workerSandbox ? { worker_sandbox: {
       enabled: settings.workerSandbox.enabled, require_landlock: settings.workerSandbox.requireLandlock, allow_tcp: settings.workerSandbox.allowTcp,

@@ -1,0 +1,611 @@
+//! Fast `.gitignore` matcher for workspace status, snapshotting, and `git check-ignore`/`ls-files`.
+
+use crate::oid::Oid;
+use crate::store::ObjectStore;
+use crate::workspace::{Found, View};
+use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+
+const MAX_IGNORE_FILE_BYTES: usize = 4 << 20;
+
+/// Reads a regular file safely without following symlinks or blocking on FIFOs/device nodes,
+/// tolerating non-UTF-8 bytes (matching gitignore(5)).
+fn read_regular_file_lossy(path: &Path, max_bytes: usize) -> Option<String> {
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let md = f.metadata().ok()?;
+    if !md.file_type().is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    f.take(max_bytes as u64).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+#[derive(Clone, Debug)]
+struct Rule {
+    /// Directory prefix where the `.gitignore` lived ("" for root, "a/b" for `a/b/.gitignore`).
+    base: String,
+    negated: bool,
+    dir_only: bool,
+    anchored: bool,
+    has_slash: bool,
+    pattern: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct IgnoreRules {
+    rules: Vec<Rule>,
+}
+
+impl IgnoreRules {
+    #[cfg(test)]
+    pub fn from_root_text(text: &str) -> IgnoreRules {
+        let mut ig = IgnoreRules::default();
+        ig.add_rules("", text);
+        ig
+    }
+
+    /// Loads `.git/info/exclude` plus all committed and overlay `.gitignore` files (root + nested),
+    /// honoring upper-dir overrides and whiteout deletions in O(dirty dirs) + cached tree scan.
+    pub fn load_view(store: &ObjectStore, view: &View, upper_dir: Option<&Path>) -> io::Result<IgnoreRules> {
+        let mut ig = IgnoreRules::default();
+        // Lowest precedence: `$GIT_DIR/info/exclude` (when backed by a base Git repo).
+        if let Some(excl) = store.git_exclude_path() {
+            if let Some(text) = read_regular_file_lossy(excl, MAX_IGNORE_FILE_BYTES) {
+                ig.add_rules("", &text);
+            }
+        }
+
+        // Collect all live `.gitignore` texts keyed by base_dir ("" for root, "a/b" for a/b/.gitignore).
+        let mut by_dir: BTreeMap<String, String> = BTreeMap::new();
+        for (base_dir, blob_oid) in store.gitignore_files(&view.root)?.iter() {
+            let rel = if base_dir.is_empty() {
+                ".gitignore".to_string()
+            } else {
+                format!("{base_dir}/.gitignore")
+            };
+            match view.find(store, rel.as_bytes())? {
+                None => continue, // Deleted/whited out (or ancestor dir removed).
+                Some(Found::Upper { dir: false, .. }) => {
+                    if let Some(up) = upper_dir {
+                        if let Some(text) = read_regular_file_lossy(&up.join(&rel), MAX_IGNORE_FILE_BYTES) {
+                            by_dir.insert(base_dir.clone(), text);
+                        }
+                    }
+                }
+                Some(Found::Lower(_)) => {
+                    if let Ok(blob) = store.blob(blob_oid) {
+                        by_dir.insert(base_dir.clone(), String::from_utf8_lossy(&blob).into_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Add any brand-new `.gitignore` files created in the upper overlay.
+        if let Some(up) = upper_dir {
+            for base_dir in view.upper_gitignore_dirs() {
+                if by_dir.contains_key(&base_dir) {
+                    continue;
+                }
+                let rel = if base_dir.is_empty() {
+                    ".gitignore".to_string()
+                } else {
+                    format!("{base_dir}/.gitignore")
+                };
+                if let Some(text) = read_regular_file_lossy(&up.join(&rel), MAX_IGNORE_FILE_BYTES) {
+                    by_dir.insert(base_dir, text);
+                }
+            }
+        }
+
+        // Sort parent directories before child directories so deeper `.gitignore` rules override shallower ones.
+        let mut ordered: Vec<(String, String)> = by_dir.into_iter().collect();
+        ordered.sort_by(|(a, _), (b, _)| {
+            let da = if a.is_empty() { 0 } else { a.matches('/').count() + 1 };
+            let db = if b.is_empty() { 0 } else { b.matches('/').count() + 1 };
+            da.cmp(&db).then_with(|| a.cmp(b))
+        });
+        for (base_dir, text) in ordered {
+            ig.add_rules(&base_dir, &text);
+        }
+        Ok(ig)
+    }
+
+    /// Loads `.git/info/exclude` plus all committed `.gitignore` files in `root_tree` (and optional `upper_dir`).
+    #[allow(dead_code)]
+    pub fn load(store: &ObjectStore, root_tree: &Oid, upper_dir: Option<&Path>) -> io::Result<IgnoreRules> {
+        let mut ig = IgnoreRules::default();
+        if let Some(excl) = store.git_exclude_path() {
+            if let Some(text) = read_regular_file_lossy(excl, MAX_IGNORE_FILE_BYTES) {
+                ig.add_rules("", &text);
+            }
+        }
+        let mut by_dir: BTreeMap<String, String> = BTreeMap::new();
+        for (base_dir, blob_oid) in store.gitignore_files(root_tree)?.iter() {
+            let rel = if base_dir.is_empty() {
+                ".gitignore".to_string()
+            } else {
+                format!("{base_dir}/.gitignore")
+            };
+            if let Some(text) = upper_dir.and_then(|d| read_regular_file_lossy(&d.join(&rel), MAX_IGNORE_FILE_BYTES)) {
+                by_dir.insert(base_dir.clone(), text);
+                continue;
+            }
+            if let Ok(blob) = store.blob(blob_oid) {
+                by_dir.insert(base_dir.clone(), String::from_utf8_lossy(&blob).into_owned());
+            }
+        }
+        let mut ordered: Vec<(String, String)> = by_dir.into_iter().collect();
+        ordered.sort_by(|(a, _), (b, _)| {
+            let da = if a.is_empty() { 0 } else { a.matches('/').count() + 1 };
+            let db = if b.is_empty() { 0 } else { b.matches('/').count() + 1 };
+            da.cmp(&db).then_with(|| a.cmp(b))
+        });
+        for (base_dir, text) in ordered {
+            ig.add_rules(&base_dir, &text);
+        }
+        Ok(ig)
+    }
+
+    pub fn add_rules(&mut self, base_dir: &str, text: &str) {
+        let base = base_dir.trim_matches('/').to_string();
+        for raw_line in text.lines() {
+            let line = trim_unescaped_trailing_spaces(raw_line.trim_end_matches('\r'));
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (negated, rest) = match line.strip_prefix('!') {
+                Some(r) => (true, r),
+                None => (false, line),
+            };
+            let (dir_only, rest) = match rest.strip_suffix('/') {
+                Some(r) => (true, r),
+                None => (false, rest),
+            };
+            let (anchored, rest) = match rest.strip_prefix('/') {
+                Some(r) => (true, r),
+                None => (false, rest),
+            };
+            if rest.is_empty() {
+                continue;
+            }
+            let has_slash = rest.contains('/');
+            self.rules.push(Rule {
+                base: base.clone(),
+                negated,
+                dir_only,
+                anchored: anchored || has_slash,
+                has_slash,
+                pattern: rest.to_string(),
+            });
+        }
+    }
+
+    /// Returns whether `rel_path` (slash-separated, no leading slash) is ignored.
+    /// Also checks ancestor directories: if an ancestor dir is ignored, everything beneath it is ignored.
+    pub fn is_ignored(&self, rel_path: &str, is_dir: bool) -> bool {
+        if self.rules.is_empty() {
+            return false;
+        }
+        let path = rel_path.trim_matches('/');
+        if path.is_empty() {
+            return false;
+        }
+        // Check ancestor directories first.
+        let mut idx = 0;
+        while let Some(slash) = path[idx..].find('/') {
+            let dir = &path[..idx + slash];
+            if self.match_single(dir, true).is_some() {
+                return true;
+            }
+            idx += slash + 1;
+        }
+        self.match_single(path, is_dir).is_some()
+    }
+
+    /// Returns the matching rule pattern if ignored (for `git check-ignore -v`).
+    pub fn matched_pattern(&self, rel_path: &str, is_dir: bool) -> Option<String> {
+        let path = rel_path.trim_matches('/');
+        let mut idx = 0;
+        while let Some(slash) = path[idx..].find('/') {
+            let dir = &path[..idx + slash];
+            if let Some(pat) = self.match_single(dir, true) {
+                return Some(pat);
+            }
+            idx += slash + 1;
+        }
+        self.match_single(path, is_dir)
+    }
+
+    fn match_single(&self, path: &str, is_dir: bool) -> Option<String> {
+        let mut matched: Option<String> = None;
+        for rule in &self.rules {
+            if rule.dir_only && !is_dir {
+                continue;
+            }
+            let rel = if rule.base.is_empty() {
+                path
+            } else if let Some(rest) = path.strip_prefix(&rule.base).and_then(|s| s.strip_prefix('/')) {
+                rest
+            } else {
+                continue;
+            };
+            let hit = if rule.anchored || rule.has_slash {
+                glob_match(&rule.pattern, rel)
+            } else {
+                let basename = rel.rsplit('/').next().unwrap_or(rel);
+                glob_match(&rule.pattern, basename)
+            };
+            if hit {
+                if rule.negated {
+                    matched = None;
+                } else {
+                    matched = Some(rule.pattern.clone());
+                }
+            }
+        }
+        matched
+    }
+}
+
+fn trim_unescaped_trailing_spaces(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1] == b' ' {
+        // Count preceding backslashes; an odd count means this space is escaped (`\ `).
+        let mut bs = 0usize;
+        let mut i = end - 1;
+        while i > 0 && bytes[i - 1] == b'\\' {
+            bs += 1;
+            i -= 1;
+        }
+        if bs % 2 == 1 {
+            break;
+        }
+        end -= 1;
+    }
+    &s[..end]
+}
+
+#[derive(Debug)]
+enum GlobTok<'a> {
+    /// `**/` at the start of a path segment: matches zero or more whole directory components.
+    StarStarSlash,
+    /// `/**` at the end of the pattern: matches `/` followed by anything.
+    SlashStarStarEnd,
+    /// Standalone `**` at the start of a path segment and end of pattern: matches anything.
+    StarStarEnd,
+    /// `*`: matches zero or more non-`/` bytes.
+    Star,
+    /// `?`: matches one non-`/` byte.
+    Question,
+    /// `[...]`: character class matching one non-`/` byte.
+    Class { neg: bool, spec: &'a [u8] },
+    /// Literal byte (including backslash-escaped characters).
+    Lit(u8),
+}
+
+fn tokenize_glob(pat: &[u8]) -> Vec<GlobTok<'_>> {
+    let mut toks = Vec::with_capacity(pat.len());
+    let mut i = 0usize;
+    let mut at_seg_start = true;
+    while i < pat.len() {
+        let rem = &pat[i..];
+        if at_seg_start && rem.starts_with(b"**/") {
+            if !matches!(toks.last(), Some(GlobTok::StarStarSlash)) {
+                toks.push(GlobTok::StarStarSlash);
+            }
+            i += 3;
+            at_seg_start = true;
+            continue;
+        }
+        if at_seg_start && rem == b"**" {
+            toks.push(GlobTok::StarStarEnd);
+            break;
+        }
+        if rem == b"/**" {
+            toks.push(GlobTok::SlashStarStarEnd);
+            break;
+        }
+        match pat[i] {
+            b'\\' if i + 1 < pat.len() => {
+                let b = pat[i + 1];
+                toks.push(GlobTok::Lit(b));
+                at_seg_start = b == b'/';
+                i += 2;
+            }
+            b'*' => {
+                // Collapse consecutive `*` (including non-slash-bounded `**` like `foo**bar`) into one `*`.
+                while i < pat.len() && pat[i] == b'*' {
+                    i += 1;
+                }
+                if !matches!(toks.last(), Some(GlobTok::Star)) {
+                    toks.push(GlobTok::Star);
+                }
+                at_seg_start = false;
+            }
+            b'?' => {
+                toks.push(GlobTok::Question);
+                i += 1;
+                at_seg_start = false;
+            }
+            b'[' => {
+                // Find closing `]`, honoring leading `[!`/`[^` and escaped bytes.
+                let mut j = i + 1;
+                let neg = if j < pat.len() && (pat[j] == b'!' || pat[j] == b'^') {
+                    j += 1;
+                    true
+                } else {
+                    false
+                };
+                let spec_start = j;
+                if j < pat.len() && pat[j] == b']' {
+                    j += 1;
+                }
+                let mut closed = None;
+                while j < pat.len() {
+                    if pat[j] == b'\\' && j + 1 < pat.len() {
+                        j += 2;
+                        continue;
+                    }
+                    if pat[j] == b']' {
+                        closed = Some(j);
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some(end) = closed {
+                    toks.push(GlobTok::Class {
+                        neg,
+                        spec: &pat[spec_start..end],
+                    });
+                    i = end + 1;
+                } else {
+                    toks.push(GlobTok::Lit(b'['));
+                    i += 1;
+                }
+                at_seg_start = false;
+            }
+            b => {
+                toks.push(GlobTok::Lit(b));
+                at_seg_start = b == b'/';
+                i += 1;
+            }
+        }
+    }
+    toks
+}
+
+fn match_char_class(c: u8, neg: bool, spec: &[u8]) -> bool {
+    if c == b'/' {
+        return false;
+    }
+    let mut in_set = false;
+    let mut i = 0usize;
+    while i < spec.len() {
+        let (first, next_i) = if spec[i] == b'\\' && i + 1 < spec.len() {
+            (spec[i + 1], i + 2)
+        } else {
+            (spec[i], i + 1)
+        };
+        if next_i + 1 < spec.len() && spec[next_i] == b'-' {
+            let (last, after_last) = if spec[next_i + 1] == b'\\' && next_i + 2 < spec.len() {
+                (spec[next_i + 2], next_i + 3)
+            } else {
+                (spec[next_i + 1], next_i + 2)
+            };
+            if c >= first && c <= last {
+                in_set = true;
+            }
+            i = after_last;
+        } else {
+            if c == first {
+                in_set = true;
+            }
+            i = next_i;
+        }
+    }
+    in_set != neg
+}
+
+/// Glob matcher supporting `*`, `?`, `[abc]`/`[!abc]`, `\x` escapes, and directory-bounded `**`.
+/// Runs in strict O(|pattern| * |text|) worst-case time (no exponential backtracking).
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    glob_bytes(pattern.as_bytes(), text.as_bytes())
+}
+
+fn glob_bytes(pat: &[u8], txt: &[u8]) -> bool {
+    let toks = tokenize_glob(pat);
+    let n = txt.len();
+    let mut dp = vec![false; n + 1];
+    let mut next = vec![false; n + 1];
+    dp[0] = true;
+
+    for tok in &toks {
+        next.fill(false);
+        let mut any = false;
+        match tok {
+            GlobTok::StarStarSlash => {
+                // Zero or more full directory components: from any reachable `t`,
+                // stay at `t` (0 dirs) or jump to any `k > t` right after a `/`.
+                let mut active = false;
+                for t in 0..=n {
+                    if dp[t] {
+                        active = true;
+                        next[t] = true;
+                        any = true;
+                    } else if active && t > 0 && txt[t - 1] == b'/' {
+                        next[t] = true;
+                        any = true;
+                    }
+                }
+            }
+            GlobTok::SlashStarStarEnd => {
+                for t in 0..n {
+                    if dp[t] && txt[t] == b'/' {
+                        next[n] = true;
+                        any = true;
+                        break;
+                    }
+                }
+            }
+            GlobTok::StarStarEnd => {
+                if dp.iter().any(|&v| v) {
+                    next[n] = true;
+                    any = true;
+                }
+            }
+            GlobTok::Star => {
+                let mut active = false;
+                for t in 0..=n {
+                    if dp[t] {
+                        active = true;
+                    }
+                    if active {
+                        next[t] = true;
+                        any = true;
+                    }
+                    if t < n && txt[t] == b'/' {
+                        active = false;
+                    }
+                }
+            }
+            GlobTok::Question => {
+                for t in 0..n {
+                    if dp[t] && txt[t] != b'/' {
+                        next[t + 1] = true;
+                        any = true;
+                    }
+                }
+            }
+            GlobTok::Class { neg, spec } => {
+                for t in 0..n {
+                    if dp[t] && match_char_class(txt[t], *neg, spec) {
+                        next[t + 1] = true;
+                        any = true;
+                    }
+                }
+            }
+            GlobTok::Lit(b) => {
+                for t in 0..n {
+                    if dp[t] && txt[t] == *b {
+                        next[t + 1] = true;
+                        any = true;
+                    }
+                }
+            }
+        }
+        if !any {
+            return false;
+        }
+        std::mem::swap(&mut dp, &mut next);
+    }
+    dp[n]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn basic_gitignore_rules() {
+        let ig = IgnoreRules::from_root_text("build/\n*.o\n!keep.o\n**/tmp/*.log\n/root_only\n");
+        assert!(ig.is_ignored("build", true));
+        assert!(ig.is_ignored("build/a/b.cc", false));
+        assert!(ig.is_ignored("src/foo.o", false));
+        assert!(!ig.is_ignored("src/keep.o", false));
+        assert!(ig.is_ignored("a/b/tmp/x.log", false));
+        assert!(ig.is_ignored("tmp/x.log", false));
+        assert!(!ig.is_ignored("a/mytmp/x.log", false));
+        assert!(ig.is_ignored("root_only", false));
+        assert!(!ig.is_ignored("sub/root_only", false));
+
+        // Unescaped trailing spaces are stripped; escaped trailing space and leading \# are literal.
+        let ig2 = IgnoreRules::from_root_text("trimmed   \nkeep_space\\ \n\\#hashfile\n");
+        assert!(ig2.is_ignored("trimmed", false));
+        assert!(!ig2.is_ignored("trimmed   ", false));
+        assert!(ig2.is_ignored("keep_space ", false));
+        assert!(ig2.is_ignored("#hashfile", false));
+
+        // Pathological multi-wildcard pattern must finish in linear/polynomial time (no backtracking blowup).
+        let started = std::time::Instant::now();
+        let pathological_pat = "a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b";
+        let pathological_txt = "a".repeat(80);
+        assert!(!glob_match(pathological_pat, &pathological_txt));
+        assert!(started.elapsed().as_millis() < 200);
+    }
+
+    #[test]
+    fn nested_gitignore_precedence_overlay_and_whiteout() {
+        use crate::store::{EntryKind, TreePatch};
+        use std::fs;
+
+        let tmp = std::env::temp_dir().join(format!("giv-ignore-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let store = ObjectStore::open(&tmp.join("objects"), None).unwrap();
+        let empty = store.empty_tree_oid().unwrap();
+
+        let root_ig = store.write_blob(b"*.log\nbuild/\n").unwrap();
+        let sub_ig = store.write_blob(b"!keep.log\n*.tmp\n").unwrap();
+        let deep_ig = store.write_blob(b"!special.tmp\n").unwrap();
+        let root_tree = store
+            .patch_tree(
+                empty,
+                &[
+                    TreePatch::Set {
+                        path: b".gitignore".to_vec(),
+                        kind: EntryKind::File,
+                        oid: root_ig,
+                        size: 13,
+                    },
+                    TreePatch::Set {
+                        path: b"sub/.gitignore".to_vec(),
+                        kind: EntryKind::File,
+                        oid: sub_ig,
+                        size: 16,
+                    },
+                    TreePatch::Set {
+                        path: b"sub/deep/.gitignore".to_vec(),
+                        kind: EntryKind::File,
+                        oid: deep_ig,
+                        size: 13,
+                    },
+                ],
+            )
+            .unwrap();
+
+        let upper = tmp.join("upper");
+        fs::create_dir_all(upper.join("other")).unwrap();
+        let mut view = View::new(root_tree, root_tree, 1);
+
+        // 1. Committed nested .gitignore rules & precedence:
+        let ig = IgnoreRules::load_view(&store, &view, Some(&upper)).unwrap();
+        assert!(ig.is_ignored("a.log", false));
+        assert!(ig.is_ignored("sub/a.log", false));
+        assert!(!ig.is_ignored("sub/keep.log", false)); // negated by sub/.gitignore
+        assert!(ig.is_ignored("sub/x.tmp", false)); // ignored by sub/.gitignore
+        assert!(!ig.is_ignored("other/x.tmp", false)); // sub/.gitignore does not affect other/
+        assert!(!ig.is_ignored("sub/deep/special.tmp", false)); // negated by sub/deep/.gitignore
+
+        // 2. New `.gitignore` added in upper overlay + whiteout deletion of committed `sub/.gitignore`:
+        fs::write(upper.join("other/.gitignore"), b"*.gen\n").unwrap();
+        view.add_upper(b"other", true);
+        view.add_upper(b"other/.gitignore", false);
+        view.add_white(b"sub/.gitignore");
+        let ig2 = IgnoreRules::load_view(&store, &view, Some(&upper)).unwrap();
+        assert!(ig2.is_ignored("other/foo.gen", false));
+        assert!(!ig2.is_ignored("sub/x.tmp", false)); // sub/.gitignore was whited out!
+        assert!(ig2.is_ignored("sub/keep.log", false)); // root *.log applies again!
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

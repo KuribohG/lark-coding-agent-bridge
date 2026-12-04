@@ -200,6 +200,7 @@ export class WorkflowHost<M> {
       scratchRoot: process.env.LARK_WORKFLOW_SCRATCH_DIR || join(tmpdir(), 'lark-wf-scratch'),
       trainRoot: () => placementDirectory(settings.machine()?.trainDirectory),
       wsfsStateRoot: () => placementDirectory(settings.machine()?.wsfsStateDirectory),
+      givRepoRoot: () => placementDirectory(settings.machine()?.givRepoDirectory),
       signalCell: sessionKey => workerSignalCell(settings.machine(), sessionKey, stateDir),
       workerSandbox: () => settings.machine()?.workerSandbox,
       getTimeoutMinutes: root => getWorkflowTimeoutMinutes(settings.profileFor(bridgeAgentKind(root.agentKind), root.scopeId)),

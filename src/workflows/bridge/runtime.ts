@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
-import { join } from 'node:path';
+import { readFile } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import type { ModelSettings } from '../../agent/model-settings';
 import { sendRunInput } from '../../agent/execution';
 import type { RunStopReason } from '../../agent/types';
@@ -22,7 +23,7 @@ import { bridgeAgentKind, createBridgeWorkerPolicy } from './execution';
 type BridgeGrant = { execution: WorkerExecution; policy: RunPolicyAllow };
 
 export interface BridgeWorkflowRuntimeDeps extends Pick<WorkflowRuntimeDeps,
-  'path' | 'workspaceRoot' | 'scratchRoot' | 'trainRoot' | 'wsfsStateRoot' | 'getTimeoutMinutes' | 'stallMs' | 'toolStallMs' | 'wakeMain' | 'showPlan' | 'notify' | 'cliPath'> {
+  'path' | 'workspaceRoot' | 'scratchRoot' | 'trainRoot' | 'wsfsStateRoot' | 'givRepoRoot' | 'getTimeoutMinutes' | 'stallMs' | 'toolStallMs' | 'wakeMain' | 'showPlan' | 'notify' | 'cliPath'> {
   executor: RunExecutor;
   resolve(scopeId: string): Promise<{ root: WorkflowRoot; policy: RunPolicyAllow } | undefined>;
   resolveWorker?(root: WorkflowRoot, selection: WorkerExecutionSelection, policy: RunPolicyAllow): Promise<BridgeGrant>;
@@ -88,6 +89,24 @@ export function gitWritePaths(cwd: string): Promise<string[]> {
   });
 }
 
+/**
+ * The scoped worker control socket a giv workspace needs outside its mount directory, discovered from its hidden
+ * `.giv-ws` marker. Admin sockets, `repo.giv`, and the base Git object store stay completely closed to confined workers.
+ * When the worker socket lives in its own dedicated `w-<hex>` subdirectory (separate from `admin.sock`), allow that
+ * directory so confined workers keep working across a `givd` restart that recreates the socket inode.
+ */
+export async function givWritePaths(cwd: string): Promise<string[]> {
+  try {
+    const parsed = JSON.parse(await readFile(join(cwd, '.giv-ws'), 'utf8')) as { socket?: unknown };
+    if (typeof parsed.socket !== 'string') return [];
+    const sock = parsed.socket.trim();
+    if (!sock || !isAbsolute(sock)) return [];
+    return /^w-[0-9a-f]{16,32}$/.test(basename(dirname(sock))) ? [dirname(sock)] : [sock];
+  } catch {
+    return [];
+  }
+}
+
 /** Workers run under bin/run-host.mjs like conversation turns, so a bridge restart reattaches instead of rerunning them. */
 const runHosting: WorkerHosting = {
   newKey: newRunHostKey,
@@ -136,8 +155,11 @@ export function createBridgeWorkflowRuntime(deps: BridgeWorkflowRuntimeDeps): Wo
       const sandbox = spec.lead ? undefined : deps.workerSandbox?.();
       // What the machine opens to every worker, then what this workflow's script opens to its own.
       const shared = sandbox?.enabled ? [...new Set([...sandbox.readWrite, ...spec.writes ?? []])] : [];
+      const runCwd = workspace?.path ?? current.policy.cwdRealpath;
+      const givPaths = sandbox?.enabled ? await givWritePaths(runCwd) : [];
+      const vcsPaths = sandbox?.enabled ? (givPaths.length ? givPaths : await gitWritePaths(runCwd)) : [];
       const execSandbox = sandbox?.enabled
-        ? { ...sandbox, readWrite: [...shared, ...await gitWritePaths(workspace?.path ?? current.policy.cwdRealpath)] }
+        ? { ...sandbox, readWrite: [...shared, ...vcsPaths] }
         : sandbox;
       let submitted;
       try {
@@ -228,7 +250,7 @@ export function createBridgeWorkflowRuntime(deps: BridgeWorkflowRuntimeDeps): Wo
 
   return new WorkflowRuntime({
     path: deps.path, workspaceRoot: deps.workspaceRoot, scratchRoot: deps.scratchRoot, getTimeoutMinutes: deps.getTimeoutMinutes,
-    trainRoot: deps.trainRoot, wsfsStateRoot: deps.wsfsStateRoot,
+    trainRoot: deps.trainRoot, wsfsStateRoot: deps.wsfsStateRoot, givRepoRoot: deps.givRepoRoot,
     ...(deps.stallMs === undefined ? {} : { stallMs: deps.stallMs }),
     ...(deps.toolStallMs === undefined ? {} : { toolStallMs: deps.toolStallMs }),
     wakeMain: deps.wakeMain, showPlan: deps.showPlan, notify: deps.notify, cliPath: deps.cliPath,

@@ -14,10 +14,14 @@ export interface WorkspaceBinding {
    * A clone is a repository of its own at `path` that borrows the objects of `repository`; `repository` and
    * `commonDir` still name the checkout it was made from, where its work is reviewed and landed. A wsfs workspace
    * is a worktree of `repository` like the first, whose files are not written: `path` is a directory of a mount
-   * that shows the commit as it is read from the object database, under the files the workspace changed.
+   * that shows the commit as it is read from the object database, under the files the workspace changed. A giv
+   * workspace is a zero-`.git` FUSE workspace backed by `giv`'s pack-only object store (0 loose objects), with a
+   * Tier-2 read-only `git` shim on worker `PATH` and packfile export back to `repository` on freeze/landing.
    */
-  isolation?: 'clone' | 'wsfs';
+  isolation?: 'clone' | 'wsfs' | 'giv';
   changeId?: string;
+  /** Immutable `giv` snapshot ID (`snap_<hex>`) for read-only CitC snapshot review/verification mounts. */
+  snapshotId?: string;
   status: 'preparing' | 'ready' | 'removed';
   /** `hostKey` names the hosted worker process that runs here; it keeps the lease while no service is attached to it. */
   busy?: { token: string; taskId?: string; ownerPid: number; hostKey?: string };
@@ -31,6 +35,18 @@ export interface WorkspaceChange {
   tree: string;
   diffDigest: string;
   files: string[];
+}
+
+/** An immutable CitC-style `giv` snapshot (`snap_<hex>`) of a workspace's exact tree, shareable across nodes via `repoPath`. */
+export interface WorkspaceSnapshot {
+  id: string;
+  workspaceId: string;
+  snapshotId: string;
+  repoPath: string;
+  baseCommit: string;
+  treeOid: string;
+  changedFiles: string[];
+  label?: string;
 }
 
 export interface WorkspaceApproval {

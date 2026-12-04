@@ -4,9 +4,9 @@ import { parseWorkflowTable, workerSignalCell, workflowTable } from '../../../sr
 
 describe('the [workflow] table', () => {
   it('reads and writes what it is told about the machine', () => {
-    const table = { train_directory: '/tmp/trains', wsfs_state_directory: '~/state', signal_isolation: false };
+    const table = { train_directory: '/tmp/trains', wsfs_state_directory: '~/state', giv_repo_directory: '/hf3fs/giv', signal_isolation: false };
     const settings = parseWorkflowTable(table);
-    expect(settings).toEqual({ trainDirectory: '/tmp/trains', wsfsStateDirectory: '~/state', signalIsolation: false });
+    expect(settings).toEqual({ trainDirectory: '/tmp/trains', wsfsStateDirectory: '~/state', givRepoDirectory: '/hf3fs/giv', signalIsolation: false });
     expect(workflowTable(settings)).toEqual(table);
     expect(workflowTable(parseWorkflowTable({}))).toEqual({});
     expect(() => parseWorkflowTable({ signal_isolation: 1 })).toThrow('workflow.signal_isolation: expected boolean');
