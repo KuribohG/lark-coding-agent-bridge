@@ -10,8 +10,7 @@ use crate::meta::MetaStore;
 use crate::oid::Oid;
 use crate::store::{EntryKind, ObjectStore};
 use crate::workspace::{
-    join, natural, orphan_beside, split, Found, Low, Orphan, Paths, Workspace, FILE_NANOS, FILE_TIME, HASH_BITS,
-    HIDDEN,
+    join, natural, split, Found, Low, Orphan, Paths, Workspace, FILE_NANOS, FILE_TIME, HASH_BITS, HIDDEN,
 };
 use fuser::{
     Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, InitFlags, KernelConfig,
@@ -26,7 +25,7 @@ use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -41,6 +40,8 @@ fn stale() -> Errno {
     Errno::from_i32(libc::ESTALE)
 }
 
+const MAX_SLOT: u64 = (1u64 << (64 - HASH_BITS)) - 1;
+
 #[derive(Default)]
 pub struct Table {
     pub by_slot: HashMap<u64, Arc<Workspace>>,
@@ -50,15 +51,41 @@ pub struct Table {
     pub slots: u64,
 }
 
+impl Table {
+    /// Allocates a workspace slot in `1..=MAX_SLOT`, monotonically advancing until wrap and then
+    /// recycling only slots not currently in `by_slot` (erroring only if all 1M slots are simultaneously live).
+    pub fn alloc_slot(&mut self) -> io::Result<u64> {
+        for _ in 0..MAX_SLOT {
+            self.slots = if self.slots >= MAX_SLOT { 1 } else { self.slots + 1 };
+            if !self.by_slot.contains_key(&self.slots) {
+                return Ok(self.slots);
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            "workspace slot table exhausted",
+        ))
+    }
+}
+
 type OpenMap = HashMap<u64, (Arc<File>, bool, u64)>;
 
 #[derive(Default)]
 pub struct Files {
     open: Mutex<(OpenMap, u64)>,
+    /// Serializes the rare read-only-file chmod/open/restore fallback so concurrent opens never race.
+    chmod_lock: Mutex<()>,
 }
 
 impl Files {
-    fn get(&self, id: u64, write: bool, path: impl FnOnce() -> PathBuf) -> io::Result<Arc<File>> {
+    fn get(
+        &self,
+        id: u64,
+        write: bool,
+        late_times: bool,
+        dirty_mtime: &Mutex<HashSet<u64>>,
+        path: impl FnOnce() -> PathBuf,
+    ) -> io::Result<Arc<File>> {
         {
             let mut open = self.open.lock().unwrap();
             open.1 += 1;
@@ -86,6 +113,7 @@ impl Files {
                 false,
             ),
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                let _g = self.chmod_lock.lock().unwrap();
                 let mode = fs::symlink_metadata(&path)?.permissions().mode();
                 fs::set_permissions(&path, fs::Permissions::from_mode(mode | 0o200))?;
                 let file = OpenOptions::new()
@@ -93,28 +121,48 @@ impl Files {
                     .write(true)
                     .custom_flags(libc::O_NOFOLLOW)
                     .open(&path);
-                fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(mode));
                 (file?, true)
             }
             Err(e) => return Err(e),
         };
-        Ok(self.put(id, file, writable))
+        Ok(self.put(id, file, writable, late_times, dirty_mtime))
     }
 
-    fn put(&self, id: u64, file: File, writable: bool) -> Arc<File> {
+    fn put(
+        &self,
+        id: u64,
+        file: File,
+        writable: bool,
+        late_times: bool,
+        dirty_mtime: &Mutex<HashSet<u64>>,
+    ) -> Arc<File> {
         let file = Arc::new(file);
-        let _closed = {
+        let (replaced, evicted) = {
             let mut open = self.open.lock().unwrap();
             open.1 += 1;
             let tick = open.1;
             let replaced = open.0.insert(id, (file.clone(), writable, tick));
             let oldest = if open.0.len() > OPEN_FILES {
-                open.0.iter().min_by_key(|(_, (_, _, u))| *u).map(|(&k, _)| k)
+                open.0
+                    .iter()
+                    .filter(|(&k, _)| k != id)
+                    .min_by_key(|(_, (_, _, u))| *u)
+                    .map(|(&k, _)| k)
             } else {
                 None
             };
-            (replaced, oldest.and_then(|k| open.0.remove(&k)))
+            let evicted = oldest.and_then(|k| open.0.remove(&k).map(|v| (k, v)));
+            (replaced, evicted)
         };
+        if late_times {
+            if let Some((ev_id, (ev_file, _, _))) = evicted {
+                if dirty_mtime.lock().unwrap().remove(&ev_id) {
+                    let _ = ev_file.sync_all();
+                }
+            }
+        }
+        drop(replaced);
         file
     }
 
@@ -205,6 +253,8 @@ pub struct Shared {
     pub gc_runs: AtomicU64,
     pub last_gc_at: AtomicU64,
     pub rss_trims: AtomicU64,
+    pub shutting_down: AtomicBool,
+    pub active_rpcs: (Mutex<usize>, Condvar),
 }
 
 #[derive(Clone, Copy)]
@@ -305,13 +355,18 @@ impl Shared {
         self.directory(1, self.listed.load(Ordering::Relaxed), 0o755)
     }
 
-    fn lower_attr(&self, id: u64, low: &Low, generation: u64, modified: u64) -> FileAttr {
-        let (kind, perm) = match low.kind {
+    fn lower_attr(&self, id: u64, low: &Low, generation: u64, modified: u64, readonly: bool) -> FileAttr {
+        let (kind, mut perm) = match low.kind {
             EntryKind::File => (FileType::RegularFile, 0o644),
             EntryKind::Exec => (FileType::RegularFile, 0o755),
             EntryKind::Link => (FileType::Symlink, 0o777),
-            EntryKind::Dir | EntryKind::Module => return self.directory(id, FILE_TIME + generation, 0o755),
+            EntryKind::Dir | EntryKind::Module => {
+                return self.directory(id, FILE_TIME + generation, if readonly { 0o555 } else { 0o755 });
+            }
         };
+        if readonly && kind != FileType::Symlink {
+            perm &= !0o222;
+        }
         let modified = time(modified / 1_000_000_000, (modified % 1_000_000_000) as u32);
         FileAttr {
             size: low.size,
@@ -360,9 +415,10 @@ impl Shared {
                     },
                     0,
                     FILE_NANOS,
+                    true,
                 )
             },
-            Found::Lower(low) => self.lower_attr(id, low, generation, ws.modified(path)),
+            Found::Lower(low) => self.lower_attr(id, low, generation, ws.modified(path), ws.readonly),
             Found::Upper { .. } => {
                 if ws.readonly {
                     self.directory(id, FILE_TIME + generation, 0o555)
@@ -444,13 +500,17 @@ impl Shared {
             let (path, orphan) = ws.nodes.lock().unwrap().at(id).ok_or_else(stale)?;
             let opened = match orphan {
                 Some(Orphan::Gone) => return Err(stale()),
-                Some(Orphan::File(kept)) => self.files.get(id, write, || kept.to_path_buf()),
+                Some(Orphan::File(kept)) => {
+                    self.files
+                        .get(id, write, self.late_times, &self.dirty_mtime, || kept.to_path_buf())
+                }
                 Some(Orphan::Blob(low)) if write => {
-                    ws.materialize(&self.store, &low, &ws.orphan_path(id), true, ws.modified(&path))?;
-                    ws.nodes
-                        .lock()
-                        .unwrap()
-                        .set_orphan(id, Orphan::File(Arc::new(ws.orphan_path(id))));
+                    let _one = ws.copy.lock().unwrap();
+                    if matches!(ws.nodes.lock().unwrap().at(id), Some((_, Some(Orphan::Blob(_))))) {
+                        let p = ws.orphan_path(id);
+                        ws.materialize(&self.store, &low, &p, true, ws.modified(&path))?;
+                        ws.nodes.lock().unwrap().set_orphan(id, Orphan::File(Arc::new(p)));
+                    }
                     continue;
                 }
                 Some(Orphan::Blob(low)) => return Ok(Data::Blob(self.store.blob(&low.oid)?)),
@@ -464,7 +524,10 @@ impl Shared {
                         continue;
                     }
                     Some(Found::Lower(low)) => return Ok(Data::Blob(self.store.blob(&low.oid)?)),
-                    Some(Found::Upper { .. }) => self.files.get(id, write, || ws.real(&path)),
+                    Some(Found::Upper { .. }) => {
+                        self.files
+                            .get(id, write, self.late_times, &self.dirty_mtime, || ws.real(&path))
+                    }
                 },
             };
             match opened {
@@ -554,8 +617,13 @@ impl Mount {
         let (path, orphan) = ws.nodes.lock().unwrap().at(id).ok_or_else(stale)?;
         match orphan {
             Some(Orphan::Gone) => Err(stale()),
-            Some(Orphan::Blob(low)) => Ok(shared.lower_attr(id, &low, 0, ws.modified(&path))),
-            Some(Orphan::File(kept)) => Ok(shared.upper_attr(id, &fs::symlink_metadata(&**kept)?)),
+            Some(Orphan::Blob(low)) => Ok(shared.lower_attr(id, &low, 0, ws.modified(&path), ws.readonly)),
+            Some(Orphan::File(kept)) => {
+                if shared.late_times && shared.dirty_mtime.lock().unwrap().remove(&id) {
+                    shared.files.sync_if_open(id);
+                }
+                Ok(shared.upper_attr(id, &fs::symlink_metadata(&**kept)?))
+            }
             None => shared.stat(&ws, &path, id),
         }
     }
@@ -600,10 +668,18 @@ impl Mount {
             Some(Orphan::Gone) => return Err(stale()),
             Some(Orphan::File(kept)) => kept.to_path_buf(),
             Some(Orphan::Blob(low)) => {
-                let p = ws.orphan_path(id);
-                ws.materialize(&shared.store, &low, &p, true, ws.modified(&path))?;
-                ws.nodes.lock().unwrap().set_orphan(id, Orphan::File(Arc::new(p.clone())));
-                p
+                let _one = ws.copy.lock().unwrap();
+                let cur = ws.nodes.lock().unwrap().at(id);
+                match cur {
+                    Some((_, Some(Orphan::File(kept)))) => kept.to_path_buf(),
+                    Some((_, Some(Orphan::Blob(_)))) => {
+                        let p = ws.orphan_path(id);
+                        ws.materialize(&shared.store, &low, &p, true, ws.modified(&path))?;
+                        ws.nodes.lock().unwrap().set_orphan(id, Orphan::File(Arc::new(p.clone())));
+                        p
+                    }
+                    _ => return Err(stale()),
+                }
             }
             None => match shared.find(&ws, &path)?.0 {
                 None => return Err(Errno::ENOENT),
@@ -621,8 +697,14 @@ impl Mount {
         };
 
         if let Some(new_size) = size {
-            let f = shared.files.get(id, true, || real.clone())?;
+            let f = shared
+                .files
+                .get(id, true, shared.late_times, &shared.dirty_mtime, || real.clone())?;
             f.set_len(new_size)?;
+            if shared.late_times {
+                let _ = f.sync_all();
+                shared.dirty_mtime.lock().unwrap().remove(&id);
+            }
         }
         if let Some(m) = mode {
             fs::set_permissions(&real, fs::Permissions::from_mode(m & 0o7777))?;
@@ -650,7 +732,13 @@ impl Mount {
         Ok(shared.upper_attr(id, &fs::symlink_metadata(&real)?))
     }
 
-    fn make(&self, parent: u64, name: &[u8], dir: bool, build: impl FnOnce(&Path) -> io::Result<()>) -> Res<FileAttr> {
+    fn make(
+        &self,
+        parent: u64,
+        name: &[u8],
+        dir: bool,
+        build: impl FnOnce(&Path) -> io::Result<Option<File>>,
+    ) -> Res<FileAttr> {
         let shared = &self.0;
         if parent == 1 {
             return Err(Errno::EPERM);
@@ -663,9 +751,15 @@ impl Mount {
         let _one = ws.copy.lock().unwrap();
         let path = shared.vacant(&ws, parent, name)?;
         ws.ensure_dirs(split(&path).0)?;
-        build(&ws.real(&path))?;
+        let opened = build(&ws.real(&path))?;
         ws.view.write().unwrap().add_upper(&path, dir);
-        shared.entered(&ws, &path)
+        let attr = shared.entered(&ws, &path)?;
+        if let Some(f) = opened {
+            shared
+                .files
+                .put(attr.ino.0, f, true, shared.late_times, &shared.dirty_mtime);
+        }
+        Ok(attr)
     }
 
     fn remove(&self, parent: u64, name: &[u8], dir: bool) -> Res<()> {
@@ -705,7 +799,7 @@ impl Mount {
             Found::Upper { under, .. } => {
                 let real = ws.real(&path);
                 let kept = match ws.nodes.lock().unwrap().peek(&path) {
-                    Some(id) if !dir => Some(Arc::new(orphan_beside(&real, id))),
+                    Some(id) if !dir => Some(Arc::new(ws.orphan_path(id))),
                     _ => None,
                 };
                 match &kept {
@@ -774,7 +868,10 @@ impl Mount {
         }
         let covered = |f: &Found| matches!(f, Found::Lower(_) | Found::Upper { under: Some(_), .. });
         if moves_dir {
-            if !matches!(source, Found::Upper { dir: true, under: None }) || crate::workspace::within(&to, &from) {
+            if crate::workspace::within(&to, &from) {
+                return Err(Errno::EINVAL);
+            }
+            if !matches!(source, Found::Upper { dir: true, under: None }) {
                 return Err(Errno::EXDEV);
             }
             if let Some(target) = &target {
@@ -805,16 +902,22 @@ impl Mount {
         ws.ensure_dirs(split(&to).0)?;
         let replaced = match (&target, ws.nodes.lock().unwrap().peek(&to)) {
             (Some(Found::Upper { .. }), Some(id)) => {
-                let kept = Arc::new(orphan_beside(&ws.real(&to), id));
+                let kept = Arc::new(ws.orphan_path(id));
                 fs::rename(ws.real(&to), &**kept)?;
                 Some(Orphan::File(kept))
             }
             (Some(Found::Lower(low)), _) => Some(Orphan::Blob(*low)),
             _ => None,
         };
-        match &source {
-            Found::Lower(low) => ws.materialize(&shared.store, low, &ws.real(&to), false, ws.modified(&from))?,
-            _ => fs::rename(ws.real(&from), ws.real(&to))?,
+        let move_res = match &source {
+            Found::Lower(low) => ws.materialize(&shared.store, low, &ws.real(&to), false, ws.modified(&from)),
+            _ => fs::rename(ws.real(&from), ws.real(&to)),
+        };
+        if let Err(e) = move_res {
+            if let Some(Orphan::File(ref kept)) = replaced {
+                let _ = fs::rename(&**kept, ws.real(&to));
+            }
+            return Err(e.into());
         }
         let mut view = ws.view.write().unwrap();
         view.remove_upper(&from);
@@ -959,6 +1062,7 @@ impl Filesystem for Mount {
         let Ok(ws) = self.0.workspace(id.0) else { return };
         let forgotten = ws.nodes.lock().unwrap().forget(id.0, count);
         if let Some(orphan) = forgotten {
+            self.0.dirty_mtime.lock().unwrap().remove(&id.0);
             self.0.files.close(id.0);
             if let Some(Orphan::File(kept)) = orphan {
                 let _ = fs::remove_file(&**kept);
@@ -1021,7 +1125,10 @@ impl Filesystem for Mount {
         let made = self.make(parent.0, name.as_bytes(), false, |real| {
             let path = CString::new(real.as_os_str().as_bytes())?;
             match unsafe { libc::mknod(path.as_ptr(), mode, libc::dev_t::from(device)) } {
-                0 => Ok(()),
+                0 => {
+                    let _ = fs::set_permissions(real, fs::Permissions::from_mode(mode & 0o7777));
+                    Ok(None)
+                }
                 _ => Err(io::Error::last_os_error()),
             }
         });
@@ -1031,7 +1138,9 @@ impl Filesystem for Mount {
     fn mkdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, mode: u32, _umask: u32, reply: ReplyEntry) {
         self.0.count(Count::Change);
         let made = self.make(parent.0, name.as_bytes(), true, |real| {
-            fs::DirBuilder::new().mode(mode & 0o7777).create(real)
+            fs::DirBuilder::new().mode(mode & 0o7777).create(real)?;
+            let _ = fs::set_permissions(real, fs::Permissions::from_mode(mode & 0o7777));
+            Ok(None)
         });
         answer!(made, reply, |a| reply.entry(&KEEP, &a, Generation(0)))
     }
@@ -1049,7 +1158,8 @@ impl Filesystem for Mount {
     fn symlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, target: &Path, reply: ReplyEntry) {
         self.0.count(Count::Change);
         let made = self.make(parent.0, name.as_bytes(), false, |real| {
-            std::os::unix::fs::symlink(target, real)
+            std::os::unix::fs::symlink(target, real)?;
+            Ok(None)
         });
         answer!(made, reply, |a| reply.entry(&KEEP, &a, Generation(0)))
     }
@@ -1216,23 +1326,18 @@ impl Filesystem for Mount {
         reply: ReplyCreate,
     ) {
         self.0.count(Count::Change);
-        let mut created = None;
         let made = self.make(parent.0, name.as_bytes(), false, |real| {
-            created = Some(
-                OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .mode(mode & 0o7777)
-                    .open(real)?,
-            );
-            Ok(())
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(mode & 0o7777)
+                .open(real)?;
+            let _ = f.set_permissions(fs::Permissions::from_mode(mode & 0o7777));
+            Ok(Some(f))
         });
         match made {
             Ok(attr) => {
-                if let Some(f) = created {
-                    self.0.files.put(attr.ino.0, f, true);
-                }
                 reply.created(&KEEP, &attr, Generation(0), FileHandle(0), FopenFlags::empty());
             }
             Err(e) => reply.error(e),

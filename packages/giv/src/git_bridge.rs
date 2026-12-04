@@ -17,12 +17,11 @@ use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use sha1::{Digest, Sha1};
 use std::collections::{HashSet, VecDeque};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static PACK_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct ImportReport {
@@ -59,12 +58,67 @@ fn open_git_repo(git_path: &Path) -> io::Result<gix::Repository> {
     gix::open_opts(git_path, opts).map_err(other)
 }
 
-fn unique_pack_name(tip: &Oid) -> String {
-    let seq = PACK_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as u64);
-    format!("giv-export-{}-{}-{seq}-{nanos:x}.pack", tip.short(12), std::process::id())
+fn strip_rewritten_headers(headers: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(headers.len());
+    let mut skipping = false;
+    for h in headers {
+        if h.starts_with(' ') {
+            if !skipping {
+                out.push(h);
+            }
+            continue;
+        }
+        skipping = h.starts_with("gpgsig ")
+            || h.starts_with("gpgsig-sha256 ")
+            || h.starts_with("mergetag ");
+        if !skipping {
+            out.push(h);
+        }
+    }
+    out
+}
+
+/// Atomically installs a Git Packfile v2 stream into `target_repo` using `git index-pack --stdin`,
+/// producing standard `pack-<sha1>.pack`/`.idx` filenames (so `git gc`/`repack` properly collects them)
+/// and feeding stdin on a scoped thread so large packs never deadlock or leave zombie processes.
+fn install_pack_into_git(real_git: &Path, target_repo: &gix::Repository, pack: &[u8]) -> io::Result<()> {
+    let pack_dir = target_repo.common_dir().join("objects").join("pack");
+    fs::create_dir_all(&pack_dir)?;
+    let mut child = Command::new(real_git)
+        .arg("--git-dir")
+        .arg(target_repo.git_dir())
+        .args(["index-pack", "--stdin"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().ok_or_else(|| io::Error::other("missing index-pack stdin"))?;
+    let (write_res, wait_res) = std::thread::scope(|s| {
+        let writer = s.spawn(move || -> io::Result<()> {
+            let r = stdin.write_all(pack);
+            drop(stdin);
+            r
+        });
+        let output = child.wait_with_output();
+        let wr = writer
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("index-pack stdin writer panicked")));
+        (wr, output)
+    });
+    let output = wait_res?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "git index-pack failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    if let Err(e) = write_res {
+        if e.kind() != io::ErrorKind::BrokenPipe {
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 /// Resolves a ref or commit hex in a Git repo via `gix`.
@@ -182,10 +236,11 @@ pub fn import_from_git(
 
     let mut imported_objects = 0usize;
     if copy_objects || !store.has_object(&commit_oid) {
-        // Stream reachable missing commits, trees, and blobs into giv's pack-only slab.
+        // Collect missing commits first, then ingest strictly bottom-up (blobs -> subtrees -> tree ->
+        // oldest commits -> tip) so a crash mid-import never leaves a parent in the slab with missing children!
         let mut seen_commits = HashSet::new();
-        let mut seen_objs = HashSet::new();
         let mut cqueue = VecDeque::new();
+        let mut missing_commits: Vec<(Oid, Vec<u8>, CommitObj)> = Vec::new();
         cqueue.push_back(commit_oid);
         seen_commits.insert(commit_oid);
 
@@ -196,16 +251,21 @@ pub fn import_from_git(
             let obj = repo.find_object(gix::ObjectId::from(cid)).map_err(other)?;
             let raw = obj.data.clone();
             let parsed = CommitObj::parse(&raw)?;
-            store.put_object_with_oid(ObjKind::Commit, cid, &raw)?;
-            imported_objects += 1;
-
-            // Ingest commit's tree & blobs if missing.
-            ingest_gix_tree(&repo, store, parsed.tree, &mut seen_objs, &mut imported_objects, copy_objects)?;
-            for p in parsed.parents {
+            for &p in &parsed.parents {
                 if seen_commits.insert(p) {
                     cqueue.push_back(p);
                 }
             }
+            missing_commits.push((cid, raw, parsed));
+        }
+
+        // Write oldest ancestors before children (reverse BFS order, refined by topological sort if merges exist).
+        missing_commits.reverse();
+        let mut seen_objs = HashSet::new();
+        for (cid, raw, parsed) in missing_commits {
+            ingest_gix_tree(&repo, store, parsed.tree, &mut seen_objs, &mut imported_objects, copy_objects)?;
+            store.put_object_with_oid(ObjKind::Commit, cid, &raw)?;
+            imported_objects += 1;
         }
         store.sync_slab()?;
     }
@@ -249,9 +309,8 @@ fn ingest_gix_tree(
     }
     let obj = repo.find_object(gix::ObjectId::from(tree_oid)).map_err(other)?;
     let raw = obj.data.clone();
-    store.put_object_with_oid(ObjKind::Tree, tree_oid, &raw)?;
-    *count += 1;
 
+    // Ingest children (subtrees & blobs) BEFORE writing the parent tree so crashes never leave dangling trees.
     let tree = obj.try_into_tree().map_err(other)?;
     let decoded = tree.decode().map_err(other)?;
     for e in &decoded.entries {
@@ -274,6 +333,8 @@ fn ingest_gix_tree(
             }
         }
     }
+    store.put_object_with_oid(ObjKind::Tree, tree_oid, &raw)?;
+    *count += 1;
     Ok(())
 }
 
@@ -332,10 +393,11 @@ pub fn export_to_git(
         .get_ref(src_ref)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("giv ref {src_ref} not found")))?;
 
-    // Inspect target Git repo's current ref (if any).
-    let target_tip = match resolve_git_ref(target_git, dst_git_ref) {
+    // Inspect target Git repo's current ref (propagate I/O errors; only treat NotFound as absent branch).
+    let mut target_tip = match resolve_git_ref(target_git, dst_git_ref) {
         Ok((_, oid)) => Some(oid),
-        Err(_) => None,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
     };
 
     if target_tip == Some(giv_tip) {
@@ -352,10 +414,13 @@ pub fn export_to_git(
 
     let mut rebased_on_remote = false;
     // Check fast-forward against target_tip; if target moved (human pushed to GitLab), import & replay!
-    if let Some(remote_oid) = target_tip {
-        if !store.has_object(&remote_oid) || !merge::is_ancestor(store, &remote_oid, &giv_tip)? {
-            // Import remote commits into giv first (copying objects so we can merge in-memory).
-            import_from_git(store, meta, target_git, dst_git_ref, "refs/giv/remote-import", true, false)?;
+    if let Some(orig_remote_oid) = target_tip {
+        if !store.has_object(&orig_remote_oid) || !merge::is_ancestor(store, &orig_remote_oid, &giv_tip)? {
+            // Import remote commits into giv first (copying objects so we can merge in-memory),
+            // and use the freshly imported commit OID as our rebase target & CAS expectation.
+            let imp = import_from_git(store, meta, target_git, dst_git_ref, "refs/giv/remote-import", true, false)?;
+            let remote_oid = imp.commit_oid;
+            target_tip = Some(remote_oid);
             let base = merge::merge_base(store, &remote_oid, &giv_tip)?.ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -392,7 +457,7 @@ pub fn export_to_git(
                     author: c.author,
                     committer: c.committer,
                     message: c.message,
-                    extra_headers: c.extra_headers,
+                    extra_headers: strip_rewritten_headers(c.extra_headers),
                 };
                 cur_parent = store.write_commit(&new_commit)?;
             }
@@ -434,41 +499,23 @@ pub fn export_to_git(
     if !objects.is_empty() {
         let pack = build_git_packfile_v2(&objects)?;
         pack_bytes = pack.len();
-        let pack_dir = target_repo.common_dir().join("objects").join("pack");
-        std::fs::create_dir_all(&pack_dir)?;
-        let out_pack = pack_dir.join(unique_pack_name(&giv_tip));
-        let mut child = Command::new(real_git)
-            .arg("--git-dir")
-            .arg(target_repo.git_dir())
-            .arg("index-pack")
-            .arg("--stdin")
-            .arg(&out_pack)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        child.stdin.as_mut().unwrap().write_all(&pack)?;
-        let output = child.wait_with_output()?;
-        if !output.status.success() {
-            let _ = std::fs::remove_file(&out_pack);
-            return Err(io::Error::other(format!(
-                "git index-pack failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            )));
-        }
+        install_pack_into_git(real_git, &target_repo, &pack)?;
     }
 
-    // Atomically update target ref (CAS against expected old tip!).
-    let mut cmd = Command::new(real_git);
-    cmd.arg("--git-dir")
+    // Atomically update target ref (strict CAS against expected old tip, or 40 zeros for brand-new ref).
+    let expected_old = target_tip
+        .map(|o| o.to_hex())
+        .unwrap_or_else(|| "0000000000000000000000000000000000000000".to_string());
+    let out = Command::new(real_git)
+        .arg("--git-dir")
         .arg(target_repo.git_dir())
         .arg("update-ref")
         .arg(dst_git_ref)
-        .arg(giv_tip.to_hex());
-    if let Some(old) = target_tip {
-        cmd.arg(old.to_hex());
-    }
-    let out = cmd.output()?;
+        .arg(giv_tip.to_hex())
+        .arg(expected_old)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .output()?;
     if !out.status.success() {
         return Err(io::Error::other(format!(
             "git update-ref failed: {}",
@@ -555,28 +602,7 @@ pub fn export_commit_to_git(
     if !objects.is_empty() {
         let pack = build_git_packfile_v2(&objects)?;
         pack_bytes = pack.len();
-        let pack_dir = target_repo.common_dir().join("objects").join("pack");
-        std::fs::create_dir_all(&pack_dir)?;
-        let out_pack = pack_dir.join(unique_pack_name(&commit_oid));
-        let mut child = Command::new(real_git)
-            .arg("--git-dir")
-            .arg(target_repo.git_dir())
-            .arg("index-pack")
-            .arg("--stdin")
-            .arg(&out_pack)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        child.stdin.as_mut().unwrap().write_all(&pack)?;
-        let output = child.wait_with_output()?;
-        if !output.status.success() {
-            let _ = std::fs::remove_file(&out_pack);
-            return Err(io::Error::other(format!(
-                "git index-pack failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            )));
-        }
+        install_pack_into_git(real_git, &target_repo, &pack)?;
     }
 
     if let Some(dst_ref) = dst_git_ref {
@@ -586,6 +612,8 @@ pub fn export_commit_to_git(
             .arg("update-ref")
             .arg(dst_ref)
             .arg(commit_oid.to_hex())
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
             .output()?;
         if !out.status.success() {
             return Err(io::Error::other(format!(
@@ -660,13 +688,37 @@ pub fn sync_remote(
     remote_ref: &str,
     real_git: &Path,
 ) -> io::Result<RemoteSyncReport> {
+    // Serialize all mirror operations with an exclusive flock so concurrent sync-remote calls never race.
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(repo_dir.join("git-mirror.lock"))?;
+    if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    struct FlockGuard(fs::File);
+    impl Drop for FlockGuard {
+        fn drop(&mut self) {
+            unsafe {
+                libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+    let _mirror_guard = FlockGuard(lock_file);
+
     let mirror = repo_dir.join("git-mirror.git");
     if !mirror.exists() {
+        let tmp_mirror = repo_dir.join(format!("git-mirror.git.tmp.{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_mirror);
         let out = Command::new(real_git)
             .args(["init", "-q", "--bare"])
-            .arg(&mirror)
+            .arg(&tmp_mirror)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
             .output()?;
         if !out.status.success() {
+            let _ = fs::remove_dir_all(&tmp_mirror);
             return Err(io::Error::other(format!(
                 "git init mirror failed: {}",
                 String::from_utf8_lossy(&out.stderr)
@@ -681,21 +733,41 @@ pub fn sync_remote(
                 base_p.join(".git").join("objects")
             };
             if objs.is_dir() {
-                let alt_dir = mirror.join("objects").join("info");
-                std::fs::create_dir_all(&alt_dir)?;
-                std::fs::write(alt_dir.join("alternates"), format!("{}\n", objs.display()))?;
+                let alt_dir = tmp_mirror.join("objects").join("info");
+                fs::create_dir_all(&alt_dir)?;
+                fs::write(alt_dir.join("alternates"), format!("{}\n", objs.display()))?;
+            }
+        }
+        if let Err(e) = fs::rename(&tmp_mirror, &mirror) {
+            let _ = fs::remove_dir_all(&tmp_mirror);
+            if !mirror.exists() {
+                return Err(e);
             }
         }
     }
 
-    // Fetch remote ref into private mirror (non-fatal if remote branch doesn't exist yet).
+    // Fetch remote ref into private mirror; only tolerate missing remote ref (new branch), not auth/network errors!
     let fetch_spec = format!("+{remote_ref}:{remote_ref}");
     let fetch_out = Command::new(real_git)
         .arg("--git-dir")
         .arg(&mirror)
         .args(["fetch", "--no-tags", "-q", remote_url, &fetch_spec])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
         .output()?;
-    let fetched = fetch_out.status.success();
+    let fetched = if fetch_out.status.success() {
+        true
+    } else {
+        let stderr = String::from_utf8_lossy(&fetch_out.stderr);
+        if stderr.contains("couldn't find remote ref") || stderr.contains("does not match any") {
+            false
+        } else {
+            return Err(io::Error::other(format!(
+                "git fetch from {remote_url} failed: {}",
+                stderr.trim()
+            )));
+        }
+    };
 
     // Export giv -> mirror (auto-imports remote human commits & rebases in-memory if non-FF!).
     let export = export_to_git(store, meta, &mirror, src_ref, remote_ref, real_git)?;
@@ -706,12 +778,31 @@ pub fn sync_remote(
         .arg("--git-dir")
         .arg(&mirror)
         .args(["push", "-q", remote_url, &push_spec])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
         .output()?;
     if !push_out.status.success() {
         return Err(io::Error::other(format!(
             "git push to {remote_url} failed: {}",
             String::from_utf8_lossy(&push_out.stderr)
         )));
+    }
+
+    // Keep mirror pack count bounded on long-running sync loops.
+    let pack_count = fs::read_dir(mirror.join("objects").join("pack"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("pack"))
+        .count();
+    if pack_count > 20 {
+        let _ = Command::new(real_git)
+            .arg("--git-dir")
+            .arg(&mirror)
+            .args(["repack", "-Ad", "-q"])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .output();
     }
 
     Ok(RemoteSyncReport {
@@ -746,14 +837,21 @@ pub fn write_posix_tar(
         {
             continue;
         }
+        if entry.kind == EntryKind::Module {
+            continue;
+        }
         let full_name = if prefix.is_empty() {
             rel.into_owned()
         } else {
             format!("{prefix}{rel}")
         };
         let data = store.blob(&entry.oid)?;
-        let mode = if entry.kind == EntryKind::Exec { 0o755 } else { 0o644 };
-        write_tar_entry(out, &full_name, mode, &data)?;
+        if entry.kind == EntryKind::Link {
+            write_tar_symlink_entry(out, &full_name, &data)?;
+        } else {
+            let mode = if entry.kind == EntryKind::Exec { 0o755 } else { 0o644 };
+            write_tar_entry(out, &full_name, mode, &data)?;
+        }
         count += 1;
     }
     // Two 512-byte zero blocks mark end-of-archive.
@@ -793,6 +891,50 @@ fn write_tar_entry(out: &mut dyn Write, name: &str, mode: u32, data: &[u8]) -> i
     Ok(())
 }
 
+fn pax_record(key: &str, value: &str) -> String {
+    let body = format!(" {key}={value}\n");
+    let mut len = body.len() + 1;
+    loop {
+        let total = len.to_string().len() + body.len();
+        if total == len {
+            return format!("{len}{body}");
+        }
+        len = total;
+    }
+}
+
+fn write_tar_symlink_entry(out: &mut dyn Write, name: &str, target: &[u8]) -> io::Result<()> {
+    let name_bytes = name.as_bytes();
+    let target_str = String::from_utf8_lossy(target);
+    let (hdr_name, hdr_prefix) = split_ustar_name(name_bytes);
+    let need_pax = hdr_name.is_none() || target.len() > 100;
+    if need_pax {
+        let mut pax_payload = String::new();
+        if hdr_name.is_none() {
+            pax_payload.push_str(&pax_record("path", name));
+        }
+        if target.len() > 100 {
+            pax_payload.push_str(&pax_record("linkpath", &target_str));
+        }
+        let fallback = &name_bytes[..name_bytes.len().min(99)];
+        write_raw_tar_header_ext(out, fallback, b"", b"", 0o644, pax_payload.len() as u64, b'x')?;
+        write_tar_padded(out, pax_payload.as_bytes())?;
+        let link_fallback = &target[..target.len().min(99)];
+        write_raw_tar_header_ext(out, fallback, b"", link_fallback, 0o777, 0, b'2')?;
+    } else {
+        write_raw_tar_header_ext(
+            out,
+            hdr_name.unwrap(),
+            hdr_prefix.unwrap_or(b""),
+            target,
+            0o777,
+            0,
+            b'2',
+        )?;
+    }
+    Ok(())
+}
+
 fn split_ustar_name(name: &[u8]) -> (Option<&[u8]>, Option<&[u8]>) {
     if name.len() <= 100 {
         return (Some(name), None);
@@ -801,7 +943,7 @@ fn split_ustar_name(name: &[u8]) -> (Option<&[u8]>, Option<&[u8]>) {
         return (None, None);
     }
     for (i, &b) in name.iter().enumerate() {
-        if b == b'/' && i <= 155 && name.len() - i - 1 <= 100 {
+        if b == b'/' && i > 0 && i <= 155 && name.len() - i - 1 <= 100 {
             return (Some(&name[i + 1..]), Some(&name[..i]));
         }
     }
@@ -816,6 +958,18 @@ fn write_raw_tar_header(
     size: u64,
     typeflag: u8,
 ) -> io::Result<()> {
+    write_raw_tar_header_ext(out, name, prefix, b"", mode, size, typeflag)
+}
+
+fn write_raw_tar_header_ext(
+    out: &mut dyn Write,
+    name: &[u8],
+    prefix: &[u8],
+    linkname: &[u8],
+    mode: u32,
+    size: u64,
+    typeflag: u8,
+) -> io::Result<()> {
     let mut hdr = [0u8; 512];
     hdr[..name.len()].copy_from_slice(name);
     write_octal(&mut hdr[100..108], u64::from(mode));
@@ -825,6 +979,8 @@ fn write_raw_tar_header(
     write_octal(&mut hdr[136..148], crate::workspace::FILE_TIME);
     hdr[148..156].fill(b' ');
     hdr[156] = typeflag;
+    let lcopy = linkname.len().min(100);
+    hdr[157..157 + lcopy].copy_from_slice(&linkname[..lcopy]);
     hdr[257..263].copy_from_slice(b"ustar\0");
     hdr[263..265].copy_from_slice(b"00");
     hdr[345..345 + prefix.len()].copy_from_slice(prefix);

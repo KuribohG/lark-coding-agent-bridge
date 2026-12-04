@@ -181,7 +181,30 @@ pub fn run_git_shim(args: &[String]) -> ! {
     // Special case: `git init` inside any subdir (e.g. test fixtures in build/ or .scratch/)
     // passes through to real git; only `git init` directly on the giv workspace root is blocked.
     if sub == "init" {
-        let target_path = match rest.iter().find(|a| !a.starts_with('-')) {
+        let mut target_arg: Option<&str> = None;
+        let mut j = 0;
+        let mut after_dd = false;
+        while j < rest.len() {
+            let a = rest[j].as_str();
+            if after_dd {
+                target_arg = Some(a);
+                break;
+            }
+            match a {
+                "--" => after_dd = true,
+                "-b" | "--initial-branch" | "--template" | "--separate-git-dir" | "--shared"
+                | "--object-format" | "--ref-format" => {
+                    j += 1; // skip flag value so `git init -b main` doesn't treat `main` as directory!
+                }
+                _ if a.starts_with('-') => {}
+                _ => {
+                    target_arg = Some(a);
+                    break;
+                }
+            }
+            j += 1;
+        }
+        let target_path = match target_arg {
             Some(t) if Path::new(t).is_absolute() => PathBuf::from(t),
             Some(t) => eff_cwd.join(t),
             None => eff_cwd.clone(),
@@ -299,7 +322,7 @@ fn resolve_git_common_dir(marker: &WorkspaceMarker) -> String {
 }
 
 fn handle_rev_parse(ws_root: &Path, rel_prefix: &str, marker: &WorkspaceMarker, args: &[String]) -> i32 {
-    let mut short = false;
+    let mut short_len: Option<usize> = None;
     let mut verify = false;
     let mut quiet = false;
     let mut abbrev_ref = false;
@@ -308,8 +331,11 @@ fn handle_rev_parse(ws_root: &Path, rel_prefix: &str, marker: &WorkspaceMarker, 
 
     for a in args {
         match a.as_str() {
-            "--short" => short = true,
-            _ if a.starts_with("--short=") => short = true,
+            "--short" => short_len = Some(7),
+            _ if a.starts_with("--short=") => {
+                let n = a["--short=".len()..].parse::<usize>().unwrap_or(7).clamp(4, 40);
+                short_len = Some(n);
+            }
             "--verify" => verify = true,
             "-q" | "--quiet" => quiet = true,
             "--abbrev-ref" => abbrev_ref = true,
@@ -336,8 +362,8 @@ fn handle_rev_parse(ws_root: &Path, rel_prefix: &str, marker: &WorkspaceMarker, 
         ) {
             Ok(v) => {
                 let oid = v["oid"].as_str().unwrap_or("");
-                if short && oid.len() >= 7 {
-                    outputs.push(oid[..7].to_string());
+                if let Some(n) = short_len {
+                    outputs.push(oid[..oid.len().min(n)].to_string());
                 } else {
                     outputs.push(oid.to_string());
                 }
@@ -417,12 +443,16 @@ fn handle_status(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) ->
     if porcelain {
         let mut out = io::stdout().lock();
         for e in filtered {
-            let code = match e["kind"].as_str().unwrap_or("") {
-                "modified" => " M",
-                "added" => "A ",
-                "deleted" => " D",
-                "untracked" => "??",
-                _ => "  ",
+            let code = if e["ignored"].as_bool() == Some(true) {
+                "!!"
+            } else {
+                match e["kind"].as_str().unwrap_or("") {
+                    "modified" => " M",
+                    "added" => "A ",
+                    "deleted" => " D",
+                    "untracked" => "??",
+                    _ => "  ",
+                }
             };
             let p = e["path"].as_str().unwrap_or("");
             if nul {
@@ -451,16 +481,24 @@ fn handle_diff(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i
     let mut nul = false;
     let mut quiet = false;
     let mut exit_code = false;
+    let mut cached = false;
     let mut revs = Vec::new();
     let mut paths = Vec::new();
     let mut after_dd = false;
+    let mut triple_dot: Option<(String, String)> = None;
 
-    for a in args {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
         if after_dd {
-            paths.push(qualify_path(rel_prefix, a));
+            let qp = qualify_path(rel_prefix, a);
+            if !qp.is_empty() && qp != "." {
+                paths.push(qp);
+            }
+            i += 1;
             continue;
         }
-        match a.as_str() {
+        match a {
             "--" => after_dd = true,
             "--name-only" => mode = "name_only",
             "--name-status" => mode = "name_status",
@@ -472,19 +510,68 @@ fn handle_diff(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i
                 exit_code = true;
             }
             "--exit-code" => exit_code = true,
-            "--no-renames" | "--cached" | "--staged" | "--no-ext-diff" | "--color=never" | "--no-color" => {}
+            "--cached" | "--staged" => cached = true,
+            "-U" | "--unified" | "--diff-filter" | "--src-prefix" | "--dst-prefix" | "-l" | "-O"
+            | "-S" | "-G" | "--output" => {
+                i += 1; // skip flag value
+            }
+            "--no-renames" | "--no-ext-diff" | "--color=never" | "--no-color" => {}
             _ if a.starts_with('-') => {}
             tok => {
                 if let Some((a_rev, b_rev)) = tok.split_once("...") {
-                    revs.push(a_rev.to_string());
-                    revs.push(if b_rev.is_empty() { "HEAD".into() } else { b_rev.to_string() });
+                    let left = if a_rev.is_empty() { "HEAD".into() } else { a_rev.to_string() };
+                    let right = if b_rev.is_empty() { "HEAD".into() } else { b_rev.to_string() };
+                    triple_dot = Some((left, right));
                 } else if let Some((a_rev, b_rev)) = tok.split_once("..") {
                     revs.push(if a_rev.is_empty() { "HEAD".into() } else { a_rev.to_string() });
                     revs.push(if b_rev.is_empty() { "HEAD".into() } else { b_rev.to_string() });
+                } else if paths.is_empty() && revs.len() < 2 {
+                    // Disambiguate `<rev>` vs `<path>` when `--` is omitted (e.g. `git diff README.md`).
+                    if call(
+                        marker,
+                        json!({ "op": "resolve_rev", "workspace": marker.workspace, "rev": tok }),
+                    )
+                    .is_ok()
+                    {
+                        revs.push(tok.to_string());
+                    } else {
+                        let qp = qualify_path(rel_prefix, tok);
+                        if !qp.is_empty() && qp != "." {
+                            paths.push(qp);
+                        }
+                    }
                 } else {
-                    revs.push(tok.to_string());
+                    let qp = qualify_path(rel_prefix, tok);
+                    if !qp.is_empty() && qp != "." {
+                        paths.push(qp);
+                    }
                 }
             }
+        }
+        i += 1;
+    }
+
+    // giv has no separate staging area: `git diff --cached` with no explicit rev is always empty.
+    if cached && revs.is_empty() && triple_dot.is_none() {
+        return 0;
+    }
+
+    if let Some((left, right)) = triple_dot {
+        // `A...B` diffs `merge-base(A, B)` against `B` (exact Git semantics).
+        let mb_resp = match call(
+            marker,
+            json!({ "op": "merge_base", "workspace": marker.workspace, "a": left, "b": right }),
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("fatal: {e}");
+                return 128;
+            }
+        };
+        if let Some(mb) = mb_resp["merge_base"].as_str() {
+            revs = vec![mb.to_string(), right];
+        } else {
+            revs = vec![left, right];
         }
     }
 
@@ -533,10 +620,12 @@ fn handle_diff(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i
 
 fn handle_ls_files(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i32 {
     let mut nul = false;
+    let mut cached = false;
     let mut others = false;
     let mut exclude_std = false;
     let mut modified = false;
     let mut deleted = false;
+    let mut full_name = false;
     let mut paths = Vec::new();
     let mut after_dd = false;
 
@@ -548,11 +637,24 @@ fn handle_ls_files(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) 
         match a.as_str() {
             "--" => after_dd = true,
             "-z" => nul = true,
+            "-c" | "--cached" => cached = true,
             "-o" | "--others" => others = true,
             "--exclude-standard" => exclude_std = true,
             "-m" | "--modified" => modified = true,
             "-d" | "--deleted" => deleted = true,
-            "-c" | "--cached" | "--full-name" => {}
+            "--full-name" => full_name = true,
+            _ if a.starts_with('-') && !a.starts_with("--") && a.len() > 2 => {
+                for ch in a[1..].chars() {
+                    match ch {
+                        'z' => nul = true,
+                        'c' => cached = true,
+                        'o' => others = true,
+                        'm' => modified = true,
+                        'd' => deleted = true,
+                        _ => {}
+                    }
+                }
+            }
             _ if a.starts_with('-') => {}
             p => paths.push(qualify_path(rel_prefix, p)),
         }
@@ -566,6 +668,7 @@ fn handle_ls_files(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) 
         json!({
             "op": "ls_files",
             "workspace": marker.workspace,
+            "cached": cached,
             "others": others,
             "exclude_standard": exclude_std,
             "modified": modified,
@@ -584,7 +687,7 @@ fn handle_ls_files(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) 
     if let Some(arr) = resp["files"].as_array() {
         for f in arr {
             let p = f.as_str().unwrap_or("");
-            let disp = if !rel_prefix.is_empty() {
+            let disp = if !full_name && !rel_prefix.is_empty() {
                 p.strip_prefix(&format!("{rel_prefix}/")).unwrap_or(p)
             } else {
                 p
@@ -615,7 +718,10 @@ fn handle_log(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i3
     while i < args.len() {
         let a = args[i].as_str();
         if after_dd {
-            paths.push(qualify_path(rel_prefix, a));
+            let qp = qualify_path(rel_prefix, a);
+            if !qp.is_empty() && qp != "." {
+                paths.push(qp);
+            }
             i += 1;
             continue;
         }
@@ -629,6 +735,25 @@ fn handle_log(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i3
                     limit = v;
                     i += 1;
                 }
+            }
+            "--format" | "--pretty" => {
+                if let Some(v) = args.get(i + 1) {
+                    if v == "oneline" {
+                        oneline = true;
+                    } else {
+                        format = Some(v.strip_prefix("format:").unwrap_or(v).to_string());
+                    }
+                    i += 1;
+                }
+            }
+            "--diff-filter" => {
+                if let Some(v) = args.get(i + 1) {
+                    diff_filter = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "--since" | "--until" | "--after" | "--before" | "--author" | "--grep" | "--skip" => {
+                i += 1;
             }
             _ if a.starts_with("-n") => {
                 if let Ok(v) = a[2..].parse() {
@@ -663,8 +788,21 @@ fn handle_log(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i3
                         stop = Some(s.to_string());
                     }
                     rev = if e.is_empty() { "HEAD".into() } else { e.to_string() };
-                } else {
+                } else if let Some(excluded) = tok.strip_prefix('^') {
+                    stop = Some(excluded.to_string());
+                } else if paths.is_empty()
+                    && call(
+                        marker,
+                        json!({ "op": "resolve_rev", "workspace": marker.workspace, "rev": tok }),
+                    )
+                    .is_ok()
+                {
                     rev = tok.to_string();
+                } else {
+                    let qp = qualify_path(rel_prefix, tok);
+                    if !qp.is_empty() && qp != "." {
+                        paths.push(qp);
+                    }
                 }
             }
         }
@@ -720,33 +858,157 @@ fn handle_log(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i3
     0
 }
 
+fn parse_identity(raw: &str) -> (&str, &str, &str) {
+    let (name, rest) = match raw.split_once('<') {
+        Some((n, r)) => (n.trim(), r),
+        None => (raw.trim(), ""),
+    };
+    let (email, tail) = match rest.split_once('>') {
+        Some((e, t)) => (e.trim(), t.trim()),
+        None => ("", ""),
+    };
+    let ts = tail.split_whitespace().next().unwrap_or("0");
+    (name, email, ts)
+}
+
+/// Single-pass `%` commit format renderer (immune to format-string injection when subject/message contains `%H`).
 fn format_commit_line(fmt: &str, c: &Value) -> String {
     let oid = c["oid"].as_str().unwrap_or("");
     let tree = c["tree"].as_str().unwrap_or("");
     let subject = c["subject"].as_str().unwrap_or("");
     let message = c["message"].as_str().unwrap_or("");
-    let author = c["author"].as_str().unwrap_or("");
-    let author_name = author.split('<').next().unwrap_or(author).trim();
-    fmt.replace("%H", oid)
-        .replace("%h", &oid[..oid.len().min(7)])
-        .replace("%T", tree)
-        .replace("%s", subject)
-        .replace("%B", message)
-        .replace("%an", author_name)
+    let body = message
+        .split_once("\n\n")
+        .map(|(_, b)| b)
+        .unwrap_or("");
+    let parents: Vec<&str> = c["parents"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let (an, ae, at) = parse_identity(c["author"].as_str().unwrap_or(""));
+    let (cn, ce, ct) = parse_identity(c["committer"].as_str().unwrap_or(""));
+
+    let mut out = String::with_capacity(fmt.len() + 64);
+    let bytes = fmt.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'%' => {
+                    out.push('%');
+                    i += 2;
+                }
+                b'H' => {
+                    out.push_str(oid);
+                    i += 2;
+                }
+                b'h' => {
+                    out.push_str(&oid[..oid.len().min(7)]);
+                    i += 2;
+                }
+                b'T' => {
+                    out.push_str(tree);
+                    i += 2;
+                }
+                b'P' => {
+                    out.push_str(&parents.join(" "));
+                    i += 2;
+                }
+                b's' => {
+                    out.push_str(subject);
+                    i += 2;
+                }
+                b'B' => {
+                    out.push_str(message);
+                    i += 2;
+                }
+                b'b' => {
+                    out.push_str(body);
+                    i += 2;
+                }
+                b'n' => {
+                    out.push('\n');
+                    i += 2;
+                }
+                b'a' if i + 2 < bytes.len() => match bytes[i + 2] {
+                    b'n' => {
+                        out.push_str(an);
+                        i += 3;
+                    }
+                    b'e' => {
+                        out.push_str(ae);
+                        i += 3;
+                    }
+                    b't' => {
+                        out.push_str(at);
+                        i += 3;
+                    }
+                    _ => {
+                        out.push('%');
+                        i += 1;
+                    }
+                },
+                b'c' if i + 2 < bytes.len() => match bytes[i + 2] {
+                    b'n' => {
+                        out.push_str(cn);
+                        i += 3;
+                    }
+                    b'e' => {
+                        out.push_str(ce);
+                        i += 3;
+                    }
+                    b't' => {
+                        out.push_str(ct);
+                        i += 3;
+                    }
+                    _ => {
+                        out.push('%');
+                        i += 1;
+                    }
+                },
+                _ => {
+                    out.push('%');
+                    i += 1;
+                }
+            }
+        } else {
+            let ch = fmt[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
 }
 
 fn handle_show(marker: &WorkspaceMarker, args: &[String]) -> i32 {
     let mut format: Option<String> = None;
     let mut name_only = false;
+    let mut name_status = false;
+    let mut stat = false;
+    let mut no_patch = false;
     let mut spec = "HEAD".to_string();
-    for a in args {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
         if let Some(f) = a.strip_prefix("--format=").or_else(|| a.strip_prefix("--pretty=format:")) {
             format = Some(f.to_string());
+        } else if a == "--format" || a == "--pretty" {
+            if let Some(v) = args.get(i + 1) {
+                format = Some(v.strip_prefix("format:").unwrap_or(v).to_string());
+                i += 1;
+            }
         } else if a == "--name-only" {
             name_only = true;
+        } else if a == "--name-status" {
+            name_status = true;
+        } else if a == "--stat" {
+            stat = true;
+        } else if a == "-s" || a == "--no-patch" {
+            no_patch = true;
         } else if !a.starts_with('-') {
-            spec = a.clone();
+            spec = a.to_string();
         }
+        i += 1;
     }
 
     if let Some((rev, path)) = spec.split_once(':') {
@@ -773,14 +1035,37 @@ fn handle_show(marker: &WorkspaceMarker, args: &[String]) -> i32 {
     }
 
     let mut log_args = vec!["-n".into(), "1".into()];
-    if let Some(f) = format {
+    if let Some(ref f) = format {
         log_args.push(format!("--format={f}"));
     }
     if name_only {
         log_args.push("--name-only".into());
     }
-    log_args.push(spec);
-    handle_log(marker, "", &log_args)
+    if name_status {
+        log_args.push("--name-status".into());
+    }
+    log_args.push(spec.clone());
+    let rc = handle_log(marker, "", &log_args);
+    if rc != 0 || no_patch || name_only || name_status || format.is_some() {
+        return rc;
+    }
+    // Render the commit patch (or --stat) against its first parent.
+    let diff_mode = if stat { "stat" } else { "patch" };
+    if let Ok(v) = call(
+        marker,
+        json!({
+            "op": "diff",
+            "workspace": marker.workspace,
+            "rev_a": format!("{spec}^"),
+            "rev_b": spec,
+            "mode": diff_mode,
+        }),
+    ) {
+        if let Some(txt) = v["text"].as_str() {
+            let _ = io::stdout().write_all(txt.as_bytes());
+        }
+    }
+    0
 }
 
 fn handle_cat_file(marker: &WorkspaceMarker, args: &[String]) -> i32 {
@@ -825,6 +1110,9 @@ fn handle_cat_file(marker: &WorkspaceMarker, args: &[String]) -> i32 {
             0
         }
         "-p" => {
+            if resp["kind"].as_str() == Some("tree") {
+                return handle_ls_tree(marker, &[spec.to_string()]);
+            }
             if let Some(h) = resp["data_hex"].as_str() {
                 if let Ok(b) = hex_decode(h) {
                     let _ = io::stdout().write_all(&b);
@@ -937,6 +1225,7 @@ fn handle_merge_base(marker: &WorkspaceMarker, args: &[String]) -> i32 {
 
 fn handle_rev_list(marker: &WorkspaceMarker, args: &[String]) -> i32 {
     let mut count_only = false;
+    let mut reverse = false;
     let mut limit = 100_000u64;
     let mut rev = "HEAD".to_string();
     let mut stop: Option<String> = None;
@@ -945,6 +1234,7 @@ fn handle_rev_list(marker: &WorkspaceMarker, args: &[String]) -> i32 {
         let a = args[i].as_str();
         match a {
             "--count" => count_only = true,
+            "--reverse" => reverse = true,
             "-n" | "--max-count" => {
                 if let Some(v) = args.get(i + 1).and_then(|s| s.parse().ok()) {
                     limit = v;
@@ -963,6 +1253,8 @@ fn handle_rev_list(marker: &WorkspaceMarker, args: &[String]) -> i32 {
                         stop = Some(s.to_string());
                     }
                     rev = if e.is_empty() { "HEAD".into() } else { e.to_string() };
+                } else if let Some(excluded) = tok.strip_prefix('^') {
+                    stop = Some(excluded.to_string());
                 } else {
                     rev = tok.to_string();
                 }
@@ -991,8 +1283,15 @@ fn handle_rev_list(marker: &WorkspaceMarker, args: &[String]) -> i32 {
     if count_only {
         println!("{}", resp["count"].as_u64().unwrap_or(0));
     } else if let Some(arr) = resp["commits"].as_array() {
-        for c in arr {
-            println!("{}", c.as_str().unwrap_or(""));
+        let items: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+        if reverse {
+            for c in items.into_iter().rev() {
+                println!("{c}");
+            }
+        } else {
+            for c in items {
+                println!("{c}");
+            }
         }
     }
     0
@@ -1013,7 +1312,7 @@ fn handle_check_ignore(marker: &WorkspaceMarker, rel_prefix: &str, args: &[Strin
         }
     }
     if stdin {
-        for line in io::stdin().lock().lines().flatten() {
+        for line in io::stdin().lock().lines().map_while(Result::ok) {
             if !line.trim().is_empty() {
                 paths.push(qualify_path(rel_prefix, line.trim()));
             }
@@ -1057,12 +1356,50 @@ fn handle_symbolic_ref(args: &[String]) -> i32 {
 }
 
 fn handle_branch(marker: &WorkspaceMarker, args: &[String]) -> i32 {
-    if args.iter().any(|a| a == "--show-current") {
-        return 0;
+    let mut show_current = false;
+    let mut list_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--show-current" => show_current = true,
+            "--list" | "-l" => list_mode = true,
+            "-a" | "--all" | "-r" | "--remotes" | "-v" | "-vv" | "--verbose" | "--no-color"
+            | "--color" | "--abbrev" | "--no-abbrev" => {}
+            "--contains" | "--no-contains" | "--merged" | "--no-merged" | "--points-at" | "--sort"
+            | "--format" => {
+                // Skip optional value argument if next token is not a flag.
+                if args.get(i + 1).is_some_and(|n| !n.starts_with('-')) {
+                    i += 1;
+                }
+            }
+            _ if a.starts_with("--contains=")
+                || a.starts_with("--no-contains=")
+                || a.starts_with("--merged=")
+                || a.starts_with("--no-merged=")
+                || a.starts_with("--points-at=")
+                || a.starts_with("--sort=")
+                || a.starts_with("--format=")
+                || a.starts_with("--color=")
+                || a.starts_with("--abbrev=") => {}
+            "-d" | "-D" | "--delete" | "-m" | "-M" | "--move" | "-c" | "-C" | "--copy" | "-f"
+            | "--force" | "-u" | "--set-upstream-to" | "--unset-upstream" | "--edit-description" => {
+                block_write("branch", "giv workspaces do not mutate shared refs; use `giv` commands");
+            }
+            _ if a.starts_with("--set-upstream-to=") => {
+                block_write("branch", "giv workspaces do not mutate shared refs; use `giv` commands");
+            }
+            _ if !a.starts_with('-') => {
+                if !list_mode {
+                    block_write("branch", "giv workspaces do not mutate shared refs; use `giv` commands");
+                }
+            }
+            _ => {}
+        }
+        i += 1;
     }
-    // Block mutating branch creation/deletion/rename.
-    if args.iter().any(|a| !a.starts_with('-') || matches!(a.as_str(), "-d" | "-D" | "-m" | "-M" | "-f")) {
-        block_write("branch", "giv workspaces do not mutate shared refs; use `giv` commands");
+    if show_current {
+        return 0;
     }
     if let Ok(v) = call(marker, json!({ "op": "refs" })) {
         if let Some(obj) = v["refs"].as_object() {
@@ -1089,9 +1426,37 @@ fn handle_show_ref(marker: &WorkspaceMarker) -> i32 {
 }
 
 fn handle_config(args: &[String]) -> i32 {
-    // Allow safe read-only queries (`--get`, `--list`, `-l`), block ALL writes (`core.bare`, `user.name`, etc.)!
-    let is_get = args.iter().any(|a| a == "--get" || a == "--get-all");
-    let is_list = args.iter().any(|a| a == "--list" || a == "-l");
+    let mut is_list = false;
+    let mut is_get = false;
+    let mut write_flag = false;
+    let mut pos: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--list" | "-l" => is_list = true,
+            "--get" | "--get-all" | "--get-regexp" => is_get = true,
+            "--local" | "--global" | "--system" | "--worktree" | "--show-origin" | "--show-scope"
+            | "--null" | "-z" | "--bool" | "--int" | "--path" | "--default" => {
+                if a == "--default" {
+                    i += 1;
+                }
+            }
+            "--unset" | "--unset-all" | "--add" | "--replace-all" | "--remove-section"
+            | "--rename-section" | "-e" | "--edit" => {
+                write_flag = true;
+            }
+            "-f" | "--file" | "--blob" => {
+                i += 1;
+            }
+            _ if a.starts_with('-') => {}
+            _ => pos.push(a),
+        }
+        i += 1;
+    }
+    if write_flag || pos.len() > 1 {
+        block_write("config", "writing shared .git/config is blocked in giv (prevents core.bare/user.name corruption)");
+    }
     if is_list {
         println!("core.bare=false");
         println!("core.repositoryformatversion=0");
@@ -1099,8 +1464,9 @@ fn handle_config(args: &[String]) -> i32 {
         println!("user.email=agent@giv.local");
         return 0;
     }
-    if is_get {
-        let key = args.iter().rev().find(|a| !a.starts_with('-')).map(String::as_str).unwrap_or("");
+    // Single positional key (e.g. `git config user.name` or `git config --get user.name`) is a read-only query!
+    if is_get || pos.len() == 1 {
+        let key = pos.first().copied().unwrap_or("");
         match key {
             "core.bare" => {
                 println!("false");
@@ -1122,8 +1488,12 @@ fn handle_config(args: &[String]) -> i32 {
 
 fn open_marker_store(marker: &WorkspaceMarker) -> Result<crate::store::ObjectStore, String> {
     let repo_dir = Path::new(&marker.repo);
-    let meta = crate::meta::MetaStore::open(repo_dir).map_err(|e| e.to_string())?;
-    let base_git = meta.config().base_git_dir;
+    // Read only `config.json` to discover `base_git_dir` (avoids loading full `events.jsonl`/`ops.jsonl`).
+    let cfg_path = repo_dir.join("config.json");
+    let base_git: Option<String> = fs::read(&cfg_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v.get("base_git_dir").and_then(Value::as_str).map(str::to_string));
     crate::store::ObjectStore::open_readonly(
         &repo_dir.join("objects"),
         base_git.as_deref().map(Path::new),
@@ -1259,6 +1629,8 @@ fn handle_grep(ws_root: &Path, rel_prefix: &str, marker: &WorkspaceMarker, args:
     let mut quiet = false;
     let mut fixed = false;
     let mut no_filename = false;
+    let mut invert_match = false;
+    let mut word_regexp = false;
     let mut patterns: Vec<String> = Vec::new();
     let mut pos: Vec<String> = Vec::new();
     let mut pathspecs: Vec<String> = Vec::new();
@@ -1280,16 +1652,24 @@ fn handle_grep(ws_root: &Path, rel_prefix: &str, marker: &WorkspaceMarker, args:
             "-c" | "--count" => count_only = true,
             "-q" | "--quiet" => quiet = true,
             "-F" | "--fixed-strings" => fixed = true,
+            "-v" | "--invert-match" => invert_match = true,
+            "-w" | "--word-regexp" => word_regexp = true,
             "-E" | "--extended-regexp" | "-G" | "--basic-regexp" | "-I" => {}
             "-h" => no_filename = true,
+            "-A" | "-B" | "-C" | "-m" | "--max-count" | "--max-depth" | "--threads" | "--color" => {
+                i += 1; // skip value argument so it isn't misparsed as pattern
+            }
             "-e" => {
                 if let Some(p) = args.get(i + 1) {
                     patterns.push(p.clone());
                     i += 1;
                 }
             }
+            _ if a.starts_with("-e") && a.len() > 2 => {
+                patterns.push(a[2..].to_string());
+            }
             _ if a.starts_with('-') && a.len() > 2 && !a.starts_with("--") => {
-                // Combined short flags like -ni, -nE, -hE
+                // Combined short flags like -ni, -nE, -hE, -vw
                 for ch in a[1..].chars() {
                     match ch {
                         'n' => line_numbers = true,
@@ -1299,6 +1679,8 @@ fn handle_grep(ws_root: &Path, rel_prefix: &str, marker: &WorkspaceMarker, args:
                         'q' => quiet = true,
                         'F' => fixed = true,
                         'h' => no_filename = true,
+                        'v' => invert_match = true,
+                        'w' => word_regexp = true,
                         _ => {}
                     }
                 }
@@ -1340,7 +1722,14 @@ fn handle_grep(ws_root: &Path, rel_prefix: &str, marker: &WorkspaceMarker, args:
 
     let combined = patterns
         .iter()
-        .map(|p| if fixed { regex::escape(p) } else { p.clone() })
+        .map(|p| {
+            let inner = if fixed { regex::escape(p) } else { p.clone() };
+            if word_regexp {
+                format!(r"\b(?:{inner})\b")
+            } else {
+                inner
+            }
+        })
         .collect::<Vec<_>>()
         .join("|");
     let re = match regex::RegexBuilder::new(&combined).case_insensitive(ignore_case).build() {
@@ -1397,7 +1786,17 @@ fn handle_grep(ws_root: &Path, rel_prefix: &str, marker: &WorkspaceMarker, args:
             } else {
                 format!("{rev_spec}:{p}")
             };
-            if grep_blob(&re, &data, &display, line_numbers, files_only, count_only, quiet, &mut out) {
+            if grep_blob(
+                &re,
+                &data,
+                &display,
+                line_numbers,
+                files_only,
+                count_only,
+                quiet,
+                invert_match,
+                &mut out,
+            ) {
                 any_match = true;
                 if quiet {
                     return 0;
@@ -1430,7 +1829,17 @@ fn handle_grep(ws_root: &Path, rel_prefix: &str, marker: &WorkspaceMarker, args:
                 } else {
                     p.to_string()
                 };
-                if grep_blob(&re, &data, &disp, line_numbers, files_only, count_only, quiet, &mut out) {
+                if grep_blob(
+                    &re,
+                    &data,
+                    &disp,
+                    line_numbers,
+                    files_only,
+                    count_only,
+                    quiet,
+                    invert_match,
+                    &mut out,
+                ) {
                     any_match = true;
                     if quiet {
                         return 0;
@@ -1442,6 +1851,7 @@ fn handle_grep(ws_root: &Path, rel_prefix: &str, marker: &WorkspaceMarker, args:
     if any_match { 0 } else { 1 }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn grep_blob(
     re: &regex::Regex,
     data: &[u8],
@@ -1450,12 +1860,14 @@ fn grep_blob(
     files_only: bool,
     count_only: bool,
     quiet: bool,
+    invert_match: bool,
     out: &mut dyn Write,
 ) -> bool {
     let text = String::from_utf8_lossy(data);
     let mut hits = 0usize;
     for (idx, line) in text.lines().enumerate() {
-        if re.is_match(line) {
+        let matched = re.is_match(line) != invert_match;
+        if matched {
             hits += 1;
             if quiet {
                 return true;

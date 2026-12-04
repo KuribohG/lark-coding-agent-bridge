@@ -546,5 +546,57 @@ assert d["store"]["manifest_generation"] >= 3, d["store"]
 ' "$SNAPS_BEFORE" <<<"$ST_AUTO"
 ok "automatic background maintenance loop ran checkpoint/snapshot-prune/slab-compact cleanly"
 
+echo "=== 18. Regression checks (shim parity, readonly ws restart, symlink-safe diff, git gc on exported packs) ==="
+# 1) `git init -b main` at workspace root must be blocked (exit 2) and must NOT create .git.
+set +e
+(cd "$TMP/mnt/wg1" && PATH="$TMP/shim:$PATH" GIV_REAL_GIT="$REAL_GIT" git init -b main >/dev/null 2>&1)
+RC_INIT_B=$?
+set -e
+assert_eq "$RC_INIT_B" "2" "git init -b main at giv root must exit 2"
+[[ ! -e "$TMP/mnt/wg1/.git" ]] || fail "git init -b main must not create .git in giv workspace"
+
+# 2) `git diff <path>`, `git ls-files -co`, `git log -- .`, `git config user.name` work cleanly.
+echo "diff-probe-line" > "$TMP/mnt/wg1/README.md"
+DIFF_PATH_OUT="$(cd "$TMP/mnt/wg1" && PATH="$TMP/shim:$PATH" GIV_REAL_GIT="$REAL_GIT" git diff README.md)"
+[[ "$DIFF_PATH_OUT" == *"diff-probe-line"* ]] || fail "git diff <path> failed: $DIFF_PATH_OUT"
+LS_CO="$(cd "$TMP/mnt/wg1" && PATH="$TMP/shim:$PATH" GIV_REAL_GIT="$REAL_GIT" git ls-files -co)"
+[[ "$LS_CO" == *"README.md"* && "$LS_CO" == *"autogc.txt"* ]] || fail "git ls-files -co must union cached+others: $LS_CO"
+LOG_DOT="$(cd "$TMP/mnt/wg1" && PATH="$TMP/shim:$PATH" GIV_REAL_GIT="$REAL_GIT" git log -n 1 --oneline -- .)"
+[[ -n "$LOG_DOT" ]] || fail "git log -- . returned empty"
+
+# 3) Symlink in upper must NOT be followed by giv diff (never leaks target file contents).
+ln -s /etc/passwd "$TMP/mnt/wg1/sym_leak_test"
+DIFF_SYM="$(cd "$TMP/mnt/wg1" && "$GIV" diff)"
+[[ "$DIFF_SYM" != *"root:"* ]] || fail "giv diff followed untracked symlink!"
+rm -f "$TMP/mnt/wg1/sym_leak_test"
+
+# 4) Readonly workspace persists across givd restart.
+"$GIV" ctl --control "$TMP/givd.sock" ws_create name=ro_survive base=main readonly=true >/dev/null
+"$GIV" ctl --control "$TMP/givd.sock" shutdown >/dev/null 2>&1 || true
+wait "$DAEMON_PID" 2>/dev/null || true
+DAEMON_PID=""
+"$GIV" daemon --repo "$TMP/repo.giv" --state "$TMP/state" \
+  --control "$TMP/givd.sock" --worker-control "$TMP/givd-worker.sock" \
+  --threads 8 "$TMP/mnt" >>"$TMP/givd.log" 2>&1 &
+DAEMON_PID=$!
+for _ in $(seq 1 100); do
+  if [[ -S "$TMP/givd.sock" ]] && "$GIV" ctl --control "$TMP/givd.sock" stat >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.05
+done
+[[ -f "$TMP/mnt/ro_survive/agent_sync.txt" ]] || fail "readonly workspace did not survive givd restart"
+if echo "nope" > "$TMP/mnt/ro_survive/agent_sync.txt" 2>/dev/null; then
+  fail "readonly workspace became writable after restart"
+fi
+
+# 5) Exported packfiles use standard Git pack-<sha1>.pack naming and survive `git gc --prune=now`.
+PACK_COUNT="$(find "$TMP/packonly.git/objects/pack" -maxdepth 1 -name 'pack-[0-9a-f]*.pack' ! -name 'pack-giv-*' | wc -l)"
+[[ "$PACK_COUNT" -ge 1 ]] || fail "expected canonical pack-<sha1>.pack in packonly.git"
+"$REAL_GIT" --git-dir="$TMP/packonly.git" update-ref refs/heads/check-gc "$GRAFT_HEAD"
+"$REAL_GIT" --git-dir="$TMP/packonly.git" gc --quiet --prune=now
+"$REAL_GIT" --git-dir="$TMP/packonly.git" fsck --full --strict >/dev/null
+ok "regression checks (shim parity, symlink-safe diff, readonly restart persistence, canonical git gc packs) verified"
+
 echo ""
 echo "ALL $PASS SMOKE CHECKS PASSED!"

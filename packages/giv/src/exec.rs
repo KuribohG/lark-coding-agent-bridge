@@ -16,18 +16,55 @@
 
 use crate::daemon::rpc_call;
 use crate::git_shim;
-use crate::meta::{now_unix, MetaStore, Observation};
-use crate::oid::make_id;
+use crate::meta::{now_unix, process_nonce, MetaStore, Observation};
 use crate::store::ObjectStore;
 use crate::workspace::materialize_tree;
 use serde_json::{json, Value};
 use std::env;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::symlink;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static EXEC_CHILD_PID: AtomicI32 = AtomicI32::new(0);
+static EXEC_GOT_SIGNAL: AtomicI32 = AtomicI32::new(0);
+static EXEC_TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+extern "C" fn exec_signal_handler(sig: libc::c_int) {
+    EXEC_GOT_SIGNAL.store(sig, Ordering::Relaxed);
+    let pid = EXEC_CHILD_PID.load(Ordering::Relaxed);
+    if pid > 0 {
+        unsafe {
+            libc::kill(pid, sig);
+        }
+    }
+}
+
+fn install_exec_signal_handlers() {
+    EXEC_GOT_SIGNAL.store(0, Ordering::Relaxed);
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = exec_signal_handler as *const () as usize;
+        sa.sa_flags = 0;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+    }
+}
+
+fn exit_code_of(status: std::process::ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        code
+    } else if let Some(sig) = status.signal() {
+        128 + sig
+    } else {
+        1
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExecMode {
@@ -98,12 +135,18 @@ impl Drop for ExecGuard {
             }
         }
         if let Some(mnt) = &self.ephemeral_mount {
-            let _ = Command::new("fusermount3")
-                .args(["-u", "-z"])
-                .arg(mnt)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            for helper in ["fusermount3", "fusermount"] {
+                if Command::new(helper)
+                    .args(["-u", "-z"])
+                    .arg(mnt)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+                {
+                    break;
+                }
+            }
         }
         if let Some(dir) = &self.tmp_dir {
             let _ = fs::remove_dir_all(dir);
@@ -112,7 +155,7 @@ impl Drop for ExecGuard {
 }
 
 fn fuse_available() -> bool {
-    if !Path::new("/dev/fuse").exists() {
+    if OpenOptions::new().read(true).write(true).open("/dev/fuse").is_err() {
         return false;
     }
     let path_var = env::var_os("PATH").unwrap_or_default();
@@ -138,7 +181,13 @@ fn make_unique_token(prefix: &str) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    format!("{prefix}-{}-{:x}", std::process::id(), nanos & 0xffff_ffff_ffff)
+    let seq = EXEC_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!(
+        "{prefix}-{}-{:x}-{seq}-{:x}",
+        std::process::id(),
+        process_nonce() & 0xffff_ffff,
+        nanos & 0xffff_ffff_ffff
+    )
 }
 
 fn setup_shim_dir(base_tmp: &Path) -> io::Result<PathBuf> {
@@ -177,8 +226,10 @@ pub fn run_exec(opts: ExecOptions) -> io::Result<i32> {
         ));
     }
 
+    install_exec_signal_handlers();
+
     let repo_dir = fs::canonicalize(&opts.repo_dir).unwrap_or_else(|_| opts.repo_dir.clone());
-    let meta = MetaStore::open(&repo_dir)?;
+    let meta = MetaStore::open_readonly(&repo_dir)?;
     let base_git = meta.config().base_git_dir.map(PathBuf::from);
     let store = ObjectStore::open_readonly(&repo_dir.join("objects"), base_git.as_deref())?;
 
@@ -294,78 +345,112 @@ pub fn run_exec(opts: ExecOptions) -> io::Result<i32> {
                     "--mode fuse requested, but /dev/fuse or fusermount3 is unavailable",
                 ));
             }
-            let state_dir = tmp_root.join("state");
-            let mnt_dir = tmp_root.join("mnt");
-            let sock = tmp_root.join("ro.sock");
-            let log_path = tmp_root.join("givd.log");
-            fs::create_dir_all(&state_dir)?;
-            fs::create_dir_all(&mnt_dir)?;
-            let log_out = File::create(&log_path)?;
-            let log_err = log_out.try_clone()?;
+            let mut start_ephemeral = || -> io::Result<PathBuf> {
+                let state_dir = tmp_root.join("state");
+                let mnt_dir = tmp_root.join("mnt");
+                let sock = tmp_root.join("ro.sock");
+                let log_path = tmp_root.join("givd.log");
+                fs::create_dir_all(&state_dir)?;
+                fs::create_dir_all(&mnt_dir)?;
+                let log_out = File::create(&log_path)?;
+                let log_err = log_out.try_clone()?;
 
-            let exe = env::current_exe()?;
-            let mut child = Command::new(&exe)
-                .args(["daemon", "--readonly", "--repo"])
-                .arg(&repo_dir)
-                .arg("--state")
-                .arg(&state_dir)
-                .arg("--control")
-                .arg(&sock)
-                .args(["--threads", &opts.threads.clamp(2, 32).to_string()])
-                .arg(&mnt_dir)
-                .stdin(Stdio::null())
-                .stdout(Stdio::from(log_out))
-                .stderr(Stdio::from(log_err))
-                .spawn()?;
+                let exe = env::current_exe()?;
+                let child = Command::new(&exe)
+                    .args(["daemon", "--readonly", "--repo"])
+                    .arg(&repo_dir)
+                    .arg("--state")
+                    .arg(&state_dir)
+                    .arg("--control")
+                    .arg(&sock)
+                    .args(["--threads", &opts.threads.clamp(2, 32).to_string()])
+                    .arg(&mnt_dir)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::from(log_out))
+                    .stderr(Stdio::from(log_err))
+                    .spawn()?;
 
-            let deadline = Instant::now() + Duration::from_secs(30);
-            loop {
-                if sock.exists() && rpc_call(&sock, &json!({ "op": "stat" })).is_ok() {
-                    break;
+                // Register child & mount on guard immediately so startup timeout/error/SIGINT never leaks them!
+                guard.ephemeral_child = Some(child);
+                guard.ephemeral_mount = Some(mnt_dir.clone());
+                guard.daemon_sock = Some(sock.clone());
+
+                let deadline = Instant::now() + Duration::from_secs(30);
+                loop {
+                    if EXEC_GOT_SIGNAL.load(Ordering::Relaxed) != 0 {
+                        return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted during givd startup"));
+                    }
+                    if sock.exists() && rpc_call(&sock, &json!({ "op": "stat" })).is_ok() {
+                        break;
+                    }
+                    if let Some(st) = guard.ephemeral_child.as_mut().unwrap().try_wait()? {
+                        let tail = fs::read_to_string(&log_path).unwrap_or_default();
+                        return Err(io::Error::other(format!(
+                            "ephemeral givd exited early ({st}): {}",
+                            tail.trim()
+                        )));
+                    }
+                    if Instant::now() >= deadline {
+                        let tail = fs::read_to_string(&log_path).unwrap_or_default();
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("ephemeral givd did not start in 30s: {}", tail.trim()),
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
                 }
-                if let Some(st) = child.try_wait()? {
-                    let tail = fs::read_to_string(&log_path).unwrap_or_default();
-                    return Err(io::Error::other(format!(
-                        "ephemeral givd exited early ({st}): {}",
-                        tail.trim()
-                    )));
+
+                let ws_name = make_unique_token("exec");
+                let mut req = json!({
+                    "op": "ws_create",
+                    "name": ws_name,
+                    "readonly": !opts.writable,
+                    "scratch": opts.writable,
+                });
+                if let Some(sid) = &snapshot_id {
+                    req["snapshot"] = Value::String(sid.clone());
+                } else {
+                    req["base"] = Value::String(commit_oid.to_hex());
                 }
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let tail = fs::read_to_string(&log_path).unwrap_or_default();
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!("ephemeral givd did not start in 30s: {}", tail.trim()),
-                    ));
+                let resp = rpc_call(&sock, &req)?;
+                let ws_path = resp["path"]
+                    .as_str()
+                    .map(PathBuf::from)
+                    .ok_or_else(|| io::Error::other("ws_create returned no path"))?;
+                guard.ws_name = Some(ws_name);
+                Ok(ws_path)
+            };
+
+            match start_ephemeral() {
+                Ok(ws_path) => {
+                    use_shim = true;
+                    (ws_path, "fuse")
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                Err(e) if opts.mode == ExecMode::Auto && EXEC_GOT_SIGNAL.load(Ordering::Relaxed) == 0 => {
+                    log::warn!("giv exec: ephemeral FUSE unavailable ({e}); falling back to materialize");
+                    // Tear down any partial ephemeral child/mount before materializing.
+                    if let Some(mut c) = guard.ephemeral_child.take() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                    if let Some(m) = guard.ephemeral_mount.take() {
+                        for helper in ["fusermount3", "fusermount"] {
+                            let _ = Command::new(helper)
+                                .args(["-u", "-z"])
+                                .arg(&m)
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .status();
+                        }
+                    }
+                    guard.daemon_sock = None;
+                    guard.ws_name = None;
+                    let src_dir = tmp_root.join("src");
+                    materialize_tree(&store, &tree_oid, &src_dir, opts.threads)?;
+                    (src_dir, "materialize")
+                }
+                Err(e) => return Err(e),
             }
-
-            guard.ephemeral_child = Some(child);
-            guard.ephemeral_mount = Some(mnt_dir.clone());
-            guard.daemon_sock = Some(sock.clone());
-
-            let ws_name = make_unique_token("exec");
-            let mut req = json!({
-                "op": "ws_create",
-                "name": ws_name,
-                "readonly": !opts.writable,
-                "scratch": opts.writable,
-            });
-            if let Some(sid) = &snapshot_id {
-                req["snapshot"] = Value::String(sid.clone());
-            } else {
-                req["base"] = Value::String(commit_oid.to_hex());
-            }
-            let resp = rpc_call(&sock, &req)?;
-            let ws_path = resp["path"]
-                .as_str()
-                .map(PathBuf::from)
-                .ok_or_else(|| io::Error::other("ws_create returned no path"))?;
-            guard.ws_name = Some(ws_name);
-            use_shim = true;
-            (ws_path, "fuse")
         } else {
             let src_dir = tmp_root.join("src");
             materialize_tree(&store, &tree_oid, &src_dir, opts.threads)?;
@@ -399,12 +484,19 @@ pub fn run_exec(opts: ExecOptions) -> io::Result<i32> {
 
     let started = Instant::now();
     let (exit_code, stdout_tail, stderr_tail) = if opts.json_output {
-        let out = cmd.output()?;
-        let code = out.status.code().unwrap_or(128);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let child = cmd.spawn()?;
+        EXEC_CHILD_PID.store(child.id() as i32, Ordering::Release);
+        let out = child.wait_with_output()?;
+        EXEC_CHILD_PID.store(0, Ordering::Release);
+        let code = exit_code_of(out.status);
         (code, Some(tail_utf8(&out.stdout, 16_384)), Some(tail_utf8(&out.stderr, 16_384)))
     } else {
-        let status = cmd.status()?;
-        (status.code().unwrap_or(128), None, None)
+        let mut child = cmd.spawn()?;
+        EXEC_CHILD_PID.store(child.id() as i32, Ordering::Release);
+        let status = child.wait()?;
+        EXEC_CHILD_PID.store(0, Ordering::Release);
+        (exit_code_of(status), None, None)
     };
     let duration_ms = started.elapsed().as_millis() as u64;
     let status_str = if exit_code == 0 { "pass" } else { "fail" };
@@ -418,19 +510,9 @@ pub fn run_exec(opts: ExecOptions) -> io::Result<i32> {
             .clone()
             .unwrap_or_else(|| opts.command.join(" "));
         let ts = now_unix();
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
+        let ts_ms = crate::meta::now_unix_ms();
         let obs = Observation {
-            id: make_id(
-                "obs",
-                &[
-                    tree_oid.as_bytes(),
-                    target.as_bytes(),
-                    &nanos.to_le_bytes(),
-                    &std::process::id().to_le_bytes(),
-                ],
-            ),
+            id: crate::meta::make_obs_id(&tree_oid, &target),
             tree_oid,
             snapshot_id: snapshot_id.clone(),
             change_id: None,
@@ -438,6 +520,7 @@ pub fn run_exec(opts: ExecOptions) -> io::Result<i32> {
             status: status_str.into(),
             duration_ms,
             recorded_at: ts,
+            recorded_at_ms: ts_ms,
             meta: json!({
                 "exit_code": exit_code,
                 "mode": actual_mode,

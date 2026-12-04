@@ -7,7 +7,7 @@
 use crate::fs::Shared;
 use crate::oid::Oid;
 use crate::store::{EntryKind, ObjectStore};
-use crate::workspace::{natural, same_blob_content, split, write_whole, Low, Workspace};
+use crate::workspace::{natural, same_blob_content, split, write_whole, Low, Orphan, Workspace, HASH_BITS};
 use fuser::INodeNo;
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
@@ -96,6 +96,9 @@ struct InvalChanges {
     paths: HashSet<Vec<u8>>,
     names: HashSet<Vec<u8>>,
     subtrees: HashSet<Vec<u8>>,
+    /// Paths whose inode type (`S_IFMT`) or symlink target changed; their old cached FUSE inodes
+    /// must be orphaned so the kernel allocates fresh inodes instead of hitting `make_bad_inode`/`EIO`.
+    retyped: HashSet<Vec<u8>>,
 }
 
 impl InvalChanges {
@@ -109,6 +112,11 @@ impl InvalChanges {
         if subtree {
             self.subtrees.insert(p.to_vec());
         }
+    }
+
+    fn retype(&mut self, p: &[u8], subtree: bool) {
+        self.name(p, subtree);
+        self.retyped.insert(p.to_vec());
     }
 
     fn below(&self, path: &[u8]) -> bool {
@@ -156,11 +164,15 @@ fn diff_trees_inval(
                     prefix.extend_from_slice(&a.name);
                     if a.kind == EntryKind::Dir && b.kind == EntryKind::Dir {
                         diff_trees_inval(store, &a.oid, &b.oid, prefix, out, touched_files)?;
-                    } else if !a.kind.is_dir() && !b.kind.is_dir() {
+                    } else if matches!(a.kind, EntryKind::File | EntryKind::Exec)
+                        && matches!(b.kind, EntryKind::File | EntryKind::Exec)
+                    {
                         out.content(prefix);
                         touched_files.push(natural(prefix));
                     } else {
-                        out.name(prefix, a.kind == EntryKind::Dir);
+                        // Either S_IFMT changed (file <-> dir <-> symlink) or symlink target changed
+                        // (kernel caches symlinks with FUSE_CACHE_SYMLINKS): orphan old inode + inval_entry.
+                        out.retype(prefix, a.kind == EntryKind::Dir);
                         if !b.kind.is_dir() {
                             touched_files.push(natural(prefix));
                         }
@@ -187,10 +199,10 @@ fn diff_trees_inval(
                 }
                 prefix.extend_from_slice(&b.name);
                 out.name(prefix, false);
-                if !b.kind.is_dir() {
-                    touched_files.push(natural(prefix));
-                } else {
+                if b.kind == EntryKind::Dir {
                     collect_subtree_files(store, &b.oid, prefix, touched_files)?;
+                } else if !b.kind.is_dir() {
+                    touched_files.push(natural(prefix));
                 }
                 prefix.truncate(saved);
                 j += 1;
@@ -223,7 +235,7 @@ fn collect_subtree_files(
     Ok(())
 }
 
-fn tell_kernel(shared: &Shared, ws: &Workspace, changes: &InvalChanges) -> usize {
+fn tell_kernel(shared: &Shared, ws: &Workspace, changes: &InvalChanges, extra_inodes: &[u64]) -> usize {
     let Some(notifier) = shared.notifier.get() else {
         return 0;
     };
@@ -242,6 +254,7 @@ fn tell_kernel(shared: &Shared, ws: &Workspace, changes: &InvalChanges) -> usize
             .iter()
             .filter_map(|p| nodes.peek(p))
             .chain(names.iter().map(|(parent, _)| *parent))
+            .chain(extra_inodes.iter().copied())
             .collect();
         if !changes.subtrees.is_empty() {
             touched.extend(nodes.select(|p| changes.below(p)).into_iter().map(|(id, _)| id));
@@ -283,9 +296,11 @@ pub fn set_base(
 
     let (mut dropped, mut kept, mut conflicts) = (Vec::new(), 0usize, Vec::new());
     let mut unchanged_times: Vec<(u64, u64)> = Vec::new();
+    let mut upper_dirs: Vec<Vec<u8>> = Vec::new();
 
     for (path, is_dir) in view.uppers() {
         if is_dir {
+            upper_dirs.push(path);
             continue;
         }
         let old_hit = lookup_hit(store, &old_root, &path)?;
@@ -293,23 +308,29 @@ pub fn set_base(
         let real = ws.real(&path);
         let drop = match mode {
             SyncMode::Reset => old_hit != Hit::None || new_hit != Hit::None,
-            SyncMode::Keep => match new_hit {
-                Hit::Entry(low)
-                    if !low.kind.is_dir()
-                        && fs::symlink_metadata(&real)
-                            .ok()
-                            .is_some_and(|m| {
-                                same_blob_content(store, &real, &m, low.kind, &low.oid, low.size).unwrap_or(false)
-                            }) =>
-                {
-                    true
+            SyncMode::Keep => {
+                // Never drop an upper file under a whited-out ancestor directory in Keep mode,
+                // otherwise the directory whiteout would hide the file after dropping it from upper!
+                let under_white = view.has_whited_ancestor(&path);
+                match new_hit {
+                    Hit::Entry(low)
+                        if !under_white
+                            && !low.kind.is_dir()
+                            && fs::symlink_metadata(&real)
+                                .ok()
+                                .is_some_and(|m| {
+                                    same_blob_content(store, &real, &m, low.kind, &low.oid, low.size).unwrap_or(false)
+                                }) =>
+                    {
+                        true
+                    }
+                    _ if redo || new_hit == old_hit => false,
+                    _ => {
+                        conflicts.push(String::from_utf8_lossy(&path).into_owned());
+                        false
+                    }
                 }
-                _ if redo || new_hit == old_hit => false,
-                _ => {
-                    conflicts.push(String::from_utf8_lossy(&path).into_owned());
-                    false
-                }
-            },
+            }
         };
         if drop {
             if let (Hit::Entry(low), Ok(meta)) = (new_hit, fs::symlink_metadata(&real)) {
@@ -351,6 +372,26 @@ pub fn set_base(
         return Ok(SyncOutcome::Conflicts(conflicts));
     }
 
+    // Compute fallible tree diffs BEFORE mutating upper/white so an I/O error leaves workspace untouched.
+    let mut changes = InvalChanges::default();
+    let mut touched_files = Vec::new();
+    diff_trees_inval(store, &old_root, &new_root, &mut Vec::new(), &mut changes, &mut touched_files)?;
+
+    // Also identify any empty upper directories that should be pruned (either shadowed by a non-dir in
+    // `new_root` or left empty in Reset mode when tracked in old/new trees).
+    let mut candidate_empty_dirs: Vec<(Vec<u8>, bool)> = Vec::new();
+    for dir in &upper_dirs {
+        let new_hit = lookup_hit(store, &new_root, dir)?;
+        let old_hit = lookup_hit(store, &old_root, dir)?;
+        let conflicts_with_file = matches!(new_hit, Hit::Blocked)
+            || matches!(new_hit, Hit::Entry(low) if !low.kind.is_dir());
+        let reset_tracked = mode == SyncMode::Reset && (old_hit != Hit::None || new_hit != Hit::None);
+        if conflicts_with_file || reset_tracked {
+            let new_is_dir = matches!(new_hit, Hit::Entry(low) if low.kind.is_dir());
+            candidate_empty_dirs.push((dir.clone(), new_is_dir));
+        }
+    }
+
     let pending = ws.dir.join("pending.json");
     write_whole(
         &pending,
@@ -373,6 +414,9 @@ pub fn set_base(
         if !dir.is_empty() {
             emptied.entry(depth(dir)).or_default().insert(dir.to_vec());
         }
+    }
+    for (dir, _) in &candidate_empty_dirs {
+        emptied.entry(depth(dir)).or_default().insert(dir.clone());
     }
     let mut pruned = Vec::new();
     while let Some((_, level)) = emptied.pop_last() {
@@ -399,9 +443,6 @@ pub fn set_base(
     }
     ws.rewrite_whites(&view)?;
 
-    let mut changes = InvalChanges::default();
-    let mut touched_files = Vec::new();
-    diff_trees_inval(store, &old_root, &new_root, &mut Vec::new(), &mut changes, &mut touched_files)?;
     for (p, still) in &dropped {
         touched_files.push(natural(p));
         if *still {
@@ -415,9 +456,9 @@ pub fn set_base(
         changes.name(p, false);
     }
     for dir in &pruned {
-        match lookup_hit(store, &new_root, dir)? {
+        match lookup_hit(store, &new_root, dir).unwrap_or(Hit::None) {
             Hit::Entry(low) if low.kind.is_dir() => changes.content(dir),
-            _ => changes.name(dir, false),
+            _ => changes.retype(dir, false),
         }
     }
 
@@ -431,11 +472,27 @@ pub fn set_base(
     ws.save(&view)?;
     let _ = fs::remove_file(&pending);
 
+    // Flush/clear pending dirty_mtime entries for this workspace slot and orphan retyped nodes
+    // so the kernel never reuses a cached inode with a stale S_IFMT or symlink target.
+    {
+        let mut dirty = shared.dirty_mtime.lock().unwrap();
+        dirty.retain(|id| (id >> HASH_BITS) != ws.slot);
+    }
+    let mut orphaned_inodes = Vec::new();
+    if !changes.retyped.is_empty() {
+        let mut nodes = ws.nodes.lock().unwrap();
+        for p in &changes.retyped {
+            if let Some(id) = nodes.orphan(p, Orphan::Gone) {
+                shared.files.close(id);
+                orphaned_inodes.push(id);
+            }
+        }
+    }
     shared.files.close_slot(ws.slot);
     let held = started.elapsed();
     drop(view);
     drop(gate);
-    let told = tell_kernel(shared, ws, &changes);
+    let told = tell_kernel(shared, ws, &changes, &orphaned_inodes);
     Ok(SyncOutcome::Done(SyncReport {
         dropped: dropped.len(),
         kept,
@@ -522,6 +579,6 @@ pub fn clean_untracked(shared: &Shared, ws: &Workspace) -> io::Result<usize> {
 
     drop(view);
     drop(gate);
-    let _ = tell_kernel(shared, ws, &changes);
+    let _ = tell_kernel(shared, ws, &changes, &[]);
     Ok(cleaned)
 }

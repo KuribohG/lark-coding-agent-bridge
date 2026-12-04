@@ -8,7 +8,7 @@ use crate::admission;
 use crate::ignore::IgnoreRules;
 use crate::meta::{now_unix, MetaStore, Snapshot, SnapshotDelta};
 use crate::oid::Oid;
-use crate::store::{EntryKind, ObjectStore, Tree, TreePatch};
+use crate::store::{sync_dir, EntryKind, ObjectStore, Tree, TreePatch};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -16,7 +16,7 @@ use std::ffi::{CString, OsStr};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -68,10 +68,6 @@ pub fn within(path: &[u8], dir: &[u8]) -> bool {
         && (path.len() == dir.len() || dir.is_empty() || path[dir.len()] == b'/')
 }
 
-pub fn orphan_beside(real: &Path, id: u64) -> PathBuf {
-    real.with_file_name(format!(".giv-tmp-orphan-{id:x}"))
-}
-
 pub fn make_dir(path: &Path, all: bool) -> io::Result<()> {
     let r = if all {
         fs::create_dir_all(path)
@@ -96,6 +92,9 @@ pub fn write_whole(path: &Path, data: &[u8]) -> io::Result<()> {
         f.sync_data()?;
     }
     fs::rename(&tmp, path)?;
+    if let Some(parent) = path.parent() {
+        sync_dir(parent);
+    }
     Ok(())
 }
 
@@ -396,6 +395,19 @@ impl View {
         paths
     }
 
+    /// Returns true if any strict ancestor directory of `path` is currently whited out.
+    pub fn has_whited_ancestor(&self, path: &[u8]) -> bool {
+        let mut cur = split(path).0;
+        while !cur.is_empty() {
+            let (parent, name) = split(cur);
+            if self.white.get(parent).is_some_and(|s| s.contains(name)) {
+                return true;
+            }
+            cur = parent;
+        }
+        false
+    }
+
     pub fn counts(&self) -> (usize, usize, usize) {
         let entries: usize = self.upper.values().map(BTreeMap::len).sum();
         let dirs = self.upper.len().saturating_sub(1);
@@ -546,6 +558,12 @@ impl Nodes {
             .entry(id)
             .and_modify(|n| n.refs += 1)
             .or_insert(Node { refs: 1, orphan: None });
+        // Whenever linear probing assigned a non-natural key, record the direct mapping so
+        // `Paths::release` on an earlier probed-past key can never break `peek(path)` chains.
+        if key != natural(path) {
+            self.renamed.insert(id, path.to_vec());
+            self.by_path.insert(path.to_vec(), id);
+        }
         id
     }
 
@@ -587,7 +605,7 @@ impl Nodes {
         }
     }
 
-    pub fn orphan(&mut self, path: &[u8], orphan: Orphan) {
+    pub fn orphan(&mut self, path: &[u8], orphan: Orphan) -> Option<u64> {
         if let Some(id) = self.peek(path) {
             if let Some(n) = self.nodes.get_mut(&id) {
                 n.orphan = Some(orphan);
@@ -595,7 +613,9 @@ impl Nodes {
             if self.renamed.remove(&id).is_some() {
                 self.by_path.remove(path);
             }
+            return Some(id);
         }
+        None
     }
 
     pub fn rename(&mut self, from: &[u8], to: &[u8]) {
@@ -670,6 +690,17 @@ impl Nodes {
     }
 }
 
+impl Drop for Nodes {
+    fn drop(&mut self) {
+        let root = self.root_id();
+        for &id in self.nodes.keys() {
+            if id != root {
+                self.paths.release(id & HASH_MASK);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkspaceMeta {
     pub name: String,
@@ -719,16 +750,19 @@ pub struct Workspace {
     pub dir: PathBuf,
     pub upper_dir: PathBuf,
     pub readonly: bool,
+    pub persist: bool,
     pub token: String,
     pub marker_bytes: Vec<u8>,
     pub view: RwLock<View>,
     pub nodes: Mutex<Nodes>,
     pub times: RwLock<HashMap<u64, u64>>,
+    pub times_log_lines: AtomicU64,
     pub change_id: RwLock<Option<String>>,
     pub snapshot_id: RwLock<Option<String>>,
     pub target_ref: RwLock<Option<String>>,
     pub gate: RwLock<()>,
     pub copy: Mutex<()>,
+    pub commit_lock: Mutex<()>,
     pub gone: AtomicBool,
 }
 
@@ -746,9 +780,12 @@ pub struct StatusEntry {
     pub path: String,
     pub kind: StatusKind,
     pub executable: bool,
+    #[serde(default)]
+    pub ignored: bool,
 }
 
 impl Workspace {
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         name: String,
         slot: u64,
@@ -756,6 +793,7 @@ impl Workspace {
         base: Oid,
         root: Oid,
         readonly: bool,
+        persist: bool,
         change_id: Option<String>,
         snapshot_id: Option<String>,
         target_ref: Option<String>,
@@ -764,6 +802,12 @@ impl Workspace {
         paths: Arc<Paths>,
     ) -> io::Result<Workspace> {
         let upper_dir = dir.join("upper");
+        if persist || !readonly {
+            if dir.exists() {
+                let _ = fs::remove_dir_all(&dir);
+            }
+            make_dir(&dir, true)?;
+        }
         if !readonly {
             make_dir(&upper_dir, true)?;
         }
@@ -773,19 +817,22 @@ impl Workspace {
             dir,
             upper_dir,
             readonly,
+            persist,
             token,
             marker_bytes,
             view: RwLock::new(View::new(base, root, 1)),
             nodes: Mutex::new(Nodes::new(slot, paths)),
             times: RwLock::new(HashMap::new()),
+            times_log_lines: AtomicU64::new(0),
             change_id: RwLock::new(change_id),
             snapshot_id: RwLock::new(snapshot_id),
             target_ref: RwLock::new(target_ref),
             gate: RwLock::new(()),
             copy: Mutex::new(()),
+            commit_lock: Mutex::new(()),
             gone: AtomicBool::new(false),
         };
-        if !readonly {
+        if persist {
             ws.save(&ws.view.read().unwrap())?;
         }
         Ok(ws)
@@ -799,52 +846,60 @@ impl Workspace {
     ) -> io::Result<(Workspace, Option<serde_json::Value>)> {
         let meta: WorkspaceMeta = serde_json::from_slice(&fs::read(dir.join("meta.json"))?).map_err(io::Error::other)?;
         let upper_dir = dir.join("upper");
-        make_dir(&upper_dir, true)?;
         let mut view = View::new(meta.base, meta.root, meta.generation);
 
-        // Scan upper tree on disk to rebuild in-memory upper index (cleanup leftover temp files).
-        fn scan_upper(base: &Path, rel: &[u8], view: &mut View) -> io::Result<()> {
-            let cur = if rel.is_empty() {
-                base.to_path_buf()
-            } else {
-                base.join(OsStr::from_bytes(rel))
-            };
-            for entry in fs::read_dir(&cur)? {
-                let entry = entry?;
-                let name = entry.file_name();
-                let nb = name.as_bytes();
-                if nb.starts_with(HIDDEN) {
-                    let _ = fs::remove_file(entry.path());
-                    continue;
+        if !meta.readonly {
+            make_dir(&upper_dir, true)?;
+            // Scan upper tree on disk to rebuild in-memory upper index (cleanup leftover temp files).
+            fn scan_upper(base: &Path, rel: &[u8], view: &mut View) -> io::Result<()> {
+                let cur = if rel.is_empty() {
+                    base.to_path_buf()
+                } else {
+                    base.join(OsStr::from_bytes(rel))
+                };
+                for entry in fs::read_dir(&cur)? {
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    let nb = name.as_bytes();
+                    if nb.starts_with(HIDDEN) {
+                        let _ = fs::remove_file(entry.path());
+                        continue;
+                    }
+                    let child = join(rel, nb);
+                    let is_dir = entry.file_type()?.is_dir();
+                    view.add_upper(&child, is_dir);
+                    if is_dir {
+                        scan_upper(base, &child, view)?;
+                    }
                 }
-                let child = join(rel, nb);
-                let is_dir = entry.file_type()?.is_dir();
-                view.add_upper(&child, is_dir);
-                if is_dir {
-                    scan_upper(base, &child, view)?;
-                }
+                Ok(())
             }
-            Ok(())
-        }
-        scan_upper(&upper_dir, b"", &mut view)?;
+            scan_upper(&upper_dir, b"", &mut view)?;
 
-        // Load whiteout log.
-        let white_path = dir.join("white.log");
-        if white_path.exists() {
-            let raw = fs::read(&white_path)?;
-            for line in raw.split(|&b| b == b'\n') {
-                if !line.is_empty() {
-                    view.add_white(line);
+            // Load whiteout log, ignoring any unterminated torn tail line.
+            let white_path = dir.join("white.log");
+            if white_path.exists() {
+                let raw = fs::read(&white_path)?;
+                let valid = match raw.iter().rposition(|&b| b == b'\n') {
+                    Some(end) => &raw[..end],
+                    None => b"",
+                };
+                for line in valid.split(|&b| b == b'\n') {
+                    if !line.is_empty() {
+                        view.add_white(line);
+                    }
                 }
             }
         }
 
         // Load times log.
         let mut times = HashMap::new();
+        let mut times_lines = 0u64;
         let times_path = dir.join("times.log");
-        if times_path.exists() {
+        if !meta.readonly && times_path.exists() {
             if let Ok(text) = fs::read_to_string(&times_path) {
                 for line in text.lines() {
+                    times_lines += 1;
                     if let Some((k, v)) = line.split_once(' ') {
                         if let (Ok(key), Ok(ts)) = (u64::from_str_radix(k, 16), v.parse::<u64>()) {
                             times.insert(key, ts);
@@ -854,9 +909,7 @@ impl Workspace {
             }
         }
 
-        let pending = dir
-            .join("pending.json")
-            .exists()
+        let pending = (!meta.readonly && dir.join("pending.json").exists())
             .then(|| fs::read(dir.join("pending.json")).ok())
             .flatten()
             .and_then(|b| serde_json::from_slice(&b).ok());
@@ -876,19 +929,22 @@ impl Workspace {
             dir,
             upper_dir,
             readonly: meta.readonly,
+            persist: true,
             token,
             marker_bytes,
             view: RwLock::new(view),
             nodes: Mutex::new(Nodes::new(slot, paths)),
             times: RwLock::new(times),
+            times_log_lines: AtomicU64::new(times_lines),
             change_id: RwLock::new(meta.change_id),
             snapshot_id: RwLock::new(meta.snapshot_id),
             target_ref: RwLock::new(meta.target_ref),
             gate: RwLock::new(()),
             copy: Mutex::new(()),
+            commit_lock: Mutex::new(()),
             gone: AtomicBool::new(false),
         };
-        if generated_token && !ws.readonly {
+        if generated_token {
             let _ = ws.save(&ws.view.read().unwrap());
         }
         Ok((ws, pending))
@@ -923,11 +979,29 @@ impl Workspace {
         if updates.is_empty() || self.readonly {
             return Ok(());
         }
-        {
+        let compact_snapshot = {
             let mut times = self.times.write().unwrap();
             for &(k, v) in updates {
                 times.insert(k, v);
             }
+            let total_lines = self
+                .times_log_lines
+                .fetch_add(updates.len() as u64, Ordering::Relaxed)
+                + updates.len() as u64;
+            if total_lines > (times.len() as u64 * 4).max(2048) {
+                Some(times.iter().map(|(&k, &v)| (k, v)).collect::<Vec<_>>())
+            } else {
+                None
+            }
+        };
+        if let Some(all) = compact_snapshot {
+            let mut buf = String::with_capacity(all.len() * 32);
+            for (k, v) in &all {
+                buf.push_str(&format!("{k:x} {v}\n"));
+            }
+            write_whole(&self.dir.join("times.log"), buf.as_bytes())?;
+            self.times_log_lines.store(all.len() as u64, Ordering::Relaxed);
+            return Ok(());
         }
         let mut buf = String::new();
         for &(k, v) in updates {
@@ -942,9 +1016,10 @@ impl Workspace {
     }
 
     pub fn save(&self, view: &View) -> io::Result<()> {
-        if self.readonly {
+        if !self.persist {
             return Ok(());
         }
+        make_dir(&self.dir, true)?;
         let meta = WorkspaceMeta {
             name: self.name.clone(),
             base: view.base,
@@ -981,12 +1056,14 @@ impl Workspace {
 
     pub fn delete(&self, view: &mut View, path: &[u8]) -> io::Result<()> {
         if view.add_white(path) && !self.readonly {
+            let mut line = Vec::with_capacity(path.len() + 1);
+            line.extend_from_slice(path);
+            line.push(b'\n');
             let mut f = OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(self.dir.join("white.log"))?;
-            f.write_all(path)?;
-            f.write_all(b"\n")?;
+            f.write_all(&line)?;
         }
         Ok(())
     }
@@ -1053,6 +1130,8 @@ impl Workspace {
                 .mode(mode)
                 .open(&tmp)?;
             f.write_all(&blob)?;
+            // Explicitly set permissions so daemon process umask does not strip mode bits.
+            f.set_permissions(fs::Permissions::from_mode(mode))?;
         }
         // Set mtime to match lower file timestamp.
         if let Ok(cpath) = CString::new(tmp.as_os_str().as_bytes()) {
@@ -1072,6 +1151,11 @@ impl Workspace {
     /// Computes O(changed) workspace status directly from the in-memory overlay (`upper` + `white`).
     pub fn status(&self, store: &ObjectStore, include_ignored: bool) -> io::Result<Vec<StatusEntry>> {
         let _gate = self.gate.read().unwrap();
+        self.status_locked(store, include_ignored)
+    }
+
+    /// Like [`Self::status`], when the caller already holds `self.gate`.
+    pub fn status_locked(&self, store: &ObjectStore, include_ignored: bool) -> io::Result<Vec<StatusEntry>> {
         let view = self.view.read().unwrap();
         if self.readonly {
             return Ok(Vec::new());
@@ -1095,6 +1179,7 @@ impl Workspace {
                             path: s,
                             kind: StatusKind::Deleted,
                             executable: false,
+                            ignored: false,
                         },
                     );
                 }
@@ -1106,6 +1191,7 @@ impl Workspace {
                         path: s,
                         kind: StatusKind::Deleted,
                         executable: false,
+                        ignored: false,
                     },
                 );
             }
@@ -1123,7 +1209,8 @@ impl Workspace {
             };
             let base_entry = store.lookup_path(&view.root, &up_path)?;
             let tracked = base_entry.is_some();
-            if !tracked && !include_ignored && ig.is_ignored(&rel, false) {
+            let is_ignored = !tracked && ig.is_ignored(&rel, false);
+            if is_ignored && !include_ignored {
                 continue;
             }
             if meta.file_type().is_symlink() {
@@ -1137,6 +1224,7 @@ impl Workspace {
                             StatusKind::Untracked
                         },
                         executable: false,
+                        ignored: is_ignored,
                     },
                 );
                 continue;
@@ -1157,6 +1245,7 @@ impl Workspace {
                         path: rel,
                         kind: StatusKind::Modified,
                         executable,
+                        ignored: false,
                     },
                 );
             } else {
@@ -1166,6 +1255,7 @@ impl Workspace {
                         path: rel,
                         kind: StatusKind::Untracked,
                         executable,
+                        ignored: is_ignored,
                     },
                 );
             }
@@ -1175,7 +1265,8 @@ impl Workspace {
     }
 
     /// Creates an immutable CitC-style `Snapshot` from the workspace's O(changed) overlay.
-    /// Writes ONLY new blobs to the pack-only slab (zero loose objects) and enforces admission rules.
+    /// Acquires `gate.write()` so concurrent FUSE edits cannot produce a torn snapshot, and pins
+    /// newly written blobs via `store.begin_write_tx()` until `meta_store.put_snapshot()` publishes.
     pub fn snapshot(
         &self,
         store: &ObjectStore,
@@ -1183,7 +1274,19 @@ impl Workspace {
         label: Option<String>,
         compute_tree: bool,
     ) -> io::Result<Snapshot> {
-        let _gate = self.gate.read().unwrap();
+        let _tx = store.begin_write_tx();
+        self.snapshot_in_tx(store, meta_store, label, compute_tree)
+    }
+
+    /// Like [`Self::snapshot`], when the caller already holds an active `store.begin_write_tx()`.
+    pub fn snapshot_in_tx(
+        &self,
+        store: &ObjectStore,
+        meta_store: &MetaStore,
+        label: Option<String>,
+        compute_tree: bool,
+    ) -> io::Result<Snapshot> {
+        let _gate = self.gate.write().unwrap();
         let view = self.view.read().unwrap();
         let base_commit = view.base;
         let base_tree = view.root;
@@ -1255,7 +1358,15 @@ impl Workspace {
                     continue;
                 }
             }
-            let bytes = fs::read(&real)?;
+            let mut f = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&real)?;
+            if !f.metadata()?.file_type().is_file() {
+                continue;
+            }
+            let mut bytes = Vec::with_capacity(meta.len() as usize);
+            f.read_to_end(&mut bytes)?;
             if up_path.ends_with(b"/.gitattributes") || up_path == b".gitattributes" {
                 let violations = admission::check_attributes_bytes(&rel, &bytes);
                 if !violations.is_empty() {
@@ -1325,7 +1436,7 @@ pub fn same_blob_content(
     oid: &Oid,
     size: u64,
 ) -> io::Result<bool> {
-    if !meta.is_file() || meta.len() != size {
+    if !matches!(kind, EntryKind::File | EntryKind::Exec) || !meta.is_file() || meta.len() != size {
         return Ok(false);
     }
     let exec = (meta.mode() & 0o100) != 0;
@@ -1334,7 +1445,13 @@ pub fn same_blob_content(
     }
     let mut hash = Sha1::new();
     hash.update(format!("blob {}\0", meta.len()).as_bytes());
-    let mut f = File::open(real)?;
+    let mut f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(real)?;
+    if !f.metadata()?.file_type().is_file() {
+        return Ok(false);
+    }
     let mut buf = [0u8; 64 * 1024];
     loop {
         let n = f.read(&mut buf)?;
@@ -1373,6 +1490,10 @@ pub fn materialize_tree(store: &ObjectStore, root_tree: &Oid, dest: &Path, threa
                 scope.spawn(move || {
                     for (path, entry) in part {
                         let out = dest.join(OsStr::from_bytes(path));
+                        if entry.kind == EntryKind::Module {
+                            make_dir(&out, true)?;
+                            continue;
+                        }
                         let data = store.blob(&entry.oid)?;
                         if entry.kind == EntryKind::Link {
                             std::os::unix::fs::symlink(OsStr::from_bytes(&data), &out)?;
@@ -1385,6 +1506,7 @@ pub fn materialize_tree(store: &ObjectStore, root_tree: &Oid, dest: &Path, threa
                                 .mode(mode)
                                 .open(&out)?;
                             f.write_all(&data)?;
+                            f.set_permissions(fs::Permissions::from_mode(mode))?;
                         }
                     }
                     Ok(())
@@ -1400,4 +1522,29 @@ pub fn materialize_tree(store: &ObjectStore, root_tree: &Oid, dest: &Path, threa
         r?;
     }
     Ok(files.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nodes_drop_releases_paths_and_non_natural_key_survives_release() {
+        let paths = Arc::new(Paths::default());
+        {
+            let mut n1 = Nodes::new(1, paths.clone());
+            let id_a = n1.enter(b"src/alpha.rs");
+            // Orphan the natural key for `src/alpha.rs`, then re-insert `src/alpha.rs` so linear probing assigns a non-natural key!
+            n1.set_orphan(id_a, Orphan::Blob(Low { kind: EntryKind::File, oid: Oid::ZERO, size: 0 }));
+            let id_a2 = n1.enter(b"src/alpha.rs");
+            assert_ne!(id_a, id_a2);
+            assert_eq!(n1.peek(b"src/alpha.rs"), Some(id_a2));
+            // Forgetting the earlier orphaned natural key releases its Paths slot; peek must STILL find `id_a2` via `by_path`!
+            assert!(n1.forget(id_a, 1).is_some());
+            assert_eq!(n1.peek(b"src/alpha.rs"), Some(id_a2));
+            assert_eq!(n1.at(id_a2).unwrap().0, b"src/alpha.rs");
+        }
+        // Dropping `Nodes` must release every remaining path ref in `Paths` (0 leaked entries).
+        assert_eq!(paths.len(), 0);
+    }
 }

@@ -3,31 +3,76 @@
 //!
 //! All mutations are appended to crash-safe JSONL logs under `<repo>/meta/` and kept indexed in memory.
 
-use crate::oid::{make_id, Oid};
+use crate::oid::{make_id, ObjKind, Oid};
+use crate::store::sync_dir;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::sync::{OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+const MAX_INMEM_OPS: usize = 4_096;
+const OPS_COMPACT_BYTES: u64 = 4 << 20;
+const MAX_CLOSED_CHANGES: usize = 2_000;
+
 static META_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static PROCESS_NONCE: OnceLock<u64> = OnceLock::new();
+
+pub fn process_nonce() -> u64 {
+    *PROCESS_NONCE.get_or_init(|| {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u32(std::process::id());
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        h.write_u128(nanos);
+        h.finish()
+    })
+}
 
 fn tmp_suffix() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as u64);
     let seq = META_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("{}.{}.{:x}", std::process::id(), seq, nanos)
+    format!("{}.{:x}.{}.{:x}", std::process::id(), process_nonce(), seq, nanos)
 }
 
 pub fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
+}
+
+pub fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// Generates a collision-resistant observation ID across multiple hosts sharing 3FS/Weka.
+pub fn make_obs_id(tree_oid: &Oid, target: &str) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = META_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nonce = process_nonce();
+    make_id(
+        "obs",
+        &[
+            tree_oid.as_bytes(),
+            target.as_bytes(),
+            &nanos.to_le_bytes(),
+            &std::process::id().to_le_bytes(),
+            &nonce.to_le_bytes(),
+            &seq.to_le_bytes(),
+        ],
+    )
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -142,6 +187,8 @@ pub struct Observation {
     pub status: String,
     pub duration_ms: u64,
     pub recorded_at: i64,
+    #[serde(default)]
+    pub recorded_at_ms: i64,
     pub meta: serde_json::Value,
 }
 
@@ -174,17 +221,30 @@ struct State {
     rev_to_oid: BTreeMap<u64, Oid>,
     snapshots: HashMap<String, Snapshot>,
     changes: BTreeMap<String, Change>,
-    ops: Vec<OpRecord>,
-    /// Keyed by `(tree_oid, target)` -> latest observations.
+    ops: VecDeque<OpRecord>,
+    last_op_id: u64,
+    /// Legacy observations loaded from `events.jsonl` (`RecordObs`); new file-backed observations live under `meta/obs/`.
     obs_by_tree: HashMap<Oid, Vec<Observation>>,
     events_offset: u64,
     events_ino: u64,
     ops_offset: u64,
+    ops_ino: u64,
+}
+
+impl State {
+    fn push_op(&mut self, op: OpRecord) {
+        self.last_op_id = self.last_op_id.max(op.op_id);
+        self.ops.push_back(op);
+        while self.ops.len() > MAX_INMEM_OPS {
+            self.ops.pop_front();
+        }
+    }
 }
 
 pub struct MetaStore {
     repo_dir: PathBuf,
     meta_dir: PathBuf,
+    readonly: bool,
     state: RwLock<State>,
 }
 
@@ -193,7 +253,11 @@ fn append_jsonl<T: Serialize>(path: &Path, value: &T) -> io::Result<u64> {
     line.push('\n');
     let bytes = line.as_bytes();
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    file.write_all(bytes)?;
+    let orig_len = file.metadata().map_or(0, |m| m.len());
+    if let Err(e) = file.write_all(bytes) {
+        let _ = file.set_len(orig_len);
+        return Err(e);
+    }
     file.sync_data()?;
     Ok(bytes.len() as u64)
 }
@@ -207,7 +271,28 @@ fn write_atomic_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
         f.sync_all()?;
     }
     fs::rename(&tmp, path)?;
+    if let Some(parent) = path.parent() {
+        sync_dir(parent);
+    }
     Ok(())
+}
+
+fn trim_ascii_whitespace(mut s: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = s.split_first() {
+        if first.is_ascii_whitespace() {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = s.split_last() {
+        if last.is_ascii_whitespace() {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s
 }
 
 impl MetaStore {
@@ -219,8 +304,16 @@ impl MetaStore {
     }
 
     pub fn open(repo_dir: &Path) -> io::Result<MetaStore> {
+        Self::open_mode(repo_dir, false)
+    }
+
+    pub fn open_readonly(repo_dir: &Path) -> io::Result<MetaStore> {
+        Self::open_mode(repo_dir, true)
+    }
+
+    fn open_mode(repo_dir: &Path, readonly: bool) -> io::Result<MetaStore> {
         let meta_dir = repo_dir.join("meta");
-        if !meta_dir.exists() {
+        if !readonly && !meta_dir.exists() {
             fs::create_dir_all(&meta_dir)?;
         }
         let cfg_path = repo_dir.join("config.json");
@@ -238,27 +331,36 @@ impl MetaStore {
         let events_path = meta_dir.join("events.jsonl");
         if events_path.exists() {
             let file = fs::File::open(&events_path)?;
-            st.events_ino = file.metadata().map_or(0, |m| m.ino());
+            let md = file.metadata()?;
+            st.events_ino = md.ino();
+            let file_len = md.len();
             let mut reader = BufReader::new(file);
             let mut pos = 0u64;
-            let mut line = String::new();
+            let mut buf = Vec::new();
             loop {
-                line.clear();
-                let n = reader.read_line(&mut line)?;
+                buf.clear();
+                let n = reader.read_until(b'\n', &mut buf)?;
                 if n == 0 {
                     break;
                 }
-                if !line.ends_with('\n') {
+                if !buf.ends_with(b"\n") {
                     break;
                 }
-                if !line.trim().is_empty() {
-                    let Ok(ev) = serde_json::from_str::<MetaEvent>(&line) else {
-                        log::warn!("ignoring torn tail line in meta/events.jsonl");
+                let trimmed = trim_ascii_whitespace(&buf);
+                if !trimmed.is_empty() {
+                    let Ok(ev) = serde_json::from_slice::<MetaEvent>(trimmed) else {
+                        log::warn!("ignoring torn tail line in meta/events.jsonl at offset {pos}");
                         break;
                     };
                     apply_event(&mut st, ev);
                 }
                 pos += n as u64;
+            }
+            if !readonly && pos < file_len {
+                log::warn!("truncating torn tail in meta/events.jsonl from {file_len} to {pos} bytes");
+                let f = OpenOptions::new().write(true).open(&events_path)?;
+                f.set_len(pos)?;
+                f.sync_all()?;
             }
             st.events_offset = pos;
         }
@@ -266,24 +368,36 @@ impl MetaStore {
         let ops_path = meta_dir.join("ops.jsonl");
         if ops_path.exists() {
             let file = fs::File::open(&ops_path)?;
+            let md = file.metadata()?;
+            st.ops_ino = md.ino();
+            let file_len = md.len();
             let mut reader = BufReader::new(file);
             let mut pos = 0u64;
-            let mut line = String::new();
+            let mut buf = Vec::new();
             loop {
-                line.clear();
-                let n = reader.read_line(&mut line)?;
+                buf.clear();
+                let n = reader.read_until(b'\n', &mut buf)?;
                 if n == 0 {
                     break;
                 }
-                if !line.ends_with('\n') {
+                if !buf.ends_with(b"\n") {
                     break;
                 }
-                if !line.trim().is_empty() {
-                    if let Ok(op) = serde_json::from_str::<OpRecord>(&line) {
-                        st.ops.push(op);
-                    }
+                let trimmed = trim_ascii_whitespace(&buf);
+                if !trimmed.is_empty() {
+                    let Ok(op) = serde_json::from_slice::<OpRecord>(trimmed) else {
+                        log::warn!("ignoring torn tail line in meta/ops.jsonl at offset {pos}");
+                        break;
+                    };
+                    st.push_op(op);
                 }
                 pos += n as u64;
+            }
+            if !readonly && pos < file_len {
+                log::warn!("truncating torn tail in meta/ops.jsonl from {file_len} to {pos} bytes");
+                let f = OpenOptions::new().write(true).open(&ops_path)?;
+                f.set_len(pos)?;
+                f.sync_all()?;
             }
             st.ops_offset = pos;
         }
@@ -291,12 +405,13 @@ impl MetaStore {
         Ok(MetaStore {
             repo_dir: repo_dir.to_path_buf(),
             meta_dir,
+            readonly,
             state: RwLock::new(st),
         })
     }
 
     /// Incrementally loads newly appended events/ops written by the primary givd on shared storage.
-    /// Automatically detects checkpoint-compacted `events.jsonl` (inode change or file shrink) and reloads cleanly.
+    /// Automatically detects checkpoint-compacted `events.jsonl` / `ops.jsonl` (inode change or file shrink) and reloads cleanly.
     pub fn refresh(&self) -> io::Result<usize> {
         use std::io::Seek;
         let mut st = self.state.write().unwrap();
@@ -323,15 +438,16 @@ impl MetaStore {
             if len > st.events_offset {
                 file.seek(io::SeekFrom::Start(st.events_offset))?;
                 let mut reader = BufReader::new(file);
-                let mut line = String::new();
+                let mut buf = Vec::new();
                 loop {
-                    line.clear();
-                    let n = reader.read_line(&mut line)?;
-                    if n == 0 || !line.ends_with('\n') {
+                    buf.clear();
+                    let n = reader.read_until(b'\n', &mut buf)?;
+                    if n == 0 || !buf.ends_with(b"\n") {
                         break;
                     }
-                    if !line.trim().is_empty() {
-                        if let Ok(ev) = serde_json::from_str::<MetaEvent>(&line) {
+                    let trimmed = trim_ascii_whitespace(&buf);
+                    if !trimmed.is_empty() {
+                        if let Ok(ev) = serde_json::from_slice::<MetaEvent>(trimmed) {
                             apply_event(&mut st, ev);
                             loaded += 1;
                         } else {
@@ -345,20 +461,33 @@ impl MetaStore {
         let ops_path = self.meta_dir.join("ops.jsonl");
         if ops_path.exists() {
             let mut file = fs::File::open(&ops_path)?;
-            let len = file.metadata()?.len();
+            let md = file.metadata()?;
+            let cur_ino = md.ino();
+            let len = md.len();
+            let replaced = (st.ops_ino != 0 && cur_ino != st.ops_ino) || len < st.ops_offset;
+            if replaced {
+                st.ops.clear();
+                st.ops_offset = 0;
+                st.ops_ino = cur_ino;
+            } else if st.ops_ino == 0 {
+                st.ops_ino = cur_ino;
+            }
             if len > st.ops_offset {
                 file.seek(io::SeekFrom::Start(st.ops_offset))?;
                 let mut reader = BufReader::new(file);
-                let mut line = String::new();
+                let mut buf = Vec::new();
                 loop {
-                    line.clear();
-                    let n = reader.read_line(&mut line)?;
-                    if n == 0 || !line.ends_with('\n') {
+                    buf.clear();
+                    let n = reader.read_until(b'\n', &mut buf)?;
+                    if n == 0 || !buf.ends_with(b"\n") {
                         break;
                     }
-                    if !line.trim().is_empty() {
-                        if let Ok(op) = serde_json::from_str::<OpRecord>(&line) {
-                            st.ops.push(op);
+                    let trimmed = trim_ascii_whitespace(&buf);
+                    if !trimmed.is_empty() {
+                        if let Ok(op) = serde_json::from_slice::<OpRecord>(trimmed) {
+                            st.push_op(op);
+                        } else {
+                            break;
                         }
                     }
                     st.ops_offset += n as u64;
@@ -368,11 +497,12 @@ impl MetaStore {
         Ok(loaded)
     }
 
-    /// Collects all root commit/tree/blob OIDs referenced by refs, changes, snapshots, and optional extra live roots (for compaction GC).
+    /// Collects all root commit/tree/blob OIDs referenced by refs, open changes, snapshots, and optional
+    /// extra live roots (for compaction GC). Propagates read errors so GC aborts rather than dropping live subtrees.
     pub fn reachable_slab_oids(
         &self,
         store: &crate::store::ObjectStore,
-    ) -> io::Result<std::collections::HashSet<Oid>> {
+    ) -> io::Result<HashSet<Oid>> {
         self.reachable_slab_oids_with_extras(store, &[], &[])
     }
 
@@ -381,14 +511,13 @@ impl MetaStore {
         store: &crate::store::ObjectStore,
         extra_commits: &[Oid],
         extra_trees: &[Oid],
-    ) -> io::Result<std::collections::HashSet<Oid>> {
-        use std::collections::{HashSet, VecDeque};
+    ) -> io::Result<HashSet<Oid>> {
         let mut keep = HashSet::new();
-        let mut commit_q = VecDeque::new();
+        let mut obj_q = VecDeque::new();
         let mut tree_q = VecDeque::new();
         for &cid in extra_commits {
             if store.has_in_slab(&cid) {
-                commit_q.push_back(cid);
+                obj_q.push_back(cid);
             }
         }
         for &tid in extra_trees {
@@ -400,27 +529,34 @@ impl MetaStore {
             let st = self.state.read().unwrap();
             for &oid in st.refs.values().chain(st.rev_to_oid.values()) {
                 if store.has_in_slab(&oid) {
-                    commit_q.push_back(oid);
+                    obj_q.push_back(oid);
                 }
             }
             for ch in st.changes.values() {
                 if let Some(oid) = ch.landed_oid {
                     if store.has_in_slab(&oid) {
-                        commit_q.push_back(oid);
+                        obj_q.push_back(oid);
                     }
                 }
-                for r in &ch.revisions {
-                    if store.has_in_slab(&r.commit_oid) {
-                        commit_q.push_back(r.commit_oid);
-                    }
-                    if store.has_in_slab(&r.tree_oid) {
-                        tree_q.push_back(r.tree_oid);
+                // Only Open changes pin their draft revisions; Landed/Abandoned revisions are GC-eligible
+                // (landed commits remain reachable via `landed_oid` / refs / `rev_to_oid`).
+                if ch.status == ChangeStatus::Open {
+                    for r in &ch.revisions {
+                        if store.has_in_slab(&r.commit_oid) {
+                            obj_q.push_back(r.commit_oid);
+                        }
+                        if store.has_in_slab(&r.tree_oid) {
+                            tree_q.push_back(r.tree_oid);
+                        }
                     }
                 }
             }
             for s in st.snapshots.values() {
                 if store.has_in_slab(&s.base_commit) {
-                    commit_q.push_back(s.base_commit);
+                    obj_q.push_back(s.base_commit);
+                }
+                if store.has_in_slab(&s.base_tree) {
+                    tree_q.push_back(s.base_tree);
                 }
                 if let Some(t) = s.tree_oid {
                     if store.has_in_slab(&t) {
@@ -436,34 +572,48 @@ impl MetaStore {
                 }
             }
         }
-        while let Some(cid) = commit_q.pop_front() {
-            if !keep.insert(cid) {
+        while let Some(oid) = obj_q.pop_front() {
+            if !keep.insert(oid) {
                 continue;
             }
-            if let Ok(c) = store.read_commit(&cid) {
-                if store.has_in_slab(&c.tree) {
-                    tree_q.push_back(c.tree);
-                }
-                for p in c.parents {
-                    if store.has_in_slab(&p) && !keep.contains(&p) {
-                        commit_q.push_back(p);
+            let (kind, _) = store.object_header(&oid)?;
+            match kind {
+                ObjKind::Commit => {
+                    let c = store.read_commit(&oid)?;
+                    if store.has_in_slab(&c.tree) {
+                        tree_q.push_back(c.tree);
+                    }
+                    for p in c.parents {
+                        if store.has_in_slab(&p) && !keep.contains(&p) {
+                            obj_q.push_back(p);
+                        }
                     }
                 }
+                ObjKind::Tag => {
+                    if let Some(target) = store.read_tag_target(&oid)? {
+                        if store.has_in_slab(&target) && !keep.contains(&target) {
+                            obj_q.push_back(target);
+                        }
+                    }
+                }
+                ObjKind::Tree => {
+                    keep.remove(&oid);
+                    tree_q.push_back(oid);
+                }
+                ObjKind::Blob => {}
             }
         }
         while let Some(tid) = tree_q.pop_front() {
             if !keep.insert(tid) {
                 continue;
             }
-            if let Ok(t) = store.tree(&tid) {
-                for e in &t.entries {
-                    if e.kind == crate::store::EntryKind::Dir {
-                        if store.has_in_slab(&e.oid) && !keep.contains(&e.oid) {
-                            tree_q.push_back(e.oid);
-                        }
-                    } else if store.has_in_slab(&e.oid) {
-                        keep.insert(e.oid);
+            for (kind, child_oid) in store.read_raw_tree_entries(&tid)? {
+                if kind == crate::store::EntryKind::Dir {
+                    if store.has_in_slab(&child_oid) && !keep.contains(&child_oid) {
+                        tree_q.push_back(child_oid);
                     }
+                } else if store.has_in_slab(&child_oid) {
+                    keep.insert(child_oid);
                 }
             }
         }
@@ -523,6 +673,9 @@ impl MetaStore {
         kind: &str,
         details: serde_json::Value,
     ) -> io::Result<(u64, u64)> {
+        if self.readonly {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "meta store is read-only"));
+        }
         let mut st = self.state.write().unwrap();
         let current = st.refs.get(name).copied();
         if let Some(exp) = expected {
@@ -547,7 +700,7 @@ impl MetaStore {
         st.events_offset += append_jsonl(&self.meta_dir.join("events.jsonl"), &ev)?;
         apply_event(&mut st, ev);
 
-        let op_id = st.ops.last().map_or(1, |o| o.op_id + 1);
+        let op_id = st.last_op_id + 1;
         let op = OpRecord {
             op_id,
             ts: now_unix(),
@@ -559,8 +712,16 @@ impl MetaStore {
             main_rev: st.main_rev,
             details,
         };
-        st.ops_offset += append_jsonl(&self.meta_dir.join("ops.jsonl"), &op)?;
-        st.ops.push(op);
+        match append_jsonl(&self.meta_dir.join("ops.jsonl"), &op) {
+            Ok(n) => {
+                st.ops_offset += n;
+                st.push_op(op);
+            }
+            Err(e) => {
+                log::warn!("set_ref_cas({name}) committed but failed to append ops.jsonl: {e}");
+                st.push_op(op);
+            }
+        }
         Ok((op_id, st.main_rev))
     }
 
@@ -573,8 +734,11 @@ impl MetaStore {
         after_oid: Option<Oid>,
         details: serde_json::Value,
     ) -> io::Result<u64> {
+        if self.readonly {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "meta store is read-only"));
+        }
         let mut st = self.state.write().unwrap();
-        let op_id = st.ops.last().map_or(1, |o| o.op_id + 1);
+        let op_id = st.last_op_id + 1;
         let op = OpRecord {
             op_id,
             ts: now_unix(),
@@ -587,17 +751,33 @@ impl MetaStore {
             details,
         };
         st.ops_offset += append_jsonl(&self.meta_dir.join("ops.jsonl"), &op)?;
-        st.ops.push(op);
+        st.push_op(op);
         Ok(op_id)
     }
 
     pub fn put_snapshot(&self, mut snap: Snapshot) -> io::Result<Snapshot> {
+        if self.readonly {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "meta store is read-only"));
+        }
         if snap.id.is_empty() {
+            let seq = META_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
             let mut seeds: Vec<Vec<u8>> = vec![
                 snap.base_commit.as_bytes().to_vec(),
                 snap.workspace.as_bytes().to_vec(),
                 snap.created_at.to_le_bytes().to_vec(),
+                nanos.to_le_bytes().to_vec(),
+                seq.to_le_bytes().to_vec(),
+                process_nonce().to_le_bytes().to_vec(),
             ];
+            if let Some(ref lbl) = snap.label {
+                seeds.push(lbl.as_bytes().to_vec());
+            }
+            if let Some(t) = snap.tree_oid {
+                seeds.push(t.as_bytes().to_vec());
+            }
             for ch in &snap.changes {
                 seeds.push(serde_json::to_vec(ch).unwrap_or_default());
             }
@@ -612,6 +792,9 @@ impl MetaStore {
     }
 
     pub fn set_snapshot_tree(&self, id: &str, tree_oid: Oid) -> io::Result<()> {
+        if self.readonly {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "meta store is read-only"));
+        }
         let mut st = self.state.write().unwrap();
         let ev = MetaEvent::SetSnapshotTree {
             id: id.to_string(),
@@ -633,6 +816,9 @@ impl MetaStore {
     }
 
     pub fn upsert_change(&self, change: Change) -> io::Result<Change> {
+        if self.readonly {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "meta store is read-only"));
+        }
         let mut st = self.state.write().unwrap();
         let ev = MetaEvent::UpsertChange {
             change: change.clone(),
@@ -640,6 +826,30 @@ impl MetaStore {
         st.events_offset += append_jsonl(&self.meta_dir.join("events.jsonl"), &ev)?;
         apply_event(&mut st, ev);
         Ok(change)
+    }
+
+    /// Marks any Open changes belonging to `workspace` as `status` (e.g. `Abandoned` when a workspace
+    /// is removed after landing/abandonment so its draft revisions and snapshots become GC-eligible).
+    pub fn close_workspace_changes(&self, workspace: &str, status: ChangeStatus) -> io::Result<usize> {
+        if self.readonly {
+            return Ok(0);
+        }
+        let mut st = self.state.write().unwrap();
+        let to_close: Vec<Change> = st
+            .changes
+            .values()
+            .filter(|c| c.status == ChangeStatus::Open && c.workspace.as_deref() == Some(workspace))
+            .cloned()
+            .collect();
+        let mut closed = 0usize;
+        for mut ch in to_close {
+            ch.status = status;
+            let ev = MetaEvent::UpsertChange { change: ch };
+            st.events_offset += append_jsonl(&self.meta_dir.join("events.jsonl"), &ev)?;
+            apply_event(&mut st, ev);
+            closed += 1;
+        }
+        Ok(closed)
     }
 
     pub fn get_change(&self, id: &str) -> Option<Change> {
@@ -664,8 +874,11 @@ impl MetaStore {
 
     /// Writes an observation atomically as a per-record JSON file under `meta/obs/<aa>/<tree_oid>/<obs_id>.json`.
     /// Safe for lock-free concurrent writes from multiple remote nodes (HFAI / DSec) over 3FS/Weka without
-    /// touching `events.jsonl`.
-    pub fn record_observation(&self, obs: Observation) -> io::Result<Observation> {
+    /// touching `events.jsonl` or growing in-memory caches unboundedly.
+    pub fn record_observation(&self, mut obs: Observation) -> io::Result<Observation> {
+        if obs.recorded_at_ms == 0 {
+            obs.recorded_at_ms = now_unix_ms();
+        }
         let dir = self.obs_dir_for_tree(&obs.tree_oid);
         fs::create_dir_all(&dir)?;
         let final_path = dir.join(format!("{}.json", obs.id));
@@ -677,12 +890,7 @@ impl MetaStore {
             f.sync_all()?;
         }
         fs::rename(&tmp_path, &final_path)?;
-
-        let mut st = self.state.write().unwrap();
-        let entry = st.obs_by_tree.entry(obs.tree_oid).or_default();
-        if !entry.iter().any(|existing| existing.id == obs.id) {
-            entry.push(obs.clone());
-        }
+        sync_dir(&dir);
         Ok(obs)
     }
 
@@ -712,16 +920,26 @@ impl MetaStore {
             }
         }
         let mut out: Vec<Observation> = by_id.into_values().collect();
-        out.sort_by(|a, b| a.recorded_at.cmp(&b.recorded_at).then_with(|| a.id.cmp(&b.id)));
+        out.sort_by(|a, b| {
+            a.recorded_at
+                .cmp(&b.recorded_at)
+                .then_with(|| a.recorded_at_ms.cmp(&b.recorded_at_ms))
+                .then_with(|| a.id.cmp(&b.id))
+        });
         out
     }
 
     pub fn set_last_exported(&self, oid: Oid) -> io::Result<()> {
+        if self.readonly {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "meta store is read-only"));
+        }
         let mut st = self.state.write().unwrap();
         let ev = MetaEvent::SetExported { oid };
         st.events_offset += append_jsonl(&self.meta_dir.join("events.jsonl"), &ev)?;
         apply_event(&mut st, ev);
-        write_atomic_json(&self.repo_dir.join("config.json"), &st.config)?;
+        if let Err(e) = write_atomic_json(&self.repo_dir.join("config.json"), &st.config) {
+            log::warn!("set_last_exported committed to events.jsonl but failed to update config.json: {e}");
+        }
         Ok(())
     }
 
@@ -731,6 +949,9 @@ impl MetaStore {
     }
 
     pub fn undo_op(&self, op_id: Option<u64>, actor: &str) -> io::Result<OpRecord> {
+        if self.readonly {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "meta store is read-only"));
+        }
         let target = {
             let st = self.state.read().unwrap();
             match op_id {
@@ -751,9 +972,11 @@ impl MetaStore {
         let before = target
             .before_oid
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "operation had no previous oid"))?;
+        // For implicit "undo latest", use CAS on `target.after_oid` so concurrent ref updates aren't overwritten.
+        let expected = if op_id.is_none() { target.after_oid } else { None };
         self.set_ref_cas(
             ref_name,
-            None,
+            expected,
             before,
             actor,
             "undo",
@@ -762,14 +985,30 @@ impl MetaStore {
         Ok(target)
     }
 
+    /// Returns the number of snapshots currently eligible for pruning under `(max_snapshot_age_secs, keep_recent_snapshots)`.
+    pub fn pruneable_snapshot_count(
+        &self,
+        max_snapshot_age_secs: Option<u64>,
+        keep_recent_snapshots: Option<usize>,
+    ) -> usize {
+        if max_snapshot_age_secs.is_none() && keep_recent_snapshots.is_none() {
+            return 0;
+        }
+        let st = self.state.read().unwrap();
+        select_pruneable_snapshots(&st, max_snapshot_age_secs, keep_recent_snapshots).len()
+    }
+
     /// Prunes expired snapshots (while pinning snapshots referenced by open changes and the newest
     /// `keep_recent_snapshots`) and atomically rewrites `meta/events.jsonl` as a deduplicated checkpoint.
+    /// Also compacts `meta/ops.jsonl` if it has grown past `OPS_COMPACT_BYTES`.
     pub fn compact_meta(
         &self,
         max_snapshot_age_secs: Option<u64>,
         keep_recent_snapshots: Option<usize>,
     ) -> io::Result<MetaCompactReport> {
-        use std::collections::HashSet;
+        if self.readonly {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "meta store is read-only"));
+        }
         let mut st = self.state.write().unwrap();
         let events_path = self.meta_dir.join("events.jsonl");
         let before_bytes = fs::metadata(&events_path).map_or(0, |m| m.len());
@@ -777,51 +1016,33 @@ impl MetaStore {
 
         let mut pruned_snapshots = 0usize;
         if max_snapshot_age_secs.is_some() || keep_recent_snapshots.is_some() {
-            let mut pinned: HashSet<String> = HashSet::new();
-            for ch in st.changes.values() {
-                if ch.status == ChangeStatus::Open {
-                    for r in &ch.revisions {
-                        if let Some(ref sid) = r.snapshot_id {
-                            pinned.insert(sid.clone());
-                        }
-                    }
-                }
-            }
-            let mut ranked: Vec<(String, i64)> = st
-                .snapshots
-                .values()
-                .map(|s| (s.id.clone(), s.created_at))
-                .collect();
-            ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
-            let keep_top = keep_recent_snapshots.unwrap_or(0);
-            for (sid, _) in ranked.iter().take(keep_top) {
-                pinned.insert(sid.clone());
-            }
-
-            let now = now_unix();
-            let to_remove: Vec<String> = ranked
-                .into_iter()
-                .filter_map(|(sid, created_at)| {
-                    if pinned.contains(&sid) {
-                        return None;
-                    }
-                    match max_snapshot_age_secs {
-                        Some(max_age) => {
-                            if now.saturating_sub(created_at) >= max_age as i64 {
-                                Some(sid)
-                            } else {
-                                None
-                            }
-                        }
-                        None => Some(sid), // keep_recent_snapshots only: prune everything past keep_top
-                    }
-                })
-                .collect();
-
+            let to_remove = select_pruneable_snapshots(&st, max_snapshot_age_secs, keep_recent_snapshots);
             for sid in to_remove {
                 if st.snapshots.remove(&sid).is_some() {
                     pruned_snapshots += 1;
                 }
+            }
+        }
+
+        // Bound closed (Landed/Abandoned) changes so long-running multi-day workloads don't grow events.jsonl unboundedly.
+        let closed_count = st
+            .changes
+            .values()
+            .filter(|c| c.status != ChangeStatus::Open)
+            .count();
+        if closed_count > MAX_CLOSED_CHANGES {
+            let mut closed: Vec<(String, i64)> = st
+                .changes
+                .values()
+                .filter(|c| c.status != ChangeStatus::Open)
+                .map(|c| {
+                    let ts = c.latest().map_or(0, |r| r.created_at);
+                    (c.id.clone(), ts)
+                })
+                .collect();
+            closed.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+            for (cid, _) in closed.into_iter().skip(MAX_CLOSED_CHANGES) {
+                st.changes.remove(&cid);
             }
         }
 
@@ -843,6 +1064,12 @@ impl MetaStore {
                 main_rev: Some(rev),
             })?;
             last_default_oid = Some(oid);
+        }
+        // If `default_ref` was explicitly deleted, emit DeleteRef so checkpoint reload doesn't resurrect it!
+        if last_default_oid.is_some() && !st.refs.contains_key(&default_ref) {
+            push_ev(&MetaEvent::DeleteRef {
+                name: default_ref.clone(),
+            })?;
         }
         for (name, &oid) in &st.refs {
             if name == &default_ref && last_default_oid == Some(oid) {
@@ -881,9 +1108,38 @@ impl MetaStore {
             f.sync_all()?;
         }
         fs::rename(&tmp, &events_path)?;
+        sync_dir(&self.meta_dir);
         let md = fs::metadata(&events_path)?;
         st.events_offset = md.len();
         st.events_ino = md.ino();
+
+        // Compact `ops.jsonl` if it has grown past `OPS_COMPACT_BYTES`, keeping the recent in-memory ring.
+        let ops_path = self.meta_dir.join("ops.jsonl");
+        let ops_len = fs::metadata(&ops_path).map_or(0, |m| m.len());
+        if ops_len >= OPS_COMPACT_BYTES {
+            let mut ops_out = String::new();
+            for op in &st.ops {
+                if let Ok(line) = serde_json::to_string(op) {
+                    ops_out.push_str(&line);
+                    ops_out.push('\n');
+                }
+            }
+            let ops_tmp = self.meta_dir.join(format!("ops.jsonl.tmp.{}", tmp_suffix()));
+            if let Ok(mut f) = OpenOptions::new().create(true).write(true).truncate(true).open(&ops_tmp) {
+                if f.write_all(ops_out.as_bytes()).is_ok()
+                    && f.sync_all().is_ok()
+                    && fs::rename(&ops_tmp, &ops_path).is_ok()
+                {
+                    sync_dir(&self.meta_dir);
+                    if let Ok(omd) = fs::metadata(&ops_path) {
+                        st.ops_offset = omd.len();
+                        st.ops_ino = omd.ino();
+                    }
+                } else {
+                    let _ = fs::remove_file(&ops_tmp);
+                }
+            }
+        }
 
         let after_snapshots = st.snapshots.len();
         Ok(MetaCompactReport {
@@ -896,6 +1152,9 @@ impl MetaStore {
     }
 
     pub fn delete_ref(&self, name: &str, actor: &str) -> io::Result<bool> {
+        if self.readonly {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "meta store is read-only"));
+        }
         let mut st = self.state.write().unwrap();
         let Some(prev) = st.refs.get(name).copied() else {
             return Ok(false);
@@ -905,7 +1164,7 @@ impl MetaStore {
         };
         st.events_offset += append_jsonl(&self.meta_dir.join("events.jsonl"), &ev)?;
         apply_event(&mut st, ev);
-        let op_id = st.ops.last().map_or(1, |o| o.op_id + 1);
+        let op_id = st.last_op_id + 1;
         let op = OpRecord {
             op_id,
             ts: now_unix(),
@@ -917,8 +1176,16 @@ impl MetaStore {
             main_rev: st.main_rev,
             details: serde_json::json!({}),
         };
-        st.ops_offset += append_jsonl(&self.meta_dir.join("ops.jsonl"), &op)?;
-        st.ops.push(op);
+        match append_jsonl(&self.meta_dir.join("ops.jsonl"), &op) {
+            Ok(n) => {
+                st.ops_offset += n;
+                st.push_op(op);
+            }
+            Err(e) => {
+                log::warn!("delete_ref({name}) committed but failed to append ops.jsonl: {e}");
+                st.push_op(op);
+            }
+        }
         Ok(true)
     }
 
@@ -926,6 +1193,7 @@ impl MetaStore {
         fs::metadata(self.meta_dir.join("events.jsonl")).map_or(0, |m| m.len())
     }
 
+    #[allow(dead_code)]
     pub fn snapshot_count(&self) -> usize {
         self.state.read().unwrap().snapshots.len()
     }
@@ -934,6 +1202,52 @@ impl MetaStore {
         let st = self.state.read().unwrap();
         (st.refs.len(), st.changes.len(), st.snapshots.len(), st.ops.len())
     }
+}
+
+fn select_pruneable_snapshots(
+    st: &State,
+    max_snapshot_age_secs: Option<u64>,
+    keep_recent_snapshots: Option<usize>,
+) -> Vec<String> {
+    let mut pinned: HashSet<String> = HashSet::new();
+    for ch in st.changes.values() {
+        if ch.status == ChangeStatus::Open {
+            for r in &ch.revisions {
+                if let Some(ref sid) = r.snapshot_id {
+                    pinned.insert(sid.clone());
+                }
+            }
+        }
+    }
+    let mut ranked: Vec<(String, i64)> = st
+        .snapshots
+        .values()
+        .map(|s| (s.id.clone(), s.created_at))
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    let keep_top = keep_recent_snapshots.unwrap_or(0);
+    for (sid, _) in ranked.iter().take(keep_top) {
+        pinned.insert(sid.clone());
+    }
+    let now = now_unix();
+    ranked
+        .into_iter()
+        .filter_map(|(sid, created_at)| {
+            if pinned.contains(&sid) {
+                return None;
+            }
+            match max_snapshot_age_secs {
+                Some(max_age) => {
+                    if now.saturating_sub(created_at) >= max_age as i64 {
+                        Some(sid)
+                    } else {
+                        None
+                    }
+                }
+                None => Some(sid),
+            }
+        })
+        .collect()
 }
 
 fn apply_event(st: &mut State, ev: MetaEvent) {
@@ -1017,6 +1331,7 @@ mod tests {
             status: "pass".into(),
             duration_ms: 321,
             recorded_at: 1234,
+            recorded_at_ms: 1_234_000,
             meta: serde_json::json!({ "host": "hfai-node-07", "exit_code": 0 }),
         };
         remote.record_observation(obs.clone()).unwrap();
@@ -1115,6 +1430,121 @@ mod tests {
             .unwrap();
         assert_eq!(ro.refresh().unwrap(), 1);
         assert_eq!(ro.main_oid(), Some(oid3));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn meta_recovery_truncates_torn_utf8_preserves_deleted_default_ref_and_gc_skips_closed_drafts() {
+        use crate::store::{EntryKind, ObjectStore};
+        let dir = std::env::temp_dir().join(format!("giv-meta-hardening-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let obj_dir = dir.join("objects");
+        let meta_dir = dir.join("meta");
+        fs::create_dir_all(&obj_dir).unwrap();
+        let store = ObjectStore::open(&obj_dir, None).unwrap();
+        let empty = store.empty_tree_oid().unwrap();
+        let b1 = store.write_blob(b"rev1-draft\n").unwrap();
+        let b2 = store.write_blob(b"rev2-landed\n").unwrap();
+        let t1 = store
+            .patch_tree(empty, &[crate::store::TreePatch::Set { path: b"f1".to_vec(), kind: EntryKind::File, oid: b1, size: 11 }])
+            .unwrap();
+        let t2 = store
+            .patch_tree(empty, &[crate::store::TreePatch::Set { path: b"f2".to_vec(), kind: EntryKind::File, oid: b2, size: 12 }])
+            .unwrap();
+        let c1 = store
+            .write_commit(&crate::store::CommitObj {
+                tree: t1,
+                parents: vec![],
+                author: "a <a@b> 1700000000 +0000".into(),
+                committer: "a <a@b> 1700000000 +0000".into(),
+                message: "draft\n".into(),
+                extra_headers: vec![],
+            })
+            .unwrap();
+        let c2 = store
+            .write_commit(&crate::store::CommitObj {
+                tree: t2,
+                parents: vec![],
+                author: "a <a@b> 1700000001 +0000".into(),
+                committer: "a <a@b> 1700000001 +0000".into(),
+                message: "landed\n".into(),
+                extra_headers: vec![],
+            })
+            .unwrap();
+
+        let meta = MetaStore::init(&dir, RepoConfig::default()).unwrap();
+        meta.set_ref_cas("refs/heads/main", None, c2, "t", "init", serde_json::json!({})).unwrap();
+        // Record a Landed change whose draft revision c1 should NOT be pinned by GC.
+        meta.upsert_change(Change {
+            id: "chg_landed".into(),
+            status: ChangeStatus::Landed,
+            workspace: Some("w1".into()),
+            landed_oid: Some(c2),
+            landed_rev: Some(1),
+            revisions: vec![ChangeRevision {
+                rev: 1,
+                base_commit: c1,
+                commit_oid: c1,
+                tree_oid: t1,
+                snapshot_id: None,
+                changed_paths: vec![],
+                message: "draft".into(),
+                author: "a".into(),
+                created_at: 100,
+            }],
+        })
+        .unwrap();
+        let reach = meta.reachable_slab_oids_with_extras(&store, &[], &[]).unwrap();
+        assert!(reach.contains(&c2) && reach.contains(&b2));
+        assert!(!reach.contains(&c1) && !reach.contains(&b1), "Landed change draft revisions must not pin unreachable blobs");
+
+        // Delete default_ref, compact meta, append torn invalid UTF-8 tail, and reopen:
+        // torn tail must be truncated and deleted default_ref must NOT resurrect!
+        assert!(meta.delete_ref("refs/heads/main", "t").unwrap());
+        meta.compact_meta(None, None).unwrap();
+        drop(meta);
+        {
+            let mut f = OpenOptions::new().append(true).open(meta_dir.join("events.jsonl")).unwrap();
+            f.write_all(b"\xff\xfe{\"torn_json").unwrap();
+            let mut fo = OpenOptions::new().append(true).open(meta_dir.join("ops.jsonl")).unwrap();
+            fo.write_all(b"\xff{\"torn_op").unwrap();
+        }
+        let reopened = MetaStore::open(&dir).unwrap();
+        assert!(reopened.main_oid().is_none(), "deleted default_ref must not resurrect after compact_meta + reopen");
+
+        // Verify millisecond tie-breaking when two observations share the same `recorded_at` second.
+        let obs_early = Observation {
+            id: "obs_early".into(),
+            tree_oid: t2,
+            snapshot_id: None,
+            change_id: None,
+            target: "ci".into(),
+            status: "fail".into(),
+            duration_ms: 10,
+            recorded_at: 2000,
+            recorded_at_ms: 2_000_100,
+            meta: serde_json::json!({}),
+        };
+        let obs_late = Observation {
+            id: "obs_late".into(),
+            tree_oid: t2,
+            snapshot_id: None,
+            change_id: None,
+            target: "ci".into(),
+            status: "pass".into(),
+            duration_ms: 10,
+            recorded_at: 2000,
+            recorded_at_ms: 2_000_900,
+            meta: serde_json::json!({}),
+        };
+        reopened.record_observation(obs_early).unwrap();
+        reopened.record_observation(obs_late).unwrap();
+        let found = reopened.query_observations(&t2, Some("ci"));
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].id, "obs_early");
+        assert_eq!(found.last().unwrap().id, "obs_late");
+        assert_eq!(found.last().unwrap().status, "pass");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -15,15 +15,238 @@ use fuser::{Config, MountOption, Session};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
+
+const MAX_RPC_THREADS: usize = 128;
+const MAX_RPC_LINE_BYTES: usize = 16 << 20;
+const MAX_DIFF_FILE_BYTES: usize = 32 << 20;
+const MAX_WORKER_OBS_META_BYTES: usize = 64 << 10;
+
+static SIGNAL_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
+static CHANGE_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
+    let fd = SIGNAL_WAKE_FD.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let b = [1u8; 1];
+        unsafe {
+            let _ = libc::write(fd, b.as_ptr().cast(), 1);
+        }
+    }
+}
+
+fn trigger_shutdown_fd(fd: i32) {
+    if fd >= 0 {
+        let b = [1u8; 1];
+        unsafe {
+            let _ = libc::write(fd, b.as_ptr().cast(), 1);
+        }
+    }
+}
+
+fn install_signal_handlers(wake_write_fd: i32) {
+    SIGNAL_WAKE_FD.store(wake_write_fd, Ordering::Release);
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_shutdown_signal as *const () as usize;
+        sa.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+    }
+}
+
+fn canonicalize_mountpoint(mountpoint: &Path) -> io::Result<PathBuf> {
+    if let Some(parent) = mountpoint.parent() {
+        let parent_dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        make_dir(parent_dir, true)?;
+        let canon_parent = fs::canonicalize(parent_dir)?;
+        if let Some(name) = mountpoint.file_name() {
+            return Ok(canon_parent.join(name));
+        }
+    }
+    Ok(mountpoint.to_path_buf())
+}
+
+struct RpcPermit {
+    sem: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl RpcPermit {
+    fn acquire(sem: &Arc<(Mutex<usize>, Condvar)>) -> Self {
+        let (lock, cv) = &**sem;
+        let mut count = lock.lock().unwrap();
+        while *count >= MAX_RPC_THREADS {
+            count = cv.wait(count).unwrap();
+        }
+        *count += 1;
+        RpcPermit { sem: sem.clone() }
+    }
+}
+
+impl Drop for RpcPermit {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.sem;
+        let mut count = lock.lock().unwrap();
+        *count = count.saturating_sub(1);
+        cv.notify_one();
+    }
+}
+
+struct ActiveRpcGuard<'a> {
+    shared: &'a Shared,
+}
+
+impl<'a> ActiveRpcGuard<'a> {
+    fn enter(shared: &'a Shared) -> Self {
+        let (lock, _) = &shared.active_rpcs;
+        *lock.lock().unwrap() += 1;
+        ActiveRpcGuard { shared }
+    }
+}
+
+impl Drop for ActiveRpcGuard<'_> {
+    fn drop(&mut self) {
+        let (lock, cv) = &self.shared.active_rpcs;
+        let mut g = lock.lock().unwrap();
+        *g = g.saturating_sub(1);
+        if *g == 0 {
+            cv.notify_all();
+        }
+    }
+}
+
+fn read_line_bounded<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            if buf.len() + take > max_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("RPC request exceeds {max_bytes} bytes"),
+                ));
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            break;
+        }
+        if buf.len() + avail.len() > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("RPC request exceeds {max_bytes} bytes"),
+            ));
+        }
+        buf.extend_from_slice(avail);
+        let n = avail.len();
+        reader.consume(n);
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid UTF-8 in RPC request: {e}")))
+}
+
+fn strip_invalid_rewritten_headers(headers: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(headers.len());
+    let mut skipping = false;
+    for h in headers {
+        if h.starts_with(' ') {
+            if !skipping {
+                out.push(h);
+            }
+            continue;
+        }
+        skipping = h.starts_with("gpgsig ")
+            || h.starts_with("gpgsig-sha256 ")
+            || h.starts_with("mergetag ");
+        if !skipping {
+            out.push(h);
+        }
+    }
+    out
+}
+
+fn sanitize_author(raw: &str, ts: i64) -> String {
+    let clean: String = raw
+        .chars()
+        .filter(|&c| c != '\n' && c != '\r' && c != '\0')
+        .collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        return format!("giv-agent <agent@giv.local> {ts} +0000");
+    }
+    if trimmed.contains('<') && trimmed.contains('>') {
+        let has_tz = trimmed
+            .split_whitespace()
+            .last()
+            .is_some_and(|t| (t.starts_with('+') || t.starts_with('-')) && t.len() == 5 && t[1..].bytes().all(|b| b.is_ascii_digit()));
+        if has_tz {
+            return trimmed.to_string();
+        }
+        return format!("{trimmed} {ts} +0000");
+    }
+    format!("{trimmed} <agent@giv.local> {ts} +0000")
+}
+
+/// Safely reads an upper working-tree file for diffing without following symlinks, blocking on FIFOs,
+/// or OOMing on huge files. For symlinks, returns the raw symlink target bytes (matching Git).
+fn read_upper_diff_bytes(path: &Path) -> io::Result<Option<(Vec<u8>, EntryKind)>> {
+    let md = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if md.file_type().is_symlink() {
+        let target = fs::read_link(path)?;
+        return Ok(Some((target.as_os_str().as_bytes().to_vec(), EntryKind::Link)));
+    }
+    if !md.file_type().is_file() {
+        return Ok(None);
+    }
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let fmd = f.metadata()?;
+    if !fmd.file_type().is_file() {
+        return Ok(None);
+    }
+    let mut bytes = Vec::with_capacity((fmd.len() as usize).min(MAX_DIFF_FILE_BYTES));
+    f.take((MAX_DIFF_FILE_BYTES + 1) as u64).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_DIFF_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file {} exceeds max diff size ({MAX_DIFF_FILE_BYTES} bytes)", path.display()),
+        ));
+    }
+    use std::os::unix::fs::MetadataExt;
+    let kind = if (fmd.mode() & 0o100) != 0 {
+        EntryKind::Exec
+    } else {
+        EntryKind::File
+    };
+    Ok(Some((bytes, kind)))
+}
 
 fn bad(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.into())
@@ -161,9 +384,7 @@ pub fn run_daemon(
     let repo_dir = fs::canonicalize(&repo_dir)?;
     make_dir(&state_dir, true)?;
     let state_dir = fs::canonicalize(&state_dir)?;
-    if let Some(p) = mountpoint.parent() {
-        make_dir(p, true)?;
-    }
+    let mountpoint = canonicalize_mountpoint(&mountpoint)?;
     let _ = fs::create_dir(&mountpoint);
 
     if is_mounted(&mountpoint) {
@@ -178,7 +399,19 @@ pub fn run_daemon(
     }
     let mountpoint = fs::canonicalize(&mountpoint)?;
 
-    let meta = MetaStore::open(&repo_dir)?;
+    // On --readonly daemons, scrub any orphaned ephemeral scratch overlays left from a prior crash.
+    if daemon_readonly {
+        let ws_root = state_dir.join("ws");
+        if ws_root.exists() {
+            let _ = fs::remove_dir_all(&ws_root);
+        }
+    }
+
+    let meta = if daemon_readonly {
+        MetaStore::open_readonly(&repo_dir)?
+    } else {
+        MetaStore::open(&repo_dir)?
+    };
     let cfg = meta.config();
     let base_git = cfg.base_git_dir.as_deref().map(PathBuf::from);
     let store = if daemon_readonly {
@@ -214,6 +447,8 @@ pub fn run_daemon(
         gc_runs: AtomicU64::new(0),
         last_gc_at: AtomicU64::new(0),
         rss_trims: AtomicU64::new(0),
+        shutting_down: AtomicBool::new(false),
+        active_rpcs: (Mutex::new(0), Condvar::new()),
     });
 
     // Bind socket(s) BEFORE opening workspaces so callers immediately see the daemon and block on `wait_loaded`.
@@ -252,59 +487,78 @@ pub fn run_daemon(
     let _ = shared.notifier.set(session.notifier());
     let mut unmounter = session.unmount_callable();
 
-    let stop_shared = shared.clone();
-    let stop_control = control.clone();
-    let stop_worker_control = worker_control.clone();
+    // Self-pipe for async-signal-safe SIGTERM/SIGINT & RPC shutdown coordination.
+    let mut pipe_fds = [-1i32; 2];
+    if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let wake_read_fd = pipe_fds[0];
+    let wake_write_fd = pipe_fds[1];
+    unsafe {
+        let flags = libc::fcntl(wake_write_fd, libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(wake_write_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+    install_signal_handlers(wake_write_fd);
+
     let maint_stop = Arc::new((Mutex::new(false), Condvar::new()));
-    let stop_maint = maint_stop.clone();
-    let stop_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+    let session_done = Arc::new(AtomicBool::new(false));
+
+    // Watcher thread handles graceful unmount (with lazy-unmount fallback on EBUSY) when either
+    // `SIGTERM`/`SIGINT` arrives or the admin `shutdown` RPC triggers `wake_write_fd`.
+    let watcher_shared = shared.clone();
+    let watcher_maint = maint_stop.clone();
+    let watcher_done = session_done.clone();
+    let watcher_mount = mountpoint.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 16];
+        loop {
+            let n = unsafe { libc::read(wake_read_fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+            }
+            break;
+        }
+        watcher_shared.shutting_down.store(true, Ordering::Release);
         {
-            let mut stopped = stop_maint.0.lock().unwrap();
+            let mut stopped = watcher_maint.0.lock().unwrap();
             *stopped = true;
-            stop_maint.1.notify_all();
+            watcher_maint.1.notify_all();
         }
-        if !stop_shared.daemon_readonly {
-            let _ = stop_shared.store.seal_on_shutdown();
-        }
-        let _ = fs::remove_file(&stop_control);
-        if let Some(ref wsock) = stop_worker_control {
-            let _ = fs::remove_file(wsock);
+        if !watcher_done.load(Ordering::Acquire) {
+            let _ = unmounter.unmount();
+            // If a process holds an open cwd/fd inside the mountpoint, standard unmount returns EBUSY;
+            // fall back to lazy unmount so `session.run()` exits instead of leaving a zombie daemon.
+            for _ in 0..20 {
+                if watcher_done.load(Ordering::Acquire) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if !watcher_done.load(Ordering::Acquire) {
+                log::warn!("unmount busy at {}; falling back to lazy detach", watcher_mount.display());
+                detach_mount(&watcher_mount);
+            }
         }
     });
 
-    let stopper = Arc::new(Mutex::new(Some(Box::new(move || {
-        let _ = unmounter.unmount();
-    }) as Box<dyn FnMut() + Send>)));
+    let rpc_sem = Arc::new((Mutex::new(0usize), Condvar::new()));
 
     let ctrl_shared = shared.clone();
-    let ctrl_stopper = stopper.clone();
-    let ctrl_stop_fn = stop_fn.clone();
+    let ctrl_sem = rpc_sem.clone();
     std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { break };
-            let sh = ctrl_shared.clone();
-            let st = ctrl_stopper.clone();
-            let sf = ctrl_stop_fn.clone();
-            std::thread::spawn(move || {
-                let _ = serve_conn(stream, &sh, &st, &sf, false);
-            });
-        }
+        accept_loop(listener, ctrl_shared, ctrl_sem, wake_write_fd, false);
     });
 
     if let Some(wl) = worker_listener {
         let w_shared = shared.clone();
-        let w_stopper = stopper.clone();
-        let w_stop_fn = stop_fn.clone();
+        let w_sem = rpc_sem.clone();
         std::thread::spawn(move || {
-            for stream in wl.incoming() {
-                let Ok(stream) = stream else { break };
-                let sh = w_shared.clone();
-                let st = w_stopper.clone();
-                let sf = w_stop_fn.clone();
-                std::thread::spawn(move || {
-                    let _ = serve_conn(stream, &sh, &st, &sf, true);
-                });
-            }
+            accept_loop(wl, w_shared, w_sem, wake_write_fd, true);
         });
     }
 
@@ -316,11 +570,13 @@ pub fn run_daemon(
 
     // Spawn automatic background maintenance loop (expired segment sweep, meta checkpoint/TTL,
     // slab compaction with grace window, and RSS cache-watermark trimming).
-    if !shared.daemon_readonly && (maintenance.gc_interval_secs > 0 || maintenance.max_rss_mb > 0) {
+    let maint_handle = if !shared.daemon_readonly && (maintenance.gc_interval_secs > 0 || maintenance.max_rss_mb > 0) {
         let m_shared = shared.clone();
         let m_stop = maint_stop.clone();
-        std::thread::spawn(move || run_maintenance_loop(m_shared, m_stop));
-    }
+        Some(std::thread::spawn(move || run_maintenance_loop(m_shared, m_stop)))
+    } else {
+        None
+    };
 
     log::info!(
         "givd ready: repo={} mount={} control={} threads={} readonly={} late_times={} gc_interval={}s",
@@ -334,8 +590,95 @@ pub fn run_daemon(
     );
 
     let res = session.run();
-    stop_fn();
+    session_done.store(true, Ordering::Release);
+    shared.shutting_down.store(true, Ordering::Release);
+
+    // Stop maintenance thread and drain active RPCs BEFORE sealing the active slab segment and unlinking sockets.
+    {
+        let mut stopped = maint_stop.0.lock().unwrap();
+        *stopped = true;
+        maint_stop.1.notify_all();
+    }
+    if let Some(h) = maint_handle {
+        let _ = h.join();
+    }
+    {
+        let (lock, cv) = &shared.active_rpcs;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut g = lock.lock().unwrap();
+        while *g > 0 {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                log::warn!("shutdown: {} active RPC(s) did not finish within 5s", *g);
+                break;
+            };
+            let (ng, _) = cv.wait_timeout(g, rem).unwrap();
+            g = ng;
+        }
+    }
+
+    if !shared.daemon_readonly {
+        if let Err(e) = shared.store.seal_on_shutdown() {
+            log::warn!("seal_on_shutdown failed: {e}");
+        }
+    }
+    let _ = fs::remove_file(&control);
+    if let Some(ref wsock) = worker_control {
+        let _ = fs::remove_file(wsock);
+    }
+    SIGNAL_WAKE_FD.store(-1, Ordering::Release);
+    trigger_shutdown_fd(wake_write_fd);
+    unsafe {
+        libc::close(wake_write_fd);
+        libc::close(wake_read_fd);
+    }
     res
+}
+
+fn accept_loop(
+    listener: UnixListener,
+    shared: Arc<Shared>,
+    rpc_sem: Arc<(Mutex<usize>, Condvar)>,
+    wake_write_fd: i32,
+    is_worker: bool,
+) {
+    loop {
+        if shared.shutting_down.load(Ordering::Acquire) {
+            break;
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if shared.shutting_down.load(Ordering::Acquire) {
+                    break;
+                }
+                let permit = RpcPermit::acquire(&rpc_sem);
+                let sh = shared.clone();
+                if let Err(e) = std::thread::Builder::new()
+                    .name(if is_worker { "giv-rpc-w".into() } else { "giv-rpc".into() })
+                    .spawn(move || {
+                        let _permit = permit;
+                        let _ = serve_conn(stream, &sh, wake_write_fd, is_worker);
+                    })
+                {
+                    log::warn!("failed to spawn RPC handler thread: {e}");
+                }
+            }
+            Err(e) => {
+                if shared.shutting_down.load(Ordering::Acquire) {
+                    break;
+                }
+                let transient = matches!(
+                    e.raw_os_error(),
+                    Some(libc::EINTR | libc::EAGAIN | libc::EMFILE | libc::ENFILE | libc::ECONNABORTED)
+                );
+                if transient {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                log::warn!("accept loop terminating on error: {e}");
+                break;
+            }
+        }
+    }
 }
 
 fn open_all_workspaces(shared: &Arc<Shared>) -> io::Result<()> {
@@ -359,8 +702,13 @@ fn open_all_workspaces(shared: &Arc<Shared>) -> io::Result<()> {
                 let Some(dir) = queue.lock().unwrap().pop() else { break };
                 let slot = {
                     let mut tbl = shared.table.write().unwrap();
-                    tbl.slots += 1;
-                    tbl.slots
+                    match tbl.alloc_slot() {
+                        Ok(s) => s,
+                        Err(e) => {
+                            log::error!("failed to allocate slot for {}: {e}", dir.display());
+                            continue;
+                        }
+                    }
                 };
                 match Workspace::open(
                     dir.clone(),
@@ -463,17 +811,16 @@ fn authorize_worker(shared: &Shared, op: &str, req: &Value) -> io::Result<()> {
 fn serve_conn(
     mut stream: UnixStream,
     shared: &Arc<Shared>,
-    stopper: &Arc<Mutex<Option<Box<dyn FnMut() + Send>>>>,
-    stop_fn: &Arc<dyn Fn() + Send + Sync>,
+    wake_write_fd: i32,
     is_worker: bool,
 ) -> io::Result<()> {
-    let mut line = String::new();
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let mut reader = BufReader::new(stream.try_clone()?);
     loop {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
+        let Some(line) = read_line_bounded(&mut reader, MAX_RPC_LINE_BYTES)? else {
             break;
-        }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -489,27 +836,30 @@ fn serve_conn(
                         let _ = stream.write_all(resp.as_bytes());
                         let _ = stream.write_all(b"\n");
                         let _ = stream.flush();
-                        stop_fn();
-                        if let Some(mut s) = stopper.lock().unwrap().take() {
-                            s();
-                        }
+                        shared.shutting_down.store(true, Ordering::Release);
+                        trigger_shutdown_fd(wake_write_fd);
                         return Ok(());
                     }
                 } else {
                     shared.wait_loaded();
-                    let auth = if is_worker {
-                        authorize_worker(shared, op, &req)
+                    if shared.shutting_down.load(Ordering::Acquire) {
+                        json!({ "ok": false, "error": "givd is shutting down" })
                     } else {
-                        Ok(())
-                    };
-                    match auth.and_then(|()| handle_op(shared, op, &req)) {
-                        Ok(mut v) => {
-                            if let Some(obj) = v.as_object_mut() {
-                                obj.insert("ok".into(), Value::Bool(true));
+                        let _active = ActiveRpcGuard::enter(shared);
+                        let auth = if is_worker {
+                            authorize_worker(shared, op, &req)
+                        } else {
+                            Ok(())
+                        };
+                        match auth.and_then(|()| handle_op(shared, op, &req, is_worker)) {
+                            Ok(mut v) => {
+                                if let Some(obj) = v.as_object_mut() {
+                                    obj.insert("ok".into(), Value::Bool(true));
+                                }
+                                v
                             }
-                            v
+                            Err(e) => json!({ "ok": false, "error": e.to_string() }),
                         }
-                        Err(e) => json!({ "ok": false, "error": e.to_string() }),
                     }
                 }
             }
@@ -526,6 +876,8 @@ fn serve_conn(
 /// Sends one JSON request to a running `givd` over Unix socket and parses its JSON response.
 pub fn rpc_call(control: &Path, req: &Value) -> io::Result<Value> {
     let mut stream = UnixStream::connect(control)?;
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(600)));
     let mut s = req.to_string();
     s.push('\n');
     stream.write_all(s.as_bytes())?;
@@ -636,6 +988,7 @@ fn ensure_snapshot_tree(shared: &Shared, snap: &crate::meta::Snapshot) -> io::Re
     if let Some(t) = snap.tree_oid {
         return Ok(t);
     }
+    let _tx = shared.store.begin_write_tx();
     let mut patches = Vec::with_capacity(snap.changes.len());
     for d in &snap.changes {
         match d {
@@ -656,11 +1009,12 @@ fn ensure_snapshot_tree(shared: &Shared, snap: &crate::meta::Snapshot) -> io::Re
         }
     }
     let tree_oid = shared.store.patch_tree(snap.base_tree, &patches)?;
+    shared.store.sync_slab()?;
     shared.meta.set_snapshot_tree(&snap.id, tree_oid)?;
     Ok(tree_oid)
 }
 
-fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value) -> io::Result<Value> {
+fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io::Result<Value> {
     if shared.daemon_readonly
         && matches!(
             op,
@@ -677,6 +1031,7 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value) -> io::Result<Value> {
                 | "sync_remote"
                 | "compact"
                 | "undo"
+                | "change_close"
         )
     {
         return Err(io::Error::new(
@@ -698,13 +1053,14 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value) -> io::Result<Value> {
         "snap_materialize" => op_snap_materialize(shared, req),
         "change_list" => op_change_list(shared, req),
         "change_show" => op_change_show(shared, req),
+        "change_close" => op_change_close(shared, req),
         "merge_tree" => op_merge_tree(shared, req),
         "graft" => op_graft(shared, req),
         "land" => op_land(shared, req),
         "revert" => op_revert(shared, req),
         "ref_set" => op_ref_set(shared, req),
         "ref_del" => op_ref_del(shared, req),
-        "obs_record" => op_obs_record(shared, req),
+        "obs_record" => op_obs_record(shared, req, is_worker),
         "obs_query" => op_obs_query(shared, req),
         "resolve_rev" => op_resolve_rev(shared, req),
         "ls_files" => op_ls_files(shared, req),
@@ -736,7 +1092,7 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value) -> io::Result<Value> {
             let undone = shared.meta.undo_op(op_id, actor)?;
             Ok(json!({ "undone": undone, "main": shared.meta.main_oid() }))
         }
-        "stat" => op_stat(shared),
+        "stat" => op_stat(shared, is_worker),
         _ => Err(bad(format!("unknown op `{op}`"))),
     }
 }
@@ -762,7 +1118,7 @@ fn op_ws_create(shared: &Arc<Shared>, req: &Value) -> io::Result<Value> {
 
     let (base_commit, root_tree, snapshot_id) = if let Some(sid) = opt_str(req, "snapshot") {
         let mut snap_opt = shared.meta.get_snapshot(sid);
-        if snap_opt.is_none() && shared.daemon_readonly {
+        if shared.daemon_readonly && snap_opt.as_ref().is_none_or(|s| s.tree_oid.is_none()) {
             let _ = shared.meta.refresh();
             let _ = shared.store.refresh();
             snap_opt = shared.meta.get_snapshot(sid);
@@ -782,15 +1138,12 @@ fn op_ws_create(shared: &Arc<Shared>, req: &Value) -> io::Result<Value> {
         (snap.base_commit, tree, Some(snap.id))
     } else {
         let base_spec = opt_str(req, "base").unwrap_or("HEAD");
-        let base_commit = match resolve_rev_spec(shared, None, base_spec) {
-            Ok(oid) => oid,
-            Err(_) if shared.daemon_readonly => {
-                let _ = shared.meta.refresh();
-                let _ = shared.store.refresh();
-                resolve_rev_spec(shared, None, base_spec)?
-            }
-            Err(e) => return Err(e),
-        };
+        if shared.daemon_readonly {
+            // Refresh before resolving so mutable refs (e.g. `main`, `HEAD`) are never stale.
+            let _ = shared.meta.refresh();
+            let _ = shared.store.refresh();
+        }
+        let base_commit = resolve_rev_spec(shared, None, base_spec)?;
         let root_tree = shared.store.commit_tree(&base_commit)?;
         (base_commit, root_tree, None)
     };
@@ -807,13 +1160,19 @@ fn op_ws_create(shared: &Arc<Shared>, req: &Value) -> io::Result<Value> {
                 format!("workspace `{name}` already exists"),
             ));
         }
-        tbl.slots += 1;
-        tbl.slots
+        match tbl.alloc_slot() {
+            Ok(s) => s,
+            Err(e) => {
+                tbl.pending.remove(name);
+                return Err(e);
+            }
+        }
     };
 
     let dir = shared.state.join("ws").join(name);
     let token = generate_token(name, slot);
     let marker = shared.marker_json(name, readonly, &token);
+    let persist = !shared.daemon_readonly;
     let made = Workspace::create(
         name.to_string(),
         slot,
@@ -821,6 +1180,7 @@ fn op_ws_create(shared: &Arc<Shared>, req: &Value) -> io::Result<Value> {
         base_commit,
         root_tree,
         readonly,
+        persist,
         change_id,
         snapshot_id.clone(),
         target_ref,
@@ -850,20 +1210,40 @@ fn op_ws_create(shared: &Arc<Shared>, req: &Value) -> io::Result<Value> {
 
 fn op_ws_remove(shared: &Arc<Shared>, req: &Value) -> io::Result<Value> {
     let name = req_str(req, "name")?;
+    let abandon_changes = flag(req, "abandon_changes");
     let ws = {
         let mut tbl = shared.table.write().unwrap();
+        if tbl.pending.contains(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("workspace `{name}` is currently being created or removed"),
+            ));
+        }
         let slot = tbl
             .by_name
             .remove(name)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no workspace `{name}`")))?;
+        tbl.pending.insert(name.to_string());
         let ws = tbl.by_slot.remove(&slot).unwrap();
         tbl.by_token.remove(&ws.token);
         ws
     };
     ws.gone.store(true, Ordering::Relaxed);
-    shared.files.close_slot(ws.slot);
-    if !ws.readonly && ws.dir.exists() {
-        let _ = fs::remove_dir_all(&ws.dir);
+    {
+        // Drain any in-flight FUSE op / snapshot / set_base before removing on-disk workspace directory.
+        let _gate = ws.gate.write().unwrap();
+        {
+            let mut dirty = shared.dirty_mtime.lock().unwrap();
+            dirty.retain(|id| (id >> crate::workspace::HASH_BITS) != ws.slot);
+        }
+        shared.files.close_slot(ws.slot);
+        if ws.dir.exists() {
+            let _ = fs::remove_dir_all(&ws.dir);
+        }
+    }
+    shared.table.write().unwrap().pending.remove(name);
+    if abandon_changes && !shared.daemon_readonly {
+        let _ = shared.meta.close_workspace_changes(name, ChangeStatus::Abandoned);
     }
     shared.changed_list();
     if let Some(n) = shared.notifier.get() {
@@ -908,6 +1288,10 @@ fn op_ws_list(shared: &Shared) -> io::Result<Value> {
 fn op_ws_sync(shared: &Arc<Shared>, req: &Value) -> io::Result<Value> {
     let name = req_str(req, "name")?;
     let ws = find_ws(shared, name)?;
+    if shared.daemon_readonly {
+        let _ = shared.meta.refresh();
+        let _ = shared.store.refresh();
+    }
     let target_spec = opt_str(req, "target").or_else(|| opt_str(req, "base")).unwrap_or("main");
     let target_commit = resolve_rev_spec(shared, Some(name), target_spec)?;
     let new_root = shared.store.commit_tree(&target_commit)?;
@@ -984,47 +1368,81 @@ fn op_ws_commit(shared: &Arc<Shared>, req: &Value) -> io::Result<Value> {
         ));
     }
 
-    // Take an immutable snapshot with exact Git tree_oid.
-    let snap = ws.snapshot(&shared.store, &shared.meta, Some("commit".into()), true)?;
+    // Serialize commits per workspace and keep the GC write-transaction open from snapshot through
+    // change publication so GC cannot reclaim freshly written commit/tree/blob objects.
+    let _commit_guard = ws.commit_lock.lock().unwrap();
+    let _tx = shared.store.begin_write_tx();
+
+    // Validate explicit change_id ownership & status before creating a snapshot.
+    let explicit_cid = if new_change {
+        None
+    } else if let Some(cid) = opt_str(req, "change_id") {
+        if let Some(existing) = shared.meta.get_change(cid) {
+            if existing.status != ChangeStatus::Open {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("change `{cid}` is {:?}, not open", existing.status),
+                ));
+            }
+            if existing.workspace.as_deref() != Some(name) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("change `{cid}` belongs to another workspace"),
+                ));
+            }
+        }
+        Some(cid.to_string())
+    } else {
+        None
+    };
+
+    // Take an immutable snapshot with exact Git tree_oid (outer `_tx` already held).
+    let snap = ws.snapshot_in_tx(&shared.store, &shared.meta, Some("commit".into()), true)?;
     let tree_oid = snap.tree_oid.unwrap();
     if snap.changes.is_empty() && !flag(req, "allow_empty") {
         return Err(bad("nothing changed in workspace to commit"));
     }
 
-    let change_id = if new_change {
+    let mk_change_id = || {
+        let seq = CHANGE_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
         make_id(
             "chg",
             &[
                 name.as_bytes(),
                 tree_oid.as_bytes(),
-                &now_unix().to_le_bytes(),
+                &nanos.to_le_bytes(),
+                &seq.to_le_bytes(),
                 message.as_bytes(),
             ],
         )
-    } else if let Some(cid) = opt_str(req, "change_id") {
-        cid.to_string()
+    };
+
+    let change_id = if new_change {
+        mk_change_id()
+    } else if let Some(cid) = explicit_cid {
+        cid
     } else if let Some(existing) = ws.change_id.read().unwrap().clone() {
         let open = shared
             .meta
             .get_change(&existing)
-            .is_some_and(|c| c.status == ChangeStatus::Open);
+            .is_some_and(|c| c.status == ChangeStatus::Open && c.workspace.as_deref() == Some(name));
         if open {
             existing
         } else {
-            make_id("chg", &[name.as_bytes(), tree_oid.as_bytes(), &now_unix().to_le_bytes()])
+            mk_change_id()
         }
     } else {
-        make_id("chg", &[name.as_bytes(), tree_oid.as_bytes(), &now_unix().to_le_bytes()])
+        mk_change_id()
     };
 
     let ts = now_unix();
-    let full_author = if author.contains('>') && author.split_whitespace().last().is_some_and(|t| t.starts_with('+') || t.starts_with('-')) {
-        author.to_string()
-    } else {
-        format!("{author} {ts} +0000")
-    };
+    let full_author = sanitize_author(author, ts);
     let mut full_msg = message.trim_end_matches('\n').to_string();
-    if !full_msg.contains("Giv-Change-Id:") {
+    let has_trailer = full_msg.lines().any(|l| l.starts_with("Giv-Change-Id:"));
+    if !has_trailer {
         full_msg.push_str(&format!("\n\nGiv-Change-Id: {change_id}\n"));
     } else {
         full_msg.push('\n');
@@ -1073,13 +1491,17 @@ fn op_ws_commit(shared: &Arc<Shared>, req: &Value) -> io::Result<Value> {
     *ws.change_id.write().unwrap() = Some(change_id.clone());
 
     if advance_ws {
-        let _ = setbase::set_base(shared, &ws, commit_oid, tree_oid, SyncMode::Reset, false)?;
+        // Use Keep + redo=true so upper files matching `tree_oid` are dropped while any concurrent
+        // edits made after `ws.snapshot()` are preserved instead of silently wiped.
+        let _ = setbase::set_base(shared, &ws, commit_oid, tree_oid, SyncMode::Keep, true)?;
+    } else {
+        ws.save(&ws.view.read().unwrap())?;
     }
 
     shared.meta.record_op(
         "commit",
         name,
-        Some(format!("refs/giv/changes/{change_id}")),
+        None,
         Some(snap.base_commit),
         Some(commit_oid),
         json!({ "change_id": change_id, "rev": next_rev, "files": changed_paths.len() }),
@@ -1174,8 +1596,32 @@ fn op_change_show(shared: &Shared, req: &Value) -> io::Result<Value> {
     Ok(json!({ "change": ch }))
 }
 
+fn op_change_close(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let status = match opt_str(req, "status").unwrap_or("abandoned") {
+        "landed" => ChangeStatus::Landed,
+        "abandoned" => ChangeStatus::Abandoned,
+        other => return Err(bad(format!("invalid close status `{other}` (expected landed or abandoned)"))),
+    };
+    if let Some(ws_name) = opt_str(req, "workspace") {
+        let closed = shared.meta.close_workspace_changes(ws_name, status)?;
+        return Ok(json!({ "closed": closed }));
+    }
+    let cid = req_str(req, "change")?;
+    let mut ch = shared
+        .meta
+        .get_change(cid)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("change `{cid}` not found")))?;
+    ch.status = status;
+    if let Some(oid_s) = opt_str(req, "landed_oid") {
+        ch.landed_oid = Some(Oid::from_hex(oid_s)?);
+    }
+    shared.meta.upsert_change(ch.clone())?;
+    Ok(json!({ "change": ch, "closed": 1 }))
+}
+
 fn op_merge_tree(shared: &Shared, req: &Value) -> io::Result<Value> {
     let started = Instant::now();
+    let _tx = shared.store.begin_write_tx();
     let resolve_tree = |key: &str| -> io::Result<Oid> {
         let spec = req_str(req, key)?;
         let oid = resolve_rev_spec(shared, None, spec)?;
@@ -1204,6 +1650,7 @@ fn op_merge_tree(shared: &Shared, req: &Value) -> io::Result<Value> {
 /// and rebase path so unlanded/trial stacks never touch the source `.git` repository.
 fn op_graft(shared: &Shared, req: &Value) -> io::Result<Value> {
     let started = Instant::now();
+    let _tx = shared.store.begin_write_tx();
     let onto = resolve_rev_spec(shared, None, req_str(req, "onto")?)?;
     let base = resolve_rev_spec(shared, None, req_str(req, "base")?)?;
     let head = resolve_rev_spec(shared, None, req_str(req, "head")?)?;
@@ -1277,7 +1724,7 @@ fn op_graft(shared: &Shared, req: &Value) -> io::Result<Value> {
                 author: c.author,
                 committer: c.committer,
                 message: c.message,
-                extra_headers: c.extra_headers,
+                extra_headers: strip_invalid_rewritten_headers(c.extra_headers),
             };
             tip = shared.store.write_commit(&new_c)?;
             tip_tree = merged.tree_oid;
@@ -1325,6 +1772,7 @@ fn op_ref_del(shared: &Shared, req: &Value) -> io::Result<Value> {
 /// Zero worktrees, zero git subprocesses, preserves stable `ChangeId`s even when rebased!
 fn op_land(shared: &Shared, req: &Value) -> io::Result<Value> {
     let started = Instant::now();
+    let _tx = shared.store.begin_write_tx();
     let target_ref = opt_str(req, "target")
         .map(str::to_string)
         .unwrap_or_else(|| shared.meta.default_ref());
@@ -1379,7 +1827,14 @@ fn op_land(shared: &Shared, req: &Value) -> io::Result<Value> {
             continue;
         }
         if merged.tree_oid == cur_tree {
-            // Already contained in tip (no-op).
+            // Already contained in tip (no-op). Mark open change as Landed so it doesn't stay Open forever.
+            if let Some(ch) = ch_opt.as_mut() {
+                if !dry_run {
+                    ch.status = ChangeStatus::Landed;
+                    ch.landed_oid = Some(cur_tip);
+                    updated_changes.push(ch.clone());
+                }
+            }
             landed_entries.push(json!({
                 "id": spec,
                 "commit_oid": cur_tip,
@@ -1389,6 +1844,7 @@ fn op_land(shared: &Shared, req: &Value) -> io::Result<Value> {
             continue;
         }
         let orig_c = shared.store.read_commit(&src_commit_oid)?;
+        let prev_tip = cur_tip;
         let new_commit_oid = if orig_c.parents.as_slice() == [cur_tip] && orig_c.tree == merged.tree_oid {
             // Fast-forward! Reuse exact original commit OID.
             src_commit_oid
@@ -1399,7 +1855,7 @@ fn op_land(shared: &Shared, req: &Value) -> io::Result<Value> {
                 author: orig_c.author,
                 committer: orig_c.committer,
                 message: orig_c.message,
-                extra_headers: orig_c.extra_headers,
+                extra_headers: strip_invalid_rewritten_headers(orig_c.extra_headers),
             };
             shared.store.write_commit(&grafted)?
         };
@@ -1415,7 +1871,7 @@ fn op_land(shared: &Shared, req: &Value) -> io::Result<Value> {
                     let last = ch.latest().unwrap().clone();
                     ch.revisions.push(ChangeRevision {
                         rev: next_rev,
-                        base_commit: orig_tip,
+                        base_commit: prev_tip,
                         commit_oid: new_commit_oid,
                         tree_oid: merged.tree_oid,
                         snapshot_id: last.snapshot_id,
@@ -1439,16 +1895,20 @@ fn op_land(shared: &Shared, req: &Value) -> io::Result<Value> {
     shared.store.sync_slab()?;
 
     let mut main_rev = shared.meta.main_rev();
-    if !dry_run && cur_tip != orig_tip {
-        let (_, rev) = shared.meta.set_ref_cas(
-            &target_ref,
-            Some(orig_tip),
-            cur_tip,
-            "land",
-            "land",
-            json!({ "landed": landed_entries.len(), "conflicts": skipped_conflicts.len() }),
-        )?;
-        main_rev = rev;
+    if dry_run && cur_tip != orig_tip {
+        pin_ephemeral_root(shared, cur_tip, true);
+    } else if !dry_run {
+        if cur_tip != orig_tip {
+            let (_, rev) = shared.meta.set_ref_cas(
+                &target_ref,
+                Some(orig_tip),
+                cur_tip,
+                "land",
+                "land",
+                json!({ "landed": landed_entries.len(), "conflicts": skipped_conflicts.len() }),
+            )?;
+            main_rev = rev;
+        }
         for mut ch in updated_changes {
             ch.landed_rev = Some(main_rev);
             shared.meta.upsert_change(ch)?;
@@ -1469,6 +1929,7 @@ fn op_land(shared: &Shared, req: &Value) -> io::Result<Value> {
 }
 
 fn op_revert(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let _tx = shared.store.begin_write_tx();
     let target_ref = opt_str(req, "target")
         .map(str::to_string)
         .unwrap_or_else(|| shared.meta.default_ref());
@@ -1538,12 +1999,21 @@ fn resolve_snapshot_tree_for_obs(shared: &Shared, sid: &str) -> io::Result<Oid> 
     }
 }
 
-fn op_obs_record(shared: &Shared, req: &Value) -> io::Result<Value> {
+fn op_obs_record(shared: &Shared, req: &Value, is_worker: bool) -> io::Result<Value> {
     let target = req_str(req, "target")?.to_string();
     let status = req_str(req, "status")?.to_string();
     let duration_ms = req.get("duration_ms").and_then(Value::as_u64).unwrap_or(0);
     let snapshot_id = opt_str(req, "snapshot").map(str::to_string);
     let change_id = opt_str(req, "change").map(str::to_string);
+    let meta_val = req.get("meta").cloned().unwrap_or(Value::Null);
+    if is_worker {
+        let serialized_len = serde_json::to_vec(&meta_val).map_or(usize::MAX, |v| v.len());
+        if serialized_len > MAX_WORKER_OBS_META_BYTES {
+            return Err(bad(format!(
+                "observation meta exceeds worker limit ({MAX_WORKER_OBS_META_BYTES} bytes)"
+            )));
+        }
+    }
     let tree_oid = if let Some(t) = opt_str(req, "tree") {
         Oid::from_hex(t)?
     } else if let Some(sid) = &snapshot_id {
@@ -1555,19 +2025,9 @@ fn op_obs_record(shared: &Shared, req: &Value) -> io::Result<Value> {
         return Err(bad("tree, snapshot, or rev is required"));
     };
     let ts = now_unix();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
+    let ts_ms = crate::meta::now_unix_ms();
     let obs = Observation {
-        id: make_id(
-            "obs",
-            &[
-                tree_oid.as_bytes(),
-                target.as_bytes(),
-                &nanos.to_le_bytes(),
-                &std::process::id().to_le_bytes(),
-            ],
-        ),
+        id: crate::meta::make_obs_id(&tree_oid, &target),
         tree_oid,
         snapshot_id,
         change_id,
@@ -1575,7 +2035,8 @@ fn op_obs_record(shared: &Shared, req: &Value) -> io::Result<Value> {
         status,
         duration_ms,
         recorded_at: ts,
-        meta: req.get("meta").cloned().unwrap_or(Value::Null),
+        recorded_at_ms: ts_ms,
+        meta: meta_val,
     };
     let saved = shared.meta.record_observation(obs)?;
     Ok(json!({ "observation": saved }))
@@ -1610,6 +2071,7 @@ fn op_ls_files(shared: &Shared, req: &Value) -> io::Result<Value> {
     let exclude_std = flag(req, "exclude_standard");
     let modified = flag(req, "modified");
     let deleted = flag(req, "deleted");
+    let cached = flag(req, "cached") || (!others && !modified && !deleted);
     let prefixes: Vec<String> = req
         .get("paths")
         .and_then(Value::as_array)
@@ -1631,29 +2093,30 @@ fn op_ls_files(shared: &Shared, req: &Value) -> io::Result<Value> {
                 })
     };
 
+    let mut out_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    if cached {
+        let root = ws.view.read().unwrap().root;
+        let mut raw_files = Vec::new();
+        shared.store.list_files(&root, b"", &mut raw_files)?;
+        for (p, _) in raw_files {
+            let s = String::from_utf8_lossy(&p).into_owned();
+            if matches_prefix(&s) {
+                out_set.insert(s);
+            }
+        }
+    }
     if others || modified || deleted {
         let entries = ws.status(&shared.store, !exclude_std)?;
-        let files: Vec<String> = entries
-            .into_iter()
-            .filter(|e| {
-                let want = (others && e.kind == StatusKind::Untracked)
-                    || (modified && (e.kind == StatusKind::Modified || e.kind == StatusKind::Deleted))
-                    || (deleted && e.kind == StatusKind::Deleted);
-                want && matches_prefix(&e.path)
-            })
-            .map(|e| e.path)
-            .collect();
-        return Ok(json!({ "files": files }));
+        for e in entries {
+            let want = (others && e.kind == StatusKind::Untracked)
+                || (modified && (e.kind == StatusKind::Modified || e.kind == StatusKind::Deleted))
+                || (deleted && e.kind == StatusKind::Deleted);
+            if want && matches_prefix(&e.path) {
+                out_set.insert(e.path);
+            }
+        }
     }
-
-    let root = ws.view.read().unwrap().root;
-    let mut raw_files = Vec::new();
-    shared.store.list_files(&root, b"", &mut raw_files)?;
-    let files: Vec<String> = raw_files
-        .into_iter()
-        .map(|(p, _)| String::from_utf8_lossy(&p).into_owned())
-        .filter(|p| matches_prefix(p))
-        .collect();
+    let files: Vec<String> = out_set.into_iter().collect();
     Ok(json!({ "files": files }))
 }
 
@@ -1692,6 +2155,7 @@ fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
     // Case 2: working tree vs `rev_a` (or workspace base when `rev_a` is None).
     let wn = ws_name.ok_or_else(|| bad("workspace is required for working-tree diff"))?;
     let ws = find_ws(shared, wn)?;
+    let _gate = ws.gate.read().unwrap();
     let base_tree = match rev_a {
         Some(a) => {
             let oid = resolve_rev_spec(shared, Some(wn), a)?;
@@ -1702,7 +2166,9 @@ fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
 
     // Build effective working-tree overlay bytes map (O(changed) from workspace status + tree diff vs base!).
     let ws_root = ws.view.read().unwrap().root;
-    let mut entries_map: BTreeMap<String, (String, Option<Oid>, Option<Vec<u8>>)> = BTreeMap::new();
+    // Map: path -> (status, old_oid, old_mode, new_mode, new_bytes)
+    let mut entries_map: BTreeMap<String, (String, Option<Oid>, Option<u32>, Option<u32>, Option<Vec<u8>>)> =
+        BTreeMap::new();
 
     if base_tree != ws_root {
         for d in merge::diff_trees(&shared.store, Some(&base_tree), Some(&ws_root))? {
@@ -1710,11 +2176,11 @@ fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
                 Some(oid) => Some(shared.store.blob(&oid)?.to_vec()),
                 None => None,
             };
-            entries_map.insert(d.path, (d.status, d.old_oid, new_bytes));
+            entries_map.insert(d.path, (d.status, d.old_oid, d.old_mode, d.new_mode, new_bytes));
         }
     }
 
-    for st in ws.status(&shared.store, false)? {
+    for st in ws.status_locked(&shared.store, false)? {
         if st.kind == StatusKind::Untracked {
             continue;
         }
@@ -1722,15 +2188,29 @@ fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
         match st.kind {
             StatusKind::Deleted => {
                 if let Some(be) = base_e {
-                    entries_map.insert(st.path, ("D".into(), Some(be.oid), None));
+                    entries_map.insert(
+                        st.path,
+                        ("D".into(), Some(be.oid), Some(be.kind.git_mode()), None, None),
+                    );
                 } else {
                     entries_map.remove(&st.path);
                 }
             }
             StatusKind::Modified | StatusKind::Added => {
-                let bytes = fs::read(ws.real(st.path.as_bytes()))?;
+                let Some((bytes, kind)) = read_upper_diff_bytes(&ws.real(st.path.as_bytes()))? else {
+                    continue;
+                };
                 let status = if base_e.is_some() { "M" } else { "A" };
-                entries_map.insert(st.path, (status.into(), base_e.map(|e| e.oid), Some(bytes)));
+                entries_map.insert(
+                    st.path,
+                    (
+                        status.into(),
+                        base_e.as_ref().map(|e| e.oid),
+                        base_e.as_ref().map(|e| e.kind.git_mode()),
+                        Some(kind.git_mode()),
+                        Some(bytes),
+                    ),
+                );
             }
             StatusKind::Untracked => {}
         }
@@ -1738,13 +2218,16 @@ fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
 
     let mut diff_entries = Vec::new();
     let mut override_new: HashMap<String, Option<Vec<u8>>> = HashMap::new();
-    for (path, (status, old_oid, new_bytes)) in entries_map {
+    for (path, (status, old_oid, old_mode, new_mode, new_bytes)) in entries_map {
         if !matches_path(&path) {
             continue;
         }
-        if let (Some(oo), Some(nb)) = (old_oid, &new_bytes) {
-            if shared.store.blob(&oo).ok().is_some_and(|ob| &*ob == nb) {
-                continue;
+        let mode_changed = old_mode.is_some() && new_mode.is_some() && old_mode != new_mode;
+        if !mode_changed {
+            if let (Some(oo), Some(nb)) = (old_oid, &new_bytes) {
+                if shared.store.blob(&oo).ok().is_some_and(|ob| &*ob == nb) {
+                    continue;
+                }
             }
         }
         diff_entries.push(merge::TreeDiffEntry {
@@ -1752,8 +2235,8 @@ fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
             status,
             old_oid,
             new_oid: None,
-            old_mode: None,
-            new_mode: None,
+            old_mode,
+            new_mode,
         });
         override_new.insert(path, new_bytes);
     }
@@ -2044,9 +2527,9 @@ fn op_rev_list(shared: &Shared, req: &Value) -> io::Result<Value> {
 fn op_check_ignore(shared: &Shared, req: &Value) -> io::Result<Value> {
     let ws_name = req_str(req, "workspace")?;
     let ws = find_ws(shared, ws_name)?;
+    let _gate = ws.gate.read().unwrap();
     let view = ws.view.read().unwrap();
     let ig = IgnoreRules::load_view(&shared.store, &view, Some(&ws.upper_dir))?;
-    drop(view);
     let paths: Vec<String> = req
         .get("paths")
         .and_then(Value::as_array)
@@ -2056,7 +2539,16 @@ fn op_check_ignore(shared: &Shared, req: &Value) -> io::Result<Value> {
         .collect();
     let mut matched = Vec::new();
     for p in paths {
-        let is_dir = p.ends_with('/') || ws.real(p.trim_end_matches('/').as_bytes()).is_dir();
+        let clean = p.trim_matches('/');
+        // Query virtual workspace View instead of hitting host filesystem (prevents `../` traversal).
+        let is_dir = p.ends_with('/')
+            || (!clean.is_empty()
+                && !clean.split('/').any(|seg| seg == "..")
+                && view
+                    .find(&shared.store, clean.as_bytes())
+                    .ok()
+                    .flatten()
+                    .is_some_and(|f| f.is_dir()));
         if let Some(pat) = ig.matched_pattern(&p, is_dir) {
             matched.push(json!({ "path": p, "pattern": pat }));
         }
@@ -2065,6 +2557,7 @@ fn op_check_ignore(shared: &Shared, req: &Value) -> io::Result<Value> {
 }
 
 fn op_import_git(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let _tx = shared.store.begin_write_tx();
     let git_path = PathBuf::from(req_str(req, "git_path")?);
     let src_ref = opt_str(req, "src_ref").unwrap_or("HEAD");
     let dst_ref = opt_str(req, "dst_ref")
@@ -2172,6 +2665,7 @@ fn run_maintenance_loop(shared: Arc<Shared>, stop: Arc<(Mutex<bool>, Condvar)>) 
     } else {
         30
     });
+    let mut last_meta_bytes: u64 = 0;
     loop {
         {
             let guard = stop.0.lock().unwrap();
@@ -2184,6 +2678,7 @@ fn run_maintenance_loop(shared: Arc<Shared>, stop: Arc<(Mutex<bool>, Condvar)>) 
             }
         }
         let mut did_work = false;
+        let mut just_pruned_meta = false;
 
         // 1. Reap expired retired pack segments.
         if let Ok(unlinked) = shared.store.sweep_retired() {
@@ -2193,17 +2688,23 @@ fn run_maintenance_loop(shared: Arc<Shared>, stop: Arc<(Mutex<bool>, Condvar)>) 
             }
         }
 
-        // 2. Checkpoint events.jsonl / prune expired snapshots when thresholds are exceeded.
+        // 2. Checkpoint events.jsonl / prune expired snapshots only when there is real work
+        //    (avoids periodic rewrite/fsync storms when snapshots are pinned or checkpoint size is steady).
         if maint.gc_interval_secs > 0 {
+            let age = (maint.snapshot_ttl_secs > 0).then_some(maint.snapshot_ttl_secs);
+            let keep = (maint.keep_snapshots > 0).then_some(maint.keep_snapshots);
             let ev_bytes = shared.meta.events_file_bytes();
-            let snap_count = shared.meta.snapshot_count();
-            let need_meta = (maint.auto_compact_events_bytes > 0 && ev_bytes >= maint.auto_compact_events_bytes)
-                || (maint.keep_snapshots > 0 && snap_count > maint.keep_snapshots);
-            if need_meta {
-                let age = (maint.snapshot_ttl_secs > 0).then_some(maint.snapshot_ttl_secs);
-                let keep = (maint.keep_snapshots > 0).then_some(maint.keep_snapshots);
+            let pruneable = shared.meta.pruneable_snapshot_count(age, keep);
+            let size_grown = maint.auto_compact_events_bytes > 0
+                && ev_bytes >= maint.auto_compact_events_bytes
+                && ev_bytes >= last_meta_bytes.saturating_add(maint.auto_compact_events_bytes / 2);
+            if pruneable > 0 || size_grown {
                 match shared.meta.compact_meta(age, keep) {
                     Ok(rep) => {
+                        last_meta_bytes = rep.after_bytes;
+                        if rep.pruned_snapshots > 0 {
+                            just_pruned_meta = true;
+                        }
                         log::info!(
                             "maintenance: meta checkpoint {} -> {} bytes, pruned {} snapshots ({} left)",
                             rep.before_bytes,
@@ -2218,7 +2719,12 @@ fn run_maintenance_loop(shared: Arc<Shared>, stop: Arc<(Mutex<bool>, Condvar)>) 
             }
 
             // 3. Compact slab segments with grace window when segment count reaches threshold.
-            if maint.auto_compact_segments > 0 && shared.store.segment_count() >= maint.auto_compact_segments {
+            //    Skip when already compacted down to 2 segments with an empty active segment and no new
+            //    pruned snapshots (prevents infinite compaction spin when auto_compact_segments <= 2).
+            let seg_count = shared.store.segment_count();
+            let has_uncompacted_work =
+                seg_count > 2 || shared.store.active_segment_bytes() > 0 || just_pruned_meta;
+            if maint.auto_compact_segments > 0 && seg_count >= maint.auto_compact_segments && has_uncompacted_work {
                 let gc_guard = shared.store.begin_gc_scan();
                 match reachable_with_workspaces(&shared)
                     .and_then(|keep| shared.store.compact_guarded(keep, gc_guard, maint.compact_grace_secs))
@@ -2284,15 +2790,14 @@ fn op_compact(shared: &Shared, req: &Value) -> io::Result<Value> {
     Ok(json!({ "compact": rep, "meta_compact": meta_rep }))
 }
 
-fn op_stat(shared: &Shared) -> io::Result<Value> {
+fn op_stat(shared: &Shared, is_worker: bool) -> io::Result<Value> {
     let store_stats = shared.store.stats();
     let (refs, changes, snapshots, ops) = shared.meta.counts();
     let ws_count = shared.table.read().unwrap().by_name.len();
     let rss_kb = proc_rss_kb();
-    Ok(json!({
+    let mut out = json!({
         "repo": shared.repo_dir,
         "mount": shared.mount,
-        "control": shared.control,
         "worker_control": shared.worker_control,
         "main_oid": shared.meta.main_oid(),
         "main_rev": shared.meta.main_rev(),
@@ -2318,7 +2823,13 @@ fn op_stat(shared: &Shared) -> io::Result<Value> {
             "write": shared.requests[4].load(Ordering::Relaxed),
             "change": shared.requests[5].load(Ordering::Relaxed),
         }
-    }))
+    });
+    if !is_worker {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("control".into(), json!(shared.control));
+        }
+    }
+    Ok(out)
 }
 
 pub fn hex_encode(bytes: &[u8]) -> String {

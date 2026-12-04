@@ -4,8 +4,29 @@ use crate::oid::Oid;
 use crate::store::ObjectStore;
 use crate::workspace::{Found, View};
 use std::collections::BTreeMap;
-use std::io;
+use std::fs::OpenOptions;
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+
+const MAX_IGNORE_FILE_BYTES: usize = 4 << 20;
+
+/// Reads a regular file safely without following symlinks or blocking on FIFOs/device nodes,
+/// tolerating non-UTF-8 bytes (matching gitignore(5)).
+fn read_regular_file_lossy(path: &Path, max_bytes: usize) -> Option<String> {
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let md = f.metadata().ok()?;
+    if !md.file_type().is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    f.take(max_bytes as u64).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
 
 #[derive(Clone, Debug)]
 struct Rule {
@@ -37,10 +58,8 @@ impl IgnoreRules {
         let mut ig = IgnoreRules::default();
         // Lowest precedence: `$GIT_DIR/info/exclude` (when backed by a base Git repo).
         if let Some(excl) = store.git_exclude_path() {
-            if excl.is_file() {
-                if let Ok(text) = std::fs::read_to_string(excl) {
-                    ig.add_rules("", &text);
-                }
+            if let Some(text) = read_regular_file_lossy(excl, MAX_IGNORE_FILE_BYTES) {
+                ig.add_rules("", &text);
             }
         }
 
@@ -56,7 +75,7 @@ impl IgnoreRules {
                 None => continue, // Deleted/whited out (or ancestor dir removed).
                 Some(Found::Upper { dir: false, .. }) => {
                     if let Some(up) = upper_dir {
-                        if let Ok(text) = std::fs::read_to_string(up.join(&rel)) {
+                        if let Some(text) = read_regular_file_lossy(&up.join(&rel), MAX_IGNORE_FILE_BYTES) {
                             by_dir.insert(base_dir.clone(), text);
                         }
                     }
@@ -81,7 +100,7 @@ impl IgnoreRules {
                 } else {
                     format!("{base_dir}/.gitignore")
                 };
-                if let Ok(text) = std::fs::read_to_string(up.join(&rel)) {
+                if let Some(text) = read_regular_file_lossy(&up.join(&rel), MAX_IGNORE_FILE_BYTES) {
                     by_dir.insert(base_dir, text);
                 }
             }
@@ -105,10 +124,8 @@ impl IgnoreRules {
     pub fn load(store: &ObjectStore, root_tree: &Oid, upper_dir: Option<&Path>) -> io::Result<IgnoreRules> {
         let mut ig = IgnoreRules::default();
         if let Some(excl) = store.git_exclude_path() {
-            if excl.is_file() {
-                if let Ok(text) = std::fs::read_to_string(excl) {
-                    ig.add_rules("", &text);
-                }
+            if let Some(text) = read_regular_file_lossy(excl, MAX_IGNORE_FILE_BYTES) {
+                ig.add_rules("", &text);
             }
         }
         let mut by_dir: BTreeMap<String, String> = BTreeMap::new();
@@ -118,11 +135,9 @@ impl IgnoreRules {
             } else {
                 format!("{base_dir}/.gitignore")
             };
-            if let Some(p) = upper_dir.map(|d| d.join(&rel)).filter(|p| p.is_file()) {
-                if let Ok(text) = std::fs::read_to_string(p) {
-                    by_dir.insert(base_dir.clone(), text);
-                    continue;
-                }
+            if let Some(text) = upper_dir.and_then(|d| read_regular_file_lossy(&d.join(&rel), MAX_IGNORE_FILE_BYTES)) {
+                by_dir.insert(base_dir.clone(), text);
+                continue;
             }
             if let Ok(blob) = store.blob(blob_oid) {
                 by_dir.insert(base_dir.clone(), String::from_utf8_lossy(&blob).into_owned());
@@ -143,7 +158,7 @@ impl IgnoreRules {
     pub fn add_rules(&mut self, base_dir: &str, text: &str) {
         let base = base_dir.trim_matches('/').to_string();
         for raw_line in text.lines() {
-            let line = raw_line.trim_end_matches('\r');
+            let line = trim_unescaped_trailing_spaces(raw_line.trim_end_matches('\r'));
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
@@ -241,95 +256,259 @@ impl IgnoreRules {
     }
 }
 
-/// Glob matcher supporting `*`, `?`, `[abc]`/`[!abc]`, and `**`.
+fn trim_unescaped_trailing_spaces(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1] == b' ' {
+        // Count preceding backslashes; an odd count means this space is escaped (`\ `).
+        let mut bs = 0usize;
+        let mut i = end - 1;
+        while i > 0 && bytes[i - 1] == b'\\' {
+            bs += 1;
+            i -= 1;
+        }
+        if bs % 2 == 1 {
+            break;
+        }
+        end -= 1;
+    }
+    &s[..end]
+}
+
+#[derive(Debug)]
+enum GlobTok<'a> {
+    /// `**/` at the start of a path segment: matches zero or more whole directory components.
+    StarStarSlash,
+    /// `/**` at the end of the pattern: matches `/` followed by anything.
+    SlashStarStarEnd,
+    /// Standalone `**` at the start of a path segment and end of pattern: matches anything.
+    StarStarEnd,
+    /// `*`: matches zero or more non-`/` bytes.
+    Star,
+    /// `?`: matches one non-`/` byte.
+    Question,
+    /// `[...]`: character class matching one non-`/` byte.
+    Class { neg: bool, spec: &'a [u8] },
+    /// Literal byte (including backslash-escaped characters).
+    Lit(u8),
+}
+
+fn tokenize_glob(pat: &[u8]) -> Vec<GlobTok<'_>> {
+    let mut toks = Vec::with_capacity(pat.len());
+    let mut i = 0usize;
+    let mut at_seg_start = true;
+    while i < pat.len() {
+        let rem = &pat[i..];
+        if at_seg_start && rem.starts_with(b"**/") {
+            if !matches!(toks.last(), Some(GlobTok::StarStarSlash)) {
+                toks.push(GlobTok::StarStarSlash);
+            }
+            i += 3;
+            at_seg_start = true;
+            continue;
+        }
+        if at_seg_start && rem == b"**" {
+            toks.push(GlobTok::StarStarEnd);
+            break;
+        }
+        if rem == b"/**" {
+            toks.push(GlobTok::SlashStarStarEnd);
+            break;
+        }
+        match pat[i] {
+            b'\\' if i + 1 < pat.len() => {
+                let b = pat[i + 1];
+                toks.push(GlobTok::Lit(b));
+                at_seg_start = b == b'/';
+                i += 2;
+            }
+            b'*' => {
+                // Collapse consecutive `*` (including non-slash-bounded `**` like `foo**bar`) into one `*`.
+                while i < pat.len() && pat[i] == b'*' {
+                    i += 1;
+                }
+                if !matches!(toks.last(), Some(GlobTok::Star)) {
+                    toks.push(GlobTok::Star);
+                }
+                at_seg_start = false;
+            }
+            b'?' => {
+                toks.push(GlobTok::Question);
+                i += 1;
+                at_seg_start = false;
+            }
+            b'[' => {
+                // Find closing `]`, honoring leading `[!`/`[^` and escaped bytes.
+                let mut j = i + 1;
+                let neg = if j < pat.len() && (pat[j] == b'!' || pat[j] == b'^') {
+                    j += 1;
+                    true
+                } else {
+                    false
+                };
+                let spec_start = j;
+                if j < pat.len() && pat[j] == b']' {
+                    j += 1;
+                }
+                let mut closed = None;
+                while j < pat.len() {
+                    if pat[j] == b'\\' && j + 1 < pat.len() {
+                        j += 2;
+                        continue;
+                    }
+                    if pat[j] == b']' {
+                        closed = Some(j);
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some(end) = closed {
+                    toks.push(GlobTok::Class {
+                        neg,
+                        spec: &pat[spec_start..end],
+                    });
+                    i = end + 1;
+                } else {
+                    toks.push(GlobTok::Lit(b'['));
+                    i += 1;
+                }
+                at_seg_start = false;
+            }
+            b => {
+                toks.push(GlobTok::Lit(b));
+                at_seg_start = b == b'/';
+                i += 1;
+            }
+        }
+    }
+    toks
+}
+
+fn match_char_class(c: u8, neg: bool, spec: &[u8]) -> bool {
+    if c == b'/' {
+        return false;
+    }
+    let mut in_set = false;
+    let mut i = 0usize;
+    while i < spec.len() {
+        let (first, next_i) = if spec[i] == b'\\' && i + 1 < spec.len() {
+            (spec[i + 1], i + 2)
+        } else {
+            (spec[i], i + 1)
+        };
+        if next_i + 1 < spec.len() && spec[next_i] == b'-' {
+            let (last, after_last) = if spec[next_i + 1] == b'\\' && next_i + 2 < spec.len() {
+                (spec[next_i + 2], next_i + 3)
+            } else {
+                (spec[next_i + 1], next_i + 2)
+            };
+            if c >= first && c <= last {
+                in_set = true;
+            }
+            i = after_last;
+        } else {
+            if c == first {
+                in_set = true;
+            }
+            i = next_i;
+        }
+    }
+    in_set != neg
+}
+
+/// Glob matcher supporting `*`, `?`, `[abc]`/`[!abc]`, `\x` escapes, and directory-bounded `**`.
+/// Runs in strict O(|pattern| * |text|) worst-case time (no exponential backtracking).
 pub fn glob_match(pattern: &str, text: &str) -> bool {
     glob_bytes(pattern.as_bytes(), text.as_bytes())
 }
 
 fn glob_bytes(pat: &[u8], txt: &[u8]) -> bool {
-    let mut pi = 0;
-    let mut ti = 0;
-    while pi < pat.len() {
-        if pat[pi] == b'*' {
-            if pi + 1 < pat.len() && pat[pi + 1] == b'*' {
-                // `**` matches across `/` as well.
-                let mut next_pi = pi + 2;
-                if next_pi < pat.len() && pat[next_pi] == b'/' {
-                    next_pi += 1;
-                }
-                for skip in ti..=txt.len() {
-                    if glob_bytes(&pat[next_pi..], &txt[skip..]) {
-                        return true;
+    let toks = tokenize_glob(pat);
+    let n = txt.len();
+    let mut dp = vec![false; n + 1];
+    let mut next = vec![false; n + 1];
+    dp[0] = true;
+
+    for tok in &toks {
+        next.fill(false);
+        let mut any = false;
+        match tok {
+            GlobTok::StarStarSlash => {
+                // Zero or more full directory components: from any reachable `t`,
+                // stay at `t` (0 dirs) or jump to any `k > t` right after a `/`.
+                let mut active = false;
+                for t in 0..=n {
+                    if dp[t] {
+                        active = true;
+                        next[t] = true;
+                        any = true;
+                    } else if active && t > 0 && txt[t - 1] == b'/' {
+                        next[t] = true;
+                        any = true;
                     }
                 }
-                return false;
             }
-            let next_pi = pi + 1;
-            for skip in ti..=txt.len() {
-                if skip > ti && txt[skip - 1] == b'/' {
-                    break;
-                }
-                if glob_bytes(&pat[next_pi..], &txt[skip..]) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        if ti >= txt.len() {
-            return false;
-        }
-        if pat[pi] == b'?' {
-            if txt[ti] == b'/' {
-                return false;
-            }
-            pi += 1;
-            ti += 1;
-        } else if pat[pi] == b'[' {
-            if let Some(end) = pat[pi + 1..].iter().position(|&b| b == b']') {
-                let class = &pat[pi + 1..pi + 1 + end];
-                let (neg, chars) = if class.first() == Some(&b'!') || class.first() == Some(&b'^') {
-                    (true, &class[1..])
-                } else {
-                    (false, class)
-                };
-                let c = txt[ti];
-                if c == b'/' {
-                    return false;
-                }
-                let mut in_set = false;
-                let mut i = 0;
-                while i < chars.len() {
-                    if i + 2 < chars.len() && chars[i + 1] == b'-' {
-                        if c >= chars[i] && c <= chars[i + 2] {
-                            in_set = true;
-                        }
-                        i += 3;
-                    } else {
-                        if c == chars[i] {
-                            in_set = true;
-                        }
-                        i += 1;
+            GlobTok::SlashStarStarEnd => {
+                for t in 0..n {
+                    if dp[t] && txt[t] == b'/' {
+                        next[n] = true;
+                        any = true;
+                        break;
                     }
                 }
-                if in_set == neg {
-                    return false;
-                }
-                pi += end + 2;
-                ti += 1;
-            } else if pat[pi] == txt[ti] {
-                pi += 1;
-                ti += 1;
-            } else {
-                return false;
             }
-        } else if pat[pi] == txt[ti] {
-            pi += 1;
-            ti += 1;
-        } else {
+            GlobTok::StarStarEnd => {
+                if dp.iter().any(|&v| v) {
+                    next[n] = true;
+                    any = true;
+                }
+            }
+            GlobTok::Star => {
+                let mut active = false;
+                for t in 0..=n {
+                    if dp[t] {
+                        active = true;
+                    }
+                    if active {
+                        next[t] = true;
+                        any = true;
+                    }
+                    if t < n && txt[t] == b'/' {
+                        active = false;
+                    }
+                }
+            }
+            GlobTok::Question => {
+                for t in 0..n {
+                    if dp[t] && txt[t] != b'/' {
+                        next[t + 1] = true;
+                        any = true;
+                    }
+                }
+            }
+            GlobTok::Class { neg, spec } => {
+                for t in 0..n {
+                    if dp[t] && match_char_class(txt[t], *neg, spec) {
+                        next[t + 1] = true;
+                        any = true;
+                    }
+                }
+            }
+            GlobTok::Lit(b) => {
+                for t in 0..n {
+                    if dp[t] && txt[t] == *b {
+                        next[t + 1] = true;
+                        any = true;
+                    }
+                }
+            }
+        }
+        if !any {
             return false;
         }
+        std::mem::swap(&mut dp, &mut next);
     }
-    ti == txt.len()
+    dp[n]
 }
 
 #[cfg(test)]
@@ -344,8 +523,24 @@ mod tests {
         assert!(ig.is_ignored("src/foo.o", false));
         assert!(!ig.is_ignored("src/keep.o", false));
         assert!(ig.is_ignored("a/b/tmp/x.log", false));
+        assert!(ig.is_ignored("tmp/x.log", false));
+        assert!(!ig.is_ignored("a/mytmp/x.log", false));
         assert!(ig.is_ignored("root_only", false));
         assert!(!ig.is_ignored("sub/root_only", false));
+
+        // Unescaped trailing spaces are stripped; escaped trailing space and leading \# are literal.
+        let ig2 = IgnoreRules::from_root_text("trimmed   \nkeep_space\\ \n\\#hashfile\n");
+        assert!(ig2.is_ignored("trimmed", false));
+        assert!(!ig2.is_ignored("trimmed   ", false));
+        assert!(ig2.is_ignored("keep_space ", false));
+        assert!(ig2.is_ignored("#hashfile", false));
+
+        // Pathological multi-wildcard pattern must finish in linear/polynomial time (no backtracking blowup).
+        let started = std::time::Instant::now();
+        let pathological_pat = "a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b";
+        let pathological_txt = "a".repeat(80);
+        assert!(!glob_match(pathological_pat, &pathological_txt));
+        assert!(started.elapsed().as_millis() < 200);
     }
 
     #[test]

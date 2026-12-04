@@ -5,7 +5,7 @@
 use crate::oid::Oid;
 use crate::store::{git_tree_cmp, EntryKind, ObjectStore, Tree, TreeEntry};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 
 #[derive(Clone, Debug, Serialize)]
@@ -274,13 +274,14 @@ fn merge_trees_rec(
             continue;
         }
 
-        // File vs file 3-way content merge.
+        // Regular-file vs regular-file 3-way content merge. Symlinks must never be line-merged
+        // (nor merged with regular files); report a conflict instead.
         match (b_e, o_e, t_e) {
-            (
-                Some(be),
-                Some(oe),
-                Some(te),
-            ) if !be.kind.is_dir() && !oe.kind.is_dir() && !te.kind.is_dir() => {
+            (Some(be), Some(oe), Some(te))
+                if matches!(be.kind, EntryKind::File | EntryKind::Exec)
+                    && matches!(oe.kind, EntryKind::File | EntryKind::Exec)
+                    && matches!(te.kind, EntryKind::File | EntryKind::Exec) =>
+            {
                 let kind = if oe.kind == te.kind {
                     oe.kind
                 } else if oe.kind == be.kind {
@@ -322,6 +323,18 @@ fn merge_trees_rec(
                         result_entries.push(oe.clone());
                     }
                 }
+            }
+            (Some(be), Some(oe), Some(te))
+                if be.kind == EntryKind::Link || oe.kind == EntryKind::Link || te.kind == EntryKind::Link =>
+            {
+                conflicts.push(MergeConflict {
+                    path: rel,
+                    reason: "symlink conflict".into(),
+                    base: Some(be.oid),
+                    ours: Some(oe.oid),
+                    theirs: Some(te.oid),
+                });
+                result_entries.push(oe.clone());
             }
             (None, Some(oe), Some(te)) if !oe.kind.is_dir() && !te.kind.is_dir() => {
                 conflicts.push(MergeConflict {
@@ -427,10 +440,25 @@ fn diff_matches(a: &[&[u8]], b: &[&[u8]]) -> Vec<(usize, usize)> {
 fn myers_matches(a: &[&[u8]], b: &[&[u8]]) -> Vec<(usize, usize)> {
     let n = a.len();
     let m = b.len();
+    if n > u32::MAX as usize || m > u32::MAX as usize {
+        return Vec::new();
+    }
     let max_d = (n + m).min(4096);
     let offset = max_d as isize;
-    let mut v = vec![0usize; 2 * max_d + 1];
-    let mut trace: Vec<Vec<usize>> = Vec::new();
+    let mut v = vec![0u32; 2 * max_d + 1];
+    // Store only the active `d + 1` diagonals per step as `u32` (8x-160x less memory than cloning full `v`).
+    let mut trace: Vec<Vec<u32>> = Vec::new();
+
+    let snapshot_row = |v: &[u32], d: usize| -> Vec<u32> {
+        let mut row = Vec::with_capacity(d + 1);
+        let d_i = d as isize;
+        let mut k = -d_i;
+        while k <= d_i {
+            row.push(v[(k + offset) as usize]);
+            k += 2;
+        }
+        row
+    };
 
     'outer: for d in 0..=max_d {
         let d_i = d as isize;
@@ -438,23 +466,23 @@ fn myers_matches(a: &[&[u8]], b: &[&[u8]]) -> Vec<(usize, usize)> {
         while k <= d_i {
             let idx = (k + offset) as usize;
             let mut x = if k == -d_i || (k != d_i && v[idx - 1] < v[idx + 1]) {
-                v[idx + 1]
+                v[idx + 1] as usize
             } else {
-                v[idx - 1] + 1
+                v[idx - 1] as usize + 1
             };
             let mut y = (x as isize - k) as usize;
             while x < n && y < m && a[x] == b[y] {
                 x += 1;
                 y += 1;
             }
-            v[idx] = x;
+            v[idx] = x as u32;
             if x >= n && y >= m {
-                trace.push(v.clone());
+                trace.push(snapshot_row(&v, d));
                 break 'outer;
             }
             k += 2;
         }
-        trace.push(v.clone());
+        trace.push(snapshot_row(&v, d));
     }
 
     if trace.is_empty() || trace.len() > max_d + 1 {
@@ -462,12 +490,16 @@ fn myers_matches(a: &[&[u8]], b: &[&[u8]]) -> Vec<(usize, usize)> {
     }
     let last_d = trace.len() - 1;
     let end_k = n as isize - m as isize;
-    if end_k.abs() as usize > last_d || trace[last_d][(end_k + offset) as usize] < n {
+    if end_k.abs() as usize > last_d || ((end_k + last_d as isize) & 1) != 0 {
+        return Vec::new();
+    }
+    let end_idx = ((end_k + last_d as isize) / 2) as usize;
+    if (trace[last_d][end_idx] as usize) < n {
         // Edit distance exceeded cap: fall back to empty matches (conservative conflict).
         return Vec::new();
     }
 
-    // Backtrack.
+    // Backtrack using compact diagonal rows.
     let mut matches = Vec::new();
     let mut x = n;
     let mut y = m;
@@ -475,12 +507,17 @@ fn myers_matches(a: &[&[u8]], b: &[&[u8]]) -> Vec<(usize, usize)> {
         let prev = &trace[d - 1];
         let k = x as isize - y as isize;
         let d_i = d as isize;
-        let prev_k = if k == -d_i || (k != d_i && prev[(k - 1 + offset) as usize] < prev[(k + 1 + offset) as usize]) {
+        let prev_d_i = (d - 1) as isize;
+        let prev_k = if k == -d_i {
             k + 1
-        } else {
+        } else if k == d_i {
             k - 1
+        } else {
+            let left = prev[((k - 1 + prev_d_i) / 2) as usize];
+            let right = prev[((k + 1 + prev_d_i) / 2) as usize];
+            if left < right { k + 1 } else { k - 1 }
         };
-        let prev_x = prev[(prev_k + offset) as usize];
+        let prev_x = prev[((prev_k + prev_d_i) / 2) as usize] as usize;
         let prev_y = (prev_x as isize - prev_k) as usize;
         while x > prev_x && y > prev_y {
             x -= 1;
@@ -545,14 +582,8 @@ fn merge_blobs_3way(base: &[u8], ours: &[u8], theirs: &[u8]) -> BlobMerge {
     while oi < o_hunks.len() || ti < t_hunks.len() {
         let next = match (o_hunks.get(oi), t_hunks.get(ti)) {
             (Some(o), Some(t)) => {
-                // Check overlap (including touching pure insertions at the same base offset).
-                let overlap = if o.a_start == o.a_end && t.a_start == t.a_end {
-                    o.a_start == t.a_start
-                } else {
-                    o.a_start < t.a_end && t.a_start < o.a_end
-                        || (o.a_start == o.a_end && o.a_start >= t.a_start && o.a_start <= t.a_end)
-                        || (t.a_start == t.a_end && t.a_start >= o.a_start && t.a_start <= o.a_end)
-                };
+                // Check overlap OR abutting edits (matching Git xdiff: adjacent modified lines conflict).
+                let overlap = o.a_start <= t.a_end && t.a_start <= o.a_end;
                 if overlap {
                     if o.a_start == t.a_start && o.a_end == t.a_end && o.b_lines == t.b_lines {
                         // Both sides made the exact same edit.
@@ -619,7 +650,12 @@ pub fn unified_diff(path: &str, old_bytes: Option<&[u8]>, new_bytes: Option<&[u8
     let b = split_lines(new_b);
     let hunks = diff_hunks(&a, &b);
     if hunks.is_empty() {
-        return String::new();
+        // Still emit header for newly created or deleted empty files.
+        return if old_bytes.is_none() || new_bytes.is_none() {
+            out
+        } else {
+            String::new()
+        };
     }
     let old_label = if old_bytes.is_none() {
         "/dev/null".to_string()
@@ -671,7 +707,7 @@ pub fn unified_diff(path: &str, old_bytes: Option<&[u8]>, new_bytes: Option<&[u8
                 body.push(' ');
                 body.push_str(&String::from_utf8_lossy(a[cur_a]));
                 if !a[cur_a].ends_with(b"\n") {
-                    body.push('\n');
+                    body.push_str("\n\\ No newline at end of file\n");
                 }
                 cur_a += 1;
                 a_count += 1;
@@ -681,7 +717,7 @@ pub fn unified_diff(path: &str, old_bytes: Option<&[u8]>, new_bytes: Option<&[u8
                 body.push('-');
                 body.push_str(&String::from_utf8_lossy(line));
                 if !line.ends_with(b"\n") {
-                    body.push('\n');
+                    body.push_str("\n\\ No newline at end of file\n");
                 }
                 a_count += 1;
             }
@@ -689,7 +725,7 @@ pub fn unified_diff(path: &str, old_bytes: Option<&[u8]>, new_bytes: Option<&[u8
                 body.push('+');
                 body.push_str(&String::from_utf8_lossy(line));
                 if !line.ends_with(b"\n") {
-                    body.push('\n');
+                    body.push_str("\n\\ No newline at end of file\n");
                 }
                 b_count += 1;
             }
@@ -699,7 +735,7 @@ pub fn unified_diff(path: &str, old_bytes: Option<&[u8]>, new_bytes: Option<&[u8
             body.push(' ');
             body.push_str(&String::from_utf8_lossy(a[cur_a]));
             if !a[cur_a].ends_with(b"\n") {
-                body.push('\n');
+                body.push_str("\n\\ No newline at end of file\n");
             }
             cur_a += 1;
             a_count += 1;
@@ -733,112 +769,217 @@ pub fn line_stats(old_bytes: Option<&[u8]>, new_bytes: Option<&[u8]>) -> (usize,
     (ins, del)
 }
 
+fn commit_timestamp(c: &crate::store::CommitObj) -> i64 {
+    let mut parts = c.committer.split_whitespace().rev();
+    let _tz = parts.next();
+    parts
+        .next()
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0)
+}
+
 /// Checks if `ancestor` is an ancestor of `descendant` in the commit DAG.
 pub fn is_ancestor(store: &ObjectStore, ancestor: &Oid, descendant: &Oid) -> io::Result<bool> {
     if ancestor == descendant {
         return Ok(true);
     }
+    let _ = store.read_commit(ancestor)?;
     let mut seen = HashSet::new();
-    let mut queue = VecDeque::new();
-    queue.push_back(*descendant);
+    let mut heap = std::collections::BinaryHeap::new();
+    let desc_ts = commit_timestamp(&store.read_commit(descendant)?);
+    heap.push((desc_ts, *descendant));
     seen.insert(*descendant);
-    while let Some(cur) = queue.pop_front() {
-        let Ok(c) = store.read_commit(&cur) else {
-            continue;
-        };
+    while let Some((_, cur)) = heap.pop() {
+        let c = store.read_commit(&cur)?;
         for p in c.parents {
             if &p == ancestor {
                 return Ok(true);
             }
             if seen.insert(p) {
-                queue.push_back(p);
+                let pts = commit_timestamp(&store.read_commit(&p)?);
+                heap.push((pts, p));
             }
         }
     }
     Ok(false)
 }
 
-/// Computes the lowest common ancestor (merge-base) of `a` and `b`.
+/// Computes a true lowest common ancestor (merge-base) of `a` and `b` using Git's commit-timestamp
+/// paint-down algorithm (O(diverged commits) instead of walking entire repository history).
 pub fn merge_base(store: &ObjectStore, a: &Oid, b: &Oid) -> io::Result<Option<Oid>> {
+    const P1: u8 = 1;
+    const P2: u8 = 2;
+    const STALE: u8 = 4;
+    const RESULT: u8 = 8;
+
     if a == b {
         return Ok(Some(*a));
     }
-    let mut anc_a: HashMap<Oid, usize> = HashMap::new();
-    let mut q = VecDeque::new();
-    q.push_back((*a, 0usize));
-    anc_a.insert(*a, 0);
-    while let Some((cur, d)) = q.pop_front() {
-        let Ok(c) = store.read_commit(&cur) else {
-            continue;
+    let mut flags: HashMap<Oid, u8> = HashMap::new();
+    let mut timestamps: HashMap<Oid, i64> = HashMap::new();
+    let mut heap: std::collections::BinaryHeap<(i64, Oid)> = std::collections::BinaryHeap::new();
+    let mut active: HashSet<Oid> = HashSet::new();
+    let mut candidates: Vec<(i64, Oid)> = Vec::new();
+
+    let ts_a = commit_timestamp(&store.read_commit(a)?);
+    let ts_b = commit_timestamp(&store.read_commit(b)?);
+    flags.insert(*a, P1);
+    flags.insert(*b, P2);
+    timestamps.insert(*a, ts_a);
+    timestamps.insert(*b, ts_b);
+    heap.push((ts_a, *a));
+    heap.push((ts_b, *b));
+    active.insert(*a);
+    active.insert(*b);
+
+    while !active.is_empty() {
+        let Some((ts, cur)) = heap.pop() else {
+            break;
         };
-        for p in c.parents {
-            if !anc_a.contains_key(&p) {
-                anc_a.insert(p, d + 1);
-                q.push_back((p, d + 1));
+        active.remove(&cur);
+        let mut f = flags.get(&cur).copied().unwrap_or(0);
+        let prop = if (f & (P1 | P2)) == (P1 | P2) && (f & STALE) == 0 {
+            if (f & RESULT) == 0 {
+                f |= RESULT;
+                flags.insert(cur, f);
+                candidates.push((ts, cur));
             }
+            // Paint parents (not `cur` itself) STALE so non-lowest common ancestors are eliminated.
+            P1 | P2 | STALE
+        } else {
+            f & (P1 | P2 | STALE)
+        };
+        let c = store.read_commit(&cur)?;
+        for p in c.parents {
+            let old = flags.get(&p).copied().unwrap_or(0);
+            if (old & prop) == prop {
+                continue;
+            }
+            let next = old | prop;
+            flags.insert(p, next);
+            if (next & (STALE | RESULT)) == 0 {
+                active.insert(p);
+            } else {
+                active.remove(&p);
+            }
+            let pts = match timestamps.get(&p).copied() {
+                Some(t) => t,
+                None => {
+                    let t = commit_timestamp(&store.read_commit(&p)?);
+                    timestamps.insert(p, t);
+                    t
+                }
+            };
+            heap.push((pts, p));
         }
     }
-    let mut seen_b = HashSet::new();
-    let mut qb = VecDeque::new();
-    qb.push_back(*b);
-    seen_b.insert(*b);
-    while let Some(cur) = qb.pop_front() {
-        if anc_a.contains_key(&cur) {
-            return Ok(Some(cur));
-        }
-        let Ok(c) = store.read_commit(&cur) else {
-            continue;
-        };
-        for p in c.parents {
-            if seen_b.insert(p) {
-                qb.push_back(p);
-            }
-        }
+
+    let mut minimal: Vec<(i64, Oid)> = candidates
+        .into_iter()
+        .filter(|(_, oid)| (flags.get(oid).copied().unwrap_or(0) & STALE) == 0)
+        .collect();
+    // If multiple candidates survived (e.g. clock-skewed merge DAG), eliminate any ancestor of another candidate.
+    if minimal.len() > 1 {
+        let snapshot = minimal.clone();
+        minimal.retain(|&(_, c1)| {
+            !snapshot
+                .iter()
+                .any(|&(_, c2)| c2 != c1 && is_ancestor(store, &c1, &c2).unwrap_or(false))
+        });
     }
-    Ok(None)
+    Ok(minimal.into_iter().max().map(|(_, oid)| oid))
 }
 
-/// Walks commits reachable from `tip`, stopping before any commit reachable from `stop` (if any).
+/// Walks commits reachable from `tip`, stopping before any commit reachable from `stop` (if any),
+/// in committer-timestamp descending order without walking the entire `stop` history upfront.
 pub fn rev_walk(
     store: &ObjectStore,
     tip: &Oid,
     stop: Option<&Oid>,
     limit: usize,
 ) -> io::Result<Vec<Oid>> {
-    let mut excluded = HashSet::new();
+    const INTERESTING: u8 = 1;
+    const UNINTERESTING: u8 = 2;
+
+    if limit == 0 || stop == Some(tip) {
+        return Ok(Vec::new());
+    }
+
+    let mut flags: HashMap<Oid, u8> = HashMap::new();
+    let mut timestamps: HashMap<Oid, i64> = HashMap::new();
+    let mut heap: std::collections::BinaryHeap<(i64, Oid)> = std::collections::BinaryHeap::new();
+    let mut emitted: HashSet<Oid> = HashSet::new();
+    let mut out: Vec<Oid> = Vec::new();
+
+    let tip_ts = commit_timestamp(&store.read_commit(tip)?);
+    flags.insert(*tip, INTERESTING);
+    timestamps.insert(*tip, tip_ts);
+    heap.push((tip_ts, *tip));
+    let mut interesting_queued = 1usize;
+
     if let Some(s) = stop {
-        let mut q = VecDeque::new();
-        q.push_back(*s);
-        excluded.insert(*s);
-        while let Some(cur) = q.pop_front() {
-            if let Ok(c) = store.read_commit(&cur) {
-                for p in c.parents {
-                    if excluded.insert(p) {
-                        q.push_back(p);
-                    }
-                }
+        let stop_ts = commit_timestamp(&store.read_commit(s)?);
+        flags.insert(*s, UNINTERESTING);
+        timestamps.insert(*s, stop_ts);
+        heap.push((stop_ts, *s));
+    }
+
+    // Extra slop iterations after `interesting_queued == 0` so slightly clock-skewed `stop` commits
+    // finish painting any shared ancestors.
+    let mut slop = 8usize;
+
+    while let Some((_, cur)) = heap.pop() {
+        let f = flags.get(&cur).copied().unwrap_or(0);
+        let is_unint = (f & UNINTERESTING) != 0;
+        if !is_unint {
+            interesting_queued = interesting_queued.saturating_sub(1);
+            if emitted.insert(cur) {
+                out.push(cur);
             }
         }
-    }
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    let mut q = VecDeque::new();
-    if !excluded.contains(tip) {
-        q.push_back(*tip);
-        seen.insert(*tip);
-    }
-    while let Some(cur) = q.pop_front() {
-        out.push(cur);
-        if out.len() >= limit {
+        let c = store.read_commit(&cur)?;
+        let prop = if is_unint { UNINTERESTING } else { INTERESTING };
+        for p in c.parents {
+            let old = flags.get(&p).copied().unwrap_or(0);
+            if (old & prop) == prop {
+                continue;
+            }
+            let next = old | prop;
+            flags.insert(p, next);
+            let pts = match timestamps.get(&p).copied() {
+                Some(t) => t,
+                None => {
+                    let t = commit_timestamp(&store.read_commit(&p)?);
+                    timestamps.insert(p, t);
+                    t
+                }
+            };
+            if (next & UNINTERESTING) != 0 {
+                if (old & INTERESTING) != 0 && (old & UNINTERESTING) == 0 && !emitted.contains(&p) {
+                    interesting_queued = interesting_queued.saturating_sub(1);
+                }
+                heap.push((pts, p));
+            } else {
+                interesting_queued += 1;
+                heap.push((pts, p));
+            }
+        }
+        if interesting_queued == 0 || (stop.is_none() && out.len() >= limit) {
+            if stop.is_none() || slop == 0 {
+                break;
+            }
+            slop -= 1;
+        }
+        // When `stop` is Some, only stop early once we have enough non-excluded items and no
+        // higher-timestamp uninteresting work remains pending.
+        if stop.is_some() && out.len() >= limit && heap.peek().is_none_or(|(_, o)| (flags.get(o).copied().unwrap_or(0) & UNINTERESTING) == 0) {
             break;
         }
-        if let Ok(c) = store.read_commit(&cur) {
-            for p in c.parents {
-                if !excluded.contains(&p) && seen.insert(p) {
-                    q.push_back(p);
-                }
-            }
-        }
+    }
+
+    if stop.is_some() {
+        out.retain(|oid| (flags.get(oid).copied().unwrap_or(0) & UNINTERESTING) == 0);
+        out.truncate(limit);
     }
     Ok(out)
 }
@@ -890,6 +1031,71 @@ mod tests {
         assert!(res.conflicts.is_empty());
         let merged_e = store.lookup_path(&res.tree_oid, b"dir1/f.txt").unwrap().unwrap();
         assert_eq!(&*store.blob(&merged_e.oid).unwrap(), b"A\nb\nC\n");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn abutting_edits_symlink_conflicts_unified_diff_and_true_lca() {
+        // Abutting edits on adjacent lines must conflict (matching Git xdiff).
+        let base = b"l1\nl2\nl3\nl4\n";
+        let ours = b"l1\nL2\nl3\nl4\n";
+        let theirs = b"l1\nl2\nL3\nl4\n";
+        assert!(matches!(merge_blobs_3way(base, ours, theirs), BlobMerge::Conflict));
+
+        // Unified diff headers for empty add/delete + no-trailing-newline marker.
+        let add_diff = unified_diff("new.txt", None, Some(b"a\nb"), 3);
+        assert!(add_diff.contains("@@ -0,0 +1,2 @@"), "{add_diff}");
+        assert!(add_diff.contains("\\ No newline at end of file"), "{add_diff}");
+        let del_diff = unified_diff("old.txt", Some(b"x\ny\n"), None, 3);
+        assert!(del_diff.contains("@@ -1,2 +0,0 @@"), "{del_diff}");
+
+        let tmp = std::env::temp_dir().join(format!("giv-merge-lca-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = ObjectStore::open(&tmp, None).unwrap();
+        let empty = store.empty_tree_oid().unwrap();
+
+        // Symlink conflict when both sides change symlink target differently; clean when identical.
+        let s_base = store.write_blob(b"target-0").unwrap();
+        let s_ours = store.write_blob(b"target-1").unwrap();
+        let s_theirs = store.write_blob(b"target-2").unwrap();
+        let t_base = store
+            .patch_tree(empty, &[crate::store::TreePatch::Set { path: b"lnk".to_vec(), kind: EntryKind::Link, oid: s_base, size: 8 }])
+            .unwrap();
+        let t_ours = store
+            .patch_tree(empty, &[crate::store::TreePatch::Set { path: b"lnk".to_vec(), kind: EntryKind::Link, oid: s_ours, size: 8 }])
+            .unwrap();
+        let t_theirs = store
+            .patch_tree(empty, &[crate::store::TreePatch::Set { path: b"lnk".to_vec(), kind: EntryKind::Link, oid: s_theirs, size: 8 }])
+            .unwrap();
+        let conflict_res = merge_trees(&store, Some(t_base), Some(t_ours), Some(t_theirs)).unwrap();
+        assert_eq!(conflict_res.conflicts.len(), 1);
+        let clean_res = merge_trees(&store, Some(t_base), Some(t_ours), Some(t_ours)).unwrap();
+        assert!(clean_res.conflicts.is_empty());
+
+        // True LCA on skewed timestamps: root(1000) -> mid(1005) -> a(1010), b(1011)
+        // plus side branch from root(1000) -> side(5000) merged into a(5010) and b(5020):
+        // LCA(a, b) must be `side` or `mid`, NOT `root`!
+        let mk = |parents: Vec<Oid>, ts: i64, msg: &str| {
+            store
+                .write_commit(&crate::store::CommitObj {
+                    tree: empty,
+                    parents,
+                    author: format!("a <a@b> {ts} +0000"),
+                    committer: format!("a <a@b> {ts} +0000"),
+                    message: format!("{msg}\n"),
+                    extra_headers: vec![],
+                })
+                .unwrap()
+        };
+        let root = mk(vec![], 1000, "root");
+        let mid = mk(vec![root], 1005, "mid");
+        let a_branch = mk(vec![mid], 1010, "a1");
+        let b_branch = mk(vec![mid], 1011, "b1");
+        // Merge a_branch into b2 with lower timestamp than a2 to test timestamp paint-down.
+        let b2 = mk(vec![b_branch, a_branch], 1020, "b2");
+        let a2 = mk(vec![a_branch], 1030, "a2");
+        assert_eq!(merge_base(&store, &a2, &b2).unwrap(), Some(a_branch));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

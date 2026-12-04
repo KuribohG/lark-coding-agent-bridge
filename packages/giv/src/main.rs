@@ -104,6 +104,22 @@ fn get_opt<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     None
 }
 
+fn parse_opt<T: std::str::FromStr>(args: &[String], flag: &str, default: T) -> T {
+    match get_opt(args, flag) {
+        Some(raw) => raw
+            .parse::<T>()
+            .unwrap_or_else(|_| die(format!("invalid integer value for {flag}: `{raw}`"))),
+        None => default,
+    }
+}
+
+fn parse_opt_some<T: std::str::FromStr>(args: &[String], flag: &str) -> Option<T> {
+    get_opt(args, flag).map(|raw| {
+        raw.parse::<T>()
+            .unwrap_or_else(|_| die(format!("invalid integer value for {flag}: `{raw}`")))
+    })
+}
+
 fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
@@ -236,6 +252,25 @@ fn cmd_init(args: &[String]) {
         None
     };
 
+    // Validate admission on source Git repo BEFORE creating `repo_dir` so rejected repos leave no partial dir.
+    if let Some(ref git_repo) = from_git {
+        if !skip_admission {
+            let (_, violations) = git_bridge::check_git_admission(git_repo, src_ref).unwrap_or_else(|e| die(e));
+            if !violations.is_empty() {
+                let preview: Vec<String> = violations
+                    .iter()
+                    .take(5)
+                    .map(|v| format!("{}: {}", v.path, v.reason))
+                    .collect();
+                die(format!(
+                    "admission check failed ({} violation(s)): {}",
+                    violations.len(),
+                    preview.join("; ")
+                ));
+            }
+        }
+    }
+
     let cfg = RepoConfig {
         base_git_dir: base_git_dir.clone(),
         ..Default::default()
@@ -252,7 +287,7 @@ fn cmd_init(args: &[String]) {
             src_ref,
             "refs/heads/main",
             copy_objects,
-            skip_admission,
+            true,
         )
         .unwrap_or_else(|e| die(e));
         println!("{}", serde_json::to_string_pretty(&rep).unwrap());
@@ -347,12 +382,10 @@ fn cmd_materialize(args: &[String]) {
     let repo_dir = PathBuf::from(get_opt(args, "--repo").unwrap_or_else(|| die("--repo required")));
     let snapshot_id = get_opt(args, "--snapshot");
     let rev = get_opt(args, "--rev");
-    let threads: usize = get_opt(args, "--threads")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(16);
+    let threads: usize = parse_opt(args, "--threads", 16);
     let pos = positional(args, &["--repo", "--snapshot", "--rev", "--threads"]);
     let dest = PathBuf::from(pos.first().unwrap_or_else(|| die("materialize requires <dest>")));
-    let meta = MetaStore::open(&repo_dir).unwrap_or_else(|e| die(e));
+    let meta = MetaStore::open_readonly(&repo_dir).unwrap_or_else(|e| die(e));
     let base_git = meta.config().base_git_dir;
     // Strict read-only open: safe on any remote HFAI node sharing 3FS/Weka!
     let store = ObjectStore::open_readonly(&repo_dir.join("objects"), base_git.as_deref().map(Path::new))
@@ -378,23 +411,24 @@ fn cmd_materialize(args: &[String]) {
 
 fn cmd_compact(args: &[String]) {
     let gc = has_flag(args, "--gc");
-    let grace_secs: u64 = get_opt(args, "--grace-secs")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let prune_age: Option<u64> = get_opt(args, "--prune-snapshots-older-than").and_then(|s| s.parse().ok());
-    let keep_snaps: Option<usize> = get_opt(args, "--keep-snapshots").and_then(|s| s.parse().ok());
+    let grace_secs: u64 = parse_opt(args, "--grace-secs", 0);
+    let prune_age: Option<u64> = parse_opt_some(args, "--prune-snapshots-older-than");
+    let keep_snaps: Option<usize> = parse_opt_some(args, "--keep-snapshots");
     let do_meta = has_flag(args, "--compact-meta") || prune_age.is_some() || keep_snaps.is_some();
     if let Some(repo) = get_opt(args, "--repo") {
         let repo_dir = PathBuf::from(repo);
+        // Open writable ObjectStore FIRST so `.writer.lock` rejects concurrent offline compaction while givd runs!
+        let ro_meta = MetaStore::open_readonly(&repo_dir).unwrap_or_else(|e| die(e));
+        let base_git = ro_meta.config().base_git_dir;
+        drop(ro_meta);
+        let store = ObjectStore::open(&repo_dir.join("objects"), base_git.as_deref().map(Path::new))
+            .unwrap_or_else(|e| die(e));
         let meta = MetaStore::open(&repo_dir).unwrap_or_else(|e| die(e));
         let meta_rep = if do_meta {
             Some(meta.compact_meta(prune_age, keep_snaps).unwrap_or_else(|e| die(e)))
         } else {
             None
         };
-        let base_git = meta.config().base_git_dir;
-        let store = ObjectStore::open(&repo_dir.join("objects"), base_git.as_deref().map(Path::new))
-            .unwrap_or_else(|e| die(e));
         let rep = if gc {
             let keep = meta.reachable_slab_oids(&store).unwrap_or_else(|e| die(e));
             store.compact(Some(&keep), grace_secs).unwrap_or_else(|e| die(e))
@@ -430,30 +464,28 @@ fn cmd_daemon(args: &[String]) {
     let state = PathBuf::from(get_opt(args, "--state").unwrap_or_else(|| die("--state required")));
     let control = PathBuf::from(get_opt(args, "--control").unwrap_or_else(|| die("--control required")));
     let worker_control = get_opt(args, "--worker-control").map(PathBuf::from);
-    let threads: usize = get_opt(args, "--threads")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(64);
+    let threads: usize = parse_opt(args, "--threads", 64);
     let readonly = has_flag(args, "--readonly");
     let mut maintenance = fs::MaintenanceConfig::default();
-    if let Some(v) = get_opt(args, "--gc-interval-secs").and_then(|s| s.parse().ok()) {
+    if let Some(v) = parse_opt_some(args, "--gc-interval-secs") {
         maintenance.gc_interval_secs = v;
     }
-    if let Some(v) = get_opt(args, "--snapshot-ttl-secs").and_then(|s| s.parse().ok()) {
+    if let Some(v) = parse_opt_some(args, "--snapshot-ttl-secs") {
         maintenance.snapshot_ttl_secs = v;
     }
-    if let Some(v) = get_opt(args, "--keep-snapshots").and_then(|s| s.parse().ok()) {
+    if let Some(v) = parse_opt_some(args, "--keep-snapshots") {
         maintenance.keep_snapshots = v;
     }
-    if let Some(v) = get_opt(args, "--compact-grace-secs").and_then(|s| s.parse().ok()) {
+    if let Some(v) = parse_opt_some(args, "--compact-grace-secs") {
         maintenance.compact_grace_secs = v;
     }
-    if let Some(v) = get_opt(args, "--auto-compact-segments").and_then(|s| s.parse().ok()) {
+    if let Some(v) = parse_opt_some(args, "--auto-compact-segments") {
         maintenance.auto_compact_segments = v;
     }
-    if let Some(v) = get_opt(args, "--auto-compact-events-mb").and_then(|s| s.parse::<u64>().ok()) {
-        maintenance.auto_compact_events_bytes = v * (1 << 20);
+    if let Some(v) = parse_opt_some::<u64>(args, "--auto-compact-events-mb") {
+        maintenance.auto_compact_events_bytes = v.saturating_mul(1 << 20);
     }
-    if let Some(v) = get_opt(args, "--max-rss-mb").and_then(|s| s.parse().ok()) {
+    if let Some(v) = parse_opt_some(args, "--max-rss-mb") {
         maintenance.max_rss_mb = v;
     }
     let pos = positional(
@@ -485,18 +517,25 @@ fn cmd_ctl(args: &[String]) {
     let op = pos.first().unwrap_or_else(|| die("ctl requires <op>"));
     let mut map = serde_json::Map::new();
     map.insert("op".into(), Value::String(op.clone()));
+    let string_keys = [
+        "name", "workspace", "rev", "rev_a", "rev_b", "a", "b", "oid", "expected", "base", "onto", "head",
+        "target", "commit", "message", "author", "label", "token", "snapshot", "change", "status", "mode",
+        "src_ref", "dst_ref", "remote_ref", "git_path", "remote_url", "dest", "spec", "path", "tree",
+        "actor", "diff_filter", "landed_oid",
+    ];
     for kv in &pos[1..] {
         let Some((k, v)) = kv.split_once('=') else {
             die(format!("expected key=value, got `{kv}`"));
         };
-        let parsed = if v == "true" {
+        let parsed = if string_keys.contains(&k) {
+            Value::String(v.to_string())
+        } else if v == "true" {
             Value::Bool(true)
         } else if v == "false" {
             Value::Bool(false)
         } else if v.starts_with('[') || v.starts_with('{') {
             serde_json::from_str(v).unwrap_or_else(|_| Value::String(v.to_string()))
         } else if let Ok(n) = v.parse::<u64>() {
-            // Avoid turning 40-char all-digit hex OIDs into numbers.
             if v.len() <= 16 {
                 Value::Number(n.into())
             } else {
@@ -570,7 +609,7 @@ fn cmd_snap(args: &[String]) {
             let pos = positional(rest, &["--repo", "--control", "--ws", "--token"]);
             let sid = pos.first().unwrap_or_else(|| die("snap show requires <snap_id>"));
             if let Some(repo) = get_opt(rest, "--repo") {
-                let meta = MetaStore::open(Path::new(repo)).unwrap_or_else(|e| die(e));
+                let meta = MetaStore::open_readonly(Path::new(repo)).unwrap_or_else(|e| die(e));
                 let snap = meta
                     .get_snapshot(sid)
                     .unwrap_or_else(|| die(format!("snapshot `{sid}` not found")));
@@ -592,7 +631,7 @@ fn cmd_snap(args: &[String]) {
         if sub == "list" {
             let rest = &args[1..];
             if let Some(repo) = get_opt(rest, "--repo") {
-                let meta = MetaStore::open(Path::new(repo)).unwrap_or_else(|e| die(e));
+                let meta = MetaStore::open_readonly(Path::new(repo)).unwrap_or_else(|e| die(e));
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({ "snapshots": meta.list_snapshots() })).unwrap()
@@ -632,6 +671,12 @@ fn cmd_exec(args: &[String]) {
 
     let repo_dir = if let Some(r) = get_opt(opt_args, "--repo") {
         PathBuf::from(r)
+    } else if let Some(dsock) = get_opt(opt_args, "--daemon-socket") {
+        let st = rpc_call(Path::new(dsock), &json!({ "op": "stat" })).unwrap_or_else(|e| die(e));
+        st["repo"]
+            .as_str()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| die("daemon stat did not report repo path"))
     } else {
         let ctx = discover_ctx(opt_args);
         let st = rpc_call_ctx(&ctx, json!({ "op": "stat" })).unwrap_or_else(|e| die(e));
@@ -642,9 +687,7 @@ fn cmd_exec(args: &[String]) {
     };
 
     let mode = exec::ExecMode::parse(get_opt(opt_args, "--mode").unwrap_or("auto")).unwrap_or_else(|e| die(e));
-    let threads: usize = get_opt(opt_args, "--threads")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(16);
+    let threads: usize = parse_opt(opt_args, "--threads", 16);
 
     let opts = exec::ExecOptions {
         repo_dir,
@@ -741,7 +784,7 @@ fn cmd_changes(args: &[String]) {
 
 fn cmd_log(args: &[String]) {
     let ctx = discover_ctx(args);
-    let limit: u64 = get_opt(args, "-n").and_then(|s| s.parse().ok()).unwrap_or(20);
+    let limit: u64 = parse_opt(args, "-n", 20);
     let pos = positional(args, &["--control", "--ws", "--token", "-n"]);
     let rev = pos.first().map(String::as_str).unwrap_or("HEAD");
     let resp = rpc_call_ctx(
@@ -767,7 +810,7 @@ fn cmd_obs(args: &[String]) {
 
     if let Some(repo) = get_opt(rest, "--repo") {
         let repo_dir = PathBuf::from(repo);
-        let meta = MetaStore::open(&repo_dir).unwrap_or_else(|e| die(e));
+        let meta = MetaStore::open_readonly(&repo_dir).unwrap_or_else(|e| die(e));
         let base_git = meta.config().base_git_dir.map(PathBuf::from);
         let store = ObjectStore::open_readonly(&repo_dir.join("objects"), base_git.as_deref())
             .unwrap_or_else(|e| die(e));
@@ -793,24 +836,12 @@ fn cmd_obs(args: &[String]) {
             "record" => {
                 let target = get_opt(rest, "--target").unwrap_or_else(|| die("--target required"));
                 let status = get_opt(rest, "--status").unwrap_or_else(|| die("--status required"));
-                let duration_ms: u64 = get_opt(rest, "--duration-ms")
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
+                let duration_ms: u64 = parse_opt(rest, "--duration-ms", 0);
                 let tree_oid = resolve_tree();
                 let ts = meta::now_unix();
-                let nanos = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_nanos());
+                let ts_ms = meta::now_unix_ms();
                 let obs = meta::Observation {
-                    id: oid::make_id(
-                        "obs",
-                        &[
-                            tree_oid.as_bytes(),
-                            target.as_bytes(),
-                            &nanos.to_le_bytes(),
-                            &std::process::id().to_le_bytes(),
-                        ],
-                    ),
+                    id: meta::make_obs_id(&tree_oid, target),
                     tree_oid,
                     snapshot_id: get_opt(rest, "--snapshot").map(str::to_string),
                     change_id: get_opt(rest, "--change").map(str::to_string),
@@ -818,6 +849,7 @@ fn cmd_obs(args: &[String]) {
                     status: status.to_string(),
                     duration_ms,
                     recorded_at: ts,
+                    recorded_at_ms: ts_ms,
                     meta: Value::Null,
                 };
                 let saved = meta.record_observation(obs).unwrap_or_else(|e| die(e));
@@ -841,9 +873,7 @@ fn cmd_obs(args: &[String]) {
         "record" => {
             let target = get_opt(rest, "--target").unwrap_or_else(|| die("--target required"));
             let status = get_opt(rest, "--status").unwrap_or_else(|| die("--status required"));
-            let duration_ms: u64 = get_opt(rest, "--duration-ms")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
+            let duration_ms: u64 = parse_opt(rest, "--duration-ms", 0);
             let resp = rpc_call_ctx(
                 &ctx,
                 json!({
@@ -882,7 +912,7 @@ fn cmd_obs(args: &[String]) {
 
 fn cmd_op_log(args: &[String]) {
     let ctx = discover_ctx(args);
-    let limit: u64 = get_opt(args, "-n").and_then(|s| s.parse().ok()).unwrap_or(20);
+    let limit: u64 = parse_opt(args, "-n", 20);
     let resp = rpc_call_ctx(&ctx, json!({ "op": "op_log", "limit": limit })).unwrap_or_else(|e| die(e));
     println!("{}", serde_json::to_string_pretty(&resp).unwrap());
 }
@@ -890,7 +920,10 @@ fn cmd_op_log(args: &[String]) {
 fn cmd_undo(args: &[String]) {
     let ctx = discover_ctx(args);
     let pos = positional(args, &["--control", "--ws", "--token"]);
-    let op_id = pos.first().and_then(|s| s.parse::<u64>().ok());
+    let op_id = pos.first().map(|s| {
+        s.parse::<u64>()
+            .unwrap_or_else(|_| die(format!("invalid op_id `{s}` (expected positive integer)")))
+    });
     let resp = rpc_call_ctx(&ctx, json!({ "op": "undo", "op_id": op_id })).unwrap_or_else(|e| die(e));
     println!("{}", serde_json::to_string_pretty(&resp).unwrap());
 }
