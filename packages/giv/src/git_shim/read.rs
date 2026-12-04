@@ -508,6 +508,7 @@ pub(super) fn handle_log(marker: &WorkspaceMarker, rel_prefix: &str, args: &[Str
     let mut diff_filter: Option<String> = None;
     let mut name_only = false;
     let mut name_status = false;
+    let mut follow = false;
     let mut rev = "HEAD".to_string();
     let mut stop: Option<String> = None;
     let mut paths = Vec::new();
@@ -529,6 +530,7 @@ pub(super) fn handle_log(marker: &WorkspaceMarker, rel_prefix: &str, args: &[Str
             "--oneline" => oneline = true,
             "--name-only" => name_only = true,
             "--name-status" => name_status = true,
+            "--follow" => follow = true,
             "-n" | "--max-count" => {
                 if let Some(v) = args.get(i + 1).and_then(|s| s.parse().ok()) {
                     limit = v;
@@ -622,6 +624,7 @@ pub(super) fn handle_log(marker: &WorkspaceMarker, rel_prefix: &str, args: &[Str
             "limit": limit,
             "diff_filter": diff_filter,
             "include_files": name_only || name_status,
+            "follow": follow,
             "paths": paths,
         }),
     ) {

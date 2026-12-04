@@ -455,6 +455,7 @@ pub(crate) fn op_log(shared: &Shared, req: &Value) -> io::Result<Value> {
     let limit = req.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
     let diff_filter = opt_str(req, "diff_filter");
     let include_files = flag(req, "include_files");
+    let follow = flag(req, "follow");
     let path_filters: Vec<String> = req
         .get("paths")
         .and_then(Value::as_array)
@@ -467,6 +468,56 @@ pub(crate) fn op_log(shared: &Shared, req: &Value) -> io::Result<Value> {
         None => None,
     };
 
+    // Fast path via persistent path-inverted history index when filtering by paths (with optional --follow).
+    if !path_filters.is_empty() && diff_filter.is_none() {
+        let max_walk = (limit * 200).max(20_000);
+        let hits = shared.path_index.query_commits_for_paths(
+            &shared.store,
+            &tip,
+            stop_oid.as_ref(),
+            &path_filters,
+            follow,
+            limit,
+            max_walk,
+        )?;
+        let mut commits = Vec::with_capacity(hits.len());
+        for (oid, matched_path) in hits {
+            let c = shared.store.read_commit(&oid)?;
+            let files = if include_files {
+                let parent_tree = match c.parents.first() {
+                    Some(p) => Some(shared.store.commit_tree(p)?),
+                    None => None,
+                };
+                let diff = merge::diff_trees(&shared.store, parent_tree.as_ref(), Some(&c.tree))?;
+                diff.into_iter()
+                    .filter(|d| {
+                        let clean = matched_path.trim_end_matches('/');
+                        clean.is_empty()
+                            || d.path == clean
+                            || d.path.starts_with(&format!("{clean}/"))
+                            || path_filters.iter().any(|pf| {
+                                let p = pf.trim_end_matches('/');
+                                d.path == p || d.path.starts_with(&format!("{p}/"))
+                            })
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            commits.push(json!({
+                "oid": oid,
+                "tree": c.tree,
+                "parents": c.parents,
+                "author": c.author,
+                "committer": c.committer,
+                "subject": c.subject(),
+                "message": c.message,
+                "files": files,
+            }));
+        }
+        return Ok(json!({ "commits": commits, "indexed": true }));
+    }
+
     let walk_cap = if path_filters.is_empty() && diff_filter.is_none() {
         limit
     } else {
@@ -475,6 +526,10 @@ pub(crate) fn op_log(shared: &Shared, req: &Value) -> io::Result<Value> {
     let oids = merge::rev_walk(&shared.store, &tip, stop_oid.as_ref(), walk_cap)?;
     let mut commits = Vec::new();
     for oid in oids {
+        // Skip untouched commits via path index even when `diff_filter` is also active.
+        if !path_filters.is_empty() && shared.path_index.commit_matches_paths(&oid, &path_filters) == Some(false) {
+            continue;
+        }
         let c = shared.store.read_commit(&oid)?;
         let need_diff = !path_filters.is_empty() || diff_filter.is_some() || include_files;
         let files = if need_diff {
@@ -526,8 +581,18 @@ pub(crate) fn op_blame(shared: &Shared, req: &Value) -> io::Result<Value> {
     let start_line = req.get("start_line").and_then(Value::as_u64).map(|n| n as usize);
     let end_line = req.get("end_line").and_then(Value::as_u64).map(|n| n as usize);
     let max_commits = req.get("max_commits").and_then(Value::as_u64).unwrap_or(4096) as usize;
+    let follow = req.get("follow").and_then(Value::as_bool).unwrap_or(true);
     let tip = resolve_rev_spec(shared, ws_name, rev)?;
-    let lines = merge::blame_file(&shared.store, &tip, path.as_bytes(), start_line, end_line, max_commits)?;
+    let lines = merge::blame_file_indexed(
+        &shared.store,
+        Some(&shared.path_index),
+        &tip,
+        path.as_bytes(),
+        start_line,
+        end_line,
+        max_commits,
+        follow,
+    )?;
     Ok(json!({ "path": path, "rev": tip, "lines": lines }))
 }
 
@@ -765,6 +830,7 @@ pub(crate) fn op_stat(shared: &Shared, is_worker: bool) -> io::Result<Value> {
         "readonly": shared.daemon_readonly,
         "rss_kb": rss_kb,
         "meta": { "refs": refs, "changes": changes, "snapshots": snapshots, "ops": ops },
+        "path_index": shared.path_index.stats(),
         "store": store_stats,
         "maintenance": {
             "config": shared.maintenance,

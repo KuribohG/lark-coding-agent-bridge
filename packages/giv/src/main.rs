@@ -17,6 +17,7 @@ mod lfs;
 mod merge;
 mod meta;
 mod oid;
+mod path_index;
 mod setbase;
 mod store;
 mod submodule;

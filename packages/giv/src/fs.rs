@@ -9,6 +9,7 @@
 use crate::lfs::{self, LfsStore};
 use crate::meta::MetaStore;
 use crate::oid::Oid;
+use crate::path_index::PathIndex;
 use crate::store::{EntryKind, ObjectStore};
 use crate::submodule::SubmoduleRegistry;
 use crate::workspace::{
@@ -230,6 +231,7 @@ pub struct Shared {
     pub submodules: SubmoduleRegistry,
     pub lfs: LfsStore,
     pub meta: MetaStore,
+    pub path_index: Arc<PathIndex>,
     pub state: PathBuf,
     pub mount: PathBuf,
     pub control: PathBuf,

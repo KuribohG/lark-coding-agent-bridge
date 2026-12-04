@@ -10,6 +10,7 @@ use crate::fs::{MaintenanceConfig, Mount, Shared};
 use crate::lfs::LfsStore;
 use crate::meta::{now_unix, MetaStore, SnapshotDelta};
 use crate::oid::Oid;
+use crate::path_index::PathIndex;
 use crate::setbase::{self, SyncMode};
 use crate::store::{EntryKind, ObjectStore, TreePatch};
 use crate::submodule::SubmoduleRegistry;
@@ -444,6 +445,7 @@ pub fn run_daemon(
     };
     let submodules = SubmoduleRegistry::open(Some(&repo_dir), base_git.as_deref());
     let lfs = LfsStore::open(Some(&repo_dir), base_git.as_deref());
+    let path_index = Arc::new(PathIndex::open(&repo_dir, daemon_readonly)?);
     let late_times = detect_late_times(&state_dir);
 
     let shared = Arc::new(Shared {
@@ -452,6 +454,7 @@ pub fn run_daemon(
         submodules,
         lfs,
         meta,
+        path_index,
         state: state_dir,
         mount: mountpoint.clone(),
         control: control.clone(),
@@ -1131,7 +1134,16 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
         "refresh" => {
             let new_objs = shared.store.refresh()?;
             let new_events = shared.meta.refresh()?;
-            Ok(json!({ "new_objects": new_objs, "new_events": new_events }))
+            let new_idx = shared.path_index.refresh().unwrap_or(0);
+            Ok(json!({ "new_objects": new_objs, "new_events": new_events, "new_path_index": new_idx }))
+        }
+        "index_history" => {
+            let rev = opt_str(req, "rev").unwrap_or("HEAD");
+            let ws = opt_str(req, "workspace");
+            let max_commits = req.get("limit").and_then(Value::as_u64).unwrap_or(5000) as usize;
+            let tip = resolve_rev_spec(shared, ws, rev)?;
+            let indexed = shared.path_index.ensure_indexed(&shared.store, &tip, max_commits)?;
+            Ok(json!({ "tip": tip, "newly_indexed": indexed, "stats": shared.path_index.stats() }))
         }
         "op_log" => {
             let limit = req.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;

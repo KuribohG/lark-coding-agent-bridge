@@ -3,7 +3,8 @@
 //! Zero working trees, zero `git` subprocess spawns, O(changed subtrees) cost even on 125k-file repos.
 
 use crate::oid::Oid;
-use crate::store::{git_tree_cmp, EntryKind, ObjectStore, Tree, TreeEntry};
+use crate::path_index::PathIndex;
+use crate::store::{git_tree_cmp, EntryKind, ObjectStore, Tree, TreeEntry, TreePatch};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
@@ -162,20 +163,560 @@ fn join_path(prefix: &[u8], name: &[u8]) -> Vec<u8> {
     p
 }
 
-/// Pure in-process 3-way tree merge: skips unchanged subtrees in O(1) by comparing tree OIDs.
+#[derive(Clone, Debug, Serialize)]
+pub struct DetectedRename {
+    pub old_path: String,
+    pub new_path: String,
+    pub old_oid: Oid,
+    pub new_oid: Oid,
+    pub old_mode: u32,
+    pub new_mode: u32,
+    pub score: u8,
+}
+
+fn is_regular_mode(mode: Option<u32>) -> bool {
+    matches!(mode, Some(0o100644) | Some(0o100755))
+}
+
+fn entry_kind_from_mode(mode: u32) -> EntryKind {
+    if mode == 0o100755 {
+        EntryKind::Exec
+    } else if mode == 0o120000 {
+        EntryKind::Link
+    } else {
+        EntryKind::File
+    }
+}
+
+fn path_basename(p: &str) -> &str {
+    p.rsplit('/').next().unwrap_or(p)
+}
+
+fn path_dirname(p: &str) -> &str {
+    p.rsplit_once('/').map_or("", |(d, _)| d)
+}
+
+/// Builds a compact line/chunk frequency fingerprint for fast Git-style similarity scoring.
+fn build_similarity_fingerprint(data: &[u8]) -> HashMap<u64, u32> {
+    let mut freq: HashMap<u64, u32> = HashMap::new();
+    if data.is_empty() {
+        return freq;
+    }
+    let mut start = 0usize;
+    let mut chunks = 0usize;
+    while start < data.len() && chunks < 4096 {
+        let max_end = (start + 64).min(data.len());
+        let end = data[start..max_end]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(max_end, |i| start + i + 1);
+        let slice = &data[start..end];
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &b in slice {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        *freq.entry(h).or_insert(0) += slice.len() as u32;
+        start = end;
+        chunks += 1;
+    }
+    freq
+}
+
+fn similarity_score(a: &HashMap<u64, u32>, a_len: usize, b: &HashMap<u64, u32>, b_len: usize) -> u8 {
+    let denom = a_len.max(b_len);
+    if denom == 0 {
+        return 100;
+    }
+    let mut shared = 0u64;
+    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    for (k, &w_s) in small {
+        if let Some(&w_l) = large.get(k) {
+            shared += u64::from(w_s.min(w_l));
+        }
+    }
+    ((shared.saturating_mul(100)) / (denom as u64)).min(99) as u8
+}
+
+/// Detects exact and content-similar file renames from a tree diff (`D` + `A` pairs).
+pub fn detect_renames(
+    store: &ObjectStore,
+    entries: &[TreeDiffEntry],
+    min_score: u8,
+) -> io::Result<Vec<DetectedRename>> {
+    let mut deletes: Vec<&TreeDiffEntry> = Vec::new();
+    let mut adds: Vec<&TreeDiffEntry> = Vec::new();
+    for e in entries {
+        if e.status == "D" && is_regular_mode(e.old_mode) && e.old_oid.is_some() {
+            deletes.push(e);
+        } else if e.status == "A" && is_regular_mode(e.new_mode) && e.new_oid.is_some() {
+            adds.push(e);
+        }
+    }
+    if deletes.is_empty() || adds.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut used_del = vec![false; deletes.len()];
+    let mut used_add = vec![false; adds.len()];
+    let mut out = Vec::new();
+
+    // Pass 1: O(N) exact OID matches (zero blob reads), preferring matching basename first.
+    let mut del_by_oid: HashMap<Oid, Vec<usize>> = HashMap::new();
+    for (i, d) in deletes.iter().enumerate() {
+        del_by_oid.entry(d.old_oid.unwrap()).or_default().push(i);
+    }
+    for (j, a) in adds.iter().enumerate() {
+        let a_oid = a.new_oid.unwrap();
+        let Some(cands) = del_by_oid.get(&a_oid) else {
+            continue;
+        };
+        let a_base = path_basename(&a.path);
+        let picked = cands
+            .iter()
+            .copied()
+            .find(|&i| !used_del[i] && path_basename(&deletes[i].path) == a_base)
+            .or_else(|| cands.iter().copied().find(|&i| !used_del[i]));
+        if let Some(i) = picked {
+            used_del[i] = true;
+            used_add[j] = true;
+            out.push(DetectedRename {
+                old_path: deletes[i].path.clone(),
+                new_path: a.path.clone(),
+                old_oid: deletes[i].old_oid.unwrap(),
+                new_oid: a_oid,
+                old_mode: deletes[i].old_mode.unwrap_or(0o100644),
+                new_mode: a.new_mode.unwrap_or(0o100644),
+                score: 100,
+            });
+        }
+    }
+
+    if min_score >= 100 {
+        return Ok(out);
+    }
+
+    // Pass 2: bounded content similarity matching for modified renames.
+    const SIM_LIMIT: usize = 256;
+    const MAX_SIM_BLOB: usize = 1 << 20;
+    let rem_dels: Vec<usize> = (0..deletes.len()).filter(|&i| !used_del[i]).take(SIM_LIMIT).collect();
+    let rem_adds: Vec<usize> = (0..adds.len()).filter(|&j| !used_add[j]).take(SIM_LIMIT).collect();
+    if rem_dels.is_empty() || rem_adds.is_empty() {
+        return Ok(out);
+    }
+
+    let mut del_fp: Vec<(usize, HashMap<u64, u32>, usize)> = Vec::new();
+    for i in rem_dels {
+        let oid = deletes[i].old_oid.unwrap();
+        if store.object_header(&oid).is_ok_and(|(_, sz)| sz as usize <= MAX_SIM_BLOB) {
+            if let Ok(blob) = store.blob(&oid) {
+                if !blob.is_empty() {
+                    del_fp.push((i, build_similarity_fingerprint(&blob), blob.len()));
+                }
+            }
+        }
+    }
+    let mut add_fp: Vec<(usize, HashMap<u64, u32>, usize)> = Vec::new();
+    for j in rem_adds {
+        let oid = adds[j].new_oid.unwrap();
+        if store.object_header(&oid).is_ok_and(|(_, sz)| sz as usize <= MAX_SIM_BLOB) {
+            if let Ok(blob) = store.blob(&oid) {
+                if !blob.is_empty() {
+                    add_fp.push((j, build_similarity_fingerprint(&blob), blob.len()));
+                }
+            }
+        }
+    }
+
+    let mut pairs: Vec<(u8, bool, usize, usize)> = Vec::new();
+    for (di, dfp, dlen) in &del_fp {
+        for (aj, afp, alen) in &add_fp {
+            // Fast size ratio pruning: cannot reach min_score if smaller/larger < min_score/100.
+            let lo = (*dlen).min(*alen);
+            let hi = (*dlen).max(*alen);
+            if lo.saturating_mul(100) < hi.saturating_mul(usize::from(min_score)) {
+                continue;
+            }
+            let sc = similarity_score(dfp, *dlen, afp, *alen);
+            if sc >= min_score {
+                let same_base = path_basename(&deletes[*di].path) == path_basename(&adds[*aj].path);
+                pairs.push((sc, same_base, *di, *aj));
+            }
+        }
+    }
+    pairs.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    for (sc, _, di, aj) in pairs {
+        if used_del[di] || used_add[aj] {
+            continue;
+        }
+        used_del[di] = true;
+        used_add[aj] = true;
+        out.push(DetectedRename {
+            old_path: deletes[di].path.clone(),
+            new_path: adds[aj].path.clone(),
+            old_oid: deletes[di].old_oid.unwrap(),
+            new_oid: adds[aj].new_oid.unwrap(),
+            old_mode: deletes[di].old_mode.unwrap_or(0o100644),
+            new_mode: adds[aj].new_mode.unwrap_or(0o100644),
+            score: sc,
+        });
+    }
+    Ok(out)
+}
+
+/// Infers directory renames `old_dir -> new_dir` when at least 2 files (and >= 60% of files moved
+/// out of `old_dir`) landed in `new_dir`.
+fn infer_dir_renames(renames: &[DetectedRename]) -> HashMap<String, String> {
+    let mut counts: HashMap<String, HashMap<String, usize>> = HashMap::new();
+    for r in renames {
+        let od = path_dirname(&r.old_path);
+        let nd = path_dirname(&r.new_path);
+        if !od.is_empty() && od != nd {
+            *counts
+                .entry(od.to_string())
+                .or_default()
+                .entry(nd.to_string())
+                .or_insert(0) += 1;
+        }
+    }
+    let mut out = HashMap::new();
+    for (od, dests) in counts {
+        let total: usize = dests.values().sum();
+        if total < 2 {
+            continue;
+        }
+        if let Some((best_nd, &best_cnt)) = dests.iter().max_by_key(|(_, &c)| c) {
+            if best_cnt * 100 >= total * 60 {
+                out.insert(od, best_nd.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Pure in-process rename-aware 3-way tree merge:
+/// - Skips untouched subtrees in O(1) by comparing tree OIDs.
+/// - Detects exact & similarity renames + directory renames on both sides, cleanly resolving
+///   modify+rename, rename+modify, identical rename+rename, and reporting explicit rename conflicts.
 pub fn merge_trees(
     store: &ObjectStore,
     base: Option<Oid>,
     ours: Option<Oid>,
     theirs: Option<Oid>,
 ) -> io::Result<TreeMergeResult> {
+    if ours == theirs {
+        return Ok(TreeMergeResult {
+            tree_oid: match ours {
+                Some(o) => o,
+                None => store.empty_tree_oid()?,
+            },
+            conflicts: Vec::new(),
+        });
+    }
+    if ours == base {
+        return Ok(TreeMergeResult {
+            tree_oid: match theirs {
+                Some(o) => o,
+                None => store.empty_tree_oid()?,
+            },
+            conflicts: Vec::new(),
+        });
+    }
+    if theirs == base {
+        return Ok(TreeMergeResult {
+            tree_oid: match ours {
+                Some(o) => o,
+                None => store.empty_tree_oid()?,
+            },
+            conflicts: Vec::new(),
+        });
+    }
+
     let mut conflicts = Vec::new();
     let merged = merge_trees_rec(store, base, ours, theirs, b"", &mut conflicts)?;
-    let tree_oid = match merged {
+    let mut tree_oid = match merged {
         Some(oid) => oid,
         None => store.empty_tree_oid()?,
     };
+
+    // Only run rename detection when base/ours/theirs are all present and at least one side has both D and A.
+    let (Some(b_root), Some(o_root), Some(t_root)) = (base, ours, theirs) else {
+        return Ok(TreeMergeResult { tree_oid, conflicts });
+    };
+    let o_diff = diff_trees(store, Some(&b_root), Some(&o_root))?;
+    let t_diff = diff_trees(store, Some(&b_root), Some(&t_root))?;
+    let has_da = |d: &[TreeDiffEntry]| {
+        d.iter().any(|e| e.status == "D") && d.iter().any(|e| e.status == "A")
+    };
+    if !has_da(&o_diff) && !has_da(&t_diff) {
+        return Ok(TreeMergeResult { tree_oid, conflicts });
+    }
+
+    let o_renames = detect_renames(store, &o_diff, 50)?;
+    let t_renames = detect_renames(store, &t_diff, 50)?;
+    if o_renames.is_empty() && t_renames.is_empty() {
+        return Ok(TreeMergeResult { tree_oid, conflicts });
+    }
+
+    let o_by_path: HashMap<&str, &TreeDiffEntry> = o_diff.iter().map(|e| (e.path.as_str(), e)).collect();
+    let t_by_path: HashMap<&str, &TreeDiffEntry> = t_diff.iter().map(|e| (e.path.as_str(), e)).collect();
+    let o_ren_by_old: HashMap<&str, &DetectedRename> =
+        o_renames.iter().map(|r| (r.old_path.as_str(), r)).collect();
+    let t_ren_by_old: HashMap<&str, &DetectedRename> =
+        t_renames.iter().map(|r| (r.old_path.as_str(), r)).collect();
+
+    let mut all_sources: Vec<&str> = o_ren_by_old
+        .keys()
+        .chain(t_ren_by_old.keys())
+        .copied()
+        .collect();
+    all_sources.sort_unstable();
+    all_sources.dedup();
+
+    let mut patches: Vec<TreePatch> = Vec::new();
+    let mut suppress_conflicts: HashSet<String> = HashSet::new();
+    let mut extra_conflicts: Vec<MergeConflict> = Vec::new();
+
+    for src in all_sources {
+        let or = o_ren_by_old.get(src).copied();
+        let tr = t_ren_by_old.get(src).copied();
+        match (or, tr) {
+            // Both sides renamed the same file.
+            (Some(r1), Some(r2)) if r1.new_path == r2.new_path => {
+                suppress_conflicts.insert(src.to_string());
+                suppress_conflicts.insert(r1.new_path.clone());
+                let b_bytes = store.blob(&r1.old_oid)?;
+                let o_bytes = store.blob(&r1.new_oid)?;
+                let t_bytes = store.blob(&r2.new_oid)?;
+                let kind = merge_entry_mode(
+                    entry_kind_from_mode(r1.old_mode),
+                    entry_kind_from_mode(r1.new_mode),
+                    entry_kind_from_mode(r2.new_mode),
+                );
+                match merge_blobs_3way(&b_bytes, &o_bytes, &t_bytes) {
+                    BlobMerge::Clean(bytes) => {
+                        let new_oid = store.write_blob(&bytes)?;
+                        patches.push(TreePatch::Delete { path: src.as_bytes().to_vec() });
+                        patches.push(TreePatch::Set {
+                            path: r1.new_path.as_bytes().to_vec(),
+                            kind,
+                            oid: new_oid,
+                            size: bytes.len() as u64,
+                        });
+                    }
+                    BlobMerge::Conflict => {
+                        extra_conflicts.push(MergeConflict {
+                            path: r1.new_path.clone(),
+                            reason: "rename/rename content conflict".into(),
+                            base: Some(r1.old_oid),
+                            ours: Some(r1.new_oid),
+                            theirs: Some(r2.new_oid),
+                        });
+                    }
+                }
+            }
+            (Some(r1), Some(r2)) => {
+                suppress_conflicts.insert(src.to_string());
+                extra_conflicts.push(MergeConflict {
+                    path: src.to_string(),
+                    reason: format!("rename/rename conflict: ours->{} vs theirs->{}", r1.new_path, r2.new_path),
+                    base: Some(r1.old_oid),
+                    ours: Some(r1.new_oid),
+                    theirs: Some(r2.new_oid),
+                });
+            }
+            // Ours renamed `src -> dst`.
+            (Some(r), None) => {
+                let dst = r.new_path.as_str();
+                if let Some(te_dst) = t_by_path.get(dst) {
+                    if te_dst.status == "A" {
+                        suppress_conflicts.insert(dst.to_string());
+                        extra_conflicts.push(MergeConflict {
+                            path: dst.to_string(),
+                            reason: format!("rename/add conflict: ours renamed {src} -> {dst}"),
+                            base: Some(r.old_oid),
+                            ours: Some(r.new_oid),
+                            theirs: te_dst.new_oid,
+                        });
+                        continue;
+                    }
+                }
+                match t_by_path.get(src) {
+                    Some(te) if te.status == "M" => {
+                        // Ours renamed `src -> dst`, theirs modified `src`!
+                        suppress_conflicts.insert(src.to_string());
+                        let t_oid = te.new_oid.unwrap();
+                        let b_bytes = store.blob(&r.old_oid)?;
+                        let o_bytes = store.blob(&r.new_oid)?;
+                        let t_bytes = store.blob(&t_oid)?;
+                        let kind = merge_entry_mode(
+                            entry_kind_from_mode(r.old_mode),
+                            entry_kind_from_mode(r.new_mode),
+                            entry_kind_from_mode(te.new_mode.unwrap_or(r.old_mode)),
+                        );
+                        patches.push(TreePatch::Delete { path: src.as_bytes().to_vec() });
+                        match merge_blobs_3way(&b_bytes, &o_bytes, &t_bytes) {
+                            BlobMerge::Clean(bytes) => {
+                                let new_oid = store.write_blob(&bytes)?;
+                                patches.push(TreePatch::Set {
+                                    path: dst.as_bytes().to_vec(),
+                                    kind,
+                                    oid: new_oid,
+                                    size: bytes.len() as u64,
+                                });
+                            }
+                            BlobMerge::Conflict => {
+                                extra_conflicts.push(MergeConflict {
+                                    path: dst.to_string(),
+                                    reason: format!("rename/modify content conflict ({src} -> {dst})"),
+                                    base: Some(r.old_oid),
+                                    ours: Some(r.new_oid),
+                                    theirs: Some(t_oid),
+                                });
+                            }
+                        }
+                    }
+                    Some(te) if te.status == "D" => {
+                        suppress_conflicts.insert(src.to_string());
+                        extra_conflicts.push(MergeConflict {
+                            path: dst.to_string(),
+                            reason: format!("rename/delete conflict: ours renamed {src} -> {dst}, theirs deleted {src}"),
+                            base: Some(r.old_oid),
+                            ours: Some(r.new_oid),
+                            theirs: None,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            // Theirs renamed `src -> dst`.
+            (None, Some(r)) => {
+                let dst = r.new_path.as_str();
+                if let Some(oe_dst) = o_by_path.get(dst) {
+                    if oe_dst.status == "A" {
+                        suppress_conflicts.insert(dst.to_string());
+                        extra_conflicts.push(MergeConflict {
+                            path: dst.to_string(),
+                            reason: format!("rename/add conflict: theirs renamed {src} -> {dst}"),
+                            base: Some(r.old_oid),
+                            ours: oe_dst.new_oid,
+                            theirs: Some(r.new_oid),
+                        });
+                        continue;
+                    }
+                }
+                match o_by_path.get(src) {
+                    Some(oe) if oe.status == "M" => {
+                        // Theirs renamed `src -> dst`, ours modified `src`!
+                        suppress_conflicts.insert(src.to_string());
+                        let o_oid = oe.new_oid.unwrap();
+                        let b_bytes = store.blob(&r.old_oid)?;
+                        let o_bytes = store.blob(&o_oid)?;
+                        let t_bytes = store.blob(&r.new_oid)?;
+                        let kind = merge_entry_mode(
+                            entry_kind_from_mode(r.old_mode),
+                            entry_kind_from_mode(oe.new_mode.unwrap_or(r.old_mode)),
+                            entry_kind_from_mode(r.new_mode),
+                        );
+                        patches.push(TreePatch::Delete { path: src.as_bytes().to_vec() });
+                        match merge_blobs_3way(&b_bytes, &o_bytes, &t_bytes) {
+                            BlobMerge::Clean(bytes) => {
+                                let new_oid = store.write_blob(&bytes)?;
+                                patches.push(TreePatch::Set {
+                                    path: dst.as_bytes().to_vec(),
+                                    kind,
+                                    oid: new_oid,
+                                    size: bytes.len() as u64,
+                                });
+                            }
+                            BlobMerge::Conflict => {
+                                extra_conflicts.push(MergeConflict {
+                                    path: dst.to_string(),
+                                    reason: format!("rename/modify content conflict ({src} -> {dst})"),
+                                    base: Some(r.old_oid),
+                                    ours: Some(o_oid),
+                                    theirs: Some(r.new_oid),
+                                });
+                            }
+                        }
+                    }
+                    Some(oe) if oe.status == "D" => {
+                        suppress_conflicts.insert(src.to_string());
+                        extra_conflicts.push(MergeConflict {
+                            path: dst.to_string(),
+                            reason: format!("rename/delete conflict: theirs renamed {src} -> {dst}, ours deleted {src}"),
+                            base: Some(r.old_oid),
+                            ours: None,
+                            theirs: Some(r.new_oid),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    // Directory rename redirection: if one side moved dir `D1 -> D2` and the other added `D1/file`,
+    // redirect `D1/file` -> `D2/file` when `D2/file` does not collide.
+    let o_dir_renames = infer_dir_renames(&o_renames);
+    let t_dir_renames = infer_dir_renames(&t_renames);
+    let mut redirect_adds = |adds_diff: &[TreeDiffEntry],
+                             dir_map: &HashMap<String, String>,
+                             side_renames: &[DetectedRename]|
+     -> io::Result<()> {
+        if dir_map.is_empty() {
+            return Ok(());
+        }
+        let ren_dests: HashSet<&str> = side_renames.iter().map(|r| r.new_path.as_str()).collect();
+        for e in adds_diff {
+            if e.status != "A" || ren_dests.contains(e.path.as_str()) {
+                continue;
+            }
+            let dir = path_dirname(&e.path);
+            if let Some(new_dir) = dir_map.get(dir) {
+                let new_path = if new_dir.is_empty() {
+                    path_basename(&e.path).to_string()
+                } else {
+                    format!("{new_dir}/{}", path_basename(&e.path))
+                };
+                if store.lookup_path(&tree_oid, new_path.as_bytes())?.is_none() {
+                    if let Some(oid) = e.new_oid {
+                        let (_, sz) = store.object_header(&oid)?;
+                        let kind = entry_kind_from_mode(e.new_mode.unwrap_or(0o100644));
+                        patches.push(TreePatch::Delete { path: e.path.as_bytes().to_vec() });
+                        patches.push(TreePatch::Set {
+                            path: new_path.into_bytes(),
+                            kind,
+                            oid,
+                            size: sz,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+    redirect_adds(&t_diff, &o_dir_renames, &t_renames)?;
+    redirect_adds(&o_diff, &t_dir_renames, &o_renames)?;
+
+    if !patches.is_empty() {
+        tree_oid = store.patch_tree(tree_oid, &patches)?;
+    }
+    conflicts.retain(|c| !suppress_conflicts.contains(&c.path));
+    conflicts.extend(extra_conflicts);
     Ok(TreeMergeResult { tree_oid, conflicts })
+}
+
+fn merge_entry_mode(base: EntryKind, ours: EntryKind, theirs: EntryKind) -> EntryKind {
+    if ours == theirs {
+        ours
+    } else if ours == base {
+        theirs
+    } else {
+        ours
+    }
 }
 
 fn merge_trees_rec(
@@ -1169,19 +1710,31 @@ fn author_name_and_ts(raw: &str) -> (String, i64) {
     (name, ts)
 }
 
-/// Computes line-level `git blame` attribution directly from `ObjectStore` (pure read-only, zero FUSE cost).
-pub fn blame_file(
+/// Computes line-level `git blame` attribution directly from `ObjectStore`, optionally accelerated
+/// by `PathIndex` (skipping untouched commits in O(1) and following renames when `follow == true`).
+pub fn blame_file_indexed(
     store: &ObjectStore,
+    path_index: Option<&PathIndex>,
     tip_commit: &Oid,
     path: &[u8],
     start_line: Option<usize>,
     end_line: Option<usize>,
     max_commits: usize,
+    follow: bool,
 ) -> io::Result<Vec<BlameLine>> {
     let tip_c = store.read_commit(tip_commit)?;
     let entry = store
         .lookup_path(&tip_c.tree, path)?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no such path `{}` in {}", String::from_utf8_lossy(path), tip_commit.short(12))))?;
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "no such path `{}` in {}",
+                    String::from_utf8_lossy(path),
+                    tip_commit.short(12)
+                ),
+            )
+        })?;
     let tip_blob = store.blob(&entry.oid)?;
     let tip_lines = split_lines(&tip_blob);
     let total = tip_lines.len();
@@ -1191,12 +1744,16 @@ pub fn blame_file(
     let lo = start_line.unwrap_or(1).max(1).min(total);
     let hi = end_line.unwrap_or(total).max(lo).min(total);
 
+    if let Some(idx) = path_index {
+        let _ = idx.ensure_indexed(store, tip_commit, max_commits);
+    }
+
     let mut result: Vec<Option<BlameLine>> = vec![None; total];
-    // Active unattributed lines: `(final_0based_idx, current_0based_idx_in_cur_blob)`.
     let mut active: Vec<(usize, usize)> = ((lo - 1)..hi).map(|i| (i, i)).collect();
 
     let mut cur_oid = *tip_commit;
     let mut cur_commit = tip_c;
+    let mut cur_path = String::from_utf8_lossy(path).into_owned();
     let mut cur_blob_oid = entry.oid;
     let mut cur_blob_bytes = tip_blob.clone();
 
@@ -1204,9 +1761,23 @@ pub fn blame_file(
         if active.is_empty() {
             break;
         }
+        // O(1) index fast-skip: if PathIndex knows `cur_oid` did NOT touch `cur_path`, jump straight to parent!
+        if let Some(idx) = path_index {
+            if let Some(rec) = idx.get(&cur_oid) {
+                let touched = rec.paths.iter().any(|p| p == &cur_path)
+                    || rec.renames.iter().any(|(_, np)| np == &cur_path);
+                if !touched {
+                    if let Some(p_oid) = rec.first_parent {
+                        cur_oid = p_oid;
+                        cur_commit = store.read_commit(&p_oid)?;
+                        continue;
+                    }
+                }
+            }
+        }
+
         let (author_name, ts) = author_name_and_ts(&cur_commit.author);
         let Some(&parent_oid) = cur_commit.parents.first() else {
-            // Root commit: attribute all remaining lines here.
             for (final_idx, cur_idx) in active.drain(..) {
                 result[final_idx] = Some(BlameLine {
                     commit: cur_oid,
@@ -1223,10 +1794,42 @@ pub fn blame_file(
         };
 
         let parent_commit = store.read_commit(&parent_oid)?;
-        let parent_entry = store.lookup_path(&parent_commit.tree, path)?;
+        let mut parent_path = cur_path.clone();
+        let mut parent_entry = store.lookup_path(&parent_commit.tree, parent_path.as_bytes())?;
+
+        // Follow renames across commits when `cur_path` did not exist in parent.
+        if parent_entry.is_none() && follow {
+            let renamed_from = if let Some(idx) = path_index {
+                idx.get(&cur_oid)
+                    .and_then(|rec| {
+                        rec.renames
+                            .iter()
+                            .find(|(_, np)| np == &cur_path)
+                            .map(|(op, _)| op.clone())
+                    })
+            } else {
+                None
+            };
+            let prev_path = match renamed_from {
+                Some(p) => Some(p),
+                None => {
+                    let diff = diff_trees(store, Some(&parent_commit.tree), Some(&cur_commit.tree))?;
+                    detect_renames(store, &diff, 50)?
+                        .into_iter()
+                        .find(|r| r.new_path == cur_path)
+                        .map(|r| r.old_path)
+                }
+            };
+            if let Some(old_p) = prev_path {
+                if let Some(pe) = store.lookup_path(&parent_commit.tree, old_p.as_bytes())? {
+                    parent_path = old_p;
+                    parent_entry = Some(pe);
+                }
+            }
+        }
+
         match parent_entry {
             None => {
-                // File was introduced in `cur_oid`.
                 for (final_idx, cur_idx) in active.drain(..) {
                     result[final_idx] = Some(BlameLine {
                         commit: cur_oid,
@@ -1242,9 +1845,9 @@ pub fn blame_file(
                 break;
             }
             Some(pe) if pe.oid == cur_blob_oid => {
-                // Unchanged in this commit; keep walking without diffing.
                 cur_oid = parent_oid;
                 cur_commit = parent_commit;
+                cur_path = parent_path;
             }
             Some(pe) => {
                 let parent_blob = store.blob(&pe.oid)?;
@@ -1275,13 +1878,13 @@ pub fn blame_file(
                 active = next_active;
                 cur_oid = parent_oid;
                 cur_commit = parent_commit;
+                cur_path = parent_path;
                 cur_blob_oid = pe.oid;
                 cur_blob_bytes = parent_blob;
             }
         }
     }
 
-    // If history cap was reached, attribute any leftovers to `cur_oid`.
     if !active.is_empty() {
         let (author_name, ts) = author_name_and_ts(&cur_commit.author);
         for (final_idx, cur_idx) in active {
@@ -1299,6 +1902,19 @@ pub fn blame_file(
     }
 
     Ok(result.into_iter().flatten().collect())
+}
+
+/// Computes line-level `git blame` attribution directly from `ObjectStore` (pure read-only, zero FUSE cost).
+#[allow(dead_code)]
+pub fn blame_file(
+    store: &ObjectStore,
+    tip_commit: &Oid,
+    path: &[u8],
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+    max_commits: usize,
+) -> io::Result<Vec<BlameLine>> {
+    blame_file_indexed(store, None, tip_commit, path, start_line, end_line, max_commits, true)
 }
 
 /// Computes `git describe --tags` for `tip` given `refs/tags/<name> -> commit_oid` pairs.
@@ -1550,6 +2166,187 @@ mod tests {
         );
         let desc = describe_commit(&store, &tags, &c3, 7, true).unwrap().unwrap();
         assert_eq!(desc, format!("v1.0.0-2-g{}", c3.short(7)));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rename_aware_3way_merge_handles_modify_rename_and_conflicts() {
+        let tmp = std::env::temp_dir().join(format!("giv-rename-merge-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let store = ObjectStore::open(&tmp, None).unwrap();
+        let empty = store.empty_tree_oid().unwrap();
+        let base_body = b"line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n";
+        let ours_body = b"line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8-ours\n";
+        let theirs_body = b"line1-theirs\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n";
+
+        let b_oid = store.write_blob(base_body).unwrap();
+        let o_oid = store.write_blob(ours_body).unwrap();
+        let t_oid = store.write_blob(theirs_body).unwrap();
+
+        let base_t = store
+            .patch_tree(
+                empty,
+                &[TreePatch::Set {
+                    path: b"src/a.txt".to_vec(),
+                    kind: EntryKind::File,
+                    oid: b_oid,
+                    size: base_body.len() as u64,
+                }],
+            )
+            .unwrap();
+        // Ours renames `src/a.txt` -> `src/b.txt` AND edits line 8.
+        let ours_t = store
+            .patch_tree(
+                base_t,
+                &[
+                    TreePatch::Delete { path: b"src/a.txt".to_vec() },
+                    TreePatch::Set {
+                        path: b"src/b.txt".to_vec(),
+                        kind: EntryKind::File,
+                        oid: o_oid,
+                        size: ours_body.len() as u64,
+                    },
+                ],
+            )
+            .unwrap();
+        // Theirs edits line 1 of `src/a.txt` in place.
+        let theirs_t = store
+            .patch_tree(
+                base_t,
+                &[TreePatch::Set {
+                    path: b"src/a.txt".to_vec(),
+                    kind: EntryKind::File,
+                    oid: t_oid,
+                    size: theirs_body.len() as u64,
+                }],
+            )
+            .unwrap();
+
+        let res = merge_trees(&store, Some(base_t), Some(ours_t), Some(theirs_t)).unwrap();
+        assert!(res.conflicts.is_empty(), "rename+modify must merge cleanly: {:?}", res.conflicts);
+        assert!(store.lookup_path(&res.tree_oid, b"src/a.txt").unwrap().is_none());
+        let merged_entry = store.lookup_path(&res.tree_oid, b"src/b.txt").unwrap().unwrap();
+        let merged_bytes = store.blob(&merged_entry.oid).unwrap();
+        assert_eq!(
+            merged_bytes.as_slice(),
+            b"line1-theirs\nline2\nline3\nline4\nline5\nline6\nline7\nline8-ours\n"
+        );
+
+        // Rename/rename to different destinations must surface an explicit conflict.
+        let theirs_ren2 = store
+            .patch_tree(
+                base_t,
+                &[
+                    TreePatch::Delete { path: b"src/a.txt".to_vec() },
+                    TreePatch::Set {
+                        path: b"src/c.txt".to_vec(),
+                        kind: EntryKind::File,
+                        oid: b_oid,
+                        size: base_body.len() as u64,
+                    },
+                ],
+            )
+            .unwrap();
+        let rr = merge_trees(&store, Some(base_t), Some(ours_t), Some(theirs_ren2)).unwrap();
+        assert!(
+            rr.conflicts.iter().any(|c| c.reason.contains("rename/rename")),
+            "expected rename/rename conflict: {:?}",
+            rr.conflicts
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn directory_rename_redirects_new_file_and_indexed_blame_follows_renames() {
+        let tmp = std::env::temp_dir().join(format!("giv-dir-ren-blame-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let store = ObjectStore::open(&tmp.join("objects"), None).unwrap();
+        let empty = store.empty_tree_oid().unwrap();
+        let f1 = store.write_blob(b"alpha 1\nalpha 2\nalpha 3\n").unwrap();
+        let f2 = store.write_blob(b"beta 1\nbeta 2\nbeta 3\n").unwrap();
+        let f3 = store.write_blob(b"gamma added by theirs\n").unwrap();
+
+        let base_t = store
+            .patch_tree(
+                empty,
+                &[
+                    TreePatch::Set { path: b"old_pkg/f1.rs".to_vec(), kind: EntryKind::File, oid: f1, size: 24 },
+                    TreePatch::Set { path: b"old_pkg/f2.rs".to_vec(), kind: EntryKind::File, oid: f2, size: 21 },
+                ],
+            )
+            .unwrap();
+        let ours_t = store
+            .patch_tree(
+                base_t,
+                &[
+                    TreePatch::Delete { path: b"old_pkg/f1.rs".to_vec() },
+                    TreePatch::Delete { path: b"old_pkg/f2.rs".to_vec() },
+                    TreePatch::Set { path: b"new_pkg/f1.rs".to_vec(), kind: EntryKind::File, oid: f1, size: 24 },
+                    TreePatch::Set { path: b"new_pkg/f2.rs".to_vec(), kind: EntryKind::File, oid: f2, size: 21 },
+                ],
+            )
+            .unwrap();
+        let theirs_t = store
+            .patch_tree(
+                base_t,
+                &[TreePatch::Set {
+                    path: b"old_pkg/f3.rs".to_vec(),
+                    kind: EntryKind::File,
+                    oid: f3,
+                    size: 22,
+                }],
+            )
+            .unwrap();
+
+        let res = merge_trees(&store, Some(base_t), Some(ours_t), Some(theirs_t)).unwrap();
+        assert!(res.conflicts.is_empty());
+        assert!(store.lookup_path(&res.tree_oid, b"old_pkg/f3.rs").unwrap().is_none());
+        assert_eq!(store.lookup_path(&res.tree_oid, b"new_pkg/f3.rs").unwrap().unwrap().oid, f3);
+
+        // Verify indexed blame follows rename `old_pkg/f1.rs` -> `new_pkg/f1.rs` back to Alice.
+        let c1 = store
+            .write_commit(&crate::store::CommitObj {
+                tree: base_t,
+                parents: vec![],
+                author: "Alice <a@x> 100 +0000".into(),
+                committer: "Alice <a@x> 100 +0000".into(),
+                message: "init\n".into(),
+                extra_headers: vec![],
+            })
+            .unwrap();
+        let f1_v2 = store.write_blob(b"alpha 1\nalpha 2\nalpha 3\nalpha 4 bob\n").unwrap();
+        let t2 = store
+            .patch_tree(
+                ours_t,
+                &[TreePatch::Set {
+                    path: b"new_pkg/f1.rs".to_vec(),
+                    kind: EntryKind::File,
+                    oid: f1_v2,
+                    size: 36,
+                }],
+            )
+            .unwrap();
+        let c2 = store
+            .write_commit(&crate::store::CommitObj {
+                tree: t2,
+                parents: vec![c1],
+                author: "Bob <b@x> 200 +0000".into(),
+                committer: "Bob <b@x> 200 +0000".into(),
+                message: "rename and append\n".into(),
+                extra_headers: vec![],
+            })
+            .unwrap();
+        let pidx = PathIndex::open(&tmp, false).unwrap();
+        let blamed = blame_file_indexed(&store, Some(&pidx), &c2, b"new_pkg/f1.rs", None, None, 100, true).unwrap();
+        assert_eq!(blamed.len(), 4);
+        assert_eq!(blamed[0].author, "Alice");
+        assert_eq!(blamed[3].author, "Bob");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

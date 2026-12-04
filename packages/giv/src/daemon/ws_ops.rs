@@ -882,6 +882,7 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
     };
     let commit_oid = shared.store.write_commit(&commit_obj)?;
     shared.store.sync_slab()?;
+    let _ = shared.path_index.index_commit(&shared.store, &commit_oid);
 
     let mut change = shared.meta.get_change(&change_id).unwrap_or(Change {
         id: change_id.clone(),

@@ -293,6 +293,9 @@ pub(crate) fn op_land(shared: &Shared, req: &Value) -> io::Result<Value> {
         };
         cur_tip = new_commit_oid;
         cur_tree = merged.tree_oid;
+        if !dry_run {
+            let _ = shared.path_index.index_commit(&shared.store, &new_commit_oid);
+        }
 
         if let Some(ch) = ch_opt.as_mut() {
             if !dry_run {
