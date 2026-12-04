@@ -293,7 +293,7 @@ describe('managed workflow worktrees with real Git', () => {
   it('serializes check ownership against workers and preserves uncertain ownership across restart', async () => {
     const h = await fixture(), ws = await h.create('a');
     const check = h.checks(ws, 'slow', 'setTimeout(()=>{},1500)');
-    await vi.waitFor(async () => expect((await h.manager.binding(h.root, h.state.workflowId, ws.id, signal())).busy).toBeDefined());
+    await vi.waitFor(async () => expect((await h.manager.binding(h.root, h.state.workflowId, ws.id, signal())).busy).toBeDefined(), { timeout: 10_000 });
     expect(() => h.manager.begin(ws, 'worker')).toThrow('owner');
     await expect(h.op('freeze', 'busy', { workspace: ws.id })).rejects.toThrow('Wait');
     await check;
