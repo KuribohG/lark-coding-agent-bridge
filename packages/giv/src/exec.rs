@@ -100,6 +100,8 @@ pub struct ExecOptions {
     pub extra_fingerprint: Option<String>,
     pub workdir_rel: Option<String>,
     pub env_vars: Vec<(String, String)>,
+    /// Optional gitignored dependency symlinks `(repo_rel_path, canonical_host_path)` to mount into writable scratch workspaces.
+    pub link_deps: Vec<(String, PathBuf)>,
     pub timeout_secs: Option<u64>,
     pub cache_target: Option<String>,
     pub input_paths: Vec<String>,
@@ -586,6 +588,24 @@ pub fn run_exec_result(opts: ExecOptions) -> io::Result<ExecResult> {
         }
     };
 
+    // 2b. Attach optional gitignored dependency symlinks (e.g. `node_modules`, `.venv`) into the ephemeral workspace.
+    let mut link_bin_dirs: Vec<PathBuf> = Vec::new();
+    if opts.writable && !opts.link_deps.is_empty() {
+        for (rel, target) in &opts.link_deps {
+            let dst = workdir.join(rel);
+            if dst.symlink_metadata().is_err() {
+                if let Some(parent) = dst.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = std::os::unix::fs::symlink(target, &dst);
+            }
+            let bin_dir = target.join(".bin");
+            if bin_dir.is_dir() && !link_bin_dirs.contains(&bin_dir) {
+                link_bin_dirs.push(bin_dir);
+            }
+        }
+    }
+
     // 3. Execute command with injected environment & optional Tier-2 git shim.
     let workdir_str = workdir.to_string_lossy().into_owned();
     let expand_ws = |raw: &str| -> String {
@@ -611,15 +631,22 @@ pub fn run_exec_result(opts: ExecOptions) -> io::Result<ExecResult> {
     if let Some(sid) = &snapshot_id {
         cmd.env("GIV_SNAPSHOT_ID", sid);
     }
+    let mut path_prefixes: Vec<String> = Vec::new();
     if use_shim {
         let shim_dir = setup_shim_dir(&tmp_root)?;
         let real_git = git_shim::find_real_git();
         cmd.env("GIV_REAL_GIT", &real_git);
+        path_prefixes.push(shim_dir.to_string_lossy().into_owned());
+    }
+    for bin_dir in &link_bin_dirs {
+        path_prefixes.push(bin_dir.to_string_lossy().into_owned());
+    }
+    if !path_prefixes.is_empty() {
         let cur_path = env::var("PATH").unwrap_or_default();
         let new_path = if cur_path.is_empty() {
-            shim_dir.to_string_lossy().into_owned()
+            path_prefixes.join(":")
         } else {
-            format!("{}:{cur_path}", shim_dir.display())
+            format!("{}:{cur_path}", path_prefixes.join(":"))
         };
         cmd.env("PATH", new_path);
     }

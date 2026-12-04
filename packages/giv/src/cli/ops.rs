@@ -576,6 +576,7 @@ pub(crate) fn cmd_exec(args: &[String]) {
         extra_fingerprint: get_opt(opt_args, "--extra-fingerprint").map(str::to_string),
         workdir_rel: get_opt(opt_args, "--cwd").map(str::to_string),
         env_vars: Vec::new(),
+        link_deps: Vec::new(),
         timeout_secs: parse_opt_some(opt_args, "--timeout-secs"),
         cache_target: get_opt(opt_args, "--cache-target").map(str::to_string),
         input_paths,

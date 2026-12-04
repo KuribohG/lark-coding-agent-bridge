@@ -1869,10 +1869,22 @@ impl Filesystem for Mount {
         let ttl = if id.0 == 1 { BRIEF } else { KEEP };
         let ws_opt = if id.0 == 1 { None } else { self.0.workspace(id.0).ok() };
         let r = self.list(id.0, offset, true, |node, next, name, attr| {
-            let gen = ws_opt
-                .as_ref()
-                .map(|ws| ws.nodes.lock().unwrap().gen_of(node))
-                .unwrap_or(0);
+            let gen = if id.0 == 1 {
+                if node == 1 {
+                    0
+                } else {
+                    self.0
+                        .workspace(node)
+                        .ok()
+                        .map(|ws| ws.nodes.lock().unwrap().gen_of(node))
+                        .unwrap_or(0)
+                }
+            } else {
+                ws_opt
+                    .as_ref()
+                    .map(|ws| ws.nodes.lock().unwrap().gen_of(node))
+                    .unwrap_or(0)
+            };
             reply.add(INodeNo(node), next, OsStr::from_bytes(name), &ttl, attr, Generation(gen))
         });
         answer!(r, reply, |()| reply.ok())

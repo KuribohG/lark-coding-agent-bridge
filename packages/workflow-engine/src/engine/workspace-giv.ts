@@ -4,11 +4,12 @@ import { closeSync, existsSync, lstatSync, mkdirSync, openSync, renameSync, rmSy
 import { access, lstat, mkdir, readFile, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { tmpdir, userInfo } from 'node:os';
-import { basename, delimiter, dirname, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { workflowDigest } from './digest';
 import type { WorkflowProcesses } from './ports';
 import { workspaceCommand } from './workspace-process';
+import type { WorkspaceChecks, WorkspaceTapBisectReport, WorkspaceTapConfig, WorkspaceTapReport } from './workspace-types';
 
 /** The workspace a request is about: its workflow, its ID, and the Git directory of the repository it is made from. */
 type GivOwner = { workflowId: string; id: string; commonDir: string };
@@ -197,6 +198,34 @@ async function waitForDaemon(child: ChildProcess, control: string, logPath: stri
 
 const daemonEnv = (): NodeJS.ProcessEnv => ({ ...Object.fromEntries(['PATH', 'HOME', 'USER', 'LOGNAME', 'TMPDIR', 'LANG', 'LC_ALL', 'XDG_CONFIG_HOME', 'GIV_REAL_GIT', 'GIV_LATE_TIMES']
   .flatMap(name => process.env[name] === undefined ? [] : [[name, process.env[name]]])), RUST_BACKTRACE: '1' });
+
+const INTERNAL_TAP_WS_PREFIXES = ['tap-build-', 'exec-', 'tapaux-'];
+
+function formatTapCommand(argv: string[], report: WorkspaceTapReport): WorkspaceChecks['commands'][number] {
+  const header = `giv tap: ${report.ok ? 'PASS' : 'FAIL'} ${report.total} target(s) (${report.passed} passed, ${report.cached} cached, ${report.flaky} flaky, ${report.failed} failed) in ${report.duration_ms} ms [${report.config_source}]`;
+  const lines = [header];
+  for (const target of report.targets) {
+    const tag = target.status === 'cached_pass' ? 'CACHED'
+      : target.status === 'flaky_pass' ? `FLAKY(${target.attempts})`
+      : target.status === 'pass' ? 'PASS'
+      : target.status === 'build_failed' ? 'BUILD_FAIL'
+      : `FAIL(${target.exit_code})`;
+    lines.push(`  [${tag}] ${target.name} (${target.duration_ms} ms)`);
+  }
+  const failedTargets = report.targets.filter(target => target.status === 'fail' || target.status === 'build_failed');
+  const errChunks: string[] = [];
+  for (const target of failedTargets) {
+    const detail = (target.stderr_tail || target.stdout_tail || '').trim();
+    errChunks.push(`--- ${target.name} (${target.status}, exit ${target.exit_code}) ---${detail ? `\n${detail}` : ''}`);
+  }
+  const code = report.ok ? 0 : (failedTargets.find(target => target.exit_code !== 0)?.exit_code ?? 1);
+  return {
+    argv,
+    code,
+    stdout: lines.join('\n').slice(-16000),
+    stderr: errChunks.join('\n\n').slice(-16000),
+  };
+}
 
 /**
  * Zero-`.git` CitC-style workspaces served by `giv` (`packages/giv`): each workspace is a FUSE directory whose base
@@ -628,6 +657,89 @@ export class GivMounts {
     });
   }
 
+  /**
+   * Runs `giv tap run` against a `giv` snapshot or commit using this repository's running `givd` admin socket,
+   * sharing Constructive Trace caching (`<repo>/meta/tap-traces/`) across prechecks, trains, and bisect probes.
+   */
+  async tapRun(
+    ws: GivOwner,
+    options: WorkspaceTapConfig & { snapshotId?: string; rev?: string },
+    signal: AbortSignal,
+    timeoutMs = 300_000,
+    extraEnv?: NodeJS.ProcessEnv,
+  ): Promise<{ report?: WorkspaceTapReport; command: WorkspaceChecks['commands'][number] }> {
+    return this.served(ws, async place => {
+      const args: string[] = ['tap', 'run', '--repo', place.repo, '--daemon-socket', place.control, '--json'];
+      if (options.snapshotId) args.push('--snapshot', options.snapshotId);
+      else if (options.rev) args.push('--rev', options.rev);
+      if (options.config) args.push('--config', isAbsolute(options.config) ? options.config : join(place.mount, ws.id, options.config));
+      if (options.filter) args.push('--filter', options.filter);
+      if (options.stage) args.push('--stage', options.stage);
+      if (options.jobs !== undefined) args.push('--jobs', String(options.jobs));
+      if (options.buildDir) args.push('--build-dir', options.buildDir);
+      if (options.noCache) args.push('--no-cache');
+      const displayArgv = ['giv', 'tap', 'run',
+        ...(options.stage ? ['--stage', options.stage] : []),
+        ...(options.filter ? ['--filter', options.filter] : []),
+        ...(options.config ? ['--config', options.config] : []),
+      ];
+      const env: NodeJS.ProcessEnv = { ...(extraEnv ?? daemonEnv()), RUST_BACKTRACE: '1' };
+      const res = await workspaceCommand(command(), args, place.mount, signal, Math.max(1, timeoutMs), env, this.processes, { name: 'giv tap run' });
+      let report: WorkspaceTapReport | undefined;
+      const trimmed = res.stdout.trim();
+      if (trimmed.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(trimmed) as WorkspaceTapReport;
+          if (typeof parsed.ok === 'boolean' && Array.isArray(parsed.targets)) report = parsed;
+        } catch { /* fall through to raw command output */ }
+      }
+      if (report) return { report, command: formatTapCommand(displayArgv, report) };
+      return {
+        command: {
+          argv: displayArgv,
+          code: res.code || 1,
+          stdout: res.stdout.slice(-16000),
+          stderr: res.stderr.slice(-16000),
+        },
+      };
+    });
+  }
+
+  /**
+   * Runs `giv tap bisect` over a first-parent commit chain on this repository's running `givd` daemon
+   * to pinpoint the exact culprit commit and `Giv-Change-Id` for a failing target.
+   */
+  async tapBisect(
+    ws: GivOwner,
+    options: { good: string; bad: string; target: string; config?: string; buildDir?: string; noCache?: boolean },
+    signal: AbortSignal,
+    timeoutMs = 300_000,
+    extraEnv?: NodeJS.ProcessEnv,
+  ): Promise<WorkspaceTapBisectReport> {
+    return this.served(ws, async place => {
+      const args: string[] = [
+        'tap', 'bisect',
+        '--repo', place.repo,
+        '--daemon-socket', place.control,
+        '--good', options.good,
+        '--bad', options.bad,
+        '--target', options.target,
+        '--json',
+      ];
+      if (options.config) args.push('--config', isAbsolute(options.config) ? options.config : join(place.mount, ws.id, options.config));
+      if (options.buildDir) args.push('--build-dir', options.buildDir);
+      if (options.noCache) args.push('--no-cache');
+      const env: NodeJS.ProcessEnv = { ...(extraEnv ?? daemonEnv()), RUST_BACKTRACE: '1' };
+      const res = await workspaceCommand(command(), args, place.mount, signal, Math.max(1, timeoutMs), env, this.processes, { name: 'giv tap bisect' });
+      if (res.code) throw new Error(`giv tap bisect failed (exit ${res.code}): ${(res.stderr || res.stdout).trim().slice(-1200)}`);
+      try {
+        return JSON.parse(res.stdout.trim()) as WorkspaceTapBisectReport;
+      } catch {
+        throw new Error(`giv tap bisect returned invalid JSON: ${res.stdout.trim().slice(-600)}`);
+      }
+    });
+  }
+
   async remove(ws: GivOwner, signal: AbortSignal, options: { abandonChanges?: boolean; keepRepo?: boolean } = {}): Promise<void> {
     const place = await this.served(ws, async place => {
       if (await this.listed(place, ws)) {
@@ -650,9 +762,14 @@ export class GivMounts {
     }
     if (this.stopping.has(place.mount)) return;
     const stop = (async () => {
-      const left = await request(place.control, { op: 'ws_list' }, undefined, 10_000)
-        .then(answer => (answer.ok === true && Array.isArray(answer.workspaces)) ? answer.workspaces.length : undefined, () => undefined);
-      if (left !== 0) return;
+      const listed = await request(place.control, { op: 'ws_list' }, undefined, 10_000)
+        .then(answer => (answer.ok === true && Array.isArray(answer.workspaces)) ? answer.workspaces : undefined, () => undefined);
+      if (!listed) return;
+      const realLeft = listed.filter(ws => !INTERNAL_TAP_WS_PREFIXES.some(prefix => ws.name.startsWith(prefix)));
+      if (realLeft.length !== 0) return;
+      for (const aux of listed) {
+        await request(place.control, { op: 'ws_remove', name: aux.name }, undefined, 10_000).catch(() => undefined);
+      }
       await request(place.control, { op: 'shutdown' }, undefined, STOP_TIMEOUT_MS).catch(() => undefined);
       const until = Date.now() + STOP_TIMEOUT_MS;
       let deadSince: number | undefined;

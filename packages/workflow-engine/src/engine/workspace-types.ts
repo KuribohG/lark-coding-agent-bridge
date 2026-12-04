@@ -63,6 +63,80 @@ export interface WorkspaceChecks {
   tree: string;
   passed: boolean;
   commands: Array<{ argv: string[]; code: number; stdout: string; stderr: string }>;
+  /** Present when `giv tap` ran as part of this check (requires `isolation: "giv"`). */
+  tap?: WorkspaceTapReport;
+}
+
+/**
+ * `giv tap` execution settings (requires `isolation: "giv"` workspaces).
+ * Runs `giv tap run` against immutable `giv` snapshots via the workflow's `givd` daemon,
+ * sharing Constructive Trace caching across prechecks, landing trains, and bisect probes.
+ */
+export interface WorkspaceTapConfig {
+  /** Repo-relative path to a TAP config file (default: `.giv-tap.toml`, `tap.toml`, or `.giv/tap.toml` in the tree). */
+  config?: string;
+  /** Target name regex filter (`--filter`). */
+  filter?: string;
+  /** Stage filter for train/checks (`presubmit` | `postsubmit` | `all`; `--stage`). */
+  stage?: string;
+  /** Whether member precheck also runs TAP (default `true`; set `false` for train-only TAP). */
+  precheck?: boolean;
+  /** Optional stage filter for member precheck (defaults to `stage` or `"presubmit"`). */
+  precheckStage?: string;
+  /** Parallel target worker concurrency (`--jobs`, 1–64). */
+  jobs?: number;
+  /** Optional persistent build directory (`--build-dir`). */
+  buildDir?: string;
+  /** Disable Constructive Trace cache (`--no-cache`). */
+  noCache?: boolean;
+  /** Timeout per `giv tap run` invocation in ms (100ms–4h, default 5min). */
+  timeoutMs?: number;
+}
+
+export interface WorkspaceTapTargetResult {
+  name: string;
+  status: 'cached_pass' | 'pass' | 'flaky_pass' | 'fail' | 'build_failed' | string;
+  cached: boolean;
+  flaky: boolean;
+  attempts: number;
+  exit_code: number;
+  duration_ms: number;
+  mode: string;
+  input_digest?: string;
+  trace_counts?: { read_files?: number; listed_dirs?: number; missing_paths?: number; truncated?: boolean };
+  stderr_tail?: string;
+  stdout_tail?: string;
+}
+
+export interface WorkspaceTapReport {
+  ok: boolean;
+  repo: string;
+  config_source: string;
+  commit_oid: string;
+  tree_oid: string;
+  snapshot_id?: string | null;
+  total: number;
+  passed: number;
+  cached: number;
+  flaky: number;
+  failed: number;
+  duration_ms: number;
+  builds: Array<Record<string, unknown>>;
+  targets: WorkspaceTapTargetResult[];
+}
+
+export interface WorkspaceTapBisectReport {
+  target: string;
+  good_commit: string;
+  bad_commit: string;
+  last_good_commit: string;
+  culprit_commit: string;
+  culprit_change_id?: string | null;
+  culprit_author: string;
+  culprit_subject: string;
+  chain_len: number;
+  steps: Array<{ commit: string; status: string; cached: boolean; duration_ms: number }>;
+  duration_ms: number;
 }
 
 export interface WorkspaceIntegration {
@@ -85,10 +159,12 @@ export type WorkspaceCommands = Array<{ argv: string[]; timeoutMs: number }>;
  */
 export interface WorkspaceLanding {
   targetRef: string;
-  /** Run on each train, in the train's worktree. */
+  /** Run on each train, in the train's worktree. May be empty when `tap` is configured. */
   commands: WorkspaceCommands;
   /** Run in the member's worktree before its submission may board a train. */
   precheck?: WorkspaceCommands;
+  /** `giv tap` checks (requires `isolation: "giv"` workspaces and a `giv` landing train). */
+  tap?: WorkspaceTapConfig;
   /** Paths a submission may not change, unless it comes from one of the rule's `allow` worktrees. */
   protect?: Array<{ paths: string[]; allow: string[] }>;
   /** Submissions one train carries at most. */
@@ -98,11 +174,13 @@ export interface WorkspaceLanding {
 /**
  * What the main agent changed about the landing while the workflow runs (configure_landing). It is kept apart from
  * the script's configuration, so a script that configures the landing again does not undo it: `commands`, `precheck`
- * (empty for none) and `batch` replace the script's, and the `protect` rules are added to the script's.
+ * (empty for none), `tap` (`null` to disable) and `batch` replace the script's, and the `protect` rules are added to
+ * the script's.
  */
 export interface LandingOverride {
   commands?: WorkspaceCommands;
   precheck?: WorkspaceCommands;
+  tap?: WorkspaceTapConfig | null;
   protect?: NonNullable<WorkspaceLanding['protect']>;
   batch?: number;
 }
@@ -126,6 +204,7 @@ export interface LandingView {
   targetRef: string;
   checks: WorkspaceCommands;
   precheck?: WorkspaceCommands;
+  tap?: WorkspaceTapConfig;
   protect?: WorkspaceLanding['protect'];
   batch: number;
   /** The settings that come from configure_landing rather than the script. */

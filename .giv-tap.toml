@@ -1,0 +1,77 @@
+# Universal TAP configuration for lark-coding-agent-bridge (used by `giv tap` and
+# workflow-engine landing trains on `isolation: "giv"` workspaces).
+
+[defaults]
+jobs = 4
+timeout_secs = 300
+hermetic = true
+trace_reads = true
+writable = true
+# Symlink host/checkout `node_modules` into ephemeral TAP FUSE workspaces (gitignored)
+# and expose `node_modules/.bin` on PATH so vitest/tsc run directly without `npx`.
+link_deps = ["node_modules"]
+
+# ── TypeScript typecheck (presubmit) ──────────────────────────────────────────
+
+[[target]]
+name = "typecheck:workflow-engine"
+cmd = ["tsc", "--noEmit"]
+cwd = "packages/workflow-engine"
+inputs = ["package.json", "packages/workflow-engine/package.json"]
+stage = "presubmit"
+
+# ── Rust `packages/giv` unit tests (presubmit, incremental cargo build) ───────
+
+[[discover]]
+name = "giv-rs"
+preset = "cargo"
+cwd = "packages/giv"
+args = ["--locked"]
+inputs = ["packages/giv"]
+stage = "presubmit"
+
+# ── workflow-engine fast unit & engine tests (presubmit, per-file trace cache) ─
+
+[[discover]]
+name = "wf-engine"
+preset = "vitest"
+cwd = "packages/workflow-engine"
+args = [
+  "tests/archive.test.ts",
+  "tests/archive-records.test.ts",
+  "tests/commands.test.ts",
+  "tests/dashboard.test.ts",
+  "tests/direct.test.ts",
+  "tests/discuss-helper.test.ts",
+  "tests/durable-agents.test.ts",
+  "tests/event-control.test.ts",
+  "tests/ipc.test.ts",
+  "tests/journal-validation.test.ts",
+  "tests/json-output.test.ts",
+  "tests/json-schema.test.ts",
+  "tests/kernel.test.ts",
+  "tests/kernel-store.test.ts",
+  "tests/operation-identity.test.ts",
+  "tests/review-helper.test.ts",
+  "tests/scratch.test.ts",
+  "tests/script-kernel.test.ts",
+  "tests/script-vm.test.ts",
+  "tests/search.test.ts",
+  "tests/summary-bounds.test.ts",
+  "tests/waiting-input.test.ts",
+  "tests/workflow-tools.test.ts",
+]
+run_args = ["--reporter=dot"]
+inputs = ["package.json", "packages/workflow-engine/package.json"]
+stage = "presubmit"
+
+# ── workflow-engine full integration suite (postsubmit, includes giv/wsfs/land)
+
+[[discover]]
+name = "wf-engine-full"
+preset = "vitest"
+cwd = "packages/workflow-engine"
+run_args = ["--reporter=dot"]
+inputs = ["package.json", "packages/workflow-engine/package.json"]
+watch_env = ["WORKFLOW_GIV_COMMAND"]
+stage = "postsubmit"

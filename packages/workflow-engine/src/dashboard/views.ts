@@ -6,7 +6,7 @@ import { queueControl, queueNames } from '../engine/work-routing';
 import type {
   AgentTurn, BoardPost, DurableAgent, StoredArtifact, StoredTask, SwarmMember, WorkClaim, WorkflowState, WorkflowSwarm, WorkflowTask, WorkflowWorkItem,
 } from '../engine/types';
-import type { LandingLive, LandingRider, LandingTrain, WorkspaceCommands } from '../engine/workspace-types';
+import type { LandingLive, LandingRider, LandingTrain, WorkspaceCommands, WorkspaceTapConfig } from '../engine/workspace-types';
 import type { LandingRecord } from './landing';
 
 /**
@@ -799,6 +799,7 @@ export interface LandingPanel {
   targetRef?: string;
   checks?: Array<{ command: string; timeoutMs: number }>;
   precheck?: Array<{ command: string; timeoutMs: number }>;
+  tap?: WorkspaceTapConfig;
   batch?: number;
   protect?: string[];
   /** The settings the main agent changed with configure_landing. */
@@ -847,13 +848,14 @@ export function landing(state: WorkflowState, record: LandingRecord): LandingPan
   const base = record.landing, over = record.override ?? {};
   const shown = (commands: WorkspaceCommands | undefined) => commands?.map(command => ({ command: command.argv.join(' '), timeoutMs: command.timeoutMs }));
   const precheck = over.precheck ? over.precheck.length ? over.precheck : undefined : base?.precheck;
+  const tap = over.tap === null ? undefined : over.tap ?? base?.tap;
   const protect = [...base?.protect ?? [], ...over.protect ?? []].flatMap(rule => rule.paths);
   const repositories = [...new Set([...record.heads.flatMap(head => head.repository ?? []), ...record.live.map(live => live.repository), ...record.trains.map(train => train.repository)])].sort();
   return {
     configured: Boolean(base),
     ...(base ? { targetRef: base.targetRef, checks: shown(over.commands ?? base.commands)!, batch: over.batch ?? base.batch } : {}),
-    ...(precheck ? { precheck: shown(precheck)! } : {}), ...(protect.length ? { protect } : {}),
-    overridden: [['commands', 'checks'], ['precheck', 'precheck'], ['protect', 'protect'], ['batch', 'batch']].flatMap(([key, shownAs]) => over[key as keyof typeof over] === undefined ? [] : [shownAs!]),
+    ...(precheck ? { precheck: shown(precheck)! } : {}), ...(tap ? { tap } : {}), ...(protect.length ? { protect } : {}),
+    overridden: [['commands', 'checks'], ['precheck', 'precheck'], ['tap', 'tap'], ['protect', 'protect'], ['batch', 'batch']].flatMap(([key, shownAs]) => over[key as keyof typeof over] === undefined ? [] : [shownAs!]),
     submitted: held.map(claim => rider({ ...byHead.get(claim.landing!.headCommit), workspace: '', headCommit: claim.landing!.headCommit, commits: claim.landing!.commits, since: claim.landing!.since }))
       .sort((a, b) => a.since - b.since),
     returned: turnedBack(state).map(item => ({

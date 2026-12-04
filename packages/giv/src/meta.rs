@@ -491,6 +491,28 @@ fn trim_ascii_whitespace(mut s: &[u8]) -> &[u8] {
     s
 }
 
+/// Lock-free cached `[[discover]]` result bound to a Constructive Trace (or static input set)
+/// plus external artifact digests (e.g. compiled Cargo test executables under `$GIV_TAP_BUILD_DIR`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DiscoverCacheEntry {
+    pub discover_name: String,
+    pub trace_digest: Oid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_fingerprint: Option<String>,
+    #[serde(default)]
+    pub static_inputs: Vec<String>,
+    #[serde(default)]
+    pub read_files: Vec<String>,
+    #[serde(default)]
+    pub listed_dirs: Vec<String>,
+    #[serde(default)]
+    pub missing_paths: Vec<String>,
+    pub targets_json: serde_json::Value,
+    #[serde(default)]
+    pub external_digests: BTreeMap<String, String>,
+    pub recorded_at_ms: i64,
+}
+
 impl MetaStore {
     pub fn init(repo_dir: &Path, config: RepoConfig) -> io::Result<MetaStore> {
         let meta_dir = repo_dir.join("meta");
@@ -1305,6 +1327,103 @@ impl MetaStore {
                 {
                     return Ok(Some((hit, tmpl)));
                 }
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn tap_discover_dir_for_spec(&self, discover_name: &str) -> PathBuf {
+        let th = Oid::hash_git_object(ObjKind::Blob, discover_name.as_bytes()).to_hex();
+        self.meta_dir.join("tap-discover").join(&th[..2]).join(&th)
+    }
+
+    /// Atomically persists a Constructive Trace discovery cache entry under
+    /// `meta/tap-discover/<aa>/<name_sha>/<trace_digest>.json`.
+    pub fn record_discover_cache(&self, entry: &DiscoverCacheEntry) -> io::Result<()> {
+        let dir = self.tap_discover_dir_for_spec(&entry.discover_name);
+        fs::create_dir_all(&dir)?;
+        let data = serde_json::to_vec_pretty(entry).map_err(io::Error::other)?;
+        let final_path = dir.join(format!("{}.json", entry.trace_digest.to_hex()));
+        let tmp_path = dir.join(format!("{}.tmp.{}", entry.trace_digest.to_hex(), tmp_suffix()));
+        {
+            let mut f = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp_path)?;
+            f.write_all(&data)?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp_path, &final_path)?;
+        sync_dir(&dir);
+        Ok(())
+    }
+
+    /// Evaluates recent Constructive Trace discovery entries against `tree_oid`, verifying that
+    /// every recorded external artifact file still exists on disk with an identical content hash.
+    pub fn lookup_discover_cache<F>(
+        &self,
+        store: &crate::store::ObjectStore,
+        tree_oid: &Oid,
+        discover_name: &str,
+        extra_fingerprint: Option<&str>,
+        mut hash_external: F,
+    ) -> io::Result<Option<DiscoverCacheEntry>>
+    where
+        F: FnMut(&Path) -> io::Result<Option<String>>,
+    {
+        let dir = self.tap_discover_dir_for_spec(discover_name);
+        let Ok(rd) = fs::read_dir(&dir) else {
+            return Ok(None);
+        };
+        let mut files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let mt = ent
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            files.push((mt, p));
+        }
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+        files.truncate(8);
+
+        let key_target = format!("discover:{discover_name}");
+        for (_, p) in files {
+            let Ok(bytes) = fs::read(&p) else {
+                continue;
+            };
+            let Ok(entry) = serde_json::from_slice::<DiscoverCacheEntry>(&bytes) else {
+                continue;
+            };
+            if entry.discover_name != discover_name || entry.extra_fingerprint.as_deref() != extra_fingerprint {
+                continue;
+            }
+            let eval = compute_trace_digest(
+                store,
+                tree_oid,
+                &key_target,
+                extra_fingerprint,
+                &entry.static_inputs,
+                &entry.read_files,
+                &entry.listed_dirs,
+                &entry.missing_paths,
+            )?;
+            if eval != entry.trace_digest {
+                continue;
+            }
+            let mut ext_ok = true;
+            for (ext_path, expected_hash) in &entry.external_digests {
+                match hash_external(Path::new(ext_path)) {
+                    Ok(Some(actual)) if &actual == expected_hash => {}
+                    _ => {
+                        ext_ok = false;
+                        break;
+                    }
+                }
+            }
+            if ext_ok {
+                return Ok(Some(entry));
             }
         }
         Ok(None)

@@ -17,7 +17,7 @@
 
 use crate::daemon::rpc_call;
 use crate::exec::{self, ExecMode, ExecOptions};
-use crate::meta::MetaStore;
+use crate::meta::{self, DiscoverCacheEntry, MetaStore};
 use crate::oid::{ObjKind, Oid};
 use crate::store::ObjectStore;
 use crate::workspace::ReadTrace;
@@ -67,6 +67,9 @@ pub struct TapDefaults {
     pub watch_env: Vec<String>,
     #[serde(default)]
     pub fingerprint_cmd: Vec<String>,
+    /// Repo-relative gitignored dependency dirs (e.g. `["node_modules"]`) to symlink from host/base checkout into ephemeral workspaces.
+    #[serde(default)]
+    pub link_deps: Vec<String>,
 }
 
 fn default_jobs() -> usize {
@@ -90,6 +93,7 @@ impl Default for TapDefaults {
             writable: true,
             watch_env: Vec::new(),
             fingerprint_cmd: Vec::new(),
+            link_deps: Vec::new(),
         }
     }
 }
@@ -103,6 +107,8 @@ pub struct TapBuildSpec {
     pub cwd: Option<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub link_deps: Vec<String>,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
 }
@@ -122,6 +128,8 @@ pub struct TapTargetSpec {
     pub watch_env: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub link_deps: Vec<String>,
     #[serde(default)]
     pub build: Option<String>,
     #[serde(default)]
@@ -167,6 +175,8 @@ pub struct TapDiscoverSpec {
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     #[serde(default)]
+    pub link_deps: Vec<String>,
+    #[serde(default)]
     pub hermetic: Option<bool>,
     #[serde(default)]
     pub serial: Option<bool>,
@@ -192,6 +202,8 @@ pub struct ResolvedTarget {
     pub extra_fingerprints: Vec<String>,
     pub watch_env: Vec<String>,
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub link_deps: Vec<String>,
     pub build: Option<String>,
     pub hermetic: bool,
     pub serial: bool,
@@ -506,7 +518,14 @@ pub fn load_tap_config(
             .map_err(|e| io::Error::new(e.kind(), format!("failed to read TAP config {}: {e}", p.display())))?;
         return Ok((parse_tap_config(&raw)?, p.to_string_lossy().into_owned()));
     }
-    for cand in [".giv/tap.toml", ".giv/tap.json", "tap.toml"] {
+    for cand in [
+        ".giv-tap.toml",
+        ".giv-tap.json",
+        "giv-tap.toml",
+        "tap.toml",
+        ".giv/tap.toml",
+        ".giv/tap.json",
+    ] {
         if let Some(entry) = store.lookup_path(tree_oid, cand.as_bytes())? {
             if !entry.kind.is_dir() {
                 let bytes = store.blob(&entry.oid)?;
@@ -517,7 +536,7 @@ pub fn load_tap_config(
     }
     Err(io::Error::new(
         io::ErrorKind::NotFound,
-        "no TAP config found (expected `.giv/tap.toml`, `.giv/tap.json`, or `--config <path>`)",
+        "no TAP config found (expected `.giv-tap.toml`, `.giv-tap.json`, `tap.toml`, or `--config <path>`)",
     ))
 }
 
@@ -747,11 +766,142 @@ fn hash_fs_path(path: &Path, out: &mut Vec<u8>) -> io::Result<()> {
     Ok(())
 }
 
+fn hash_single_external_file(path: &Path) -> io::Result<Option<String>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let mut buf = Vec::with_capacity(256);
+    hash_fs_path(path, &mut buf)?;
+    Ok(Some(Oid::hash_git_object(ObjKind::Blob, &buf).to_hex()))
+}
+
+fn merge_string_lists(a: &[String], b: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    for item in a.iter().chain(b.iter()) {
+        if !item.is_empty() && !out.contains(item) {
+            out.push(item.clone());
+        }
+    }
+    out
+}
+
+/// Resolves repo-relative gitignored dependency paths (e.g. `node_modules`, `.venv`) to existing host paths.
+/// Resolution order per entry `rel`:
+/// 1. `GIV_TAP_LINK_<SANITIZED_UPPER>` (e.g. `GIV_TAP_LINK_NODE_MODULES`)
+/// 2. `GIV_TAP_LINK_DIR/<rel>`
+/// 3. Ancestor workspace/checkout of current working directory (up to `.giv-ws` or `.git`)
+/// 4. `base_git_dir` (and its parent working tree when `base_git_dir` ends with `.git`)
+fn resolve_link_deps(base_git_dir: Option<&Path>, names: &[String]) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    let cwd = env::current_dir().ok();
+    for raw in names {
+        let rel = raw.trim().trim_start_matches("./").trim_end_matches('/');
+        if rel.is_empty() || rel.starts_with('/') || rel.split('/').any(|s| s == "..") {
+            continue;
+        }
+        let mut found: Option<PathBuf> = None;
+
+        let env_key: String = format!(
+            "GIV_TAP_LINK_{}",
+            rel.chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
+                .collect::<String>()
+        );
+        if let Ok(val) = env::var(&env_key) {
+            let p = PathBuf::from(val.trim());
+            if !val.trim().is_empty() && p.exists() {
+                found = Some(p);
+            }
+        }
+
+        if found.is_none() {
+            if let Ok(dir) = env::var("GIV_TAP_LINK_DIR") {
+                let cand = PathBuf::from(dir.trim()).join(rel);
+                if !dir.trim().is_empty() && cand.exists() {
+                    found = Some(cand);
+                }
+            }
+        }
+
+        if found.is_none() {
+            if let Some(ref start) = cwd {
+                let mut cur = Some(start.as_path());
+                for _ in 0..16 {
+                    let Some(dir) = cur else { break };
+                    let cand = dir.join(rel);
+                    if cand.exists() {
+                        found = Some(cand);
+                        break;
+                    }
+                    if dir.join(".giv-ws").exists() || dir.join(".git").exists() {
+                        break;
+                    }
+                    cur = dir.parent();
+                }
+            }
+        }
+
+        if found.is_none() {
+            if let Some(bg) = base_git_dir {
+                let mut candidates = Vec::new();
+                if bg.file_name().and_then(|n| n.to_str()) == Some(".git") {
+                    if let Some(parent) = bg.parent() {
+                        candidates.push(parent.join(rel));
+                    }
+                }
+                candidates.push(bg.join(rel));
+                for cand in candidates {
+                    if cand.exists() {
+                        found = Some(cand);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(p) = found {
+            let canon = fs::canonicalize(&p).unwrap_or(p);
+            out.push((rel.to_string(), canon));
+        }
+    }
+    out
+}
+
+fn apply_link_deps(ws_root: &Path, links: &[(String, PathBuf)]) -> Vec<PathBuf> {
+    let mut bin_dirs = Vec::new();
+    for (rel, target) in links {
+        let dst = ws_root.join(rel);
+        let need_link = match dst.symlink_metadata() {
+            Ok(md) if md.file_type().is_symlink() => match fs::read_link(&dst) {
+                Ok(existing) if existing == *target => false,
+                _ => {
+                    let _ = fs::remove_file(&dst);
+                    true
+                }
+            },
+            Ok(_) => false,
+            Err(_) => true,
+        };
+        if need_link {
+            if let Some(parent) = dst.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = std::os::unix::fs::symlink(target, &dst);
+        }
+        let bdir = target.join(".bin");
+        if bdir.is_dir() && !bin_dirs.contains(&bdir) {
+            bin_dirs.push(bdir);
+        }
+    }
+    bin_dirs
+}
+
 /// Computes a deterministic extra fingerprint covering command argv, cwd, watched env vars,
-/// target env overrides, global `fingerprint_cmd` output, and any external artifact paths
-/// (e.g. compiled CTest executables under `$GIV_TAP_BUILD_DIR`).
+/// target env overrides, resolved `link_deps`, global `fingerprint_cmd` output, and any external
+/// artifact paths (e.g. compiled CTest/Cargo executables under `$GIV_TAP_BUILD_DIR`).
 fn compute_extra_fingerprint(
     target: &ResolvedTarget,
+    resolved_links: &[(String, PathBuf)],
     global_fp: &str,
     build_dir: &Path,
     repo_dir: &Path,
@@ -799,6 +949,13 @@ fn compute_extra_fingerprint(
         }
         buf.push(b'\n');
     }
+    for (rel, target_path) in resolved_links {
+        buf.extend_from_slice(b"L\0");
+        buf.extend_from_slice(rel.as_bytes());
+        buf.push(b'=');
+        buf.extend_from_slice(target_path.to_string_lossy().as_bytes());
+        buf.push(b'\n');
+    }
     let mut fps = target.extra_fingerprints.clone();
     fps.sort();
     fps.dedup();
@@ -827,6 +984,7 @@ fn resolve_static_target(spec: &TapTargetSpec, defaults: &TapDefaults) -> Resolv
         extra_fingerprints: spec.extra_fingerprints.clone(),
         watch_env,
         env: spec.env.clone(),
+        link_deps: merge_string_lists(&defaults.link_deps, &spec.link_deps),
         build: spec.build.clone().filter(|s| !s.is_empty()),
         hermetic: spec.hermetic.unwrap_or(defaults.hermetic),
         serial: spec.serial.unwrap_or(false),
@@ -850,15 +1008,19 @@ fn run_in_temp_workspace(
     cmd: &[String],
     cwd: Option<&str>,
     env_map: &BTreeMap<String, String>,
+    link_deps: &[(String, PathBuf)],
+    capture_trace: bool,
     timeout_secs: u64,
     threads: usize,
-) -> io::Result<(i32, String, String, PathBuf)> {
+) -> io::Result<(i32, String, String, PathBuf, Option<ReadTrace>)> {
     // Use an ephemeral workspace (or persistent incremental build workspace via `ws_sync` so
     // Ninja/CMake/Cargo see exact changed-file mtime bumps!) on the shared TapDaemon.
     let ws_tmp = env::temp_dir().join(exec::make_unique_token("giv-tap-aux"));
     fs::create_dir_all(&ws_tmp)?;
+    let trace_ws_name: Option<String>;
     let (ws_root, cleanup_ws) = if let Some(sock) = daemon_sock {
         if let Some(stable) = stable_ws_name {
+            trace_ws_name = None;
             let mut sync_req = json!({
                 "op": "ws_sync",
                 "name": stable,
@@ -898,11 +1060,13 @@ fn run_in_temp_workspace(
             }
         } else {
             let ws_name = exec::make_unique_token("tapaux");
+            trace_ws_name = if capture_trace { Some(ws_name.clone()) } else { None };
             let mut req = json!({
                 "op": "ws_create",
                 "name": ws_name,
                 "readonly": false,
                 "scratch": true,
+                "trace_reads": capture_trace,
             });
             if let Some(sid) = snapshot_id {
                 req["snapshot"] = Value::String(sid.to_string());
@@ -917,6 +1081,7 @@ fn run_in_temp_workspace(
             (ws_path, Some((sock.to_path_buf(), ws_name)))
         }
     } else {
+        trace_ws_name = None;
         let meta = MetaStore::open_readonly(repo_dir)?;
         let base_git = meta.config().base_git_dir.map(PathBuf::from);
         let store = ObjectStore::open_readonly(&repo_dir.join("objects"), base_git.as_deref())?;
@@ -939,6 +1104,11 @@ fn run_in_temp_workspace(
         let _ = mode;
         (src_dir, None)
     };
+
+    let link_bin_dirs = apply_link_deps(&ws_root, link_deps);
+    if let (Some(sock), Some(ref tws)) = (daemon_sock, &trace_ws_name) {
+        let _ = rpc_call(sock, &json!({ "op": "ws_trace", "name": tws, "reset": true, "enable": true }));
+    }
 
     let ws_root_str = ws_root.to_string_lossy().into_owned();
     let build_str = build_dir.to_string_lossy().into_owned();
@@ -965,6 +1135,19 @@ fn run_in_temp_workspace(
         .env("GIV_COMMIT_OID", commit_oid.to_hex())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if !link_bin_dirs.is_empty() {
+        let prefixes: Vec<String> = link_bin_dirs
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let cur_path = env::var("PATH").unwrap_or_default();
+        let new_path = if cur_path.is_empty() {
+            prefixes.join(":")
+        } else {
+            format!("{}:{cur_path}", prefixes.join(":"))
+        };
+        command.env("PATH", new_path);
+    }
     if let Some(sid) = snapshot_id {
         command.env("GIV_SNAPSHOT_ID", sid);
     }
@@ -1013,26 +1196,103 @@ fn run_in_temp_workspace(
         status.code().unwrap_or(1)
     };
 
+    let captured_trace = if let (Some(sock), Some(ref tws)) = (daemon_sock, &trace_ws_name) {
+        rpc_call(sock, &json!({ "op": "ws_trace", "name": tws, "reset": false }))
+            .ok()
+            .map(|v| ReadTrace {
+                read_files: v["read_files"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default(),
+                listed_dirs: v["listed_dirs"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default(),
+                missing_paths: v["missing_paths"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default(),
+                truncated: v["truncated"].as_bool().unwrap_or(false),
+            })
+    } else {
+        None
+    };
+
     if let Some((sock, ws_name)) = cleanup_ws {
         let _ = rpc_call(&sock, &json!({ "op": "ws_remove", "name": ws_name }));
     }
     let _ = fs::remove_dir_all(&ws_tmp);
-    Ok((exit_code, stdout, stderr, ws_root))
+    Ok((exit_code, stdout, stderr, ws_root, captured_trace))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn discover_targets_for_spec(
     disc: &TapDiscoverSpec,
     defaults: &TapDefaults,
+    meta: &MetaStore,
+    store: &ObjectStore,
+    base_git_dir: Option<&Path>,
     repo_dir: &Path,
     snapshot_id: Option<&str>,
     commit_oid: &Oid,
+    tree_oid: &Oid,
     daemon_sock: Option<&Path>,
+    stable_build_ws: &str,
     build_ws_roots: &[String],
+    global_fp: &str,
+    no_cache: bool,
+    no_trace: bool,
     mode: ExecMode,
     build_dir: &Path,
     threads: usize,
 ) -> io::Result<Vec<ResolvedTarget>> {
+    let merged_links = merge_string_lists(&defaults.link_deps, &disc.link_deps);
+    let resolved_links = resolve_link_deps(base_git_dir, &merged_links);
+    let direct_vitest = resolved_links.iter().any(|(_, t)| t.join(".bin/vitest").is_file());
+
+    let preset = disc.preset.as_deref().filter(|s| !s.is_empty());
+    let use_stable_ws = daemon_sock.is_some() && (disc.build.is_some() || preset == Some("cargo"));
+    let can_cache_discover = !no_cache
+        && !no_trace
+        && disc.build.is_none()
+        && disc.hermetic.unwrap_or(defaults.hermetic)
+        && (!use_stable_ws || !disc.inputs.is_empty());
+
+    let disc_fp = {
+        let mut buf = Vec::with_capacity(512);
+        buf.extend_from_slice(b"giv-tap-discover-fp-v1\n");
+        if let Ok(j) = serde_json::to_vec(disc) {
+            buf.extend_from_slice(&j);
+        }
+        buf.push(b'\n');
+        buf.extend_from_slice(global_fp.as_bytes());
+        buf.push(b'\n');
+        buf.extend_from_slice(build_dir.to_string_lossy().as_bytes());
+        buf.push(b'\n');
+        buf.extend_from_slice(if direct_vitest { b"vitest=direct\n" } else { b"vitest=npx\n" });
+        for (rel, t) in &resolved_links {
+            buf.extend_from_slice(rel.as_bytes());
+            buf.push(b'=');
+            buf.extend_from_slice(t.to_string_lossy().as_bytes());
+            buf.push(b'\n');
+        }
+        Oid::hash_git_object(ObjKind::Blob, &buf).to_hex()
+    };
+
+    if can_cache_discover {
+        if let Ok(Some(hit)) = meta.lookup_discover_cache(
+            store,
+            tree_oid,
+            &disc.name,
+            Some(&disc_fp),
+            hash_single_external_file,
+        ) {
+            if let Ok(cached_targets) = serde_json::from_value::<Vec<ResolvedTarget>>(hit.targets_json) {
+                return Ok(cached_targets);
+            }
+        }
+    }
+
     let base_from_disc = |name: String,
                           cmd: Vec<String>,
                           cwd: Option<String>,
@@ -1052,6 +1312,7 @@ fn discover_targets_for_spec(
             extra_fingerprints: all_fp,
             watch_env,
             env: disc.env.clone(),
+            link_deps: merged_links.clone(),
             build: disc.build.clone().filter(|s| !s.is_empty()),
             hermetic: disc.hermetic.unwrap_or(defaults.hermetic),
             serial: disc.serial.unwrap_or(false),
@@ -1063,7 +1324,11 @@ fn discover_targets_for_spec(
         }
     };
 
-    let preset = disc.preset.as_deref().filter(|s| !s.is_empty());
+    let mut disc_env = disc.env.clone();
+    if preset == Some("cargo") && !disc_env.contains_key("CARGO_TARGET_DIR") {
+        disc_env.insert("CARGO_TARGET_DIR".into(), "$GIV_TAP_BUILD_DIR/cargo".into());
+    }
+
     let discover_cmd: Vec<String> = match preset {
         Some("ctest") => {
             let mut c = vec!["ctest".into(), "--show-only=json-v1".into()];
@@ -1082,7 +1347,11 @@ fn discover_targets_for_spec(
             c
         }
         Some("vitest") => {
-            let mut c = vec!["npx".into(), "--no-install".into(), "vitest".into(), "list".into()];
+            let mut c = if direct_vitest {
+                vec!["vitest".into(), "list".into()]
+            } else {
+                vec!["npx".into(), "--no-install".into(), "vitest".into(), "list".into()]
+            };
             c.extend(disc.args.iter().cloned());
             c
         }
@@ -1113,17 +1382,19 @@ fn discover_targets_for_spec(
         }
     };
 
-    let (code, stdout, stderr, ws_root) = run_in_temp_workspace(
+    let (code, stdout, stderr, ws_root, captured_trace) = run_in_temp_workspace(
         repo_dir,
         snapshot_id,
         commit_oid,
         daemon_sock,
-        None,
+        if use_stable_ws { Some(stable_build_ws) } else { None },
         mode,
         build_dir,
         &discover_cmd,
         disc.cwd.as_deref(),
-        &disc.env,
+        &disc_env,
+        &resolved_links,
+        can_cache_discover && !use_stable_ws,
         disc.timeout_secs.unwrap_or(defaults.timeout_secs),
         threads,
     )?;
@@ -1257,26 +1528,40 @@ fn discover_targets_for_spec(
                 if by_case {
                     let key = format!("{file}::{case_part}");
                     if seen.insert(key.clone()) {
-                        let mut cmd = vec![
-                            "npx".into(),
-                            "--no-install".into(),
-                            "vitest".into(),
-                            "run".into(),
-                            file,
-                            "-t".into(),
-                            case_part.trim().to_string(),
-                        ];
+                        let mut cmd = if direct_vitest {
+                            vec![
+                                "vitest".into(),
+                                "run".into(),
+                                file,
+                                "-t".into(),
+                                case_part.trim().to_string(),
+                            ]
+                        } else {
+                            vec![
+                                "npx".into(),
+                                "--no-install".into(),
+                                "vitest".into(),
+                                "run".into(),
+                                file,
+                                "-t".into(),
+                                case_part.trim().to_string(),
+                            ]
+                        };
                         cmd.extend(disc.run_args.iter().cloned());
                         out.push(base_from_disc(format!("{}:{key}", disc.name), cmd, None, Vec::new()));
                     }
                 } else if seen.insert(file.clone()) {
-                    let mut cmd = vec![
-                        "npx".into(),
-                        "--no-install".into(),
-                        "vitest".into(),
-                        "run".into(),
-                        file.clone(),
-                    ];
+                    let mut cmd = if direct_vitest {
+                        vec!["vitest".into(), "run".into(), file.clone()]
+                    } else {
+                        vec![
+                            "npx".into(),
+                            "--no-install".into(),
+                            "vitest".into(),
+                            "run".into(),
+                            file.clone(),
+                        ]
+                    };
                     cmd.extend(disc.run_args.iter().cloned());
                     out.push(base_from_disc(format!("{}:{file}", disc.name), cmd, None, Vec::new()));
                 }
@@ -1369,7 +1654,67 @@ fn discover_targets_for_spec(
                 for (k, v) in &disc.env {
                     s.env.entry(k.clone()).or_insert_with(|| v.clone());
                 }
+                s.link_deps = merge_string_lists(&merged_links, &s.link_deps);
                 out.push(resolve_static_target(&s, defaults));
+            }
+        }
+    }
+
+    // Persist Constructive Trace / static-inputs discovery cache entry so future runs skip
+    // expensive runner discovery (e.g. `vitest list`, `cargo test --no-run`) in < 2 ms!
+    if can_cache_discover && !out.is_empty() {
+        let trace_for_cache: Option<(Vec<String>, Vec<String>, Vec<String>, Vec<String>)> =
+            if !use_stable_ws {
+                captured_trace.as_ref().filter(|tr| !tr.truncated).map(|tr| {
+                    (
+                        disc.inputs.clone(),
+                        tr.read_files.clone(),
+                        tr.listed_dirs.clone(),
+                        tr.missing_paths.clone(),
+                    )
+                })
+            } else if !disc.inputs.is_empty() {
+                Some((disc.inputs.clone(), Vec::new(), Vec::new(), Vec::new()))
+            } else {
+                None
+            };
+        if let Some((static_inputs, read_files, listed_dirs, missing_paths)) = trace_for_cache {
+            let key_target = format!("discover:{}", disc.name);
+            if let Ok(trace_digest) = meta::compute_trace_digest(
+                store,
+                tree_oid,
+                &key_target,
+                Some(&disc_fp),
+                &static_inputs,
+                &read_files,
+                &listed_dirs,
+                &missing_paths,
+            ) {
+                let mut external_digests = BTreeMap::new();
+                for t in &out {
+                    for fp in &t.extra_fingerprints {
+                        if fp.starts_with('/') && !external_digests.contains_key(fp) {
+                            if let Ok(Some(h)) = hash_single_external_file(Path::new(fp)) {
+                                external_digests.insert(fp.clone(), h);
+                            }
+                        }
+                    }
+                }
+                if let Ok(targets_json) = serde_json::to_value(&out) {
+                    let entry = DiscoverCacheEntry {
+                        discover_name: disc.name.clone(),
+                        trace_digest,
+                        extra_fingerprint: Some(disc_fp),
+                        static_inputs,
+                        read_files,
+                        listed_dirs,
+                        missing_paths,
+                        targets_json,
+                        external_digests,
+                        recorded_at_ms: meta::now_unix_ms(),
+                    };
+                    let _ = meta.record_discover_cache(&entry);
+                }
             }
         }
     }
@@ -1499,7 +1844,16 @@ fn run_tap_with_daemon(opts: &TapRunOptions, daemon: &TapDaemon) -> io::Result<T
         _ => None,
     };
 
-    // 1. Determine which [[build]] steps are needed and run them once (before discovery + target execution).
+    // 1. Pre-filter by `--stage` so excluded stages skip unneeded [[build]] and [[discover]] work!
+    let want_stage = opts.stage.as_deref().filter(|s| !s.is_empty() && *s != "all");
+    let stage_matches = |st: Option<&str>| -> bool {
+        let Some(want) = want_stage else { return true };
+        let s = st.unwrap_or("all");
+        s == "all" || s == want
+    };
+    let base_git_dir = meta.config().base_git_dir.map(PathBuf::from);
+    let default_links = resolve_link_deps(base_git_dir.as_deref(), &cfg.defaults.link_deps);
+
     let mut build_map: HashMap<String, TapBuildSpec> = HashMap::new();
     for b in &cfg.build {
         build_map.insert(b.name.clone(), b.clone());
@@ -1508,6 +1862,9 @@ fn run_tap_with_daemon(opts: &TapRunOptions, daemon: &TapDaemon) -> io::Result<T
     let mut needed_builds: Vec<String> = Vec::new();
     let mut seen_builds = BTreeSet::new();
     for d in &cfg.discover {
+        if !stage_matches(d.stage.as_deref()) {
+            continue;
+        }
         if let Some(ref b) = d.build {
             if !b.is_empty() && seen_builds.insert(b.clone()) {
                 needed_builds.push(b.clone());
@@ -1515,6 +1872,9 @@ fn run_tap_with_daemon(opts: &TapRunOptions, daemon: &TapDaemon) -> io::Result<T
         }
     }
     for t in &cfg.target {
+        if !stage_matches(t.stage.as_deref()) {
+            continue;
+        }
         if let Some(ref b) = t.build {
             if !b.is_empty() && seen_builds.insert(b.clone()) {
                 needed_builds.push(b.clone());
@@ -1536,7 +1896,11 @@ fn run_tap_with_daemon(opts: &TapRunOptions, daemon: &TapDaemon) -> io::Result<T
                 continue;
             };
             let b0 = Instant::now();
-            let (code, _out, err, b_ws_root) = run_in_temp_workspace(
+            let b_links = resolve_link_deps(
+                base_git_dir.as_deref(),
+                &merge_string_lists(&cfg.defaults.link_deps, &bspec.link_deps),
+            );
+            let (code, _out, err, b_ws_root, _) = run_in_temp_workspace(
                 &repo_dir,
                 snapshot_id.as_deref(),
                 &commit_oid,
@@ -1547,6 +1911,8 @@ fn run_tap_with_daemon(opts: &TapRunOptions, daemon: &TapDaemon) -> io::Result<T
                 &bspec.cmd,
                 bspec.cwd.as_deref(),
                 &bspec.env,
+                &b_links,
+                false,
                 bspec.timeout_secs.unwrap_or(cfg.defaults.timeout_secs),
                 opts.threads,
             )?;
@@ -1566,14 +1932,45 @@ fn run_tap_with_daemon(opts: &TapRunOptions, daemon: &TapDaemon) -> io::Result<T
         }
     }
 
+    // 1b. Optional global toolchain/environment fingerprint command (computed once, feeds discover & target caches).
+    let global_fp = if !opts.list_only && !cfg.defaults.fingerprint_cmd.is_empty() {
+        let (code, out, _, _, _) = run_in_temp_workspace(
+            &repo_dir,
+            snapshot_id.as_deref(),
+            &commit_oid,
+            daemon.socket(),
+            None,
+            opts.mode,
+            &build_dir,
+            &cfg.defaults.fingerprint_cmd,
+            None,
+            &BTreeMap::new(),
+            &default_links,
+            false,
+            60,
+            opts.threads,
+        )?;
+        if code == 0 {
+            out.trim().to_string()
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
     // 2. Collect static + dynamically discovered targets.
     let mut all_targets: Vec<ResolvedTarget> = cfg
         .target
         .iter()
+        .filter(|t| stage_matches(t.stage.as_deref()))
         .map(|t| resolve_static_target(t, &cfg.defaults))
         .collect();
 
     for disc in &cfg.discover {
+        if !stage_matches(disc.stage.as_deref()) {
+            continue;
+        }
         if let Some(ref b) = disc.build {
             if let Some(Err(msg)) = build_outcomes.get(b) {
                 all_targets.push(ResolvedTarget {
@@ -1584,6 +1981,7 @@ fn run_tap_with_daemon(opts: &TapRunOptions, daemon: &TapDaemon) -> io::Result<T
                     extra_fingerprints: Vec::new(),
                     watch_env: Vec::new(),
                     env: BTreeMap::new(),
+                    link_deps: Vec::new(),
                     build: Some(b.clone()),
                     hermetic: false,
                     serial: false,
@@ -1600,11 +1998,19 @@ fn run_tap_with_daemon(opts: &TapRunOptions, daemon: &TapDaemon) -> io::Result<T
         let discovered = discover_targets_for_spec(
             disc,
             &cfg.defaults,
+            &meta,
+            &store,
+            base_git_dir.as_deref(),
             &repo_dir,
             snapshot_id.as_deref(),
             &commit_oid,
+            &tree_oid,
             daemon.socket(),
+            &stable_build_ws,
             &build_ws_roots,
+            &global_fp,
+            opts.no_cache,
+            opts.no_trace,
             opts.mode,
             &build_dir,
             opts.threads,
@@ -1613,7 +2019,6 @@ fn run_tap_with_daemon(opts: &TapRunOptions, daemon: &TapDaemon) -> io::Result<T
     }
 
     // Apply stage, filter, and shard filters.
-    let want_stage = opts.stage.as_deref().filter(|s| !s.is_empty() && *s != "all");
     all_targets.retain(|t| {
         if let Some(st) = want_stage {
             if t.stage != "all" && t.stage != st {
@@ -1674,32 +2079,7 @@ fn run_tap_with_daemon(opts: &TapRunOptions, daemon: &TapDaemon) -> io::Result<T
         });
     }
 
-    // 3. Optional global toolchain/environment fingerprint command.
-    let global_fp = if !cfg.defaults.fingerprint_cmd.is_empty() {
-        let (code, out, _, _) = run_in_temp_workspace(
-            &repo_dir,
-            snapshot_id.as_deref(),
-            &commit_oid,
-            daemon.socket(),
-            None,
-            opts.mode,
-            &build_dir,
-            &cfg.defaults.fingerprint_cmd,
-            None,
-            &BTreeMap::new(),
-            60,
-            opts.threads,
-        )?;
-        if code == 0 {
-            out.trim().to_string()
-        } else {
-            String::new()
-        }
-    } else {
-        String::new()
-    };
-
-    // 4. Execute targets across parallel worker pool with Constructive Trace caching & flaky retries.
+    // 3. Execute targets across parallel worker pool with Constructive Trace caching & flaky retries.
     let jobs = opts.jobs.unwrap_or(cfg.defaults.jobs).max(1);
     let queue: Arc<Mutex<VecDeque<(usize, ResolvedTarget)>>> =
         Arc::new(Mutex::new(all_targets.into_iter().enumerate().collect()));
@@ -1713,6 +2093,7 @@ fn run_tap_with_daemon(opts: &TapRunOptions, daemon: &TapDaemon) -> io::Result<T
     let build_dir_ref = &build_dir;
     let meta_ref = &meta;
     let store_ref = &store;
+    let base_git_ref = base_git_dir.as_deref();
     let snapshot_id_ref = snapshot_id.as_deref();
     let daemon_sock = daemon.socket();
 
@@ -1729,6 +2110,7 @@ fn run_tap_with_daemon(opts: &TapRunOptions, daemon: &TapDaemon) -> io::Result<T
                     &target,
                     build_outcomes_ref,
                     global_fp_ref,
+                    base_git_ref,
                     repo_ref,
                     build_dir_ref,
                     meta_ref,
@@ -1781,6 +2163,7 @@ fn execute_single_target(
     target: &ResolvedTarget,
     build_outcomes: &HashMap<String, Result<u64, String>>,
     global_fp: &str,
+    base_git_dir: Option<&Path>,
     repo_dir: &Path,
     build_dir: &Path,
     meta: &MetaStore,
@@ -1814,7 +2197,8 @@ fn execute_single_target(
         }
     }
 
-    let extra_fp = match compute_extra_fingerprint(target, global_fp, build_dir, repo_dir) {
+    let resolved_links = resolve_link_deps(base_git_dir, &target.link_deps);
+    let extra_fp = match compute_extra_fingerprint(target, &resolved_links, global_fp, build_dir, repo_dir) {
         Ok(fp) => fp,
         Err(e) => {
             return TargetRunResult {
@@ -1940,6 +2324,7 @@ fn execute_single_target(
             extra_fingerprint: Some(extra_fp.clone()),
             workdir_rel: cwd_expanded,
             env_vars: env_vars.clone(),
+            link_deps: resolved_links.clone(),
             timeout_secs: Some(target.timeout_secs),
             cache_target: Some(target.name.clone()),
             input_paths: target.inputs.clone(),
@@ -2501,6 +2886,7 @@ mod tests {
 jobs = 8
 retries = 1
 watch_env = ["RUSTFLAGS", "CC"]
+link_deps = ["node_modules"]
 
 [[build]]
 name = "cmake-build"
@@ -2515,6 +2901,7 @@ name = "giv-unit"
 cmd = ["cargo", "test", "--release", "--offline"]
 cwd = "packages/giv"
 env = { RUST_BACKTRACE = "1", FOO = 'bar#baz' }
+link_deps = [".venv"]
 hermetic = true
 serial = false
 
@@ -2529,10 +2916,13 @@ stage = "presubmit"
         assert_eq!(cfg.defaults.jobs, 8);
         assert_eq!(cfg.defaults.retries, 1);
         assert_eq!(cfg.defaults.watch_env, vec!["RUSTFLAGS", "CC"]);
+        assert_eq!(cfg.defaults.link_deps, vec!["node_modules"]);
         assert_eq!(cfg.build.len(), 1);
         assert_eq!(cfg.build[0].cmd, vec!["cmake", "--build", "$GIV_TAP_BUILD_DIR/cmake"]);
         assert_eq!(cfg.target.len(), 1);
         assert_eq!(cfg.target[0].env.get("FOO").map(String::as_str), Some("bar#baz"));
+        let resolved = resolve_static_target(&cfg.target[0], &cfg.defaults);
+        assert_eq!(resolved.link_deps, vec!["node_modules", ".venv"]);
         assert_eq!(cfg.discover.len(), 1);
         assert_eq!(cfg.discover[0].preset.as_deref(), Some("ctest"));
         assert_eq!(cfg.discover[0].stage.as_deref(), Some("presubmit"));

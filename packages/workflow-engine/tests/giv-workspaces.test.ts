@@ -9,7 +9,7 @@ import { WorkflowKernel } from '../src/engine/kernel';
 import { GivMounts } from '../src/engine/workspace-giv';
 import { workspaceCommand } from '../src/engine/workspace-process';
 import { WorkflowWorkspaces, type WorkspacePlaces } from '../src/engine/workspaces';
-import type { WorkspaceBinding, WorkspaceChange, WorkspaceLanding, WorkspaceSnapshot } from '../src/engine/workspace-types';
+import type { LandingChange, WorkspaceBinding, WorkspaceChange, WorkspaceChecks, WorkspaceLanding, WorkspaceSnapshot, WorkspaceTapReport } from '../src/engine/workspace-types';
 
 const closes: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const close of closes.splice(0).reverse()) await close(); });
@@ -445,4 +445,169 @@ describe.skipIf(!mounts)('giv workspaces', () => {
     a.idle(); c.idle();
     for (const id of [a.ws.id, c.ws.id]) expect(await h.op('cleanup', 'clean-' + id, { workspace: id })).toMatchObject({ removed: true });
   }, 60_000);
+
+  it('runs giv tap for landing precheck/train with Constructive Trace caching, tapWorkspace, checkWorkspace, and configure_landing', async () => {
+    const h = await fixture();
+    await mkdir(join(h.repo, '.giv'), { recursive: true });
+    await writeFile(join(h.repo, 'src/a.js'), 'export const A = 1;\n');
+    await writeFile(join(h.repo, 'src/b.js'), 'export const B = 2;\n');
+    await writeFile(join(h.repo, 'src/test_a.mjs'), "import { A } from './a.js'; if (A < 1) { console.error('A_FAIL:' + A); process.exit(2); } console.log('A_OK:' + A);\n");
+    await writeFile(join(h.repo, 'src/test_b.mjs'), "import { B } from './b.js'; if (B < 2) { console.error('B_FAIL:' + B); process.exit(3); } console.log('B_OK:' + B);\n");
+    const nodeBin = JSON.stringify(process.execPath);
+    await writeFile(join(h.repo, '.giv/tap.toml'), [
+      '[defaults]',
+      'jobs = 2',
+      '',
+      '[[target]]',
+      'name = "mod_a"',
+      `cmd = [${nodeBin}, "src/test_a.mjs"]`,
+      '',
+      '[[target]]',
+      'name = "mod_b"',
+      `cmd = [${nodeBin}, "src/test_b.mjs"]`,
+      '',
+    ].join('\n'));
+    await git(h.repo, 'add', '.');
+    await git(h.repo, 'commit', '-m', 'add tap config and two modules');
+    const tapBase = await git(h.repo, 'rev-parse', 'HEAD');
+    const looseBefore = (await files(join(h.repo, '.git/objects'))).filter(p => /^[0-9a-f]{2}\/[0-9a-f]{38}$/.test(p)).sort();
+
+    // Configure landing using ONLY `tap: true` (no shell `checks` required!).
+    const landing = await h.op<WorkspaceLanding>('landing', 'landing-tap', { tap: true });
+    expect(landing.commands).toEqual([]);
+    expect(landing.tap).toEqual({});
+
+    const createMember = async (name: string) => {
+      const ws = await h.op<WorkspaceBinding>('create', name, { isolation: 'giv', base: tapBase });
+      const token = h.manager.begin(ws, name);
+      const workerEnv = { ...process.env, ...(h.manager.workerEnv(ws) ?? {}) };
+      return {
+        ws,
+        land: () => h.manager.land(h.ctx, { workspace: ws.id, taskId: name }),
+        idle: () => h.manager.end(ws, token),
+        commit: async (file: string, content: string) => {
+          await writeFile(join(ws.path, file), content);
+          const res = await workspaceCommand(binary, ['commit', '-m', file], ws.path, signal(), 60_000, workerEnv);
+          if (res.code) throw new Error(res.stderr || res.stdout);
+          return (JSON.parse(res.stdout) as { commit_oid: string }).commit_oid;
+        },
+      };
+    };
+
+    const a = await createMember('a');
+    const b = await createMember('b');
+    const c = await createMember('c');
+
+    // Member a edits only src/a.js -> passes giv tap precheck + train and lands with 0 loose objects.
+    await a.commit('src/a.js', 'export const A = 10;\n');
+    const landA = await a.land();
+    expect(landA).toMatchObject({ status: 'landed', commits: 1 });
+
+    // Move member b to the landing tip (as claim_work does), then edit only src/b.js:
+    // direct tapWorkspace (on uncommitted dirty edit!) hits Constructive Trace cache for mod_a!
+    expect(await h.manager.position(h.ctx, { workspace: b.ws.id, taskId: 'b' })).toMatchObject({ worktree: 'tip' });
+    await writeFile(join(b.ws.path, 'src/b.js'), 'export const B = 20;\n');
+    b.idle();
+    const dirtyTap = await h.op<WorkspaceTapReport>('tap', 'tap-dirty-b', { workspace: b.ws.id });
+    expect(dirtyTap.ok).toBe(true);
+    expect(dirtyTap.total).toBe(2);
+    expect(dirtyTap.targets.find(t => t.name === 'mod_a')).toMatchObject({ status: 'cached_pass', cached: true });
+    expect(dirtyTap.targets.find(t => t.name === 'mod_b')).toMatchObject({ status: 'pass', cached: false });
+
+    // Direct checkWorkspace with `tap: true` on clean workspace returns structured `tap` report.
+    const tokB2 = h.manager.begin(b.ws, 'b');
+    await b.commit('src/b.js', 'export const B = 20;\n');
+    h.manager.end(b.ws, tokB2);
+    const checkedB = await h.op<WorkspaceChecks>('check', 'check-tap-b', { workspace: b.ws.id, tap: true });
+    expect(checkedB.passed).toBe(true);
+    expect(checkedB.tap?.ok).toBe(true);
+    expect(checkedB.tap?.cached).toBe(2);
+
+    // Re-begin b and land on top of a -> mod_a & mod_b pass and land cleanly!
+    const tokB3 = h.manager.begin(b.ws, 'b');
+    expect(await h.manager.land(h.ctx, { workspace: b.ws.id, taskId: 'b' })).toMatchObject({ status: 'landed', commits: 1 });
+    h.manager.end(b.ws, tokB3);
+
+    // Member c moves to the landing tip and breaks src/a.js -> precheck fails with exact target name & stderr tail!
+    expect(await h.manager.position(h.ctx, { workspace: c.ws.id, taskId: 'c' })).toMatchObject({ worktree: 'tip' });
+    await c.commit('src/a.js', 'export const A = -5;\n');
+    const landC = await c.land();
+    expect(landC.status).toBe('check_failed');
+    if (landC.status === 'check_failed') {
+      expect(landC.commands[0]?.code).toBe(2);
+      expect(landC.commands[0]?.stderr).toContain('mod_a');
+      expect(landC.commands[0]?.stderr).toContain('A_FAIL:-5');
+    }
+
+    // configure_landing can dynamically update `tap` filter and exposes it in LandingView.
+    const updated = await h.manager.configure(h.ctx, { tap: { filter: '^mod_a$', jobs: 1 } }) as LandingChange;
+    expect(updated.changed).toBe(true);
+    expect(updated.refused).toBeUndefined();
+    expect(updated.landing.tap).toEqual({ filter: '^mod_a$', jobs: 1 });
+    expect(updated.landing.overridden).toContain('tap');
+
+    // Source .git gained zero new loose objects!
+    const looseAfter = (await files(join(h.repo, '.git/objects'))).filter(p => /^[0-9a-f]{2}\/[0-9a-f]{38}$/.test(p)).sort();
+    expect(looseAfter).toEqual(looseBefore);
+
+    a.idle(); c.idle();
+    for (const id of [a.ws.id, b.ws.id, c.ws.id]) expect(await h.op('cleanup', 'clean-' + id, { workspace: id })).toMatchObject({ removed: true });
+    // Daemon shuts down cleanly even after TAP scratch workspaces ran.
+    expect((await run('pgrep', ['-f', `giv daemon .*${h.dir}/`])).stdout.trim()).toBe('');
+  }, 90_000);
+
+  it('strictly refuses giv tap on non-giv workspaces (worktree / clone) and supports GivMounts.tapBisect on giv', async () => {
+    const h = await fixture();
+    await mkdir(join(h.repo, '.giv'), { recursive: true });
+    await writeFile(join(h.repo, 'val.txt'), 'ok\n');
+    const nodeBin = JSON.stringify(process.execPath);
+    await writeFile(join(h.repo, '.giv/tap.toml'), [
+      '[[target]]',
+      'name = "check_val"',
+      `cmd = [${nodeBin}, "-e", "const fs=require('fs'); if (fs.readFileSync('val.txt','utf8').trim() !== 'ok') process.exit(9);"]`,
+      '',
+    ].join('\n'));
+    await git(h.repo, 'add', '.');
+    await git(h.repo, 'commit', '-m', 'tap init');
+    const goodCommit = await git(h.repo, 'rev-parse', 'HEAD');
+
+    // 1. Plain git worktree must be rejected by tapWorkspace, checkWorkspace({tap}), configure_landing({tap}), and land!
+    const plain = await h.op<WorkspaceBinding>('create', 'plain-wt', { base: goodCommit });
+    expect(plain.isolation).toBeUndefined();
+    await expect(h.op('tap', 'tap-plain', { workspace: plain.id })).rejects.toThrow('requires isolation: "giv"');
+    await expect(h.op('check', 'check-plain', { workspace: plain.id, tap: true })).rejects.toThrow('requires isolation: "giv"');
+    await h.op<WorkspaceLanding>('landing', 'landing-plain', { tap: true });
+    await expect(h.manager.configure(h.ctx, { tap: { stage: 'presubmit' } })).rejects.toThrow('requires isolation: "giv"');
+    const plainTok = h.manager.begin(plain, 'plain-task');
+    await writeFile(join(plain.path, 'extra.txt'), 'hi\n');
+    await git(plain.path, 'add', '.');
+    await git(plain.path, 'commit', '-m', 'plain commit');
+    await expect(h.manager.land(h.ctx, { workspace: plain.id, taskId: 'plain-task' })).rejects.toThrow('requires isolation: "giv"');
+    h.manager.end(plain, plainTok);
+    expect(await h.op('cleanup', 'clean-plain', { workspace: plain.id })).toMatchObject({ removed: true });
+
+    // 2. GivMounts.tapBisect pinpoints the exact culprit commit in a giv workspace chain!
+    const givWs = await h.op<WorkspaceBinding>('create', 'bisect-ws', { isolation: 'giv', base: goodCommit });
+    const workerEnv = { ...process.env, ...(h.manager.workerEnv(givWs) ?? {}) };
+    const commitInGiv = async (file: string, content: string, msg: string) => {
+      await writeFile(join(givWs.path, file), content);
+      const res = await workspaceCommand(binary, ['commit', '-m', msg], givWs.path, signal(), 60_000, workerEnv);
+      if (res.code) throw new Error(res.stderr || res.stdout);
+      return JSON.parse(res.stdout) as { change_id: string; commit_oid: string };
+    };
+    await commitInGiv('note1.txt', 'harmless 1\n', 'good change 1');
+    const culprit = await commitInGiv('val.txt', 'BROKEN\n', 'break val');
+    const headBad = await commitInGiv('note2.txt', 'harmless 2\n', 'after break');
+
+    // Use real GivMounts pointing at the same worktrees dir so it attaches to the live givd socket cleanly!
+    const { nodeProcesses } = await import('../src/engine/workspace-process');
+    const liveMounts = new GivMounts(join(h.dir, 'worktrees'), nodeProcesses);
+    const bisect = await liveMounts.tapBisect(givWs, { good: goodCommit, bad: headBad.commit_oid, target: 'check_val' }, signal());
+    expect(bisect.culprit_commit).toBe(culprit.commit_oid);
+    expect(bisect.culprit_change_id).toBe(culprit.change_id);
+    expect(bisect.culprit_subject).toBe('break val');
+    liveMounts.close();
+
+    expect(await h.op('cleanup', 'clean-bisect', { workspace: givWs.id })).toMatchObject({ removed: true });
+  }, 90_000);
 });

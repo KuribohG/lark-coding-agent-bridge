@@ -998,8 +998,10 @@ function paintLanding(d) {
   ], d.returned, { onRow: row => openDrawer('item', row.key) })));
   if (d.configured) {
     const commands = list => list.map(entry => h('div', {}, h('span', { class: 'mono' }, entry.command), h('span', { class: 'faint' }, `　时限 ${dur(entry.timeoutMs)}`)));
+    const tapLabel = t => ['giv tap', t.config ? `config=${t.config}` : null, t.stage ? `stage=${t.stage}` : null, t.filter ? `filter=${t.filter}` : null, t.precheck === false ? 'train-only' : null].filter(Boolean).join(' · ');
     blocks.push(card('落地配置', d.overridden.length ? `主 agent 改过：${d.overridden.join('、')}` : '脚本设定', h('div', { class: 'body' }, h('dl', { class: 'kv' },
-      h('dt', {}, '每班检查'), h('dd', {}, commands(d.checks)),
+      d.checks && d.checks.length ? [h('dt', {}, '每班检查'), h('dd', {}, commands(d.checks))] : null,
+      d.tap ? [h('dt', {}, 'giv tap'), h('dd', { class: 'mono' }, tapLabel(d.tap))] : null,
       d.precheck ? [h('dt', {}, '上车前检查'), h('dd', {}, commands(d.precheck))] : null,
       h('dt', {}, '每班最多'), h('dd', {}, `${d.batch} 笔`),
       d.protect ? [h('dt', {}, '受保护路径'), h('dd', { class: 'mono' }, d.protect.join('　'))] : null))));

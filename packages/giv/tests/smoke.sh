@@ -1259,6 +1259,16 @@ r = json.load(sys.stdin)
 assert r["ok"] is True and r["failed"] == 0, r
 ' <<<"$TAP_AFTER_REVERT"
 
+# Regression check: readdirplus on mount root must return matching workspace generation
+# so listing the mount root never unhashes a live workspace's cwd as `(deleted)`.
+python3 -S -c '
+import os
+os.chdir("'"$TMP/tap.mnt/tapw"'")
+os.listdir("'"$TMP/tap.mnt"'")
+assert os.getcwd() == "'"$TMP/tap.mnt/tapw"'", os.getcwd()
+assert "(deleted)" not in os.readlink("/proc/self/cwd")
+'
+
 "$GIV" ctl --control "$TMP/tap.sock" shutdown >/dev/null
 wait "$TAP_PID" 2>/dev/null || true
 ok "Phase 5 Universal TAP (FUSE trace_reads Constructive Trace, negative deps, discover, sharding, batch watch + auto-bisect + auto-revert) verified"

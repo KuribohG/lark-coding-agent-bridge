@@ -12,7 +12,7 @@ import { GivMounts } from './workspace-giv';
 import { WsfsMounts, type WsfsOwner } from './workspace-wsfs';
 import type { WorkflowProcesses } from './ports';
 import { MAIN_WORKSPACE } from './workspace-types';
-import type { LandingChange, LandingHead, LandingLive, LandingOverride, LandingRefusal, LandingRider, LandingTrain, LandingUse, LandingView, LandingWorktree, LandExpedite, LandLabel, LandPosition, LandReport, LandResume, LandSubmitted, LandWithdrawal, WorkspaceApproval, WorkspaceBinding, WorkspaceChange, WorkspaceChecks, WorkspaceCommands, WorkspaceContext, WorkspaceIntegration, WorkspaceLanding, WorkspaceSnapshot } from './workspace-types';
+import type { LandingChange, LandingHead, LandingLive, LandingOverride, LandingRefusal, LandingRider, LandingTrain, LandingUse, LandingView, LandingWorktree, LandExpedite, LandLabel, LandPosition, LandReport, LandResume, LandSubmitted, LandWithdrawal, WorkspaceApproval, WorkspaceBinding, WorkspaceChange, WorkspaceChecks, WorkspaceCommands, WorkspaceContext, WorkspaceIntegration, WorkspaceLanding, WorkspaceSnapshot, WorkspaceTapConfig, WorkspaceTapReport } from './workspace-types';
 import type { WorkflowRoot } from './types';
 
 interface RecordRow { id: string; workflow: string; key: string; kind: string; digest: string; done: number; data: string; created: number }
@@ -874,7 +874,7 @@ export class WorkflowWorkspaces {
   private async performInner(ctx: WorkspaceContext, input: Record<string, unknown>): Promise<unknown> {
     const { kind, key, wait, ...args } = input;
     const allowed: Record<string, string[]> = { create: ['base', 'change', 'snapshot', 'repo', 'isolation'], snapshot: ['workspace', 'label'], freeze: ['workspace'], approve: ['change', 'taskId'],
-      integrate: ['base', 'approvals', 'target'], landing: ['checks', 'target', 'precheck', 'protect', 'batch'], check: ['workspace', 'commands'], accept: ['workspace', 'checks'], cleanup: ['workspace'] };
+      integrate: ['base', 'approvals', 'target'], landing: ['checks', 'target', 'precheck', 'tap', 'protect', 'batch'], check: ['workspace', 'commands', 'tap'], tap: ['workspace', 'config', 'filter', 'stage', 'jobs', 'buildDir', 'noCache', 'timeoutMs'], accept: ['workspace', 'checks'], cleanup: ['workspace'] };
     if (!Object.hasOwn(allowed, String(kind)) || Object.keys(args).some(key => !allowed[String(kind)]!.includes(key))) throw new Error('Unsupported workspace operation or option');
     // Whether the caller waits for the files says nothing about the worktree: the same key asks for the same one either way.
     if (wait !== undefined && (kind !== 'create' || typeof wait !== 'boolean')) throw new Error('wait is true or false, and only a creation takes it');
@@ -957,8 +957,11 @@ export class WorkflowWorkspaces {
     if (kind === 'cleanup') return this.cleanup(ctx, op, id(args.workspace));
     if (kind === 'landing') {
       const precheck = args.precheck === undefined ? undefined : this.commands(args.precheck), protect = this.protect(args.protect);
-      const landing: WorkspaceLanding = { targetRef: this.targetRef(op.workflow, args.target), commands: this.commands(args.checks),
-        ...(precheck ? { precheck } : {}), ...(protect ? { protect } : {}), batch: boundedInteger(args.batch, 16, 1, 64) };
+      const tap = this.tapConfig(args.tap) ?? undefined;
+      const emptyChecks = args.checks === undefined || (Array.isArray(args.checks) && !args.checks.length);
+      const commands = tap && emptyChecks ? [] : this.commands(args.checks);
+      const landing: WorkspaceLanding = { targetRef: this.targetRef(op.workflow, args.target), commands,
+        ...(precheck ? { precheck } : {}), ...(tap ? { tap } : {}), ...(protect ? { protect } : {}), batch: boundedInteger(args.batch, 16, 1, 64) };
       this.put(op.workflow, '@landing', 'landing', landing);
       return landing;
     }
@@ -1009,7 +1012,8 @@ export class WorkflowWorkspaces {
         await this.git(ws.repository, ['update-ref', `refs/bridge-workflow/${op.workflow}/changes/${change.id}`, change.headCommit], ctx.signal);
         return change;
       }
-      if (kind === 'check') return await this.check(ctx, op, ws, args.commands);
+      if (kind === 'check') return await this.check(ctx, op, ws, args.commands, args.tap);
+      if (kind === 'tap') return await this.tap(ctx, ws, args);
       if (kind === 'accept') {
         const integration = this.integration(ws);
         if (integration.status !== 'prepared') throw new Error('Repair and independently review the conflict, then prepare a new integration with remaining approvals');
@@ -1282,6 +1286,71 @@ export class WorkflowWorkspaces {
       return { paths, allow: ((rule.allow ?? []) as unknown[]).map(id => scriptText(id, 'workspace ID', 100)) };
     });
   }
+  private tapConfig(value: unknown, allowDisable = false): WorkspaceTapConfig | null | undefined {
+    if (value === undefined) return undefined;
+    if (value === true) return {};
+    if (value === false || value === null) {
+      if (allowDisable) return null;
+      throw new Error('tap is true or {config?,filter?,stage?,precheck?,precheckStage?,jobs?,buildDir?,noCache?,timeoutMs?}');
+    }
+    if (typeof value !== 'object' || Array.isArray(value)) {
+      throw new Error('tap is true or {config?,filter?,stage?,precheck?,precheckStage?,jobs?,buildDir?,noCache?,timeoutMs?}');
+    }
+    const item = value as Record<string, unknown>;
+    const allowedKeys = ['config', 'filter', 'stage', 'precheck', 'precheckStage', 'jobs', 'buildDir', 'noCache', 'timeoutMs'];
+    if (Object.keys(item).some(key => !allowedKeys.includes(key))) {
+      throw new Error(`Unsupported tap option; allowed: ${allowedKeys.join(', ')}`);
+    }
+    const out: WorkspaceTapConfig = {};
+    if (item.config !== undefined) {
+      const config = scriptText(item.config, 'tap config path', 400);
+      if (config.startsWith('/') || config.split('/').includes('..')) throw new Error('tap.config must be relative to the repository root');
+      out.config = config;
+    }
+    if (item.filter !== undefined) out.filter = scriptText(item.filter, 'tap filter', 400);
+    if (item.stage !== undefined) {
+      const stage = scriptText(item.stage, 'tap stage', 64);
+      if (!/^[a-zA-Z0-9._-]+$/.test(stage)) throw new Error('Invalid tap.stage');
+      out.stage = stage;
+    }
+    if (item.precheckStage !== undefined) {
+      const precheckStage = scriptText(item.precheckStage, 'tap precheckStage', 64);
+      if (!/^[a-zA-Z0-9._-]+$/.test(precheckStage)) throw new Error('Invalid tap.precheckStage');
+      out.precheckStage = precheckStage;
+    }
+    if (item.precheck !== undefined) {
+      if (typeof item.precheck !== 'boolean') throw new Error('tap.precheck must be boolean');
+      out.precheck = item.precheck;
+    }
+    if (item.jobs !== undefined) out.jobs = boundedInteger(item.jobs, 4, 1, 64);
+    if (item.buildDir !== undefined) {
+      const buildDir = scriptText(item.buildDir, 'tap buildDir', 400);
+      if (!isAbsolute(buildDir)) throw new Error('tap.buildDir must be an absolute path');
+      out.buildDir = buildDir;
+    }
+    if (item.noCache !== undefined) {
+      if (typeof item.noCache !== 'boolean') throw new Error('tap.noCache must be boolean');
+      out.noCache = item.noCache;
+    }
+    if (item.timeoutMs !== undefined) out.timeoutMs = boundedInteger(item.timeoutMs, CHECK_TIMEOUT_DEFAULT_MS, 100, CHECK_TIMEOUT_MAX_MS);
+    return out;
+  }
+  /** `giv tap` runs over givd FUSE workspaces and Constructive Trace metadata, so non-giv backends are refused explicitly. */
+  private requireGivForTap(ws: Pick<WorkspaceBinding, 'id' | 'isolation'>, context: string, requireTrain = true): void {
+    if (ws.isolation !== 'giv') {
+      throw new Error(`${context} requires isolation: "giv" workspaces (workspace ${ws.id} uses "${ws.isolation ?? 'worktree'}")`);
+    }
+    if (requireTrain && !this.trainGiv(ws)) {
+      throw new Error(`${context} requires a giv landing train (unset WORKFLOW_TRAIN_WORKTREE_ROOT or disable tap)`);
+    }
+  }
+  private checkDigest(landing: Pick<WorkspaceLanding, 'commands' | 'tap'>): string {
+    return workflowDigest(landing.tap ? { commands: landing.commands, tap: landing.tap } : landing.commands);
+  }
+  private runTap(owner: WsfsOwner, tap: WorkspaceTapConfig, snapshotId: string, signal: AbortSignal, deadlineAt: number, stageOverride?: string): Promise<{ report?: WorkspaceTapReport; command: WorkspaceChecks['commands'][number] }> {
+    const timeoutMs = Math.max(1, Math.min(tap.timeoutMs ?? CHECK_TIMEOUT_DEFAULT_MS, deadlineAt - Date.now()));
+    return this.givMounts.tapRun(owner, { ...tap, ...(stageOverride !== undefined ? { stage: stageOverride } : {}), snapshotId }, signal, timeoutMs, checkEnv());
+  }
   private commands(value: unknown): WorkspaceCommands {
     if (!Array.isArray(value) || !value.length || value.length > 4) throw new Error('Checks require 1–4 foreground commands');
     return value.map(raw => {
@@ -1312,9 +1381,10 @@ export class WorkflowWorkspaces {
   }
   private effective(base: WorkspaceLanding, over: LandingOverride): WorkspaceLanding {
     const precheck = over.precheck ? over.precheck.length ? over.precheck : undefined : base.precheck;
+    const tap = over.tap === null ? undefined : over.tap ?? base.tap;
     const protect = [...base.protect ?? [], ...over.protect ?? []];
     return { targetRef: base.targetRef, commands: over.commands ?? base.commands, ...(precheck ? { precheck } : {}),
-      ...(protect.length ? { protect } : {}), batch: over.batch ?? base.batch };
+      ...(tap ? { tap } : {}), ...(protect.length ? { protect } : {}), batch: over.batch ?? base.batch };
   }
   /**
    * Submits the commits of a member's worktree to the landing queue. Called by the task running in that worktree. The
@@ -1344,6 +1414,7 @@ export class WorkflowWorkspaces {
     const ws = await this.binding(ctx.state.root, workflow, input.workspace, signal);
     if (ws.kind !== 'task') throw new Error('Only task workspaces can be landed');
     if (ws.busy?.taskId !== input.taskId) throw new Error('Landing requires the task that is running in this worktree');
+    if (landing.tap) this.requireGivForTap(ws, 'Landing tap checks');
     const { targetRef } = landing;
     const before = await this.clean(ws, signal);
     const givTrain = ws.isolation === 'giv' && this.trainGiv(ws);
@@ -1402,26 +1473,42 @@ export class WorkflowWorkspaces {
       if (count) return { status: 'rejected', targetRef, targetCommit, files,
         reason: `${count} changed path(s) are protected from this worktree; resubmit commits that leave them as they are on the landing branch` };
     }
-    if (landing.precheck) {
+    const runTapPrecheck = Boolean(landing.tap && landing.tap.precheck !== false);
+    if (landing.precheck?.length || runTapPrecheck) {
       if (at !== head) { await this.reset(ws, head, signal); at = head; }
       const givSnap = ws.isolation === 'giv' ? await this.givMounts.checkEnvFor(ws, signal, 'precheck') : undefined;
       const precheckBegan = Date.now();
-      const commands = tail(await this.run(ws.path, landing.precheck, signal, ctx.state.deadlineAt, givSnap?.env));
+      const rawResults: WorkspaceChecks['commands'] = [];
+      let expectedCommands = 0;
+      if (runTapPrecheck && landing.tap && givSnap) {
+        expectedCommands++;
+        const tapStage = landing.tap.precheckStage ?? landing.tap.stage ?? 'presubmit';
+        const tapRes = await this.runTap(ws, landing.tap, givSnap.snapshotId, signal, ctx.state.deadlineAt, tapStage);
+        rawResults.push(tapRes.command);
+      }
+      if ((!rawResults.length || rawResults.every(result => !result.code)) && landing.precheck?.length) {
+        expectedCommands += landing.precheck.length;
+        rawResults.push(...await this.run(ws.path, landing.precheck, signal, ctx.state.deadlineAt, givSnap?.env));
+      }
+      const commands = tail(rawResults);
       const failed = { status: 'check_failed' as const, targetRef, targetCommit, headCommit: head, commands };
       const blocked = precheckBlocked(commands);
+      const precheckTarget = runTapPrecheck
+        ? `precheck:${workflowDigest({ precheck: landing.precheck ?? [], tap: landing.tap }).slice(0, 16)}`
+        : `precheck:${workflowDigest(landing.precheck!).slice(0, 16)}`;
       const recordPrecheckObs = async (status: 'pass' | 'fail') => {
         if (!givSnap || this.closed) return;
         await this.givMounts.obsRecord(ws, {
           snapshot: givSnap.snapshotId,
           tree: givSnap.treeOid,
-          target: `precheck:${workflowDigest(landing.precheck!).slice(0, 16)}`,
+          target: precheckTarget,
           status,
           durationMs: Date.now() - precheckBegan,
-          meta: { phase: 'precheck', workspace: ws.id, head },
+          meta: { phase: 'precheck', workspace: ws.id, head, ...(runTapPrecheck ? { tap: true } : {}) },
         }, this.stopping.signal).catch(() => undefined);
       };
       if (blocked) return { ...failed, reason: blocked };
-      if (commands.length !== landing.precheck.length || commands.some(result => result.code)) {
+      if (commands.length !== expectedCommands || commands.some(result => result.code)) {
         await recordPrecheckObs('fail');
         return failed;
       }
@@ -1536,6 +1623,7 @@ export class WorkflowWorkspaces {
     const holding = await this.holding(workflow, ctx.state.root, input.commit, signal);
     if (!holding) throw new Error(`No repository of this workflow has the commit ${input.commit}: it must be in the repository the members' worktrees are of`);
     const { ws, head } = holding, { targetRef } = landing;
+    if (landing.tap) this.requireGivForTap(ws, 'Landing tap checks');
     const branch = await this.refHead(ws.repository, targetRef, signal) ?? ws.baseCommit;
     if (!(await this.git(ws.repository, ['merge-base', '--is-ancestor', head, branch], signal, true)).code) return { status: 'landed', targetRef, headCommit: branch, commits: 0 };
     const base = (await this.git(ws.repository, ['merge-base', branch, head], signal, true)).stdout.trim();
@@ -1934,7 +2022,7 @@ export class WorkflowWorkspaces {
     if (!first) return () => {};
     let usual: number | undefined;
     // Like the ledger it reads, the watch is no part of the landing: a train runs whether or not it can be set.
-    try { const landing = this.landing(first.ws.workflowId); usual = landing && this.usualCheckMs(first.ws, landing.commands); } catch { /* nothing to measure by */ }
+    try { const landing = this.landing(first.ws.workflowId); usual = landing && this.usualCheckMs(first.ws, landing); } catch { /* nothing to measure by */ }
     const after = usual === undefined ? this.timing.stallWaitMs : Math.max(usual * this.timing.slowCheckFactor, usual + this.timing.slowCheckExtraMs);
     const began = Date.now();
     const timer = setTimeout(() => {
@@ -2033,10 +2121,21 @@ export class WorkflowWorkspaces {
     await this.park(ws, path, current, signal);
     const commands = [...landing.precheck ?? [], ...landing.commands];
     const trainIsGiv = this.trainGiv(ws);
+    if (landing.tap) this.requireGivForTap(ws, 'Landing tap checks');
     const givSnap = trainIsGiv ? await this.givMounts.checkEnvFor(this.trainOwner(ws), signal, 'vet') : undefined;
-    const results = await this.run(path, commands, signal, deadlineAt, givSnap?.env);
+    const results: WorkspaceChecks['commands'] = [];
+    let expectedCommands = 0;
+    if (landing.tap && givSnap) {
+      expectedCommands++;
+      const tapRes = await this.runTap(this.trainOwner(ws), landing.tap, givSnap.snapshotId, signal, deadlineAt);
+      results.push(tapRes.command);
+    }
+    if ((!results.length || results.every(result => !result.code)) && commands.length) {
+      expectedCommands += commands.length;
+      results.push(...await this.run(path, commands, signal, deadlineAt, givSnap?.env));
+    }
     const failed = results.find(result => result.code);
-    if (failed || results.length !== commands.length) {
+    if (failed || results.length !== expectedCommands) {
       return halt(`the outside commits fail the landing checks (${failed ? `${failed.argv.join(' ').slice(0, 200)} exited ${failed.code}: ${(failed.stderr || failed.stdout).trim().slice(-600)}` : 'the checks did not finish'})`);
     }
     const count = (await this.git(ws.repository, ['rev-list', '--count', `${known.head}..${current}`], signal)).stdout.trim();
@@ -2079,7 +2178,7 @@ export class WorkflowWorkspaces {
     const { stack, held } = run, heads = [start], again = new Set<Candidate>();
     // What applies to the branch and not on top of the submissions before it, with how many of them it stood on.
     const clashed = new Map<Candidate, { below: number; detail: string }>();
-    run.base = expected; run.checked = workflowDigest(landing.commands);
+    run.base = expected; run.checked = this.checkDigest(landing);
     for (const candidate of batch) {
       // Withdrawn since the train took it from the queue.
       if (candidate.settled) continue;
@@ -2148,18 +2247,34 @@ export class WorkflowWorkspaces {
         // A withdrawal stops the commands that run; what Git does around them is left to finish.
         // Commits no worktree prechecked pass the precheck here.
         const checks = landing.precheck && stack.slice(0, count).some(candidate => candidate.unchecked) ? [...landing.precheck, ...landing.commands] : landing.commands;
+        if (landing.tap) this.requireGivForTap(ws, 'Landing tap checks');
         const givSnap = trainIsGiv ? await this.givTrainCall(() => this.givMounts.checkEnvFor(this.trainOwner(ws), signal, 'train')) : undefined;
-        const commands = tail(await this.run(path, checks, AbortSignal.any([signal, run.stop.signal]), deadlineAt, givSnap?.env));
-        const checksOk = commands.length === checks.length && commands.every(result => !result.code);
+        const runSignal = AbortSignal.any([signal, run.stop.signal]);
+        const rawResults: WorkspaceChecks['commands'] = [];
+        let expectedCommands = 0;
+        if (landing.tap && givSnap) {
+          expectedCommands++;
+          const tapRes = await this.runTap(this.trainOwner(ws), landing.tap, givSnap.snapshotId, runSignal, deadlineAt);
+          rawResults.push(tapRes.command);
+        }
+        if ((!rawResults.length || rawResults.every(result => !result.code)) && checks.length) {
+          expectedCommands += checks.length;
+          rawResults.push(...await this.run(path, checks, runSignal, deadlineAt, givSnap?.env));
+        }
+        const commands = tail(rawResults);
+        const checksOk = commands.length === expectedCommands && commands.every(result => !result.code);
+        const trainTarget = landing.tap
+          ? `train:${workflowDigest({ checks, tap: landing.tap }).slice(0, 16)}`
+          : `train:${workflowDigest(checks).slice(0, 16)}`;
         const recordTrainObs = async (status: 'pass' | 'fail') => {
           if (!givSnap || this.closed || signal.aborted || run.stop.signal.aborted) return;
           await this.givMounts.obsRecord(this.trainOwner(ws), {
             snapshot: givSnap.snapshotId,
             tree: givSnap.treeOid,
-            target: `train:${workflowDigest(checks).slice(0, 16)}`,
+            target: trainTarget,
             status,
             durationMs: Date.now() - began,
-            meta: { phase: 'train', submissions: count, headCommit: commit },
+            meta: { phase: 'train', submissions: count, headCommit: commit, ...(landing.tap ? { tap: true } : {}) },
           }, this.stopping.signal).catch(() => undefined);
         };
         if (!checksOk) {
@@ -2323,8 +2438,8 @@ export class WorkflowWorkspaces {
    * How long a run of the checks that passed usually takes in this repository: the median of the latest such runs
    * under the same commands, those of the train that runs included, once there are enough of them to say.
    */
-  private usualCheckMs(ws: Pick<WorkspaceBinding, 'workflowId' | 'repository'>, commands: WorkspaceCommands, run?: TrainRun): number | undefined {
-    const checked = workflowDigest(commands);
+  private usualCheckMs(ws: Pick<WorkspaceBinding, 'workflowId' | 'repository'>, landing: Pick<WorkspaceLanding, 'commands' | 'tap'>, run?: TrainRun): number | undefined {
+    const checked = this.checkDigest(landing);
     let past: ReturnType<WorkflowWorkspaces['ledger']> = [];
     // The ledger is a record of the landing: a train does not stop because it cannot be read.
     try { past = this.ledger(ws.workflowId, TRAIN_USUAL_CHECKS, ws.repository); } catch { /* nothing to compare with */ }
@@ -2339,7 +2454,7 @@ export class WorkflowWorkspaces {
    * holds up the whole queue. Returns what ends the watch and says whether the run was reported.
    */
   private timed(landing: WorkspaceLanding, ws: WorkspaceBinding, run: TrainRun, count: number): () => boolean {
-    const usual = this.usualCheckMs(ws, landing.commands, run);
+    const usual = this.usualCheckMs(ws, landing, run);
     if (usual === undefined) return () => false;
     const after = Math.max(usual * this.timing.slowCheckFactor, usual + this.timing.slowCheckExtraMs);
     let slow = false;
@@ -2351,7 +2466,7 @@ export class WorkflowWorkspaces {
       // have stopped before it got to the slow part.
       const usualUpTo = Math.max(0, ...run.probes.filter(probe => probe.passed && !probe.slow && probe.submissions < count).map(probe => probe.submissions));
       const suspects = run.stack.slice(usualUpTo, count);
-      const limit = Math.max(...landing.commands.map(command => command.timeoutMs));
+      const limit = Math.max(...landing.commands.map(command => command.timeoutMs), ...(landing.tap ? [landing.tap.timeoutMs ?? CHECK_TIMEOUT_DEFAULT_MS] : []));
       const notice = `落地列车（${ws.repository}）的一次检查已经跑了 ${span(after)}，近期通过的检查通常 ${span(usual)}。这次检查的是本班前 ${count} 笔提交叠在一起的结果`
         + (usualUpTo ? `；本班在前 ${usualUpTo} 笔上的检查通过且用时正常，拖慢它的在第 ${usualUpTo + 1}${count > usualUpTo + 1 ? `–${count}` : ''} 笔里` : '')
         + `：${suspects.slice(0, 8).map(named).join('、')}${suspects.length > 8 ? ` 等 ${suspects.length} 笔` : ''}。`
@@ -2575,7 +2690,7 @@ export class WorkflowWorkspaces {
   }
   private async configureInner(ctx: WorkspaceContext, input: Record<string, unknown>): Promise<LandingChange> {
     const workflow = ctx.state.workflowId, { signal } = this.stopping;
-    if (Object.keys(input).some(key => !['checks', 'precheck', 'protect', 'batch', 'reset', 'branch', 'trains'].includes(key))) throw new Error('Unsupported configure_landing option');
+    if (Object.keys(input).some(key => !['checks', 'precheck', 'tap', 'protect', 'batch', 'reset', 'branch', 'trains'].includes(key))) throw new Error('Unsupported configure_landing option');
     const trains = input.trains === undefined ? undefined : boundedInteger(input.trains, 16, 1, 100);
     if (input.reset !== undefined && input.reset !== true) throw new Error('reset is true or left out');
     if (input.branch !== undefined && input.branch !== 'restore' && input.branch !== 'adopt') throw new Error('branch is "restore" or "adopt"');
@@ -2583,13 +2698,18 @@ export class WorkflowWorkspaces {
     if (!base) throw new Error('Landing is not configured; the script calls configureLanding first');
     const empty = (value: unknown) => Array.isArray(value) && !value.length;
     const stored = this.record<LandingOverride>(workflow, LANDING_OVERRIDE) ?? {};
+    const parsedTap = input.tap === undefined ? undefined : this.tapConfig(input.tap, true);
     const next: LandingOverride = { ...(input.reset ? {} : stored),
-      ...(input.checks === undefined ? {} : { commands: this.commands(input.checks) }),
+      ...(input.checks === undefined ? {} : { commands: empty(input.checks) ? [] : this.commands(input.checks) }),
       ...(input.precheck === undefined ? {} : { precheck: empty(input.precheck) ? [] : this.commands(input.precheck) }),
+      ...(parsedTap === undefined ? {} : { tap: parsedTap }),
       ...(input.protect === undefined ? {} : { protect: empty(input.protect) ? [] : this.protect(input.protect)! }),
       ...(input.batch === undefined ? {} : { batch: boundedInteger(input.batch, 16, 1, 64) }) };
     if (!next.protect?.length) delete next.protect;
     const repos = this.landingRepositories(workflow, ctx.state.root);
+    const current = this.effective(base, stored), wanted = this.effective(base, next);
+    if (!wanted.commands.length && !wanted.tap) throw new Error('Checks require 1–4 foreground commands or tap configuration');
+    if (wanted.tap) for (const ws of repos) this.requireGivForTap(ws, 'configure_landing tap');
     const settled: NonNullable<LandingChange['settled']> = [];
     if (input.branch) for (const ws of repos) {
       const outcome = await this.exclusive(this.trainKey(ws), 'branch', () => this.settle(ws, base.targetRef, input.branch as 'restore' | 'adopt', signal));
@@ -2597,17 +2717,18 @@ export class WorkflowWorkspaces {
     }
     // A train that waits for the branch to be settled looks at it again now.
     if (settled.length) for (const ws of repos) this.trains.get(this.trainKey(ws))?.wake?.();
-    const current = this.effective(base, stored), wanted = this.effective(base, next);
     const differs = (a: unknown, b: unknown) => workflowDigest(a ?? null) !== workflowDigest(b ?? null);
     const changed = differs(current, wanted) || differs(stored, next);
-    // Only commands the branch has not been held to are tried on it.
+    // Only commands / tap settings the branch has not been held to are tried on it.
     const fresh = [...(wanted.precheck && differs(wanted.precheck, current.precheck) ? wanted.precheck : []), ...(differs(wanted.commands, current.commands) ? wanted.commands : [])];
+    const freshTap = wanted.tap && differs(wanted.tap, current.tap) ? wanted.tap : undefined;
     // Every train of the workflow waits while the commands are tried, so none lands under the old ones meanwhile.
     const apply = (index: number): Promise<LandingRefusal | undefined> => {
       if (index === repos.length) { if (changed) this.put(workflow, LANDING_OVERRIDE, 'landing-override', next); return Promise.resolve(undefined); }
-      if (!fresh.length) return apply(index + 1);
-      return this.exclusive(this.trainKey(repos[index]!), 'new checks', async () => await this.tryOn(repos[index]!, base.targetRef, fresh, ctx.state.deadlineAt, signal) ?? apply(index + 1),
-        fresh.map(command => command.argv.join(' ').slice(0, 160)).join('；').slice(0, 480));
+      if (!fresh.length && !freshTap) return apply(index + 1);
+      const detail = [...(freshTap ? [`giv tap run${freshTap.stage ? ` --stage ${freshTap.stage}` : ''}${freshTap.filter ? ` --filter ${freshTap.filter}` : ''}`] : []),
+        ...fresh.map(command => command.argv.join(' ').slice(0, 160))].join('；').slice(0, 480);
+      return this.exclusive(this.trainKey(repos[index]!), 'new checks', async () => await this.tryOn(repos[index]!, base.targetRef, fresh, freshTap, ctx.state.deadlineAt, signal) ?? apply(index + 1), detail);
     };
     const refused = changed ? await apply(0) : undefined;
     return { changed: changed && !refused, ...(refused ? { refused } : {}), ...(settled.length ? { settled } : {}),
@@ -2625,17 +2746,29 @@ export class WorkflowWorkspaces {
     }
     return [...repos.values()].sort((a, b) => a.commonDir < b.commonDir ? -1 : 1);
   }
-  /** Runs commands on the landing branch as it is, in the train's worktree; tells why the branch does not pass them. */
-  private async tryOn(ws: WorkspaceBinding, targetRef: string, commands: WorkspaceCommands, deadlineAt: number, signal: AbortSignal): Promise<LandingRefusal | undefined> {
+  /** Runs commands (and optional `giv tap`) on the landing branch as it is, in the train's worktree; tells why the branch does not pass them. */
+  private async tryOn(ws: WorkspaceBinding, targetRef: string, commands: WorkspaceCommands, tap: WorkspaceTapConfig | undefined, deadlineAt: number, signal: AbortSignal): Promise<LandingRefusal | undefined> {
     const head = await this.refHead(ws.repository, targetRef, signal);
     if (!head) return undefined;
+    if (tap) this.requireGivForTap(ws, 'configure_landing tap');
     const path = await this.trainWorktree(ws, signal);
     await this.park(ws, path, head, signal);
     const trainIsGiv = this.trainGiv(ws);
     const givSnap = trainIsGiv ? await this.givMounts.checkEnvFor(this.trainOwner(ws), signal, 'try') : undefined;
-    const results = tail(await this.run(path, commands, signal, deadlineAt, givSnap?.env));
+    const rawResults: WorkspaceChecks['commands'] = [];
+    let expectedCommands = 0;
+    if (tap && givSnap) {
+      expectedCommands++;
+      const tapRes = await this.runTap(this.trainOwner(ws), tap, givSnap.snapshotId, signal, deadlineAt);
+      rawResults.push(tapRes.command);
+    }
+    if ((!rawResults.length || rawResults.every(result => !result.code)) && commands.length) {
+      expectedCommands += commands.length;
+      rawResults.push(...await this.run(path, commands, signal, deadlineAt, givSnap?.env));
+    }
+    const results = tail(rawResults);
     const refusal = (reason: string) => ({ repository: ws.repository, headCommit: head, reason, commands: results });
-    if (results.length !== commands.length || results.some(result => result.code)) return refusal('The landing branch fails these commands as it is, so every submission would be blamed for it. Nothing was changed: land the repair under the current checks first, then change them.');
+    if (results.length !== expectedCommands || results.some(result => result.code)) return refusal('The landing branch fails these commands as it is, so every submission would be blamed for it. Nothing was changed: land the repair under the current checks first, then change them.');
     const dirty = trainIsGiv ? (await this.givMounts.status(this.trainOwner(ws), signal)).entries.length : (await this.status(path, signal)).count;
     if (dirty) return refusal('The commands left uncommitted or untracked files in the worktree; every landing would fail for that. Nothing was changed.');
     return undefined;
@@ -2665,7 +2798,7 @@ export class WorkflowWorkspaces {
       const head = await this.refHead(ws.repository, landing.targetRef, signal);
       const known = this.vouched(ws, landing.targetRef, head);
       const train = this.trains.get(this.trainKey(ws)), held = this.worktreeUse(this.trainKey(ws));
-      const usual = this.usualCheckMs(ws, landing.commands, train?.current), seconds = (ms: number) => Math.round(ms / 1000);
+      const usual = this.usualCheckMs(ws, landing, train?.current), seconds = (ms: number) => Math.round(ms / 1000);
       const recent = this.ledger(ws.workflowId, 5, ws.repository).map(past => {
         const back = past.submissions.filter(entry => !['landed', 'next'].includes(entry.outcome));
         return { since: past.since, seconds: seconds(past.ms), submissions: past.submissions.length, landed: past.submissions.filter(entry => entry.outcome === 'landed').length, outcome: past.outcome,
@@ -2680,30 +2813,55 @@ export class WorkflowWorkspaces {
         ...(held ? { worktree: { ...held, seconds: seconds(Date.now() - held.since) } } : {}),
         ...(usual === undefined ? {} : { usualCheckSeconds: seconds(usual) }), ...(recent.length ? { recent } : {}) });
     }
-    const names: Record<keyof LandingOverride, string> = { commands: 'checks', precheck: 'precheck', protect: 'protect', batch: 'batch' };
-    return { targetRef: landing.targetRef, checks: landing.commands, ...(landing.precheck ? { precheck: landing.precheck } : {}), ...(landing.protect ? { protect: landing.protect } : {}),
+    const names: Record<keyof LandingOverride, string> = { commands: 'checks', precheck: 'precheck', tap: 'tap', protect: 'protect', batch: 'batch' };
+    return { targetRef: landing.targetRef, checks: landing.commands, ...(landing.precheck ? { precheck: landing.precheck } : {}), ...(landing.tap ? { tap: landing.tap } : {}), ...(landing.protect ? { protect: landing.protect } : {}),
       batch: landing.batch, overridden: (Object.keys(names) as Array<keyof LandingOverride>).filter(key => over[key] !== undefined).map(key => names[key]), branches };
   }
 
-  private async check(ctx: WorkspaceContext, op: RecordRow, ws: WorkspaceBinding, value: unknown): Promise<WorkspaceChecks> {
-    const commands = this.commands(value);
+  private async tap(ctx: WorkspaceContext, ws: WorkspaceBinding, args: Record<string, unknown>): Promise<WorkspaceTapReport> {
+    this.requireGivForTap(ws, 'tapWorkspace', false);
+    const { workspace: _workspace, ...rest } = args;
+    const config = this.tapConfig(Object.keys(rest).length ? rest : true) ?? {};
+    const snap = await this.givMounts.snapshot(ws, ctx.signal, 'tap');
+    const { report, command } = await this.runTap(ws, config, snap.snapshotId, ctx.signal, ctx.state.deadlineAt);
+    if (!report) throw new Error(`giv tap failed (exit ${command.code}): ${(command.stderr || command.stdout).trim().slice(-1200)}`);
+    return report;
+  }
+
+  private async check(ctx: WorkspaceContext, op: RecordRow, ws: WorkspaceBinding, value: unknown, tapValue?: unknown): Promise<WorkspaceChecks> {
+    const tap = this.tapConfig(tapValue) ?? undefined;
+    if (tap) this.requireGivForTap(ws, 'checkWorkspace tap', false);
+    const emptyCommands = value === undefined || (Array.isArray(value) && !value.length);
+    const commands = tap && emptyCommands ? [] : this.commands(value);
     const pinned = await this.clean(ws, ctx.signal);
     const givSnap = ws.isolation === 'giv' ? await this.givMounts.checkEnvFor(ws, ctx.signal, 'check') : undefined;
     const began = Date.now();
-    const results = await this.run(ws.path, commands, ctx.signal, ctx.state.deadlineAt, givSnap?.env);
+    const results: WorkspaceChecks['commands'] = [];
+    let expectedCommands = 0;
+    let tapReport: WorkspaceTapReport | undefined;
+    if (tap && givSnap) {
+      expectedCommands++;
+      const tapRes = await this.runTap(ws, tap, givSnap.snapshotId, ctx.signal, ctx.state.deadlineAt);
+      tapReport = tapRes.report;
+      results.push(tapRes.command);
+    }
+    if ((!results.length || results.every(result => !result.code)) && commands.length) {
+      expectedCommands += commands.length;
+      results.push(...await this.run(ws.path, commands, ctx.signal, ctx.state.deadlineAt, givSnap?.env));
+    }
     const after = await this.clean(ws, ctx.signal);
-    const passed = results.length === commands.length && results.every(result => result.code === 0) && after.headCommit === pinned.headCommit && after.tree === pinned.tree;
+    const passed = results.length === expectedCommands && results.every(result => result.code === 0) && after.headCommit === pinned.headCommit && after.tree === pinned.tree;
     if (givSnap && !this.closed) {
       await this.givMounts.obsRecord(ws, {
         snapshot: givSnap.snapshotId,
         tree: givSnap.treeOid,
-        target: `check:${workflowDigest(commands).slice(0, 16)}`,
+        target: tap ? `check:${workflowDigest({ commands, tap }).slice(0, 16)}` : `check:${workflowDigest(commands).slice(0, 16)}`,
         status: passed ? 'pass' : 'fail',
         durationMs: Date.now() - began,
-        meta: { phase: 'check', workspace: ws.id, headCommit: pinned.headCommit },
+        meta: { phase: 'check', workspace: ws.id, headCommit: pinned.headCommit, ...(tap ? { tap: true } : {}) },
       }, this.stopping.signal).catch(() => undefined);
     }
-    return this.internal<WorkspaceChecks>(op, 'checks', 'checks', id => ({ id, workspaceId: ws.id, ...pinned, passed, commands: results }));
+    return this.internal<WorkspaceChecks>(op, 'checks', 'checks', id => ({ id, workspaceId: ws.id, ...pinned, passed, commands: results, ...(tapReport ? { tap: tapReport } : {}) }));
   }
 
   async close(): Promise<void> {
