@@ -434,7 +434,9 @@ fn append_records(path: &Path, recs: &[CommitPaths]) -> io::Result<u64> {
         let _ = file.set_len(orig_len);
         return Err(e);
     }
-    file.sync_data()?;
+    // `meta/path_index.jsonl` is a derivable secondary index with torn-tail truncation on open
+    // (authoritative durability lives in `ObjectStore` pack slabs + `events.jsonl`), so avoid
+    // per-commit `fsync` stalls on the hot commit/land path; `compact()` still calls `sync_all`.
     Ok(buf.len() as u64)
 }
 

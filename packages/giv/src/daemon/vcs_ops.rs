@@ -743,6 +743,25 @@ pub(crate) fn op_import_git(shared: &Shared, req: &Value) -> io::Result<Value> {
 }
 
 pub(crate) fn op_export_git(shared: &Shared, req: &Value) -> io::Result<Value> {
+    if let Some(obj) = req.as_object() {
+        const ALLOWED: &[&str] = &[
+            "op",
+            "token",
+            "git_path",
+            "objects_only",
+            "dst_ref",
+            "src_ref",
+            "commit",
+            "workspace",
+        ];
+        for key in obj.keys() {
+            if !ALLOWED.contains(&key.as_str()) {
+                return Err(bad(format!(
+                    "unknown parameter `{key}` for export_git (valid keys: git_path, src_ref, dst_ref, commit, workspace, objects_only)"
+                )));
+            }
+        }
+    }
     let git_path = PathBuf::from(req_str(req, "git_path")?);
     let objects_only = flag(req, "objects_only");
     let dst_ref = opt_str(req, "dst_ref").unwrap_or("refs/heads/main");

@@ -262,6 +262,20 @@ pub fn run_git_shim(args: &[String]) -> ! {
         );
     }
 
+    // Special case: `git clone` targeting any path outside the giv workspace (or a nested subdir)
+    // passes through to real git; only cloning directly onto `ws_root` itself is blocked.
+    if sub == "clone" {
+        let target_path = extract_clone_target(&eff_cwd, rest);
+        let canon = fs::canonicalize(&target_path).unwrap_or(target_path);
+        if canon != ws_root {
+            passthrough_real_git(args);
+        }
+        block_write(
+            "clone",
+            "a giv workspace is already managed by givd; do not clone directly into workspace root",
+        );
+    }
+
     let rel_prefix = fs::canonicalize(&eff_cwd)
         .ok()
         .and_then(|c| c.strip_prefix(&ws_root).ok().map(|p| p.to_string_lossy().into_owned()))
@@ -415,4 +429,102 @@ pub(super) fn resolve_git_common_dir(marker: &WorkspaceMarker) -> String {
         }
     }
     marker.repo.clone()
+}
+
+/// Resolves the target directory of `git clone [opts] <repo> [<dir>]` relative to `eff_cwd`.
+fn extract_clone_target(eff_cwd: &Path, rest: &[String]) -> PathBuf {
+    const VALUE_FLAGS: &[&str] = &[
+        "-o",
+        "--origin",
+        "-b",
+        "--branch",
+        "-u",
+        "--upload-pack",
+        "--template",
+        "--reference",
+        "--reference-if-able",
+        "--separate-git-dir",
+        "--depth",
+        "--shallow-since",
+        "--shallow-exclude",
+        "-c",
+        "--config",
+        "--server-option",
+        "-j",
+        "--jobs",
+        "--filter",
+        "--bundle-uri",
+        "--revision",
+    ];
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut j = 0;
+    let mut after_dd = false;
+    while j < rest.len() {
+        let a = rest[j].as_str();
+        if after_dd {
+            positionals.push(a);
+            j += 1;
+            continue;
+        }
+        if a == "--" {
+            after_dd = true;
+            j += 1;
+            continue;
+        }
+        if VALUE_FLAGS.contains(&a) {
+            j += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            j += 1;
+            continue;
+        }
+        positionals.push(a);
+        j += 1;
+    }
+    if let Some(dir) = positionals.get(1) {
+        let p = Path::new(dir);
+        return if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            eff_cwd.join(p)
+        };
+    }
+    if let Some(repo) = positionals.first() {
+        let trimmed = repo.trim_end_matches('/');
+        let base = trimmed
+            .rsplit(|c| c == '/' || c == ':')
+            .next()
+            .unwrap_or(trimmed);
+        let name = base.strip_suffix(".git").unwrap_or(base);
+        if !name.is_empty() && name != "." && name != ".." {
+            return eff_cwd.join(name);
+        }
+    }
+    eff_cwd.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_clone_target_handles_explicit_implicit_and_root_paths() {
+        let ws = Path::new("/mnt/repo/main");
+        assert_eq!(
+            extract_clone_target(
+                ws,
+                &["-b".into(), "dev".into(), "https://example.com/foo.git".into(), "/tmp/out".into()]
+            ),
+            PathBuf::from("/tmp/out")
+        );
+        assert_eq!(
+            extract_clone_target(ws, &["--depth".into(), "1".into(), "git@host:org/bar.git".into()]),
+            PathBuf::from("/mnt/repo/main/bar")
+        );
+        assert_eq!(
+            extract_clone_target(ws, &["/tmp/bare.git".into(), ".".into()]),
+            PathBuf::from("/mnt/repo/main/.")
+        );
+    }
 }

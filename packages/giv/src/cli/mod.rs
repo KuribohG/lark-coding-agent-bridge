@@ -108,6 +108,9 @@ pub(crate) fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
 
+const GLOBAL_VALUE_FLAGS: &[&str] = &["--control", "--ws", "--workspace", "--token"];
+const HOISTABLE_GLOBAL_FLAGS: &[&str] = &["--control", "--ws", "--workspace", "--token", "--repo", "--state"];
+
 pub(crate) fn positional(args: &[String], value_flags: &[&str]) -> Vec<String> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -124,11 +127,14 @@ pub(crate) fn positional(args: &[String], value_flags: &[&str]) -> Vec<String> {
             i += 1;
             continue;
         }
-        if value_flags.contains(&a) {
+        if value_flags.contains(&a) || GLOBAL_VALUE_FLAGS.contains(&a) {
             i += 2;
             continue;
         }
-        if value_flags.iter().any(|f| a.starts_with(&format!("{f}="))) || a.starts_with('-') {
+        if value_flags.iter().any(|f| a.starts_with(&format!("{f}=")))
+            || GLOBAL_VALUE_FLAGS.iter().any(|f| a.starts_with(&format!("{f}=")))
+            || a.starts_with('-')
+        {
             i += 1;
             continue;
         }
@@ -148,7 +154,9 @@ pub(crate) struct Ctx {
 
 pub(crate) fn discover_ctx(args: &[String]) -> Ctx {
     let opt_sock = get_opt(args, "--control").map(PathBuf::from);
-    let opt_ws = get_opt(args, "--ws").map(str::to_string);
+    let opt_ws = get_opt(args, "--ws")
+        .or_else(|| get_opt(args, "--workspace"))
+        .map(str::to_string);
     let opt_token = get_opt(args, "--token").map(str::to_string);
     if let Some(s) = opt_sock {
         return Ctx {
@@ -197,12 +205,133 @@ pub(crate) fn rpc_call_ctx(ctx: &Ctx, mut req: Value) -> std::io::Result<Value> 
     rpc_call(&ctx.sock, &req)
 }
 
+/// Extracts leading global options (e.g. `giv --control <sock> --ws <name> commit ...`) and
+/// reinserts them right before `--` (or at the end of subcommand args) so global flags work
+/// identically whether placed before or after the subcommand.
+fn normalize_cli_args(args: &[String]) -> (String, Vec<String>) {
+    if args.is_empty() {
+        return ("--help".into(), Vec::new());
+    }
+    if args[0] == "git-shim" {
+        return ("git-shim".into(), args[1..].to_vec());
+    }
+    let mut hoisted: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if HOISTABLE_GLOBAL_FLAGS.contains(&a) {
+            if let Some(val) = args.get(i + 1) {
+                hoisted.push(args[i].clone());
+                hoisted.push(val.clone());
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        if HOISTABLE_GLOBAL_FLAGS.iter().any(|f| a.starts_with(&format!("{f}="))) {
+            hoisted.push(args[i].clone());
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    if i >= args.len() {
+        return ("--help".into(), Vec::new());
+    }
+    let cmd = args[i].clone();
+    let tail = &args[i + 1..];
+    if hoisted.is_empty() {
+        return (cmd, tail.to_vec());
+    }
+    let mut rest = Vec::with_capacity(tail.len() + hoisted.len());
+    if let Some(dd_pos) = tail.iter().position(|s| s == "--") {
+        rest.extend_from_slice(&tail[..dd_pos]);
+        rest.extend(hoisted);
+        rest.extend_from_slice(&tail[dd_pos..]);
+    } else {
+        rest.extend_from_slice(tail);
+        rest.extend(hoisted);
+    }
+    (cmd, rest)
+}
+
+fn wants_help(args: &[String]) -> bool {
+    for a in args {
+        if a == "--" {
+            break;
+        }
+        if a == "-h" || a == "--help" {
+            return true;
+        }
+    }
+    false
+}
+
+fn subcommand_help(cmd: &str) -> Option<String> {
+    let canonical = match cmd {
+        "stage" => "add",
+        "unstage" => "reset",
+        other => other,
+    };
+    let needle = format!("giv {canonical}");
+    let matched: Vec<&str> = USAGE
+        .lines()
+        .filter(|line| {
+            let t = line.trim_start();
+            t.starts_with(&needle)
+                && t.as_bytes()
+                    .get(needle.len())
+                    .is_none_or(|b| matches!(b, b' ' | b'|'))
+        })
+        .collect();
+    if matched.is_empty() {
+        return None;
+    }
+    let mut out = String::from("usage:\n");
+    for line in matched {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str("\nglobal options (accepted before or after subcommand):\n");
+    out.push_str("  --control <socket>   daemon admin/worker Unix socket (default: auto-discover via .giv-ws or $GIV_CONTROL)\n");
+    out.push_str("  --ws|--workspace <n> target workspace name (default: auto-discover via .giv-ws or $GIV_WORKSPACE)\n");
+    out.push_str("  --token <tok>        workspace capability token (or $GIV_TOKEN)\n");
+    if canonical == "ctl" {
+        out.push_str("\ncommon ctl ops:\n");
+        out.push_str("  stat, ws_list, ws_create name=<n> [base=<rev>] [human=true|false], ws_remove name=<n>\n");
+        out.push_str("  export_git git_path=<path> [src_ref=<ref>|commit=<rev>] [dst_ref=<ref>] [objects_only=true]\n");
+        out.push_str("  compact [gc=true] [grace_secs=<n>] [compact_meta=true], shutdown\n");
+    }
+    Some(out)
+}
+
 pub fn run(args: &[String]) {
-    let cmd = args.first().map(String::as_str).unwrap_or("--help");
-    let rest = if args.len() > 1 { &args[1..] } else { &[] };
+    let (cmd_owned, rest_owned) = normalize_cli_args(args);
+    let cmd = cmd_owned.as_str();
+    let rest: &[String] = &rest_owned;
+
+    if cmd == "help" {
+        if let Some(sub) = rest.first() {
+            if let Some(h) = subcommand_help(sub) {
+                print!("{h}");
+                return;
+            }
+        }
+        println!("{USAGE}");
+        return;
+    }
+    if matches!(cmd, "-h" | "--help") {
+        println!("{USAGE}");
+        return;
+    }
+    if cmd != "git-shim" && wants_help(rest) {
+        if let Some(h) = subcommand_help(cmd) {
+            print!("{h}");
+            return;
+        }
+    }
 
     match cmd {
-        "-h" | "--help" | "help" => println!("{USAGE}"),
         "git-shim" => git_shim::run_git_shim(rest),
 
         // Human daily commands & managed daemon UX
@@ -260,5 +389,46 @@ pub fn run(args: &[String]) {
         "undo" => ops::cmd_undo(rest),
         "stat" => ops::cmd_stat(rest),
         other => die(format!("unknown subcommand `{other}`\n{USAGE}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_hoists_global_flags_before_subcommand_and_preserves_double_dash() {
+        let args: Vec<String> = [
+            "--control",
+            "/tmp/a.sock",
+            "--workspace=w1",
+            "exec",
+            "--rev",
+            "main",
+            "--",
+            "echo",
+            "--help",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let (cmd, rest) = normalize_cli_args(&args);
+        assert_eq!(cmd, "exec");
+        assert_eq!(
+            rest,
+            vec!["--rev", "main", "--control", "/tmp/a.sock", "--workspace=w1", "--", "echo", "--help"]
+        );
+        assert!(!wants_help(&rest), "--help after -- belongs to child command");
+        assert_eq!(get_opt(&rest, "--control"), Some("/tmp/a.sock"));
+        assert_eq!(get_opt(&rest, "--workspace"), Some("w1"));
+    }
+
+    #[test]
+    fn subcommand_help_matches_plumbing_and_aliases() {
+        let h = subcommand_help("export-git").expect("export-git help");
+        assert!(h.contains("giv export-git --repo"));
+        let h2 = subcommand_help("ctl").expect("ctl help");
+        assert!(h2.contains("dst_ref=<ref>"));
+        assert!(subcommand_help("stage").is_some());
     }
 }

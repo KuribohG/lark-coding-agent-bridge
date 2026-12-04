@@ -418,6 +418,65 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
     format_diff_response(&shared.store, &diff_entries, Some(&override_new), mode)
 }
 
+fn format_diff_stat(rows: &[(String, usize, usize)]) -> String {
+    if rows.is_empty() {
+        return String::new();
+    }
+    let max_path = rows.iter().map(|(p, _, _)| p.len()).max().unwrap_or(0).min(56);
+    let max_chg = rows.iter().map(|(_, i, d)| i + d).max().unwrap_or(0);
+    let count_w = max_chg.to_string().len();
+    let max_graph = 80usize.saturating_sub(max_path + count_w + 6).clamp(10, 48);
+
+    let mut out = String::new();
+    let mut tot_ins = 0usize;
+    let mut tot_del = 0usize;
+    for (path, ins, del) in rows {
+        let chg = ins + del;
+        tot_ins += ins;
+        tot_del += del;
+        let (plus_n, minus_n) = if max_chg <= max_graph {
+            (*ins, *del)
+        } else {
+            let scaled = |n: usize| -> usize {
+                if n == 0 {
+                    0
+                } else {
+                    ((n * max_graph + max_chg / 2) / max_chg).max(1)
+                }
+            };
+            let mut p = scaled(*ins);
+            let mut m = scaled(*del);
+            if p + m > max_graph {
+                if p >= m && p > 1 {
+                    p = max_graph.saturating_sub(m).max(1);
+                } else if m > 1 {
+                    m = max_graph.saturating_sub(p).max(1);
+                }
+            }
+            (p, m)
+        };
+        let bar = format!("{}{}", "+".repeat(plus_n), "-".repeat(minus_n));
+        if bar.is_empty() {
+            out.push_str(&format!(" {path:<max_path$} | {chg:>count_w$}\n"));
+        } else {
+            out.push_str(&format!(" {path:<max_path$} | {chg:>count_w$} {bar}\n"));
+        }
+    }
+    let n = rows.len();
+    let files_word = if n == 1 { "file" } else { "files" };
+    out.push_str(&format!(" {n} {files_word} changed"));
+    if tot_ins > 0 {
+        let w = if tot_ins == 1 { "insertion" } else { "insertions" };
+        out.push_str(&format!(", {tot_ins} {w}(+)"));
+    }
+    if tot_del > 0 {
+        let w = if tot_del == 1 { "deletion" } else { "deletions" };
+        out.push_str(&format!(", {tot_del} {w}(-)"));
+    }
+    out.push('\n');
+    out
+}
+
 fn format_diff_response(
     store: &ObjectStore,
     entries: &[merge::TreeDiffEntry],
@@ -426,6 +485,7 @@ fn format_diff_response(
 ) -> io::Result<Value> {
     let mut text = String::new();
     let mut items = Vec::with_capacity(entries.len());
+    let mut stat_rows: Vec<(String, usize, usize)> = Vec::new();
 
     for e in entries {
         items.push(json!({ "status": e.status, "path": e.path }));
@@ -454,7 +514,7 @@ fn format_diff_response(
                 if mode == "numstat" {
                     text.push_str(&format!("{ins}\t{del}\t{}\n", e.path));
                 } else {
-                    text.push_str(&format!(" {} | {} +{} -{}\n", e.path, ins + del, ins, del));
+                    stat_rows.push((e.path.clone(), ins, del));
                 }
             }
             _ => {
@@ -473,6 +533,9 @@ fn format_diff_response(
                 text.push_str(&merge::unified_diff(&e.path, old_b.as_deref(), new_b.as_deref(), 3));
             }
         }
+    }
+    if mode == "stat" {
+        text = format_diff_stat(&stat_rows);
     }
 
     Ok(json!({
@@ -888,4 +951,26 @@ pub(crate) fn op_stat(shared: &Shared, is_worker: bool) -> io::Result<Value> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_diff_stat_matches_git_histogram_and_summary() {
+        let out = format_diff_stat(&[
+            ("a.rs".into(), 3, 1),
+            ("src/longer_file.rs".into(), 2, 0),
+        ]);
+        assert!(out.contains(" a.rs               | 4 +++-\n"), "{out}");
+        assert!(out.contains(" src/longer_file.rs | 2 ++\n"), "{out}");
+        assert!(out.contains(" 2 files changed, 5 insertions(+), 1 deletion(-)\n"), "{out}");
+
+        let large = format_diff_stat(&[("big.rs".into(), 400, 100)]);
+        assert!(large.contains(" big.rs | 500 "), "{large}");
+        assert!(large.contains('+'));
+        assert!(large.contains('-'));
+        assert!(large.contains(" 1 file changed, 400 insertions(+), 100 deletions(-)\n"), "{large}");
+    }
 }

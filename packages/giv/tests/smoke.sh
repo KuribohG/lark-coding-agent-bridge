@@ -1005,8 +1005,25 @@ S3_CHG="$("$GIV" commit --control "$TMP/p3.sock" --ws s3 -m "docs only" | python
 "$GIV" land "$S3_CHG" --control "$TMP/p3.sock" >/dev/null
 "$GIV" exec --repo "$TMP/p3.giv" --rev main --cache-target dir_a_test --inputs dir_a --skip-if-cached --json -- false | grep -q '"cached": true' || fail "subset obs cache should hit across unrelated docs edit"
 "$GIV" index-history --control "$TMP/p3.sock" main | grep -q '"indexed_commits":' || fail "index-history failed"
+
+# 5) Dogfood UX polish: global flags before subcommand, subcommand --help, strict export_git keys,
+#    git clone passthrough outside ws (blocked at ws root), and Git-style diff --stat bars.
+"$GIV" --control "$TMP/p3.sock" stat | grep -q '"writeback": true' || fail "leading --control flag failed"
+"$GIV" export-git --help | grep -q 'giv export-git --repo' || fail "subcommand --help failed"
+! "$GIV" ctl --control "$TMP/p3.sock" export_git git_path="$TMP/p3-repo" target_ref=refs/heads/oops >/dev/null 2>&1 || fail "export_git should reject unknown target_ref key"
+(cd "$TMP/p3.mnt/w1" && PATH="$TMP/shim:$PATH" GIV_REAL_GIT="$REAL_GIT" git clone -q "$TMP/p3-repo" "$TMP/p3-ext-clone") || fail "git clone to outside dir should pass through"
+[ -f "$TMP/p3-ext-clone/dir_a/sub/f1.txt" ] || fail "external git clone missing file"
+set +e
+(cd "$TMP/p3.mnt/w1" && PATH="$TMP/shim:$PATH" GIV_REAL_GIT="$REAL_GIT" git clone -q "$TMP/p3-repo" . >/dev/null 2>&1)
+RC_CLONE_ROOT=$?
+set -e
+assert_eq "$RC_CLONE_ROOT" "2" "git clone directly into giv ws root must exit 2"
+printf 'stat-line-1\nstat-line-2\n' >> "$TMP/p3.mnt/w1/dir_a/sub/f1.txt"
+STAT_OUT="$(cd "$TMP/p3.mnt/w1" && PATH="$TMP/shim:$PATH" GIV_REAL_GIT="$REAL_GIT" git diff --stat)"
+[[ "$STAT_OUT" == *"++"* && "$STAT_OUT" == *"1 file changed"* ]] || fail "git diff --stat missing +++/summary: $STAT_OUT"
+
 P3_STOP
-ok "Phase 3 stacked CLs (sync + land --stack), subset obs cache, and path-inverted history index verified"
+ok "Phase 3 stacked CLs (sync + land --stack), subset obs cache, path-inverted history index, and CLI/shim polish verified"
 
 echo ""
 echo "ALL $PASS SMOKE CHECKS PASSED!"
