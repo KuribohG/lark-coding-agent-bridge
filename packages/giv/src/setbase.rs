@@ -412,13 +412,21 @@ pub fn set_base(
         }
     }
 
+    let had_whites = !view.whites().is_empty();
+    let needs_overlay_mutation = !dropped.is_empty()
+        || !restored.is_empty()
+        || !candidate_empty_dirs.is_empty()
+        || (mode == SyncMode::Reset && had_whites);
+
     let pending = ws.dir.join("pending.json");
-    write_whole(
-        &pending,
-        serde_json::json!({ "base": to_commit.to_hex(), "root": new_root.to_hex(), "mode": mode.name() })
-            .to_string()
-            .as_bytes(),
-    )?;
+    if needs_overlay_mutation {
+        write_whole(
+            &pending,
+            serde_json::json!({ "base": to_commit.to_hex(), "root": new_root.to_hex(), "mode": mode.name() })
+                .to_string()
+                .as_bytes(),
+        )?;
+    }
 
     let moved_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -454,14 +462,24 @@ pub fn set_base(
         }
     }
 
-    if mode == SyncMode::Reset {
-        view.clear_whites();
-    } else {
+    let whites_changed = if mode == SyncMode::Reset {
+        if had_whites {
+            view.clear_whites();
+            true
+        } else {
+            false
+        }
+    } else if !restored.is_empty() {
         for p in &restored {
             view.remove_white(p);
         }
+        true
+    } else {
+        false
+    };
+    if whites_changed {
+        ws.rewrite_whites(&view)?;
     }
-    ws.rewrite_whites(&view)?;
 
     for (p, still) in &dropped {
         touched_files.push(natural(p));
@@ -490,7 +508,9 @@ pub fn set_base(
     view.root = new_root;
     view.generation += 1;
     ws.save(&view)?;
-    let _ = fs::remove_file(&pending);
+    if needs_overlay_mutation {
+        let _ = fs::remove_file(&pending);
+    }
 
     // Flush/clear pending dirty_mtime entries for this workspace slot and orphan retyped nodes
     // (and under FUSE_WRITEBACK_CACHE, EVERY content-changed node!) so the kernel never reuses

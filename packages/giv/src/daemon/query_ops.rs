@@ -418,6 +418,30 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
     format_diff_response(&shared.store, &diff_entries, Some(&override_new), mode)
 }
 
+fn format_diff_summary_line(n: usize, tot_ins: usize, tot_del: usize) -> String {
+    if n == 0 {
+        return String::new();
+    }
+    let files_word = if n == 1 { "file" } else { "files" };
+    let mut out = format!(" {n} {files_word} changed");
+    if tot_ins > 0 {
+        let w = if tot_ins == 1 { "insertion" } else { "insertions" };
+        out.push_str(&format!(", {tot_ins} {w}(+)"));
+    }
+    if tot_del > 0 {
+        let w = if tot_del == 1 { "deletion" } else { "deletions" };
+        out.push_str(&format!(", {tot_del} {w}(-)"));
+    }
+    out.push('\n');
+    out
+}
+
+fn format_diff_shortstat(rows: &[(String, usize, usize)]) -> String {
+    let tot_ins: usize = rows.iter().map(|(_, i, _)| *i).sum();
+    let tot_del: usize = rows.iter().map(|(_, _, d)| *d).sum();
+    format_diff_summary_line(rows.len(), tot_ins, tot_del)
+}
+
 fn format_diff_stat(rows: &[(String, usize, usize)]) -> String {
     if rows.is_empty() {
         return String::new();
@@ -462,18 +486,7 @@ fn format_diff_stat(rows: &[(String, usize, usize)]) -> String {
             out.push_str(&format!(" {path:<max_path$} | {chg:>count_w$} {bar}\n"));
         }
     }
-    let n = rows.len();
-    let files_word = if n == 1 { "file" } else { "files" };
-    out.push_str(&format!(" {n} {files_word} changed"));
-    if tot_ins > 0 {
-        let w = if tot_ins == 1 { "insertion" } else { "insertions" };
-        out.push_str(&format!(", {tot_ins} {w}(+)"));
-    }
-    if tot_del > 0 {
-        let w = if tot_del == 1 { "deletion" } else { "deletions" };
-        out.push_str(&format!(", {tot_del} {w}(-)"));
-    }
-    out.push('\n');
+    out.push_str(&format_diff_summary_line(rows.len(), tot_ins, tot_del));
     out
 }
 
@@ -497,7 +510,7 @@ fn format_diff_response(
             "name_status" => {
                 text.push_str(&format!("{}\t{}\n", e.status, e.path));
             }
-            "stat" | "numstat" => {
+            "stat" | "shortstat" | "numstat" => {
                 let old_b = match e.old_oid {
                     Some(o) => Some(store.blob(&o)?.to_vec()),
                     None => None,
@@ -536,6 +549,8 @@ fn format_diff_response(
     }
     if mode == "stat" {
         text = format_diff_stat(&stat_rows);
+    } else if mode == "shortstat" {
+        text = format_diff_shortstat(&stat_rows);
     }
 
     Ok(json!({
@@ -545,19 +560,85 @@ fn format_diff_response(
     }))
 }
 
+fn commit_committer_unix(committer: &str) -> i64 {
+    let mut parts = committer.rsplit(' ');
+    let _tz = parts.next();
+    parts.next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0)
+}
+
+fn compile_log_regex(pat: &str, ignore_case: bool) -> io::Result<regex::Regex> {
+    regex::RegexBuilder::new(pat)
+        .case_insensitive(ignore_case)
+        .build()
+        .map_err(|e| bad(format!("invalid regex `{pat}`: {e}")))
+}
+
 pub(crate) fn op_log(shared: &Shared, req: &Value) -> io::Result<Value> {
     let ws_name = opt_str(req, "workspace");
     let rev = opt_str(req, "rev").unwrap_or("HEAD");
     let stop = opt_str(req, "stop");
     let limit = req.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+    let skip = req.get("skip").and_then(Value::as_u64).unwrap_or(0) as usize;
     let diff_filter = opt_str(req, "diff_filter");
     let include_files = flag(req, "include_files");
     let follow = flag(req, "follow");
+    let ignore_case = flag(req, "ignore_case");
+    let all_match = flag(req, "all_match");
+    let since_ts = req.get("since_ts").and_then(Value::as_i64);
+    let until_ts = req.get("until_ts").and_then(Value::as_i64);
+    let grep_pats: Vec<regex::Regex> = req
+        .get("grep")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(|p| compile_log_regex(p, ignore_case))
+                .collect::<io::Result<Vec<_>>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let author_re = match opt_str(req, "author") {
+        Some(p) if !p.is_empty() => Some(compile_log_regex(p, ignore_case)?),
+        _ => None,
+    };
     let path_filters: Vec<String> = req
         .get("paths")
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
+
+    let matches_meta = |c: &crate::store::CommitObj| -> bool {
+        if !grep_pats.is_empty() {
+            let ok = if all_match {
+                grep_pats.iter().all(|re| re.is_match(&c.message))
+            } else {
+                grep_pats.iter().any(|re| re.is_match(&c.message))
+            };
+            if !ok {
+                return false;
+            }
+        }
+        if let Some(ref are) = author_re {
+            if !are.is_match(&c.author) {
+                return false;
+            }
+        }
+        if since_ts.is_some() || until_ts.is_some() {
+            let ts = commit_committer_unix(&c.committer);
+            if let Some(s) = since_ts {
+                if ts < s {
+                    return false;
+                }
+            }
+            if let Some(u) = until_ts {
+                if ts > u {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+    let has_meta_filter = !grep_pats.is_empty() || author_re.is_some() || since_ts.is_some() || until_ts.is_some();
 
     let tip = resolve_rev_spec(shared, ws_name, rev)?;
     let stop_oid = match stop {
@@ -567,19 +648,32 @@ pub(crate) fn op_log(shared: &Shared, req: &Value) -> io::Result<Value> {
 
     // Fast path via persistent path-inverted history index when filtering by paths (with optional --follow).
     if !path_filters.is_empty() && diff_filter.is_none() {
-        let max_walk = (limit * 200).max(20_000);
+        let fetch_cap = if has_meta_filter {
+            (limit.saturating_add(skip)).saturating_mul(20).max(5000)
+        } else {
+            limit.saturating_add(skip)
+        };
+        let max_walk = (fetch_cap * 50).max(20_000);
         let hits = shared.path_index.query_commits_for_paths(
             &shared.store,
             &tip,
             stop_oid.as_ref(),
             &path_filters,
             follow,
-            limit,
+            fetch_cap,
             max_walk,
         )?;
-        let mut commits = Vec::with_capacity(hits.len());
+        let mut commits = Vec::with_capacity(limit.min(hits.len()));
+        let mut skipped = 0usize;
         for (oid, matched_path) in hits {
             let c = shared.store.read_commit(&oid)?;
+            if !matches_meta(&c) {
+                continue;
+            }
+            if skipped < skip {
+                skipped += 1;
+                continue;
+            }
             let files = if include_files {
                 let parent_tree = match c.parents.first() {
                     Some(p) => Some(shared.store.commit_tree(p)?),
@@ -611,23 +705,30 @@ pub(crate) fn op_log(shared: &Shared, req: &Value) -> io::Result<Value> {
                 "message": c.message,
                 "files": files,
             }));
+            if commits.len() >= limit {
+                break;
+            }
         }
         return Ok(json!({ "commits": commits, "indexed": true }));
     }
 
-    let walk_cap = if path_filters.is_empty() && diff_filter.is_none() {
-        limit
+    let walk_cap = if path_filters.is_empty() && diff_filter.is_none() && !has_meta_filter {
+        limit.saturating_add(skip)
     } else {
-        (limit * 20).max(5000)
+        (limit.saturating_add(skip)).saturating_mul(20).max(5000)
     };
     let oids = merge::rev_walk(&shared.store, &tip, stop_oid.as_ref(), walk_cap)?;
     let mut commits = Vec::new();
+    let mut skipped = 0usize;
     for oid in oids {
         // Skip untouched commits via path index even when `diff_filter` is also active.
         if !path_filters.is_empty() && shared.path_index.commit_matches_paths(&oid, &path_filters) == Some(false) {
             continue;
         }
         let c = shared.store.read_commit(&oid)?;
+        if !matches_meta(&c) {
+            continue;
+        }
         let need_diff = !path_filters.is_empty() || diff_filter.is_some() || include_files;
         let files = if need_diff {
             let parent_tree = match c.parents.first() {
@@ -654,6 +755,10 @@ pub(crate) fn op_log(shared: &Shared, req: &Value) -> io::Result<Value> {
         } else {
             Vec::new()
         };
+        if skipped < skip {
+            skipped += 1;
+            continue;
+        }
         commits.push(json!({
             "oid": oid,
             "tree": c.tree,
@@ -853,6 +958,10 @@ pub(crate) fn op_merge_base(shared: &Shared, req: &Value) -> io::Result<Value> {
     if flag(req, "is_ancestor") {
         let anc = merge::is_ancestor(&shared.store, &a, &b)?;
         return Ok(json!({ "is_ancestor": anc }));
+    }
+    if flag(req, "all") {
+        let mbs = merge::merge_bases(&shared.store, &a, &b)?;
+        return Ok(json!({ "merge_base": mbs.first().copied(), "merge_bases": mbs }));
     }
     let mb = merge::merge_base(&shared.store, &a, &b)?;
     Ok(json!({ "merge_base": mb }))

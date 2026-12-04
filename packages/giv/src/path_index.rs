@@ -204,19 +204,31 @@ impl PathIndex {
         Ok(st.commits.get(oid).cloned().unwrap_or(arc))
     }
 
-    /// Walks first-parent ancestry from `tip` stopping at the first already-indexed commit
-    /// (or `max_new`), indexing all newly encountered commits in one batched append.
+    /// Walks first-parent ancestry from `tip` indexing up to `max_new` unindexed commits in one
+    /// batched append. Already-indexed commits are traversed in O(1) via their cached `first_parent`
+    /// pointer so historical gaps behind an already-indexed tip are backfilled cleanly.
     pub fn ensure_indexed(&self, store: &ObjectStore, tip: &Oid, max_new: usize) -> io::Result<usize> {
         if max_new == 0 {
             return Ok(0);
         }
         let mut to_index = Vec::new();
         let mut cur = *tip;
+        let scan_budget = max_new.saturating_mul(8).max(4096);
         {
             let st = self.state.read().unwrap();
-            for _ in 0..max_new {
-                if st.commits.contains_key(&cur) {
+            let mut visited = HashSet::new();
+            for _ in 0..scan_budget {
+                if to_index.len() >= max_new || !visited.insert(cur) {
                     break;
+                }
+                if let Some(existing) = st.commits.get(&cur) {
+                    match existing.first_parent {
+                        Some(p) => {
+                            cur = p;
+                            continue;
+                        }
+                        None => break,
+                    }
                 }
                 to_index.push(cur);
                 let Ok(c) = store.read_commit(&cur) else {
@@ -576,6 +588,17 @@ mod tests {
         assert_eq!(dir_hits.len(), 1);
         assert_eq!(dir_hits[0].0, c_ren);
 
+        // Verify backfill: if tip is indexed first, ensure_indexed must still walk past it to index older ancestors.
+        let tmp2 = std::env::temp_dir().join(format!("giv-pathidx-bf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp2);
+        let idx_bf = PathIndex::open(&tmp2, false).unwrap();
+        idx_bf.index_commit(&store, &c_ren).unwrap();
+        assert_eq!(idx_bf.stats().indexed_commits, 1);
+        let backfilled = idx_bf.ensure_indexed(&store, &c_ren, 100).unwrap();
+        assert_eq!(backfilled, 11, "expected 11 older commits backfilled behind indexed tip");
+        assert_eq!(idx_bf.stats().indexed_commits, 12);
+
         let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(&tmp2);
     }
 }

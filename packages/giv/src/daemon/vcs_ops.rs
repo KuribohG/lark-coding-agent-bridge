@@ -656,9 +656,11 @@ pub(crate) fn op_land(shared: &Shared, req: &Value) -> io::Result<Value> {
             )?;
             main_rev = rev;
         }
-        for mut ch in updated_changes {
-            ch.landed_rev = Some(main_rev);
-            shared.meta.upsert_change(ch)?;
+        if !updated_changes.is_empty() {
+            for ch in &mut updated_changes {
+                ch.landed_rev = Some(main_rev);
+            }
+            shared.meta.upsert_changes_batch(updated_changes)?;
         }
     }
 

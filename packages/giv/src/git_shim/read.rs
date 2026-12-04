@@ -307,6 +307,7 @@ pub(super) fn handle_diff(marker: &WorkspaceMarker, rel_prefix: &str, args: &[St
             "--" => after_dd = true,
             "--name-only" => mode = "name_only",
             "--name-status" => mode = "name_status",
+            "--shortstat" => mode = "shortstat",
             "--stat" => mode = "stat",
             "--numstat" => mode = "numstat",
             "-z" => nul = true,
@@ -316,8 +317,16 @@ pub(super) fn handle_diff(marker: &WorkspaceMarker, rel_prefix: &str, args: &[St
             }
             "--exit-code" => exit_code = true,
             "--cached" | "--staged" => cached = true,
+            "-S" | "-G" => {
+                eprintln!("giv-git-shim: `git diff {a}` pickaxe filter is not supported yet");
+                return 2;
+            }
+            _ if a.starts_with("-S") || a.starts_with("-G") => {
+                eprintln!("giv-git-shim: `git diff {a}` pickaxe filter is not supported yet");
+                return 2;
+            }
             "-U" | "--unified" | "--diff-filter" | "--src-prefix" | "--dst-prefix" | "-l" | "-O"
-            | "-S" | "-G" | "--output" => {
+            | "--output" => {
                 i += 1;
             }
             "--no-renames" | "--no-ext-diff" | "--color=never" | "--no-color" => {}
@@ -501,14 +510,78 @@ pub(super) fn handle_ls_files(marker: &WorkspaceMarker, rel_prefix: &str, args: 
     0
 }
 
+fn parse_git_date(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if let Ok(ts) = s.parse::<i64>() {
+        return Some(ts);
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let lower = s.to_ascii_lowercase();
+    if let Some(body) = lower.strip_suffix(" ago") {
+        let mut it = body.split_whitespace();
+        if let (Some(num_s), Some(unit)) = (it.next(), it.next()) {
+            if let Ok(n) = num_s.parse::<i64>() {
+                let mult = match unit.trim_end_matches('s') {
+                    "second" | "sec" => 1,
+                    "minute" | "min" => 60,
+                    "hour" | "hr" => 3600,
+                    "day" => 86_400,
+                    "week" => 7 * 86_400,
+                    "month" => 30 * 86_400,
+                    "year" => 365 * 86_400,
+                    _ => return None,
+                };
+                return Some(now.saturating_sub(n.saturating_mul(mult)));
+            }
+        }
+    }
+    // Parse ISO date `YYYY-MM-DD` or `YYYY-MM-DD[T ]HH:MM:SS` (UTC).
+    let (date_part, time_part) = s
+        .split_once('T')
+        .or_else(|| s.split_once(' '))
+        .unwrap_or((s, "00:00:00"));
+    let mut dp = date_part.split('-');
+    let y: i64 = dp.next()?.parse().ok()?;
+    let m: i64 = dp.next()?.parse().ok()?;
+    let d: i64 = dp.next()?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let tp_clean = time_part
+        .split(['Z', '+', '-'])
+        .next()
+        .unwrap_or("00:00:00");
+    let mut tp = tp_clean.split(':');
+    let hh: i64 = tp.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mm: i64 = tp.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let ss: i64 = tp.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    // Howard Hinnant's civil-from-days inverse (UTC epoch seconds).
+    let yr = if m <= 2 { y - 1 } else { y };
+    let era = if yr >= 0 { yr } else { yr - 399 } / 400;
+    let yoe = yr - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hh * 3600 + mm * 60 + ss)
+}
+
 pub(super) fn handle_log(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i32 {
     let mut limit = 50u64;
+    let mut skip = 0u64;
     let mut oneline = false;
     let mut format: Option<String> = None;
     let mut diff_filter: Option<String> = None;
     let mut name_only = false;
     let mut name_status = false;
     let mut follow = false;
+    let mut grep_pats: Vec<String> = Vec::new();
+    let mut author_pat: Option<String> = None;
+    let mut since_ts: Option<i64> = None;
+    let mut until_ts: Option<i64> = None;
+    let mut ignore_case = false;
+    let mut all_match = false;
     let mut rev = "HEAD".to_string();
     let mut stop: Option<String> = None;
     let mut paths = Vec::new();
@@ -531,9 +604,17 @@ pub(super) fn handle_log(marker: &WorkspaceMarker, rel_prefix: &str, args: &[Str
             "--name-only" => name_only = true,
             "--name-status" => name_status = true,
             "--follow" => follow = true,
+            "-i" | "--regexp-ignore-case" => ignore_case = true,
+            "--all-match" => all_match = true,
             "-n" | "--max-count" => {
                 if let Some(v) = args.get(i + 1).and_then(|s| s.parse().ok()) {
                     limit = v;
+                    i += 1;
+                }
+            }
+            "--skip" => {
+                if let Some(v) = args.get(i + 1).and_then(|s| s.parse().ok()) {
+                    skip = v;
                     i += 1;
                 }
             }
@@ -553,8 +634,75 @@ pub(super) fn handle_log(marker: &WorkspaceMarker, rel_prefix: &str, args: &[Str
                     i += 1;
                 }
             }
-            "--since" | "--until" | "--after" | "--before" | "--author" | "--grep" | "--skip" | "--date" => {
+            "--grep" => {
+                if let Some(v) = args.get(i + 1) {
+                    grep_pats.push(v.clone());
+                    i += 1;
+                }
+            }
+            "--author" => {
+                if let Some(v) = args.get(i + 1) {
+                    author_pat = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "--since" | "--after" => {
+                if let Some(v) = args.get(i + 1) {
+                    let Some(ts) = parse_git_date(v) else {
+                        eprintln!("giv-git-shim: unsupported date format `{v}` for `{a}`");
+                        return 2;
+                    };
+                    since_ts = Some(ts);
+                    i += 1;
+                }
+            }
+            "--until" | "--before" => {
+                if let Some(v) = args.get(i + 1) {
+                    let Some(ts) = parse_git_date(v) else {
+                        eprintln!("giv-git-shim: unsupported date format `{v}` for `{a}`");
+                        return 2;
+                    };
+                    until_ts = Some(ts);
+                    i += 1;
+                }
+            }
+            "--date" => {
                 i += 1;
+            }
+            "-S" | "-G" | "--pickaxe-all" | "--pickaxe-regex" => {
+                eprintln!("giv-git-shim: `git log {a}` pickaxe filter is not supported yet");
+                return 2;
+            }
+            _ if a.starts_with("-S") || a.starts_with("-G") => {
+                eprintln!("giv-git-shim: `git log {a}` pickaxe filter is not supported yet");
+                return 2;
+            }
+            _ if a.starts_with("--grep=") => {
+                grep_pats.push(a["--grep=".len()..].to_string());
+            }
+            _ if a.starts_with("--author=") => {
+                author_pat = Some(a["--author=".len()..].to_string());
+            }
+            _ if a.starts_with("--since=") || a.starts_with("--after=") => {
+                let v = a.split_once('=').map(|(_, v)| v).unwrap_or("");
+                let Some(ts) = parse_git_date(v) else {
+                    eprintln!("giv-git-shim: unsupported date format `{v}` for `{a}`");
+                    return 2;
+                };
+                since_ts = Some(ts);
+            }
+            _ if a.starts_with("--until=") || a.starts_with("--before=") => {
+                let v = a.split_once('=').map(|(_, v)| v).unwrap_or("");
+                let Some(ts) = parse_git_date(v) else {
+                    eprintln!("giv-git-shim: unsupported date format `{v}` for `{a}`");
+                    return 2;
+                };
+                until_ts = Some(ts);
+            }
+            _ if a.starts_with("--skip=") => {
+                if let Ok(v) = a["--skip=".len()..].parse() {
+                    skip = v;
+                }
             }
             _ if a.starts_with("-n") => {
                 if let Ok(v) = a[2..].parse() {
@@ -622,7 +770,14 @@ pub(super) fn handle_log(marker: &WorkspaceMarker, rel_prefix: &str, args: &[Str
             "rev": rev,
             "stop": stop,
             "limit": limit,
+            "skip": skip,
             "diff_filter": diff_filter,
+            "grep": grep_pats,
+            "author": author_pat,
+            "since_ts": since_ts,
+            "until_ts": until_ts,
+            "ignore_case": ignore_case,
+            "all_match": all_match,
             "include_files": name_only || name_status,
             "follow": follow,
             "paths": paths,
@@ -988,10 +1143,13 @@ pub(super) fn handle_ls_tree(marker: &WorkspaceMarker, args: &[String]) -> i32 {
 
 pub(super) fn handle_merge_base(marker: &WorkspaceMarker, args: &[String]) -> i32 {
     let mut is_anc = false;
+    let mut all = false;
     let mut revs = Vec::new();
     for a in args {
         if a == "--is-ancestor" {
             is_anc = true;
+        } else if a == "--all" || a == "-a" {
+            all = true;
         } else if !a.starts_with('-') {
             revs.push(a.clone());
         }
@@ -1008,6 +1166,7 @@ pub(super) fn handle_merge_base(marker: &WorkspaceMarker, args: &[String]) -> i3
             "a": revs[0],
             "b": revs[1],
             "is_ancestor": is_anc,
+            "all": all,
         }),
     ) {
         Ok(v) => v,
@@ -1018,6 +1177,18 @@ pub(super) fn handle_merge_base(marker: &WorkspaceMarker, args: &[String]) -> i3
     };
     if is_anc {
         return if resp["is_ancestor"].as_bool() == Some(true) { 0 } else { 1 };
+    }
+    if all {
+        let arr = resp["merge_bases"].as_array().cloned().unwrap_or_default();
+        if arr.is_empty() {
+            return 1;
+        }
+        for v in arr {
+            if let Some(oid) = v.as_str() {
+                println!("{oid}");
+            }
+        }
+        return 0;
     }
     match resp["merge_base"].as_str() {
         Some(oid) => {
@@ -2121,4 +2292,396 @@ pub(super) fn handle_remote(marker: &WorkspaceMarker, args: &[String]) -> i32 {
             );
         }
     }
+}
+
+pub(super) fn handle_reflog(marker: &WorkspaceMarker, args: &[String]) -> i32 {
+    let mut limit = 50u64;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "show" => {}
+            "-n" | "--max-count" => {
+                if let Some(v) = args.get(i + 1).and_then(|s| s.parse().ok()) {
+                    limit = v;
+                    i += 1;
+                }
+            }
+            _ if a.starts_with("-n") => {
+                if let Ok(v) = a[2..].parse() {
+                    limit = v;
+                }
+            }
+            _ if a.starts_with('-') && a[1..].bytes().all(|b| b.is_ascii_digit()) && a.len() > 1 => {
+                if let Ok(v) = a[1..].parse() {
+                    limit = v;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    // Prefer daemon op-log (exact ref movement history); fall back to commit log on restricted worker sockets.
+    if let Ok(resp) = call(marker, json!({ "op": "op_log", "limit": limit })) {
+        if let Some(ops) = resp["ops"].as_array() {
+            let mut out = io::stdout().lock();
+            for (idx, op) in ops.iter().enumerate() {
+                let to_oid = op["after_oid"]
+                    .as_str()
+                    .or_else(|| op["before_oid"].as_str())
+                    .unwrap_or("0000000");
+                let short = &to_oid[..to_oid.len().min(7)];
+                let kind = op["kind"].as_str().unwrap_or("op");
+                let rname = op["ref_name"].as_str().unwrap_or("HEAD");
+                let actor = op["actor"].as_str().unwrap_or("");
+                let _ = writeln!(out, "{short} HEAD@{{{idx}}}: {kind} ({rname} by {actor})");
+            }
+            return 0;
+        }
+    }
+    let resp = match call(
+        marker,
+        json!({ "op": "log", "workspace": marker.workspace, "rev": "HEAD", "limit": limit }),
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("fatal: {e}");
+            return 128;
+        }
+    };
+    let mut out = io::stdout().lock();
+    if let Some(commits) = resp["commits"].as_array() {
+        for (idx, c) in commits.iter().enumerate() {
+            let oid = c["oid"].as_str().unwrap_or("0000000");
+            let short = &oid[..oid.len().min(7)];
+            let subj = c["subject"].as_str().unwrap_or("");
+            let _ = writeln!(out, "{short} HEAD@{{{idx}}}: commit: {subj}");
+        }
+    }
+    0
+}
+
+pub(super) fn handle_shortlog(marker: &WorkspaceMarker, args: &[String]) -> i32 {
+    let mut summary = false;
+    let mut numbered = false;
+    let mut email = false;
+    let mut use_committer = false;
+    let mut limit = 5000u64;
+    let mut rev = "HEAD".to_string();
+    let mut stop: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-s" | "--summary" => summary = true,
+            "-n" | "--numbered" => numbered = true,
+            "-e" | "--email" => email = true,
+            "-c" | "--committer" => use_committer = true,
+            "--max-count" => {
+                if let Some(v) = args.get(i + 1).and_then(|s| s.parse().ok()) {
+                    limit = v;
+                    i += 1;
+                }
+            }
+            _ if a.starts_with('-') && !a.starts_with("--") && a.len() > 2 => {
+                for ch in a[1..].chars() {
+                    match ch {
+                        's' => summary = true,
+                        'n' => numbered = true,
+                        'e' => email = true,
+                        'c' => use_committer = true,
+                        _ => {}
+                    }
+                }
+            }
+            _ if a.starts_with('-') => {}
+            tok => {
+                if let Some((s, e)) = tok.split_once("..") {
+                    if !s.is_empty() {
+                        stop = Some(s.to_string());
+                    }
+                    rev = if e.is_empty() { "HEAD".into() } else { e.to_string() };
+                } else {
+                    rev = tok.to_string();
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let resp = match call(
+        marker,
+        json!({
+            "op": "log",
+            "workspace": marker.workspace,
+            "rev": rev,
+            "stop": stop,
+            "limit": limit,
+        }),
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("fatal: {e}");
+            return 128;
+        }
+    };
+
+    let mut by_author: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+    if let Some(commits) = resp["commits"].as_array() {
+        for c in commits {
+            let ident = c[if use_committer { "committer" } else { "author" }]
+                .as_str()
+                .unwrap_or("unknown");
+            let key = if email {
+                ident
+                    .find('>')
+                    .map(|pos| ident[..=pos].trim().to_string())
+                    .unwrap_or_else(|| ident.to_string())
+            } else {
+                ident
+                    .find('<')
+                    .map(|pos| ident[..pos].trim().to_string())
+                    .unwrap_or_else(|| ident.to_string())
+            };
+            let subj = c["subject"].as_str().unwrap_or("").to_string();
+            by_author.entry(key).or_default().push(subj);
+        }
+    }
+    let mut rows: Vec<(String, Vec<String>)> = by_author.into_iter().collect();
+    if numbered {
+        rows.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+    }
+    let mut out = io::stdout().lock();
+    for (author, subjects) in rows {
+        if summary {
+            let _ = writeln!(out, "{:6}\t{author}", subjects.len());
+        } else {
+            let _ = writeln!(out, "{author} ({}):", subjects.len());
+            for s in subjects {
+                let _ = writeln!(out, "      {s}");
+            }
+            let _ = writeln!(out);
+        }
+    }
+    0
+}
+
+pub(super) fn handle_diff_tree(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i32 {
+    let mut mode = "name_status";
+    let mut no_commit_id = false;
+    let mut nul = false;
+    let mut revs: Vec<String> = Vec::new();
+    let mut paths: Vec<String> = Vec::new();
+    let mut after_dd = false;
+
+    for a in args {
+        if after_dd {
+            let qp = qualify_path(rel_prefix, a);
+            if !qp.is_empty() && qp != "." {
+                paths.push(qp);
+            }
+            continue;
+        }
+        match a.as_str() {
+            "--" => after_dd = true,
+            "--no-commit-id" => no_commit_id = true,
+            "--name-only" => mode = "name_only",
+            "--name-status" => mode = "name_status",
+            "--stat" => mode = "stat",
+            "--shortstat" => mode = "shortstat",
+            "--numstat" => mode = "numstat",
+            "-p" | "--patch" => mode = "patch",
+            "-z" => nul = true,
+            "-r" | "-t" | "--root" | "-m" => {}
+            _ if a.starts_with('-') => {}
+            tok => {
+                if revs.len() < 2 {
+                    revs.push(tok.to_string());
+                } else {
+                    let qp = qualify_path(rel_prefix, tok);
+                    if !qp.is_empty() && qp != "." {
+                        paths.push(qp);
+                    }
+                }
+            }
+        }
+    }
+    if revs.is_empty() {
+        return 0;
+    }
+    let (rev_a, rev_b, commit_hdr) = if revs.len() >= 2 {
+        (revs[0].clone(), revs[1].clone(), None)
+    } else {
+        let log_resp = match call(
+            marker,
+            json!({ "op": "log", "workspace": marker.workspace, "rev": revs[0], "limit": 1 }),
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("fatal: {e}");
+                return 128;
+            }
+        };
+        let Some(c) = log_resp["commits"].as_array().and_then(|a| a.first()) else {
+            return 128;
+        };
+        let oid = c["oid"].as_str().unwrap_or(&revs[0]).to_string();
+        let parent = c["parents"]
+            .as_array()
+            .and_then(|p| p.first())
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        match parent {
+            Some(p) => (p, oid.clone(), Some(oid)),
+            None => {
+                // Root commit: list all files in tree as added.
+                let tree = c["tree"].as_str().unwrap_or("");
+                let ls = match call(marker, json!({ "op": "ls_tree", "rev": tree, "recursive": true })) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("fatal: {e}");
+                        return 128;
+                    }
+                };
+                let mut out = io::stdout().lock();
+                if !no_commit_id {
+                    let _ = writeln!(out, "{oid}");
+                }
+                if let Some(entries) = ls["entries"].as_array() {
+                    for e in entries {
+                        let p = e["path"].as_str().unwrap_or("");
+                        if !paths.is_empty() && !paths.iter().any(|pf| p == pf || p.starts_with(&format!("{pf}/"))) {
+                            continue;
+                        }
+                        if mode == "name_only" {
+                            let _ = if nul { write!(out, "{p}\0") } else { writeln!(out, "{p}") };
+                        } else {
+                            let _ = if nul { write!(out, "A\0{p}\0") } else { writeln!(out, "A\t{p}") };
+                        }
+                    }
+                }
+                return 0;
+            }
+        }
+    };
+
+    let resp = match call(
+        marker,
+        json!({
+            "op": "diff",
+            "workspace": marker.workspace,
+            "rev_a": rev_a,
+            "rev_b": rev_b,
+            "mode": mode,
+            "paths": paths,
+        }),
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("fatal: {e}");
+            return 128;
+        }
+    };
+    let mut out = io::stdout().lock();
+    if let Some(hdr) = commit_hdr {
+        if !no_commit_id {
+            let _ = writeln!(out, "{hdr}");
+        }
+    }
+    if nul && (mode == "name_only" || mode == "name_status") {
+        if let Some(arr) = resp["entries"].as_array() {
+            for e in arr {
+                let p = e["path"].as_str().unwrap_or("");
+                if mode == "name_status" {
+                    let s = e["status"].as_str().unwrap_or("M");
+                    let _ = write!(out, "{s}\0{p}\0");
+                } else {
+                    let _ = write!(out, "{p}\0");
+                }
+            }
+        }
+    } else if let Some(txt) = resp["text"].as_str() {
+        let _ = write!(out, "{txt}");
+    }
+    0
+}
+
+pub(super) fn handle_ls_remote(marker: &WorkspaceMarker, args: &[String], full_args: &[String]) -> i32 {
+    let mut heads_only = false;
+    let mut tags_only = false;
+    let mut pos: Vec<&str> = Vec::new();
+    for a in args {
+        match a.as_str() {
+            "--heads" | "-h" => heads_only = true,
+            "--tags" | "-t" => tags_only = true,
+            _ if a.starts_with('-') => {}
+            tok => pos.push(tok),
+        }
+    }
+    let remote = pos.first().copied().unwrap_or(".");
+    if remote != "." && !remote.is_empty() {
+        // External URL, local path outside workspace, or remote name -> pass through to real git.
+        if remote.contains("://") || remote.contains('@') || std::path::Path::new(remote).exists() {
+            super::passthrough_real_git(full_args);
+        }
+        if remote == "origin" {
+            if let Some(cfg) = read_repo_config(marker) {
+                if let Some(url) = cfg.get("git_remote").and_then(Value::as_str).filter(|u| !u.is_empty()) {
+                    let mut rewritten = vec!["ls-remote".to_string()];
+                    if heads_only {
+                        rewritten.push("--heads".into());
+                    }
+                    if tags_only {
+                        rewritten.push("--tags".into());
+                    }
+                    rewritten.push(url.to_string());
+                    for p in pos.iter().skip(1) {
+                        rewritten.push((*p).to_string());
+                    }
+                    super::passthrough_real_git(&rewritten);
+                }
+            }
+        }
+        eprintln!("fatal: '{remote}' does not appear to be a git repository");
+        return 128;
+    }
+    let patterns = &pos[1.min(pos.len())..];
+    let resp = match call(marker, json!({ "op": "refs" })) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("fatal: {e}");
+            return 128;
+        }
+    };
+    let mut out = io::stdout().lock();
+    if !heads_only && !tags_only {
+        if let Ok(hr) = call(
+            marker,
+            json!({ "op": "resolve_rev", "workspace": marker.workspace, "rev": "HEAD" }),
+        ) {
+            if let Some(oid) = hr["oid"].as_str() {
+                if patterns.is_empty() || patterns.iter().any(|p| *p == "HEAD") {
+                    let _ = writeln!(out, "{oid}\tHEAD");
+                }
+            }
+        }
+    }
+    if let Some(refs) = resp["refs"].as_object() {
+        for (rname, oid_v) in refs {
+            if heads_only && !rname.starts_with("refs/heads/") {
+                continue;
+            }
+            if tags_only && !rname.starts_with("refs/tags/") {
+                continue;
+            }
+            if !patterns.is_empty() && !patterns.iter().any(|p| rname == *p || rname.ends_with(&format!("/{p}"))) {
+                continue;
+            }
+            if let Some(oid) = oid_v.as_str() {
+                let _ = writeln!(out, "{oid}\t{rname}");
+            }
+        }
+    }
+    0
 }

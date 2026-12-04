@@ -68,6 +68,17 @@ fn install_signal_handlers(wake_write_fd: i32) {
     }
 }
 
+fn restore_default_signal_handlers() {
+    SIGNAL_WAKE_FD.store(-1, Ordering::Release);
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = libc::SIG_DFL;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+    }
+}
+
 fn canonicalize_mountpoint(mountpoint: &Path) -> io::Result<PathBuf> {
     if let Some(parent) = mountpoint.parent() {
         let parent_dir = if parent.as_os_str().is_empty() {
@@ -544,11 +555,15 @@ pub fn run_daemon(
 
     let maint_stop = Arc::new((Mutex::new(false), Condvar::new()));
     let session_done = Arc::new(AtomicBool::new(false));
+    let finalized = Arc::new(AtomicBool::new(false));
 
     let watcher_shared = shared.clone();
     let watcher_maint = maint_stop.clone();
     let watcher_done = session_done.clone();
+    let watcher_finalized = finalized.clone();
     let watcher_mount = mountpoint.clone();
+    let watcher_control = control.clone();
+    let watcher_worker_control = worker_control.clone();
     std::thread::spawn(move || {
         let mut buf = [0u8; 16];
         loop {
@@ -561,6 +576,7 @@ pub fn run_daemon(
             }
             break;
         }
+        restore_default_signal_handlers();
         watcher_shared.shutting_down.store(true, Ordering::Release);
         {
             let mut stopped = watcher_maint.0.lock().unwrap();
@@ -578,6 +594,44 @@ pub fn run_daemon(
             if !watcher_done.load(Ordering::Acquire) {
                 log::warn!("unmount busy at {}; falling back to lazy detach", watcher_mount.display());
                 detach_mount(&watcher_mount);
+                for _ in 0..5 {
+                    if watcher_done.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            // If an external process still holds cwd/fd inside the lazily-detached mount,
+            // Linux will keep `/dev/fuse` open until we exit. Drain active RPCs, seal the slab,
+            // clean up sockets, and exit cleanly instead of hanging unkillably on SIGTERM.
+            if !watcher_done.load(Ordering::Acquire) && !watcher_finalized.swap(true, Ordering::AcqRel) {
+                {
+                    let (lock, cv) = &watcher_shared.active_rpcs;
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    let mut g = lock.lock().unwrap();
+                    while *g > 0 {
+                        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                            log::warn!("busy-mount shutdown: {} active RPC(s) timed out", *g);
+                            break;
+                        };
+                        let (ng, _) = cv.wait_timeout(g, rem).unwrap();
+                        g = ng;
+                    }
+                }
+                if !watcher_shared.daemon_readonly {
+                    if let Err(e) = watcher_shared.store.seal_on_shutdown() {
+                        log::warn!("busy-mount seal_on_shutdown failed: {e}");
+                    }
+                }
+                let _ = fs::remove_file(&watcher_control);
+                if let Some(ref wsock) = watcher_worker_control {
+                    let _ = fs::remove_file(wsock);
+                }
+                log::warn!(
+                    "exiting givd after lazy detach at {} (external process still held open reference)",
+                    watcher_mount.display()
+                );
+                std::process::exit(0);
             }
         }
     });
@@ -656,16 +710,18 @@ pub fn run_daemon(
         }
     }
 
-    if !shared.daemon_readonly {
-        if let Err(e) = shared.store.seal_on_shutdown() {
-            log::warn!("seal_on_shutdown failed: {e}");
+    if !finalized.swap(true, Ordering::AcqRel) {
+        if !shared.daemon_readonly {
+            if let Err(e) = shared.store.seal_on_shutdown() {
+                log::warn!("seal_on_shutdown failed: {e}");
+            }
+        }
+        let _ = fs::remove_file(&control);
+        if let Some(ref wsock) = worker_control {
+            let _ = fs::remove_file(wsock);
         }
     }
-    let _ = fs::remove_file(&control);
-    if let Some(ref wsock) = worker_control {
-        let _ = fs::remove_file(wsock);
-    }
-    SIGNAL_WAKE_FD.store(-1, Ordering::Release);
+    restore_default_signal_handlers();
     trigger_shutdown_fd(wake_write_fd);
     unsafe {
         libc::close(wake_write_fd);

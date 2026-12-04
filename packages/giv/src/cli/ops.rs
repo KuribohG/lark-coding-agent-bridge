@@ -432,8 +432,12 @@ pub(crate) fn cmd_diff(args: &[String]) {
         "name_only"
     } else if has_flag(args, "--name-status") {
         "name_status"
+    } else if has_flag(args, "--shortstat") {
+        "shortstat"
     } else if has_flag(args, "--stat") {
         "stat"
+    } else if has_flag(args, "--numstat") {
+        "numstat"
     } else {
         "patch"
     };

@@ -403,14 +403,16 @@ impl Shared {
     }
 
     fn upper_attr(&self, id: u64, meta: &Metadata) -> FileAttr {
-        let modified = time(meta.mtime().max(0) as u64, meta.mtime_nsec() as u32);
+        let accessed = time(meta.atime().max(0) as u64, meta.atime_nsec().max(0) as u32);
+        let modified = time(meta.mtime().max(0) as u64, meta.mtime_nsec().max(0) as u32);
+        let changed = time(meta.ctime().max(0) as u64, meta.ctime_nsec().max(0) as u32);
         FileAttr {
             ino: INodeNo(id),
             size: if meta.is_dir() { 0 } else { meta.size() },
             blocks: meta.blocks(),
-            atime: modified,
+            atime: accessed,
             mtime: modified,
-            ctime: modified,
+            ctime: changed,
             crtime: modified,
             kind: kind_of(meta),
             perm: (meta.mode() & 0o7777) as u16,
@@ -472,6 +474,9 @@ impl Shared {
     fn vacant(&self, ws: &Workspace, parent: u64, name: &[u8]) -> Res<Vec<u8>> {
         if ws.readonly {
             return Err(Errno::EROFS);
+        }
+        if name.len() > 255 {
+            return Err(Errno::ENAMETOOLONG);
         }
         if name.starts_with(HIDDEN)
             || name == crate::workspace::MARKER_NAME
@@ -823,6 +828,9 @@ pub struct Mount(pub Arc<Shared>);
 
 impl Mount {
     fn lookup_in(&self, parent: u64, name: &[u8]) -> Res<FileAttr> {
+        if name.len() > 255 {
+            return Err(Errno::ENAMETOOLONG);
+        }
         let shared = &self.0;
         if parent == 1 {
             let ws = shared.named(name)?;
@@ -1012,6 +1020,9 @@ impl Mount {
     }
 
     fn remove(&self, parent: u64, name: &[u8], dir: bool) -> Res<()> {
+        if name.len() > 255 {
+            return Err(Errno::ENAMETOOLONG);
+        }
         let shared = &self.0;
         if parent == 1 {
             return Err(Errno::EPERM);
@@ -1084,6 +1095,9 @@ impl Mount {
     }
 
     fn rename_in(&self, parent: u64, name: &[u8], new_parent: u64, new_name: &[u8], flags: RenameFlags) -> Res<()> {
+        if name.len() > 255 || new_name.len() > 255 {
+            return Err(Errno::ENAMETOOLONG);
+        }
         let shared = &self.0;
         if parent == 1 || new_parent == 1 {
             return Err(Errno::EPERM);

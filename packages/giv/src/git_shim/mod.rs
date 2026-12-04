@@ -309,6 +309,10 @@ pub fn run_git_shim(args: &[String]) -> ! {
         "count-objects" => read::handle_count_objects(&marker, rest),
         "grep" => read::handle_grep(&ws_root, &rel_prefix, &marker, rest),
         "remote" => read::handle_remote(&marker, rest),
+        "reflog" => read::handle_reflog(&marker, rest),
+        "shortlog" => read::handle_shortlog(&marker, rest),
+        "diff-tree" => read::handle_diff_tree(&marker, &rel_prefix, rest),
+        "ls-remote" => read::handle_ls_remote(&marker, rest, args),
 
         // Mutating commands: translated in human workspaces, strictly blocked (exit 2) in agent workspaces!
         "add" if allow_writes => write::handle_add(&marker, &rel_prefix, rest),

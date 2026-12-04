@@ -730,8 +730,9 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
         CommitSource::ExplicitPaths(ep)
     } else if all {
         if require_staged {
-            // Match `git commit -a`: stage all tracked modified/deleted files + keep already-staged new files.
-            ws.stage_paths_in_tx(&ctx, false, true, &[])?;
+            // Match `git commit -a`: stage all tracked modified/deleted files in-memory + keep
+            // already-staged new files, avoiding redundant intermediate slab/staged.json fsyncs.
+            ws.stage_paths_in_tx_opt(&ctx, false, true, &[], false)?;
             CommitSource::StagedIndex
         } else {
             CommitSource::FullWorkspace
@@ -752,13 +753,13 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
         CommitSource::FullWorkspace
     };
 
-    let (base_commit, tree_oid, snap_id, changed_paths, clear_all_staged, committed_explicit) = match source {
+    let (base_commit, tree_oid, pending_snap, changed_paths, clear_all_staged, committed_explicit) = match source {
         CommitSource::MessageOnlyAmend => {
             let v = ws.view.read().unwrap();
             (v.base, v.root, None, Vec::new(), false, None)
         }
         CommitSource::StagedIndex => {
-            let snap = ws.snapshot_staged_in_tx(&ctx, &shared.meta, Some("commit".into()))?;
+            let snap = ws.build_snapshot_staged_in_tx(&ctx, Some("commit".into()))?;
             if snap.changes.is_empty() && !allow_empty && merge_head.is_none() {
                 return Err(bad("nothing staged to commit"));
             }
@@ -769,19 +770,13 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
                     SnapshotDelta::Set { path, .. } | SnapshotDelta::Delete { path } => path.clone(),
                 })
                 .collect();
-            (
-                snap.base_commit,
-                snap.tree_oid.expect("staged snapshot always has tree"),
-                Some(snap.id),
-                cp,
-                true,
-                None,
-            )
+            let base_c = snap.base_commit;
+            let tree = snap.tree_oid.expect("staged snapshot always has tree");
+            (base_c, tree, Some(snap), cp, true, None)
         }
         CommitSource::ExplicitPaths(ep) => {
-            let snap = ws.snapshot_filtered_in_tx(
+            let snap = ws.build_snapshot_filtered_in_tx(
                 &ctx,
-                &shared.meta,
                 Some("commit".into()),
                 true,
                 Some(&ep),
@@ -797,19 +792,13 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
                     SnapshotDelta::Set { path, .. } | SnapshotDelta::Delete { path } => path.clone(),
                 })
                 .collect();
-            (
-                snap.base_commit,
-                snap.tree_oid.expect("compute_tree=true"),
-                Some(snap.id),
-                cp,
-                false,
-                Some(ep),
-            )
+            let base_c = snap.base_commit;
+            let tree = snap.tree_oid.expect("compute_tree=true");
+            (base_c, tree, Some(snap), cp, false, Some(ep))
         }
         CommitSource::FullWorkspace => {
-            let snap = ws.snapshot_filtered_in_tx(
+            let snap = ws.build_snapshot_filtered_in_tx(
                 &ctx,
-                &shared.meta,
                 Some("commit".into()),
                 true,
                 None,
@@ -825,16 +814,12 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
                     SnapshotDelta::Set { path, .. } | SnapshotDelta::Delete { path } => path.clone(),
                 })
                 .collect();
-            (
-                snap.base_commit,
-                snap.tree_oid.expect("compute_tree=true"),
-                Some(snap.id),
-                cp,
-                true,
-                None,
-            )
+            let base_c = snap.base_commit;
+            let tree = snap.tree_oid.expect("compute_tree=true");
+            (base_c, tree, Some(snap), cp, true, None)
         }
     };
+    let snap_id = pending_snap.as_ref().map(|s| s.id.clone());
 
     let head_commit = shared.store.read_commit(&base_commit)?;
     let raw_msg = opt_str(req, "message")
@@ -927,7 +912,7 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
         author,
         created_at: ts,
     });
-    shared.meta.upsert_change(change)?;
+    shared.meta.commit_snapshot_and_change(pending_snap, change)?;
 
     // Track any newly-added staged files that were deleted in worktree BEFORE commit (`AD` status),
     // so after `set_base` moves lower to `tree_oid` we place whiteouts and preserve their deleted state.
@@ -951,7 +936,9 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
     // Clear committed entries from staged map while keeping untouched staged entries for explicit-path commits.
     if clear_all_staged {
         ws.staged.write().unwrap().clear();
-        ws.save_staged()?;
+        if staged_was_nonempty {
+            ws.save_staged()?;
+        }
     } else if let Some(ref pf) = committed_explicit {
         let mut staged = ws.staged.write().unwrap();
         for p in &changed_paths {
@@ -1283,10 +1270,7 @@ pub(crate) fn op_ws_merge(shared: &Shared, req: &Value) -> io::Result<Value> {
 
     let _tx = shared.store.begin_write_tx();
     let base_oid = merge::merge_base(&shared.store, &head_oid, &theirs_oid)?;
-    let base_tree = match base_oid {
-        Some(b) => Some(shared.store.commit_tree(&b)?),
-        None => None,
-    };
+    let base_tree = merge::resolve_merge_base_tree(&shared.store, &head_oid, &theirs_oid)?;
     let res = merge::merge_trees(&shared.store, base_tree, Some(head_tree), Some(theirs_tree))?;
 
     if res.conflicts.is_empty() {

@@ -1021,9 +1021,35 @@ assert_eq "$RC_CLONE_ROOT" "2" "git clone directly into giv ws root must exit 2"
 printf 'stat-line-1\nstat-line-2\n' >> "$TMP/p3.mnt/w1/dir_a/sub/f1.txt"
 STAT_OUT="$(cd "$TMP/p3.mnt/w1" && PATH="$TMP/shim:$PATH" GIV_REAL_GIT="$REAL_GIT" git diff --stat)"
 [[ "$STAT_OUT" == *"++"* && "$STAT_OUT" == *"1 file changed"* ]] || fail "git diff --stat missing +++/summary: $STAT_OUT"
+SHORTSTAT_OUT="$(cd "$TMP/p3.mnt/w1" && PATH="$TMP/shim:$PATH" GIV_REAL_GIT="$REAL_GIT" git diff --shortstat)"
+[[ "$SHORTSTAT_OUT" == *"1 file changed"* && "$SHORTSTAT_OUT" != *"diff --git"* ]] || fail "git diff --shortstat failed: $SHORTSTAT_OUT"
+GREP_LOG="$(cd "$TMP/p3.mnt/w1" && PATH="$TMP/shim:$PATH" GIV_REAL_GIT="$REAL_GIT" git log --grep="p3 base" --oneline)"
+[[ "$GREP_LOG" == *"p3 base"* && "$GREP_LOG" != *"stack child"* ]] || fail "git log --grep failed: $GREP_LOG"
+(cd "$TMP/p3.mnt/w1" && PATH="$TMP/shim:$PATH" GIV_REAL_GIT="$REAL_GIT" git reflog -n 5 | grep -q 'HEAD@{0}:') || fail "git reflog failed"
+(cd "$TMP/p3.mnt/w1" && PATH="$TMP/shim:$PATH" GIV_REAL_GIT="$REAL_GIT" git shortlog -sn | grep -q 'Tester') || fail "git shortlog -sn failed"
+(cd "$TMP/p3.mnt/w1" && PATH="$TMP/shim:$PATH" GIV_REAL_GIT="$REAL_GIT" git diff-tree --no-commit-id --name-only -r main | grep -q 'docs/guide.md') || fail "git diff-tree failed"
+(cd "$TMP/p3.mnt/w1" && PATH="$TMP/shim:$PATH" GIV_REAL_GIT="$REAL_GIT" git ls-remote . | grep -q 'refs/heads/main') || fail "git ls-remote . failed"
+
+# 6) Busy-mount shutdown safety: even with a process holding cwd inside the mountpoint,
+#    `giv ctl shutdown` must seal cleanly and exit within a few seconds (no SIGTERM hang).
+(cd "$TMP/p3.mnt/w1" && sleep 30) &
+HOLDER_PID=$!
+sleep 0.1
+"$GIV" --control "$TMP/p3.sock" ctl shutdown >/dev/null
+SHUT_OK=0
+for _ in $(seq 1 60); do
+  if ! kill -0 "$P3_PID" 2>/dev/null; then
+    SHUT_OK=1
+    break
+  fi
+  sleep 0.1
+done
+kill "$HOLDER_PID" 2>/dev/null || true
+wait "$HOLDER_PID" 2>/dev/null || true
+assert_eq "$SHUT_OK" "1" "givd hung on busy-mount shutdown while process held cwd inside mount"
 
 P3_STOP
-ok "Phase 3 stacked CLs (sync + land --stack), subset obs cache, path-inverted history index, and CLI/shim polish verified"
+ok "Phase 3 stacked CLs (sync + land --stack), subset obs cache, path-inverted history index, CLI/shim polish, and busy-mount shutdown verified"
 
 echo ""
 echo "ALL $PASS SMOKE CHECKS PASSED!"

@@ -2014,6 +2014,19 @@ impl Workspace {
         update_only: bool,
         paths: &[String],
     ) -> io::Result<Vec<String>> {
+        self.stage_paths_in_tx_opt(ctx, all, update_only, paths, true)
+    }
+
+    /// Like [`Self::stage_paths_in_tx`], with optional skip of intermediate slab sync & `staged.json`
+    /// persistence when the caller is an atomic `commit -a` that immediately flushes and clears staging.
+    pub fn stage_paths_in_tx_opt(
+        &self,
+        ctx: &ReadCtx<'_>,
+        all: bool,
+        update_only: bool,
+        paths: &[String],
+        persist: bool,
+    ) -> io::Result<Vec<String>> {
         if self.readonly {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
         }
@@ -2177,8 +2190,10 @@ impl Workspace {
             }
         }
         drop(staged);
-        store.sync_slab()?;
-        self.save_staged()?;
+        if persist {
+            store.sync_slab()?;
+            self.save_staged()?;
+        }
         Ok(touched)
     }
 
@@ -2188,6 +2203,18 @@ impl Workspace {
         &self,
         ctx: &ReadCtx<'_>,
         meta_store: &MetaStore,
+        label: Option<String>,
+    ) -> io::Result<Snapshot> {
+        let snap = self.build_snapshot_staged_in_tx(ctx, label)?;
+        ctx.store.sync_slab()?;
+        meta_store.put_snapshot(snap)
+    }
+
+    /// Builds a staged `Snapshot` in-memory/slab without syncing the slab or publishing to `MetaStore` yet,
+    /// so `op_ws_commit` can coalesce blob/tree/commit slab fsync and snapshot+change metadata fsync.
+    pub fn build_snapshot_staged_in_tx(
+        &self,
+        ctx: &ReadCtx<'_>,
         label: Option<String>,
     ) -> io::Result<Snapshot> {
         let _gate = self.gate.read().unwrap();
@@ -2240,8 +2267,7 @@ impl Workspace {
         } else {
             store.patch_tree(base_tree, &patches)?
         };
-        store.sync_slab()?;
-        meta_store.put_snapshot(Snapshot {
+        let mut snap = Snapshot {
             id: String::new(),
             base_commit,
             base_tree,
@@ -2250,7 +2276,9 @@ impl Workspace {
             workspace: self.name.clone(),
             label,
             created_at: now_unix(),
-        })
+        };
+        MetaStore::assign_snapshot_id(&mut snap);
+        Ok(snap)
     }
 
     /// Creates an immutable CitC-style `Snapshot` from the workspace's O(changed) overlay.
@@ -2278,6 +2306,20 @@ impl Workspace {
         path_filter: Option<&[String]>,
         ignore_submodules: bool,
     ) -> io::Result<Snapshot> {
+        let snap = self.build_snapshot_filtered_in_tx(ctx, label, compute_tree, path_filter, ignore_submodules)?;
+        ctx.store.sync_slab()?;
+        meta_store.put_snapshot(snap)
+    }
+
+    /// Builds a filtered workspace `Snapshot` without syncing the slab or writing `events.jsonl` yet.
+    pub fn build_snapshot_filtered_in_tx(
+        &self,
+        ctx: &ReadCtx<'_>,
+        label: Option<String>,
+        compute_tree: bool,
+        path_filter: Option<&[String]>,
+        ignore_submodules: bool,
+    ) -> io::Result<Snapshot> {
         let _gate = self.gate.write().unwrap();
         let view = self.view.read().unwrap();
         let base_commit = view.base;
@@ -2285,7 +2327,7 @@ impl Workspace {
         let store = ctx.store;
 
         if self.readonly {
-            return meta_store.put_snapshot(Snapshot {
+            let mut snap = Snapshot {
                 id: String::new(),
                 base_commit,
                 base_tree,
@@ -2294,7 +2336,9 @@ impl Workspace {
                 workspace: self.name.clone(),
                 label,
                 created_at: now_unix(),
-            });
+            };
+            MetaStore::assign_snapshot_id(&mut snap);
+            return Ok(snap);
         }
 
         let matches_filter = |rel: &str| -> bool {
@@ -2521,8 +2565,7 @@ impl Workspace {
             None
         };
 
-        store.sync_slab()?;
-        meta_store.put_snapshot(Snapshot {
+        let mut snap = Snapshot {
             id: String::new(),
             base_commit,
             base_tree,
@@ -2531,7 +2574,9 @@ impl Workspace {
             workspace: self.name.clone(),
             label,
             created_at: now_unix(),
-        })
+        };
+        MetaStore::assign_snapshot_id(&mut snap);
+        Ok(snap)
     }
 }
 

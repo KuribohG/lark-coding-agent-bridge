@@ -870,40 +870,96 @@ impl MetaStore {
         Ok(op_id)
     }
 
+    pub fn assign_snapshot_id(snap: &mut Snapshot) {
+        if !snap.id.is_empty() {
+            return;
+        }
+        let seq = META_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let mut seeds: Vec<Vec<u8>> = vec![
+            snap.base_commit.as_bytes().to_vec(),
+            snap.workspace.as_bytes().to_vec(),
+            snap.created_at.to_le_bytes().to_vec(),
+            nanos.to_le_bytes().to_vec(),
+            seq.to_le_bytes().to_vec(),
+            process_nonce().to_le_bytes().to_vec(),
+        ];
+        if let Some(ref lbl) = snap.label {
+            seeds.push(lbl.as_bytes().to_vec());
+        }
+        if let Some(t) = snap.tree_oid {
+            seeds.push(t.as_bytes().to_vec());
+        }
+        for ch in &snap.changes {
+            seeds.push(serde_json::to_vec(ch).unwrap_or_default());
+        }
+        let refs: Vec<&[u8]> = seeds.iter().map(Vec::as_slice).collect();
+        snap.id = make_id("snap", &refs);
+    }
+
+    fn append_events_batch_locked(&self, st: &mut State, events: Vec<MetaEvent>) -> io::Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let mut buf = String::with_capacity(events.len() * 256);
+        for ev in &events {
+            buf.push_str(&serde_json::to_string(ev).map_err(io::Error::other)?);
+            buf.push('\n');
+        }
+        let events_path = self.meta_dir.join("events.jsonl");
+        let mut file = OpenOptions::new().create(true).append(true).open(&events_path)?;
+        let orig_len = file.metadata().map_or(0, |m| m.len());
+        let bytes = buf.as_bytes();
+        if let Err(e) = file.write_all(bytes) {
+            let _ = file.set_len(orig_len);
+            return Err(e);
+        }
+        file.sync_data()?;
+        st.events_offset += bytes.len() as u64;
+        for ev in events {
+            apply_event(st, ev);
+        }
+        Ok(())
+    }
+
     pub fn put_snapshot(&self, mut snap: Snapshot) -> io::Result<Snapshot> {
         if self.readonly {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "meta store is read-only"));
         }
-        if snap.id.is_empty() {
-            let seq = META_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
-            let mut seeds: Vec<Vec<u8>> = vec![
-                snap.base_commit.as_bytes().to_vec(),
-                snap.workspace.as_bytes().to_vec(),
-                snap.created_at.to_le_bytes().to_vec(),
-                nanos.to_le_bytes().to_vec(),
-                seq.to_le_bytes().to_vec(),
-                process_nonce().to_le_bytes().to_vec(),
-            ];
-            if let Some(ref lbl) = snap.label {
-                seeds.push(lbl.as_bytes().to_vec());
-            }
-            if let Some(t) = snap.tree_oid {
-                seeds.push(t.as_bytes().to_vec());
-            }
-            for ch in &snap.changes {
-                seeds.push(serde_json::to_vec(ch).unwrap_or_default());
-            }
-            let refs: Vec<&[u8]> = seeds.iter().map(Vec::as_slice).collect();
-            snap.id = make_id("snap", &refs);
-        }
+        Self::assign_snapshot_id(&mut snap);
         let mut st = self.state.write().unwrap();
         let ev = MetaEvent::PutSnapshot { snapshot: snap.clone() };
         st.events_offset += append_jsonl(&self.meta_dir.join("events.jsonl"), &ev)?;
         apply_event(&mut st, ev);
         Ok(snap)
+    }
+
+    /// Atomically persists an optional commit `Snapshot` and `Change` revision in a single
+    /// `events.jsonl` write + single `sync_data()`, avoiding back-to-back fsyncs on commit.
+    pub fn commit_snapshot_and_change(
+        &self,
+        snap: Option<Snapshot>,
+        change: Change,
+    ) -> io::Result<(Option<Snapshot>, Change)> {
+        if self.readonly {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "meta store is read-only"));
+        }
+        let mut events = Vec::with_capacity(2);
+        let out_snap = if let Some(mut s) = snap {
+            Self::assign_snapshot_id(&mut s);
+            events.push(MetaEvent::PutSnapshot { snapshot: s.clone() });
+            Some(s)
+        } else {
+            None
+        };
+        events.push(MetaEvent::UpsertChange {
+            change: change.clone(),
+        });
+        let mut st = self.state.write().unwrap();
+        self.append_events_batch_locked(&mut st, events)?;
+        Ok((out_snap, change))
     }
 
     pub fn set_snapshot_tree(&self, id: &str, tree_oid: Oid) -> io::Result<()> {
@@ -941,6 +997,22 @@ impl MetaStore {
         st.events_offset += append_jsonl(&self.meta_dir.join("events.jsonl"), &ev)?;
         apply_event(&mut st, ev);
         Ok(change)
+    }
+
+    /// Atomically upserts multiple `Change` records in one `events.jsonl` write + one `sync_data()`.
+    pub fn upsert_changes_batch(&self, changes: Vec<Change>) -> io::Result<()> {
+        if self.readonly {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "meta store is read-only"));
+        }
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let events: Vec<MetaEvent> = changes
+            .into_iter()
+            .map(|change| MetaEvent::UpsertChange { change })
+            .collect();
+        let mut st = self.state.write().unwrap();
+        self.append_events_batch_locked(&mut st, events)
     }
 
     /// Marks any Open changes belonging to `workspace` as `status` (e.g. `Abandoned` when a workspace

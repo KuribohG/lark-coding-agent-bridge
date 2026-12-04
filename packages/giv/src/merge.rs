@@ -1507,14 +1507,16 @@ pub fn is_ancestor(store: &ObjectStore, ancestor: &Oid, descendant: &Oid) -> io:
 
 /// Computes a true lowest common ancestor (merge-base) of `a` and `b` using Git's commit-timestamp
 /// paint-down algorithm (O(diverged commits) instead of walking entire repository history).
-pub fn merge_base(store: &ObjectStore, a: &Oid, b: &Oid) -> io::Result<Option<Oid>> {
+/// Computes all minimal lowest common ancestors (LCAs) of commits `a` and `b`,
+/// ordered newest-first by committer timestamp.
+pub fn merge_bases(store: &ObjectStore, a: &Oid, b: &Oid) -> io::Result<Vec<Oid>> {
     const P1: u8 = 1;
     const P2: u8 = 2;
     const STALE: u8 = 4;
     const RESULT: u8 = 8;
 
     if a == b {
-        return Ok(Some(*a));
+        return Ok(vec![*a]);
     }
     let mut flags: HashMap<Oid, u8> = HashMap::new();
     let mut timestamps: HashMap<Oid, i64> = HashMap::new();
@@ -1588,7 +1590,39 @@ pub fn merge_base(store: &ObjectStore, a: &Oid, b: &Oid) -> io::Result<Option<Oi
                 .any(|&(_, c2)| c2 != c1 && is_ancestor(store, &c1, &c2).unwrap_or(false))
         });
     }
-    Ok(minimal.into_iter().max().map(|(_, oid)| oid))
+    minimal.sort_by(|x, y| y.cmp(x));
+    Ok(minimal.into_iter().map(|(_, oid)| oid).collect())
+}
+
+pub fn merge_base(store: &ObjectStore, a: &Oid, b: &Oid) -> io::Result<Option<Oid>> {
+    Ok(merge_bases(store, a, b)?.into_iter().next())
+}
+
+/// Resolves the 3-way merge base tree for commits `a` and `b`.
+/// When a criss-cross merge produces >= 2 minimal LCAs, recursively merges those LCA trees into
+/// a virtual merge-base tree (Git `merge-ort` / `merge-recursive` semantics), eliminating spurious conflicts.
+pub fn resolve_merge_base_tree(store: &ObjectStore, a: &Oid, b: &Oid) -> io::Result<Option<Oid>> {
+    resolve_merge_base_tree_rec(store, a, b, 0)
+}
+
+fn resolve_merge_base_tree_rec(store: &ObjectStore, a: &Oid, b: &Oid, depth: usize) -> io::Result<Option<Oid>> {
+    let bases = merge_bases(store, a, b)?;
+    if bases.is_empty() {
+        return Ok(None);
+    }
+    if bases.len() == 1 || depth >= 8 {
+        return Ok(Some(store.commit_tree(&bases[0])?));
+    }
+    let mut acc_commit = bases[0];
+    let mut acc_tree = store.commit_tree(&acc_commit)?;
+    for &next_base in &bases[1..] {
+        let inner_base_tree = resolve_merge_base_tree_rec(store, &acc_commit, &next_base, depth + 1)?;
+        let next_tree = store.commit_tree(&next_base)?;
+        let merged = merge_trees(store, inner_base_tree, Some(acc_tree), Some(next_tree))?;
+        acc_tree = merged.tree_oid;
+        acc_commit = next_base;
+    }
+    Ok(Some(acc_tree))
 }
 
 /// Walks commits reachable from `tip`, stopping before any commit reachable from `stop` (if any),
@@ -2347,6 +2381,80 @@ mod tests {
         assert_eq!(blamed.len(), 4);
         assert_eq!(blamed[0].author, "Alice");
         assert_eq!(blamed[3].author, "Bob");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn criss_cross_merge_constructs_virtual_merge_base() {
+        let tmp = std::env::temp_dir().join(format!("giv-crisscross-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = ObjectStore::open(&tmp, None).unwrap();
+        let empty = store.empty_tree_oid().unwrap();
+
+        let mk_commit = |tree: Oid, parents: Vec<Oid>, ts: i64, msg: &str| {
+            store
+                .write_commit(&crate::store::CommitObj {
+                    tree,
+                    parents,
+                    author: format!("T <t@e> {ts} +0000"),
+                    committer: format!("T <t@e> {ts} +0000"),
+                    message: format!("{msg}\n"),
+                    extra_headers: vec![],
+                })
+                .unwrap()
+        };
+        let mk_tree = |a: &[u8], b: &[u8]| {
+            let oa = store.write_blob(a).unwrap();
+            let ob = store.write_blob(b).unwrap();
+            store
+                .patch_tree(
+                    empty,
+                    &[
+                        TreePatch::Set {
+                            path: b"a.txt".to_vec(),
+                            kind: EntryKind::File,
+                            oid: oa,
+                            size: a.len() as u64,
+                        },
+                        TreePatch::Set {
+                            path: b"b.txt".to_vec(),
+                            kind: EntryKind::File,
+                            oid: ob,
+                            size: b.len() as u64,
+                        },
+                    ],
+                )
+                .unwrap()
+        };
+
+        // Base: a=v0, b=v0
+        // A1 (parent Base): a=v1, b=v0
+        // B1 (parent Base): a=v0, b=v1
+        // M1 (parents A1, B1): a=v2, b=v1  (merges B1 into A1 and advances a -> v2)
+        // M2 (parents B1, A1): a=v1, b=v2  (merges A1 into B1 and advances b -> v2)
+        // Criss-cross merge(M1, M2) has TWO minimal LCAs (A1 and B1):
+        //   - Single LCA A1 would see base(b)=v0, M1(b)=v1, M2(b)=v2 -> FALSE CONFLICT on b.txt!
+        //   - Single LCA B1 would see base(a)=v0, M1(a)=v2, M2(a)=v1 -> FALSE CONFLICT on a.txt!
+        //   - Virtual merge base merge(A1, B1) has a=v1, b=v1 -> CLEAN MERGE (a=v2, b=v2)!
+        let c_base = mk_commit(mk_tree(b"a0\n", b"b0\n"), vec![], 100, "base");
+        let c_a1 = mk_commit(mk_tree(b"a1\n", b"b0\n"), vec![c_base], 200, "a1");
+        let c_b1 = mk_commit(mk_tree(b"a0\n", b"b1\n"), vec![c_base], 201, "b1");
+        let t_m1 = mk_tree(b"a2\n", b"b1\n");
+        let t_m2 = mk_tree(b"a1\n", b"b2\n");
+        let c_m1 = mk_commit(t_m1, vec![c_a1, c_b1], 300, "m1");
+        let c_m2 = mk_commit(t_m2, vec![c_b1, c_a1], 301, "m2");
+
+        let lcas = merge_bases(&store, &c_m1, &c_m2).unwrap();
+        assert_eq!(lcas.len(), 2, "criss-cross must find both minimal LCAs: {lcas:?}");
+
+        let vbase = resolve_merge_base_tree(&store, &c_m1, &c_m2).unwrap();
+        let res = merge_trees(&store, vbase, Some(t_m1), Some(t_m2)).unwrap();
+        assert!(res.conflicts.is_empty(), "virtual merge base must eliminate false criss-cross conflict: {:?}", res.conflicts);
+        let a_oid = store.lookup_path(&res.tree_oid, b"a.txt").unwrap().unwrap().oid;
+        let b_oid = store.lookup_path(&res.tree_oid, b"b.txt").unwrap().unwrap().oid;
+        assert_eq!(&*store.blob(&a_oid).unwrap(), b"a2\n");
+        assert_eq!(&*store.blob(&b_oid).unwrap(), b"b2\n");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
