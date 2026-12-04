@@ -283,7 +283,11 @@ describe('a large checkout written by several Git processes', () => {
     expect(h.held.in(ws.path).some(args => args.includes('status'))).toBe(false);
   }, 120_000);
 
-  it.each([['fails', 'no space left on device'], ['killed', 'Git checkout-index failed: killed by SIGKILL']] as const)(
+  // Windows terminates process.kill(pid, 'SIGKILL') with exit code 1 rather than a POSIX signal.
+  const killedReason = process.platform === 'win32'
+    ? 'Git checkout-index failed: exit code 1'
+    : 'Git checkout-index failed: killed by SIGKILL';
+  it.each([['fails', 'no space left on device'], ['killed', killedReason]] as const)(
     'fails the creation when a stretch %s however often it is tried, and writes the whole checkout when asked again', async (how, reason) => {
     const h = await fixture(); const commit = varied(h.repo, h.base, h.dir);
     let full = true, seen = 0;

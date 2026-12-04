@@ -615,7 +615,7 @@ rl.on('close', () => { save(); process.exit(0); });
     const blocks = (promptReq.params as { prompt: Array<Record<string, unknown>> }).prompt;
     expect(blocks[0]).toMatchObject({ type: 'text' });
     expect(String(blocks[0]!.text)).toContain('hello acp');
-    expect(String(blocks[0]!.text)).toContain(missingImg);
+    expect(String(blocks[0]!.text)).toContain(JSON.stringify(missingImg));
     expect(blocks[1]).toEqual({
       type: 'image',
       data: Buffer.from('fake-png-bytes').toString('base64'),

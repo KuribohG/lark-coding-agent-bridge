@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -176,8 +176,17 @@ describe.skipIf(process.platform === 'win32')('run host', () => {
 
   function alive(pid: number): boolean {
     try { process.kill(pid, 0); } catch { return false; }
-    // An orphan the container's init has not reaped yet is already dead.
-    try { return readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1]?.[0] !== 'Z'; } catch { return true; }
+    // An orphan the container's init has not reaped yet is already dead; on macOS,
+    // a direct child that exits while this thread is blocked in Atomics.wait stays a zombie too.
+    if (process.platform === 'linux') {
+      try { return readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1]?.[0] !== 'Z'; } catch { return true; }
+    }
+    try {
+      const state = execFileSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+      return state.length > 0 && !state.startsWith('Z');
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === 'ENOENT';
+    }
   }
 
   /** Every process holding a descriptor for this socket path, when the platform makes that visible. */

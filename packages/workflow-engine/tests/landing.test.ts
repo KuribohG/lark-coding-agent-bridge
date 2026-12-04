@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { access, mkdtemp, mkdir, readdir, realpath, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, join, sep } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readFile } from 'node:fs/promises';
 import { callWorkflow, WorkflowRuntime } from '../src';
@@ -388,7 +388,7 @@ describe('landing members\' work on a shared branch', () => {
     expect(found).toEqual([expect.stringMatching(/^train-[a-f0-9]{16}$/)]);
     const train = join(own, found[0]!);
     // Every check ran there, and nothing of the train is beside the members' worktrees.
-    expect([...new Set(await h.runs())]).toEqual([await realpath(train)]);
+    expect([...new Set(await Promise.all((await h.runs()).map(dir => realpath(dir))))]).toEqual([await realpath(train)]);
     expect((await readdir(join(h.dir, 'worktrees', h.state.workflowId))).filter(name => name.startsWith('train-'))).toEqual([]);
     // The directory is gone, as after the machine was replaced, and the repository still has the locked record of it.
     await rm(trains, { recursive: true });
@@ -2789,8 +2789,8 @@ describe('claim, fix and land through the runtime', () => {
     expect(result.queues).toMatchObject({ default: { completed: 12 } });
     // The checks ran in the train, and the train was where the runtime was told to make it.
     const ran = [...new Set((await readFile(checked, 'utf8')).trim().split('\n'))];
-    expect(ran).toEqual([expect.stringMatching(/\/train-[a-f0-9]{16}$/)]);
-    expect(ran[0]!.startsWith(join(trains, state.workflowId) + '/')).toBe(true);
+    expect(ran).toEqual([expect.stringMatching(/[/\\]train-[a-f0-9]{16}$/)]);
+    expect(ran[0]!.startsWith(join(trains, state.workflowId) + sep)).toBe(true);
     expect(state.workQueue!.items.map(item => item.result)).toEqual(expect.arrayContaining(keys.map(key => ({ fixed: key }))));
     // Every fix is on the branch exactly once, the history is linear, and the original checkout never moved.
     expect((await git(repo, 'show', `${result.branch}:fixed.txt`)).split('\n').sort()).toEqual([...keys].sort());

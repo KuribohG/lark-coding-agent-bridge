@@ -55,7 +55,7 @@ const exists = (path: string) => access(path).then(() => true, () => false);
 const pause = (ms: number) => new Promise<void>(done => { setTimeout(done, ms); });
 
 /** Error returned explicitly by `givd` in an RPC response (`{ ok: false, error }`), as opposed to transport/abort faults. */
-export class GivRpcError extends Error {
+class GivRpcError extends Error {
   constructor(readonly op: string, message: string) {
     super(message);
     this.name = 'GivRpcError';
