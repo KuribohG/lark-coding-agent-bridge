@@ -644,6 +644,7 @@ pub struct CleanOpts {
     pub dry_run: bool,
     pub dirs: bool,
     pub include_ignored: bool,
+    pub only_ignored: bool,
     pub paths: Vec<String>,
 }
 
@@ -684,7 +685,12 @@ pub fn clean_workspace(shared: &Shared, ws: &Workspace, opts: &CleanOpts) -> io:
         if staged_keys.contains(rel.as_ref()) {
             continue;
         }
-        if !opts.include_ignored && ig.is_ignored(&rel, false) {
+        let is_ign = ig.is_ignored(&rel, false);
+        if opts.only_ignored {
+            if !is_ign {
+                continue;
+            }
+        } else if !opts.include_ignored && is_ign {
             continue;
         }
         if !matches_filter(&rel) {
@@ -712,7 +718,12 @@ pub fn clean_workspace(shared: &Shared, ws: &Workspace, opts: &CleanOpts) -> io:
                 continue;
             }
             let rel = String::from_utf8_lossy(dir);
-            if !opts.include_ignored && ig.is_ignored(&rel, true) {
+            let is_ign = ig.is_ignored(&rel, true);
+            if opts.only_ignored {
+                if !is_ign {
+                    continue;
+                }
+            } else if !opts.include_ignored && is_ign {
                 continue;
             }
             if !matches_filter(&rel) {

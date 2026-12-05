@@ -110,11 +110,39 @@ fn status_xy(e: &Value) -> (char, char) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UntrackedMode {
+    No,
+    Normal,
+    All,
+}
+
+fn collapse_untracked_dirs(
+    untracked: &[String],
+    non_empty_dirs: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    let mut out = std::collections::BTreeSet::new();
+    for p in untracked {
+        let mut collapsed = None;
+        for (idx, b) in p.bytes().enumerate() {
+            if b == b'/' {
+                let dir = &p[..idx];
+                if !non_empty_dirs.contains(dir) {
+                    collapsed = Some(format!("{dir}/"));
+                    break;
+                }
+            }
+        }
+        out.insert(collapsed.unwrap_or_else(|| p.clone()));
+    }
+    out.into_iter().collect()
+}
+
 pub(super) fn handle_status(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i32 {
     let mut porcelain = false;
     let mut show_branch = false;
     let mut nul = false;
-    let mut include_untracked = true;
+    let mut untracked_mode = UntrackedMode::Normal;
     let mut include_ignored = false;
     let mut pathspecs = Vec::new();
     let mut after_dd = false;
@@ -136,9 +164,11 @@ pub(super) fn handle_status(marker: &WorkspaceMarker, rel_prefix: &str, args: &[
                 porcelain = true;
                 nul = true;
             }
-            "-uno" | "--untracked-files=no" => include_untracked = false,
-            "-u" | "-uall" | "-unormal" | "--untracked-files" | "--untracked-files=all"
-            | "--untracked-files=normal" => include_untracked = true,
+            "-uno" | "--untracked-files=no" => untracked_mode = UntrackedMode::No,
+            "-unormal" | "--untracked-files=normal" => untracked_mode = UntrackedMode::Normal,
+            "-u" | "-uall" | "--untracked-files" | "--untracked-files=all" => {
+                untracked_mode = UntrackedMode::All;
+            }
             "--ignored" | "--ignored=matching" => include_ignored = true,
             _ if a.starts_with('-') => {}
             p => pathspecs.push(qualify_path(rel_prefix, p)),
@@ -159,21 +189,74 @@ pub(super) fn handle_status(marker: &WorkspaceMarker, rel_prefix: &str, args: &[
     let target_ref = resp["target_ref"].as_str();
     let branch_short = target_ref.map(|r| r.strip_prefix("refs/heads/").unwrap_or(r));
     let entries = resp["entries"].as_array().cloned().unwrap_or_default();
-    let filtered: Vec<&Value> = entries
-        .iter()
-        .filter(|e| {
-            let (x, y) = status_xy(e);
-            if !include_untracked && x == '?' && y == '?' {
-                return false;
+
+    let mut tracked_rows: Vec<(char, char, String)> = Vec::new();
+    let mut untracked_paths: Vec<String> = Vec::new();
+    let mut ignored_paths: Vec<String> = Vec::new();
+
+    for e in &entries {
+        let (x, y) = status_xy(e);
+        let p = e["path"].as_str().unwrap_or("");
+        let matches_ps = pathspecs.is_empty()
+            || pathspecs.iter().any(|ps| {
+                let c = ps.trim_end_matches('/');
+                c.is_empty() || p == c || p.starts_with(&format!("{c}/"))
+            });
+        if !matches_ps {
+            continue;
+        }
+        if x == '!' && y == '!' {
+            ignored_paths.push(p.to_string());
+        } else if x == '?' && y == '?' {
+            if untracked_mode != UntrackedMode::No {
+                untracked_paths.push(p.to_string());
             }
-            let p = e["path"].as_str().unwrap_or("");
-            pathspecs.is_empty()
-                || pathspecs.iter().any(|ps| {
-                    let c = ps.trim_end_matches('/');
-                    c.is_empty() || p == c || p.starts_with(&format!("{c}/"))
-                })
-        })
-        .collect();
+        } else if x == 'D' && y == '?' {
+            // `git rm --cached`: staged deletion + file still present on disk as untracked.
+            tracked_rows.push(('D', ' ', p.to_string()));
+            if untracked_mode != UntrackedMode::No {
+                untracked_paths.push(p.to_string());
+            }
+        } else {
+            tracked_rows.push((x, y, p.to_string()));
+        }
+    }
+
+    let final_untracked = if untracked_mode == UntrackedMode::Normal
+        && untracked_paths.iter().any(|p| p.contains('/'))
+    {
+        let mut non_empty_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut add_ancestors = |p: &str| {
+            for (idx, b) in p.bytes().enumerate() {
+                if b == b'/' {
+                    non_empty_dirs.insert(p[..idx].to_string());
+                }
+            }
+        };
+        for (_, _, p) in &tracked_rows {
+            add_ancestors(p);
+        }
+        if let Ok(ls_resp) = call(
+            marker,
+            json!({
+                "op": "ls_files",
+                "workspace": marker.workspace,
+                "cached": true,
+                "paths": [],
+            }),
+        ) {
+            if let Some(arr) = ls_resp["files"].as_array() {
+                for f in arr {
+                    if let Some(s) = f.as_str() {
+                        add_ancestors(s);
+                    }
+                }
+            }
+        }
+        collapse_untracked_dirs(&untracked_paths, &non_empty_dirs)
+    } else {
+        untracked_paths
+    };
 
     if porcelain {
         let mut out = io::stdout().lock();
@@ -188,13 +271,25 @@ pub(super) fn handle_status(marker: &WorkspaceMarker, rel_prefix: &str, args: &[
                 let _ = writeln!(out, "{hdr}");
             }
         }
-        for e in filtered {
-            let (x, y) = status_xy(e);
-            let p = e["path"].as_str().unwrap_or("");
+        for (x, y, p) in &tracked_rows {
             if nul {
                 let _ = write!(out, "{x}{y} {p}\0");
             } else {
                 let _ = writeln!(out, "{x}{y} {p}");
+            }
+        }
+        for p in &final_untracked {
+            if nul {
+                let _ = write!(out, "?? {p}\0");
+            } else {
+                let _ = writeln!(out, "?? {p}");
+            }
+        }
+        for p in &ignored_paths {
+            if nul {
+                let _ = write!(out, "!! {p}\0");
+            } else {
+                let _ = writeln!(out, "!! {p}");
             }
         }
         return 0;
@@ -212,38 +307,32 @@ pub(super) fn handle_status(marker: &WorkspaceMarker, rel_prefix: &str, args: &[
     } else {
         println!("HEAD detached at {}", &base[..base.len().min(12)]);
     }
-    if filtered.is_empty() {
+    if tracked_rows.is_empty() && final_untracked.is_empty() && ignored_paths.is_empty() {
         println!("nothing to commit, working tree clean");
     } else {
         let mut conflicted = Vec::new();
         let mut staged = Vec::new();
         let mut unstaged = Vec::new();
-        let mut untracked = Vec::new();
-        let mut ignored = Vec::new();
-        for e in filtered {
-            let (x, y) = status_xy(e);
-            let p = e["path"].as_str().unwrap_or("");
-            if x == 'U' || y == 'U' {
-                conflicted.push(p);
-            } else if x == '!' && y == '!' {
-                ignored.push(p);
-            } else if x == '?' && y == '?' {
-                untracked.push(p);
+        for (x, y, p) in &tracked_rows {
+            if *x == 'U' || *y == 'U' {
+                conflicted.push(p.as_str());
             } else {
-                if matches!(x, 'M' | 'A' | 'D') {
+                if matches!(x, 'M' | 'A' | 'D' | 'T') {
                     let lbl = match x {
                         'A' => "new file:",
                         'D' => "deleted:",
+                        'T' => "typechange:",
                         _ => "modified:",
                     };
-                    staged.push((lbl, p));
+                    staged.push((lbl, p.as_str()));
                 }
-                if matches!(y, 'M' | 'D') {
+                if matches!(y, 'M' | 'D' | 'T') {
                     let lbl = match y {
                         'D' => "deleted:",
+                        'T' => "typechange:",
                         _ => "modified:",
                     };
-                    unstaged.push((lbl, p));
+                    unstaged.push((lbl, p.as_str()));
                 }
             }
         }
@@ -265,15 +354,15 @@ pub(super) fn handle_status(marker: &WorkspaceMarker, rel_prefix: &str, args: &[
                 println!("\t{lbl:12} {p}");
             }
         }
-        if !untracked.is_empty() {
+        if !final_untracked.is_empty() {
             println!("Untracked files:");
-            for p in &untracked {
+            for p in &final_untracked {
                 println!("\t{p}");
             }
         }
-        if !ignored.is_empty() {
+        if !ignored_paths.is_empty() {
             println!("Ignored files:");
-            for p in &ignored {
+            for p in &ignored_paths {
                 println!("\t{p}");
             }
         }
@@ -431,6 +520,7 @@ pub(super) fn handle_ls_files(marker: &WorkspaceMarker, rel_prefix: &str, args: 
     let mut cached = false;
     let mut others = false;
     let mut exclude_std = false;
+    let mut ignored = false;
     let mut modified = false;
     let mut deleted = false;
     let mut full_name = false;
@@ -447,6 +537,7 @@ pub(super) fn handle_ls_files(marker: &WorkspaceMarker, rel_prefix: &str, args: 
             "-z" => nul = true,
             "-c" | "--cached" => cached = true,
             "-o" | "--others" => others = true,
+            "-i" | "--ignored" => ignored = true,
             "--exclude-standard" => exclude_std = true,
             "-m" | "--modified" => modified = true,
             "-d" | "--deleted" => deleted = true,
@@ -457,6 +548,7 @@ pub(super) fn handle_ls_files(marker: &WorkspaceMarker, rel_prefix: &str, args: 
                         'z' => nul = true,
                         'c' => cached = true,
                         'o' => others = true,
+                        'i' => ignored = true,
                         'm' => modified = true,
                         'd' => deleted = true,
                         _ => {}
@@ -478,6 +570,7 @@ pub(super) fn handle_ls_files(marker: &WorkspaceMarker, rel_prefix: &str, args: 
             "workspace": marker.workspace,
             "cached": cached,
             "others": others,
+            "ignored": ignored,
             "exclude_standard": exclude_std,
             "modified": modified,
             "deleted": deleted,
@@ -582,8 +675,13 @@ pub(super) fn handle_log(marker: &WorkspaceMarker, rel_prefix: &str, args: &[Str
     let mut until_ts: Option<i64> = None;
     let mut ignore_case = false;
     let mut all_match = false;
+    let mut reverse = false;
+    let mut no_merges = false;
+    let mut merges_only = false;
+    let mut first_parent = false;
     let mut rev = "HEAD".to_string();
     let mut stop: Option<String> = None;
+    let mut symmetric_other: Option<String> = None;
     let mut paths = Vec::new();
     let mut after_dd = false;
 
@@ -604,6 +702,10 @@ pub(super) fn handle_log(marker: &WorkspaceMarker, rel_prefix: &str, args: &[Str
             "--name-only" => name_only = true,
             "--name-status" => name_status = true,
             "--follow" => follow = true,
+            "--reverse" => reverse = true,
+            "--no-merges" => no_merges = true,
+            "--merges" => merges_only = true,
+            "--first-parent" => first_parent = true,
             "-i" | "--regexp-ignore-case" => ignore_case = true,
             "--all-match" => all_match = true,
             "-n" | "--max-count" => {
@@ -736,7 +838,12 @@ pub(super) fn handle_log(marker: &WorkspaceMarker, rel_prefix: &str, args: &[Str
             }
             _ if a.starts_with('-') => {}
             tok => {
-                if let Some((s, e)) = tok.split_once("..") {
+                if let Some((a_rev, b_rev)) = tok.split_once("...") {
+                    let left = if a_rev.is_empty() { "HEAD" } else { a_rev };
+                    let right = if b_rev.is_empty() { "HEAD" } else { b_rev };
+                    rev = right.to_string();
+                    symmetric_other = Some(left.to_string());
+                } else if let Some((s, e)) = tok.split_once("..") {
                     if !s.is_empty() {
                         stop = Some(s.to_string());
                     }
@@ -769,6 +876,11 @@ pub(super) fn handle_log(marker: &WorkspaceMarker, rel_prefix: &str, args: &[Str
             "workspace": marker.workspace,
             "rev": rev,
             "stop": stop,
+            "symmetric_other": symmetric_other,
+            "reverse": reverse,
+            "no_merges": no_merges,
+            "merges": merges_only,
+            "first_parent": first_parent,
             "limit": limit,
             "skip": skip,
             "diff_filter": diff_filter,

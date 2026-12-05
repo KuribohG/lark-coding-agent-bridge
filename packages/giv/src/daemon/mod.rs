@@ -1137,6 +1137,7 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
                 | "ws_stage"
                 | "ws_unstage"
                 | "ws_restore"
+                | "ws_reset"
                 | "ws_merge"
                 | "ws_cherry_pick"
                 | "ws_rebase"
@@ -1153,6 +1154,7 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
                 | "revert"
                 | "ref_set"
                 | "ref_del"
+                | "ref_rename"
                 | "import_git"
                 | "export_git"
                 | "sync_remote"
@@ -1181,6 +1183,7 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
         "ws_stage" => ws_ops::op_ws_stage(shared, req),
         "ws_unstage" => ws_ops::op_ws_unstage(shared, req),
         "ws_restore" => ws_ops::op_ws_restore(shared, req),
+        "ws_reset" => ws_ops::op_ws_reset(shared, req),
         "ws_merge" => ws_ops::op_ws_merge(shared, req),
         "ws_cherry_pick" => ws_ops::op_ws_cherry_pick(shared, req),
         "ws_rebase" => ws_ops::op_ws_rebase(shared, req),
@@ -1214,6 +1217,7 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
         "revert" => vcs_ops::op_revert(shared, req),
         "ref_set" => vcs_ops::op_ref_set(shared, req),
         "ref_del" => vcs_ops::op_ref_del(shared, req),
+        "ref_rename" => vcs_ops::op_ref_rename(shared, req),
         "import_git" => vcs_ops::op_import_git(shared, req),
         "export_git" => vcs_ops::op_export_git(shared, req),
         "sync_remote" => vcs_ops::op_sync_remote(shared, req),

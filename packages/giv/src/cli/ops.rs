@@ -166,10 +166,27 @@ pub(crate) fn cmd_import_git(args: &[String]) {
 }
 
 pub(crate) fn cmd_export_git(args: &[String]) {
-    let repo_dir = PathBuf::from(get_opt(args, "--repo").unwrap_or_else(|| die("--repo required")));
     let to_git = PathBuf::from(get_opt(args, "--to-git").unwrap_or_else(|| die("--to-git required")));
     let src_ref = get_opt(args, "--ref").unwrap_or("refs/heads/main");
     let dst_ref = get_opt(args, "--as").unwrap_or("refs/heads/main");
+    // When `--control` is provided (or `--repo` is omitted), dispatch over the running daemon's
+    // control socket instead of contending on the writable objects lock.
+    if get_opt(args, "--control").is_some() || get_opt(args, "--repo").is_none() {
+        let ctx = discover_ctx(args);
+        let resp = rpc_call_ctx(
+            &ctx,
+            json!({
+                "op": "export_git",
+                "git_path": to_git,
+                "src_ref": src_ref,
+                "dst_ref": dst_ref,
+            }),
+        )
+        .unwrap_or_else(|e| die(e));
+        println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+        return;
+    }
+    let repo_dir = PathBuf::from(get_opt(args, "--repo").unwrap_or_else(|| die("--repo required")));
     let meta = MetaStore::open(&repo_dir).unwrap_or_else(|e| die(e));
     let base_git = meta.config().base_git_dir;
     let store = ObjectStore::open(&repo_dir.join("objects"), base_git.as_deref().map(Path::new))
@@ -240,30 +257,32 @@ pub(crate) fn cmd_compact(args: &[String]) {
     let prune_age: Option<u64> = parse_opt_some(args, "--prune-snapshots-older-than");
     let keep_snaps: Option<usize> = parse_opt_some(args, "--keep-snapshots");
     let do_meta = has_flag(args, "--compact-meta") || prune_age.is_some() || keep_snaps.is_some();
-    if let Some(repo) = get_opt(args, "--repo") {
-        let repo_dir = PathBuf::from(repo);
-        let ro_meta = MetaStore::open_readonly(&repo_dir).unwrap_or_else(|e| die(e));
-        let base_git = ro_meta.config().base_git_dir;
-        drop(ro_meta);
-        let store = ObjectStore::open(&repo_dir.join("objects"), base_git.as_deref().map(Path::new))
-            .unwrap_or_else(|e| die(e));
-        let meta = MetaStore::open(&repo_dir).unwrap_or_else(|e| die(e));
-        let meta_rep = if do_meta {
-            Some(meta.compact_meta(prune_age, keep_snaps).unwrap_or_else(|e| die(e)))
-        } else {
-            None
-        };
-        let rep = if gc {
-            let keep = meta.reachable_slab_oids(&store).unwrap_or_else(|e| die(e));
-            store.compact(Some(&keep), grace_secs).unwrap_or_else(|e| die(e))
-        } else {
-            store.compact(None, grace_secs).unwrap_or_else(|e| die(e))
-        };
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({ "compact": rep, "meta_compact": meta_rep })).unwrap()
-        );
-        return;
+    if get_opt(args, "--control").is_none() {
+        if let Some(repo) = get_opt(args, "--repo") {
+            let repo_dir = PathBuf::from(repo);
+            let ro_meta = MetaStore::open_readonly(&repo_dir).unwrap_or_else(|e| die(e));
+            let base_git = ro_meta.config().base_git_dir;
+            drop(ro_meta);
+            let store = ObjectStore::open(&repo_dir.join("objects"), base_git.as_deref().map(Path::new))
+                .unwrap_or_else(|e| die(e));
+            let meta = MetaStore::open(&repo_dir).unwrap_or_else(|e| die(e));
+            let meta_rep = if do_meta {
+                Some(meta.compact_meta(prune_age, keep_snaps).unwrap_or_else(|e| die(e)))
+            } else {
+                None
+            };
+            let rep = if gc {
+                let keep = meta.reachable_slab_oids(&store).unwrap_or_else(|e| die(e));
+                store.compact(Some(&keep), grace_secs).unwrap_or_else(|e| die(e))
+            } else {
+                store.compact(None, grace_secs).unwrap_or_else(|e| die(e))
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({ "compact": rep, "meta_compact": meta_rep })).unwrap()
+            );
+            return;
+        }
     }
     let ctx = discover_ctx(args);
     let resp = rpc_call_ctx(

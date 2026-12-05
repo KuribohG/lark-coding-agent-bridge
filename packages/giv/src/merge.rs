@@ -913,7 +913,7 @@ enum BlobMerge {
     Conflict,
 }
 
-fn is_binary(data: &[u8]) -> bool {
+pub fn is_binary(data: &[u8]) -> bool {
     data.iter().take(8192).any(|&b| b == 0)
 }
 
@@ -1333,15 +1333,31 @@ pub fn merge_blobs_3way_marked(
 }
 
 /// Renders a standard unified diff (`git diff` format) between two blobs.
+#[allow(dead_code)]
 pub fn unified_diff(path: &str, old_bytes: Option<&[u8]>, new_bytes: Option<&[u8]>, context: usize) -> String {
+    unified_diff_with_modes(path, old_bytes, new_bytes, None, None, context)
+}
+
+pub fn unified_diff_with_modes(
+    path: &str,
+    old_bytes: Option<&[u8]>,
+    new_bytes: Option<&[u8]>,
+    old_mode: Option<u32>,
+    new_mode: Option<u32>,
+    context: usize,
+) -> String {
     let old_b = old_bytes.unwrap_or(b"");
     let new_b = new_bytes.unwrap_or(b"");
     let mut out = String::new();
     out.push_str(&format!("diff --git a/{path} b/{path}\n"));
+    let mode_changed = old_mode.is_some() && new_mode.is_some() && old_mode != new_mode;
     if old_bytes.is_none() {
-        out.push_str("new file mode 100644\n");
+        out.push_str(&format!("new file mode {:06o}\n", new_mode.unwrap_or(0o100644)));
     } else if new_bytes.is_none() {
-        out.push_str("deleted file mode 100644\n");
+        out.push_str(&format!("deleted file mode {:06o}\n", old_mode.unwrap_or(0o100644)));
+    } else if mode_changed {
+        out.push_str(&format!("old mode {:06o}\n", old_mode.unwrap()));
+        out.push_str(&format!("new mode {:06o}\n", new_mode.unwrap()));
     }
     if is_binary(old_b) || is_binary(new_b) {
         out.push_str(&format!("Binary files a/{path} and b/{path} differ\n"));
@@ -1351,8 +1367,8 @@ pub fn unified_diff(path: &str, old_bytes: Option<&[u8]>, new_bytes: Option<&[u8
     let b = split_lines(new_b);
     let hunks = diff_hunks(&a, &b);
     if hunks.is_empty() {
-        // Still emit header for newly created or deleted empty files.
-        return if old_bytes.is_none() || new_bytes.is_none() {
+        // Still emit header for newly created, deleted, or mode-changed files.
+        return if old_bytes.is_none() || new_bytes.is_none() || mode_changed {
             out
         } else {
             String::new()
@@ -2457,5 +2473,30 @@ mod tests {
         assert_eq!(&*store.blob(&b_oid).unwrap(), b"b2\n");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unified_diff_with_modes_emits_mode_only_header() {
+        let d = unified_diff_with_modes(
+            "run.sh",
+            Some(b"#!/bin/sh\necho hi\n"),
+            Some(b"#!/bin/sh\necho hi\n"),
+            Some(0o100644),
+            Some(0o100755),
+            3,
+        );
+        assert!(d.contains("diff --git a/run.sh b/run.sh\n"), "{d}");
+        assert!(d.contains("old mode 100644\nnew mode 100755\n"), "{d}");
+        assert!(!d.contains("@@"), "mode-only diff must not emit hunks: {d}");
+
+        let empty = unified_diff_with_modes(
+            "run.sh",
+            Some(b"same\n"),
+            Some(b"same\n"),
+            Some(0o100644),
+            Some(0o100644),
+            3,
+        );
+        assert!(empty.is_empty(), "identical bytes and mode must produce empty diff: {empty}");
     }
 }

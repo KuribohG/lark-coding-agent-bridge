@@ -415,6 +415,8 @@ struct State {
     main_rev: u64,
     rev_to_oid: BTreeMap<u64, Oid>,
     snapshots: HashMap<String, Snapshot>,
+    snapshot_seq: HashMap<String, u64>,
+    next_snapshot_seq: u64,
     changes: BTreeMap<String, Change>,
     stashes: Vec<StashEntry>,
     ops: VecDeque<OpRecord>,
@@ -1134,8 +1136,12 @@ impl MetaStore {
     }
 
     pub fn list_snapshots(&self) -> Vec<Snapshot> {
-        let mut v: Vec<Snapshot> = self.state.read().unwrap().snapshots.values().cloned().collect();
-        v.sort_by_key(|s| std::cmp::Reverse(s.created_at));
+        let st = self.state.read().unwrap();
+        let mut v: Vec<Snapshot> = st.snapshots.values().cloned().collect();
+        v.sort_by_key(|s| {
+            let seq = st.snapshot_seq.get(&s.id).copied().unwrap_or(0);
+            std::cmp::Reverse((s.created_at, seq))
+        });
         v
     }
 
@@ -1745,7 +1751,14 @@ impl MetaStore {
             push_ev(&MetaEvent::UpsertChange { change: ch.clone() })?;
         }
         let mut snaps: Vec<&Snapshot> = st.snapshots.values().collect();
-        snaps.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        snaps.sort_by(|a, b| {
+            let sa = st.snapshot_seq.get(&a.id).copied().unwrap_or(0);
+            let sb = st.snapshot_seq.get(&b.id).copied().unwrap_or(0);
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| sa.cmp(&sb))
+                .then_with(|| a.id.cmp(&b.id))
+        });
         for snap in snaps {
             push_ev(&MetaEvent::PutSnapshot { snapshot: snap.clone() })?;
         }
@@ -1929,6 +1942,9 @@ fn apply_event(st: &mut State, ev: MetaEvent) {
             st.refs.remove(&name);
         }
         MetaEvent::PutSnapshot { snapshot } => {
+            st.next_snapshot_seq += 1;
+            st.snapshot_seq
+                .insert(snapshot.id.clone(), st.next_snapshot_seq);
             st.snapshots.insert(snapshot.id.clone(), snapshot);
         }
         MetaEvent::SetSnapshotTree { id, tree_oid } => {
@@ -2492,6 +2508,36 @@ mod tests {
             "changing extra_fingerprint must invalidate cache"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_snapshots_preserves_same_second_creation_order() {
+        let dir = std::env::temp_dir().join(format!("giv-snap-order-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let meta = MetaStore::init(&dir, RepoConfig::default()).unwrap();
+        let oid = Oid::from_hex("1111111111111111111111111111111111111111").unwrap();
+        let ts = 1_700_000_000i64;
+        for id in ["snap_zzz", "snap_aaa", "snap_mmm"] {
+            meta.put_snapshot(Snapshot {
+                id: id.into(),
+                base_commit: oid,
+                base_tree: oid,
+                tree_oid: Some(oid),
+                changes: vec![],
+                workspace: "w1".into(),
+                label: None,
+                created_at: ts,
+            })
+            .unwrap();
+        }
+        let ids: Vec<String> = meta.list_snapshots().into_iter().map(|s| s.id).collect();
+        assert_eq!(ids, vec!["snap_mmm", "snap_aaa", "snap_zzz"]);
+        // Order must survive checkpoint compaction and fresh reopen.
+        meta.compact_meta(None, Some(10)).unwrap();
+        let reopened = MetaStore::open_readonly(&dir).unwrap();
+        let ids2: Vec<String> = reopened.list_snapshots().into_iter().map(|s| s.id).collect();
+        assert_eq!(ids2, vec!["snap_mmm", "snap_aaa", "snap_zzz"]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

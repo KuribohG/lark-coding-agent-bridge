@@ -577,6 +577,48 @@ pub(crate) fn op_ref_del(shared: &Shared, req: &Value) -> io::Result<Value> {
     Ok(json!({ "name": name, "deleted": deleted }))
 }
 
+pub(crate) fn op_ref_rename(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let old_name = req_str(req, "old")?;
+    let new_name = req_str(req, "new")?;
+    let force = flag(req, "force");
+    let actor = opt_str(req, "actor").unwrap_or("admin");
+    let oid = shared
+        .meta
+        .get_ref(old_name)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("ref `{old_name}` not found")))?;
+    if old_name == new_name {
+        return Ok(json!({ "old": old_name, "new": new_name, "oid": oid }));
+    }
+    if !force && shared.meta.get_ref(new_name).is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("a branch named `{new_name}` already exists"),
+        ));
+    }
+    shared
+        .meta
+        .set_ref_cas(new_name, None, oid, actor, "ref_rename", json!({ "from": old_name }))?;
+    let _ = shared.meta.delete_ref(old_name, actor)?;
+    // Update any workspace whose `target_ref` pointed to `old_name`.
+    let workspaces: Vec<std::sync::Arc<crate::workspace::Workspace>> = shared
+        .table
+        .read()
+        .unwrap()
+        .by_slot
+        .values()
+        .cloned()
+        .collect();
+    for ws in workspaces {
+        let mut tr = ws.target_ref.write().unwrap();
+        if tr.as_deref() == Some(old_name) {
+            *tr = Some(new_name.to_string());
+            drop(tr);
+            let _ = ws.save(&ws.view.read().unwrap());
+        }
+    }
+    Ok(json!({ "old": old_name, "new": new_name, "oid": oid }))
+}
+
 /// Atomically stacks and lands one or more `ChangeId`s onto `target` ref purely in memory + pack slab.
 pub(crate) fn op_land(shared: &Shared, req: &Value) -> io::Result<Value> {
     let started = Instant::now();

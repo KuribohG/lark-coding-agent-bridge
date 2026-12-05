@@ -7,6 +7,7 @@
 //! - First-class read-only snapshot mounts (zero upper dir, EROFS on writes)
 
 use crate::lfs::{self, LfsStore};
+use crate::longpath;
 use crate::meta::MetaStore;
 use crate::oid::Oid;
 use crate::path_index::PathIndex;
@@ -26,7 +27,7 @@ use std::ffi::{CString, OsStr};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
@@ -125,6 +126,68 @@ impl Files {
                     .custom_flags(libc::O_NOFOLLOW)
                     .open(&path);
                 let _ = fs::set_permissions(&path, fs::Permissions::from_mode(mode));
+                (file?, true)
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(self.put(id, file, writable, late_times, dirty_mtime))
+    }
+
+    fn get_rel(
+        &self,
+        id: u64,
+        write: bool,
+        late_times: bool,
+        dirty_mtime: &Mutex<HashSet<u64>>,
+        ws: &Workspace,
+        rel: &[u8],
+    ) -> io::Result<Arc<File>> {
+        if !longpath::needs_dirfd(&ws.upper_dir, rel) {
+            return self.get(id, write, late_times, dirty_mtime, || ws.real(rel));
+        }
+        {
+            let mut open = self.open.lock().unwrap();
+            open.1 += 1;
+            let tick = open.1;
+            if let Some((file, writable, used)) = open.0.get_mut(&id) {
+                if *writable || !write {
+                    *used = tick;
+                    return Ok(file.clone());
+                }
+            }
+        }
+        let ufd = ws.upper_raw_fd();
+        let (file, writable) = match longpath::open_file(
+            &ws.upper_dir,
+            ufd,
+            rel,
+            libc::O_RDWR | libc::O_NOFOLLOW,
+            0,
+        ) {
+            Ok(file) => (file, true),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && !write => (
+                longpath::open_file(
+                    &ws.upper_dir,
+                    ufd,
+                    rel,
+                    libc::O_RDONLY | libc::O_NOFOLLOW,
+                    0,
+                )?,
+                false,
+            ),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                let _g = self.chmod_lock.lock().unwrap();
+                let st = longpath::lstat(&ws.upper_dir, ufd, rel)?;
+                let mode = (st.st_mode as u32) & 0o7777;
+                longpath::chmod(&ws.upper_dir, ufd, rel, mode | 0o200)?;
+                let file = longpath::open_file(
+                    &ws.upper_dir,
+                    ufd,
+                    rel,
+                    libc::O_RDWR | libc::O_NOFOLLOW,
+                    0,
+                );
+                let _ = longpath::chmod(&ws.upper_dir, ufd, rel, mode);
                 (file?, true)
             }
             Err(e) => return Err(e),
@@ -363,7 +426,7 @@ impl Shared {
             crtime: modified,
             kind: FileType::Directory,
             perm,
-            nlink: 1,
+            nlink: 2,
             uid: self.uid,
             gid: self.gid,
             rdev: 0,
@@ -394,6 +457,7 @@ impl Shared {
             blocks: low.size.div_ceil(512),
             kind,
             perm,
+            nlink: 1,
             atime: modified,
             mtime: modified,
             ctime: modified,
@@ -416,13 +480,64 @@ impl Shared {
             crtime: modified,
             kind: kind_of(meta),
             perm: (meta.mode() & 0o7777) as u16,
-            nlink: if meta.is_dir() { 2 } else { meta.nlink().max(1) as u32 },
+            nlink: meta.nlink() as u32,
             uid: meta.uid(),
             gid: meta.gid(),
             rdev: meta.rdev() as u32,
             blksize: BLKSIZE,
             flags: 0,
         }
+    }
+
+    fn upper_attr_stat(&self, id: u64, st: &libc::stat) -> FileAttr {
+        let accessed = time(st.st_atime.max(0) as u64, st.st_atime_nsec.max(0) as u32);
+        let modified = time(st.st_mtime.max(0) as u64, st.st_mtime_nsec.max(0) as u32);
+        let changed = time(st.st_ctime.max(0) as u64, st.st_ctime_nsec.max(0) as u32);
+        let mode = st.st_mode;
+        let kind = match mode & libc::S_IFMT {
+            libc::S_IFDIR => FileType::Directory,
+            libc::S_IFLNK => FileType::Symlink,
+            libc::S_IFIFO => FileType::NamedPipe,
+            libc::S_IFSOCK => FileType::Socket,
+            libc::S_IFCHR => FileType::CharDevice,
+            libc::S_IFBLK => FileType::BlockDevice,
+            _ => FileType::RegularFile,
+        };
+        let is_dir = kind == FileType::Directory;
+        FileAttr {
+            ino: INodeNo(id),
+            size: if is_dir { 0 } else { st.st_size.max(0) as u64 },
+            blocks: st.st_blocks.max(0) as u64,
+            atime: accessed,
+            mtime: modified,
+            ctime: changed,
+            crtime: modified,
+            kind,
+            perm: (mode & 0o7777) as u16,
+            nlink: st.st_nlink as u32,
+            uid: st.st_uid,
+            gid: st.st_gid,
+            rdev: st.st_rdev as u32,
+            blksize: BLKSIZE,
+            flags: 0,
+        }
+    }
+
+    fn dir_nlink(&self, ws: &Workspace, path: &[u8], found: &Found) -> u32 {
+        let view = ws.view.read().unwrap();
+        let ctx = self.read_ctx();
+        let Ok(Some(listing)) = view.list(&ctx, path, found) else {
+            return 2;
+        };
+        let mut subdirs: u32 = 0;
+        for i in 0..listing.len() {
+            if let Some((_, f)) = listing.get(i) {
+                if f.is_dir() {
+                    subdirs = subdirs.saturating_add(1);
+                }
+            }
+        }
+        2u32.saturating_add(subdirs)
     }
 
     fn attr(&self, ws: &Workspace, path: &[u8], id: u64, found: &Found, generation: u64) -> Res<FileAttr> {
@@ -438,15 +553,28 @@ impl Shared {
                 )
             },
             Found::GivVirtual { .. } => self.virtual_attr(ws, path, id)?,
-            Found::Lower(low) => self.lower_attr(id, low, generation, ws.modified(path), ws.readonly),
-            Found::Upper { .. } => {
+            Found::Lower(low) => {
+                let mut a = self.lower_attr(id, low, generation, ws.modified(path), ws.readonly);
+                if low.kind == EntryKind::Dir {
+                    a.nlink = self.dir_nlink(ws, path, found);
+                }
+                a
+            }
+            Found::Upper { dir, under } => {
                 if ws.readonly {
-                    self.directory(id, FILE_TIME + generation, 0o555)
+                    let mut a = self.directory(id, FILE_TIME + generation, 0o555);
+                    a.nlink = self.dir_nlink(ws, path, found);
+                    a
                 } else {
                     if self.late_times && self.dirty_mtime.lock().unwrap().remove(&id) {
                         self.files.sync_if_open(id);
                     }
-                    self.upper_attr(id, &fs::symlink_metadata(ws.real(path))?)
+                    let st = longpath::lstat(&ws.upper_dir, ws.upper_raw_fd(), path)?;
+                    let mut a = self.upper_attr_stat(id, &st);
+                    if *dir && under.is_some() {
+                        a.nlink = self.dir_nlink(ws, path, found);
+                    }
+                    a
                 }
             }
         })
@@ -519,7 +647,7 @@ impl Shared {
         }
         ws.ensure_dirs(split(path).0)?;
         let ctx = self.read_ctx();
-        ws.materialize(&ctx, low, &ws.real(path), true, ws.modified(path))?;
+        ws.materialize_rel(&ctx, low, path, true, ws.modified(path))?;
         ws.view.write().unwrap().add_upper(path, false);
         Ok(())
     }
@@ -761,7 +889,7 @@ impl Shared {
                     Some(Found::Lower(low)) => return self.read_lower_data(&low),
                     Some(Found::Upper { .. }) => {
                         self.files
-                            .get(id, write, self.late_times, &self.dirty_mtime, || ws.real(&path))
+                            .get_rel(id, write, self.late_times, &self.dirty_mtime, ws, &path)
                     }
                 },
             };
@@ -864,12 +992,18 @@ impl Mount {
         }
         match orphan {
             Some(Orphan::Gone) => Err(stale()),
-            Some(Orphan::Blob(low)) => Ok(shared.lower_attr(id, &low, 0, ws.modified(&path), ws.readonly)),
+            Some(Orphan::Blob(low)) => {
+                let mut a = shared.lower_attr(id, &low, 0, ws.modified(&path), ws.readonly);
+                a.nlink = 0;
+                Ok(a)
+            }
             Some(Orphan::File(kept)) => {
                 if shared.late_times && shared.dirty_mtime.lock().unwrap().remove(&id) {
                     shared.files.sync_if_open(id);
                 }
-                Ok(shared.upper_attr(id, &fs::symlink_metadata(&**kept)?))
+                let mut a = shared.upper_attr(id, &fs::symlink_metadata(&**kept)?);
+                a.nlink = 0;
+                Ok(a)
             }
             None => shared.stat(&ws, &path, id),
         }
@@ -904,7 +1038,7 @@ impl Mount {
                     }
                     Err(Errno::EINVAL)
                 }
-                Some(Found::Upper { .. }) => Ok(fs::read_link(ws.real(&path))?.into_os_string().into_vec()),
+                Some(Found::Upper { .. }) => Ok(longpath::readlink(&ws.upper_dir, ws.upper_raw_fd(), &path)?),
                 Some(_) => Err(Errno::EINVAL),
                 None => Err(Errno::ENOENT),
             },
@@ -928,20 +1062,25 @@ impl Mount {
         }
         let _gate = ws.gate.read().unwrap();
         let (path, orphan) = ws.nodes.lock().unwrap().at(id).ok_or_else(stale)?;
-        let real = match orphan {
+        let is_orphan = orphan.is_some();
+        enum Target {
+            Abs(PathBuf),
+            Rel(Vec<u8>),
+        }
+        let target = match orphan {
             Some(Orphan::Gone) => return Err(stale()),
-            Some(Orphan::File(kept)) => kept.to_path_buf(),
+            Some(Orphan::File(kept)) => Target::Abs(kept.to_path_buf()),
             Some(Orphan::Blob(low)) => {
                 let _one = ws.copy.lock().unwrap();
                 let cur = ws.nodes.lock().unwrap().at(id);
                 match cur {
-                    Some((_, Some(Orphan::File(kept)))) => kept.to_path_buf(),
+                    Some((_, Some(Orphan::File(kept)))) => Target::Abs(kept.to_path_buf()),
                     Some((_, Some(Orphan::Blob(_)))) => {
                         let p = ws.orphan_path(id);
                         let ctx = shared.read_ctx();
                         ws.materialize(&ctx, &low, &p, true, ws.modified(&path))?;
                         ws.nodes.lock().unwrap().set_orphan(id, Orphan::File(Arc::new(p.clone())));
-                        p
+                        Target::Abs(p)
                     }
                     _ => return Err(stale()),
                 }
@@ -951,20 +1090,26 @@ impl Mount {
                 Some(Found::GivMarker) | Some(Found::GivVirtual { .. }) => return Err(Errno::EROFS),
                 Some(Found::Lower(low)) if low.kind.is_dir() => {
                     ws.ensure_dirs(&path)?;
-                    ws.real(&path)
+                    Target::Rel(path.clone())
                 }
                 Some(Found::Lower(low)) => {
                     shared.copy_up(&ws, &path, &low)?;
-                    ws.real(&path)
+                    Target::Rel(path.clone())
                 }
-                Some(Found::Upper { .. }) => ws.real(&path),
+                Some(Found::Upper { .. }) => Target::Rel(path.clone()),
             },
         };
 
+        let ufd = ws.upper_raw_fd();
         if let Some(new_size) = size {
-            let f = shared
-                .files
-                .get(id, true, shared.late_times, &shared.dirty_mtime, || real.clone())?;
+            let f = match &target {
+                Target::Abs(real) => shared
+                    .files
+                    .get(id, true, shared.late_times, &shared.dirty_mtime, || real.clone())?,
+                Target::Rel(rel) => shared
+                    .files
+                    .get_rel(id, true, shared.late_times, &shared.dirty_mtime, &ws, rel)?,
+            };
             f.set_len(new_size)?;
             if shared.late_times {
                 let _ = f.sync_all();
@@ -972,7 +1117,10 @@ impl Mount {
             }
         }
         if let Some(m) = mode {
-            fs::set_permissions(&real, fs::Permissions::from_mode(m & 0o7777))?;
+            match &target {
+                Target::Abs(real) => fs::set_permissions(real, fs::Permissions::from_mode(m & 0o7777))?,
+                Target::Rel(rel) => longpath::chmod(&ws.upper_dir, ufd, rel, m & 0o7777)?,
+            }
         }
         if atime.is_some() || mtime.is_some() {
             let ts = |v: Option<TimeOrNow>| match v {
@@ -987,17 +1135,32 @@ impl Mount {
                 },
             };
             let specs = [ts(atime), ts(mtime)];
-            let cpath = CString::new(real.as_os_str().as_bytes()).map_err(|_| Errno::EINVAL)?;
-            unsafe {
-                if libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), specs.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) != 0 {
-                    return Err(io::Error::last_os_error().into());
+            match &target {
+                Target::Abs(real) => {
+                    let cpath = CString::new(real.as_os_str().as_bytes()).map_err(|_| Errno::EINVAL)?;
+                    unsafe {
+                        if libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), specs.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) != 0 {
+                            return Err(io::Error::last_os_error().into());
+                        }
+                    }
                 }
+                Target::Rel(rel) => longpath::utimens(&ws.upper_dir, ufd, rel, &specs)?,
             }
         }
         if size.is_some() || mode.is_some() {
             ws.mark_dirty();
         }
-        Ok(shared.upper_attr(id, &fs::symlink_metadata(&real)?))
+        let mut attr = match &target {
+            Target::Abs(real) => shared.upper_attr(id, &fs::symlink_metadata(real)?),
+            Target::Rel(rel) => {
+                let st = longpath::lstat(&ws.upper_dir, ufd, rel)?;
+                shared.upper_attr_stat(id, &st)
+            }
+        };
+        if is_orphan {
+            attr.nlink = 0;
+        }
+        Ok(attr)
     }
 
     fn make(
@@ -1005,7 +1168,7 @@ impl Mount {
         parent: u64,
         name: &[u8],
         dir: bool,
-        build: impl FnOnce(&Path) -> io::Result<Option<File>>,
+        build: impl FnOnce(&Workspace, &[u8]) -> io::Result<Option<File>>,
     ) -> Res<FileAttr> {
         let shared = &self.0;
         if parent == 1 {
@@ -1019,7 +1182,7 @@ impl Mount {
         let _one = ws.copy.lock().unwrap();
         let path = shared.vacant(&ws, parent, name)?;
         ws.ensure_dirs(split(&path).0)?;
-        let opened = build(&ws.real(&path))?;
+        let opened = build(&ws, &path)?;
         ws.view.write().unwrap().add_upper(&path, dir);
         let attr = shared.entered(&ws, &path)?;
         if let Some(f) = opened {
@@ -1071,25 +1234,32 @@ impl Mount {
                 Ok(())
             }
             Found::Upper { under, .. } => {
-                let real = ws.real(&path);
+                let ufd = ws.upper_raw_fd();
+                let disk_multi_link = !dir
+                    && longpath::lstat(&ws.upper_dir, ufd, &path)
+                        .is_ok_and(|st| st.st_nlink > 1);
                 let has_remaining_alias = !dir && ws.nodes.lock().unwrap().unlink_alias(&path);
-                if has_remaining_alias {
-                    fs::remove_file(&real)?;
+                if has_remaining_alias || disk_multi_link {
+                    longpath::unlink(&ws.upper_dir, ufd, &path)?;
                     let mut view = ws.view.write().unwrap();
                     view.remove_upper(&path);
                     if under.is_some() {
                         ws.delete(&mut view, &path)?;
                     }
+                    ws.mark_dirty();
                     return Ok(());
                 }
                 let kept = match ws.nodes.lock().unwrap().peek(&path) {
-                    Some(id) if !dir => Some(Arc::new(ws.orphan_path(id))),
+                    Some(id) if !dir => Some((id, Arc::new(ws.orphan_path(id)))),
                     _ => None,
                 };
                 match &kept {
-                    Some(kept) => fs::rename(&real, &***kept)?,
+                    Some((id, _)) => {
+                        let orph_rel = ws.orphan_rel(*id);
+                        longpath::rename_rel(&ws.upper_dir, ufd, &path, &orph_rel, 0)?;
+                    }
                     None if dir => ws.remove_dir(&path)?,
-                    None => fs::remove_file(&real)?,
+                    None => longpath::unlink(&ws.upper_dir, ufd, &path)?,
                 }
                 let mut view = ws.view.write().unwrap();
                 view.remove_upper(&path);
@@ -1099,7 +1269,7 @@ impl Mount {
                 ws.nodes
                     .lock()
                     .unwrap()
-                    .orphan(&path, kept.map_or(Orphan::Gone, Orphan::File));
+                    .orphan(&path, kept.map_or(Orphan::Gone, |(_, p)| Orphan::File(p)));
                 ws.mark_dirty();
                 Ok(())
             }
@@ -1117,7 +1287,11 @@ impl Mount {
         if parent >> HASH_BITS != new_parent >> HASH_BITS {
             return Err(Errno::EXDEV);
         }
-        if flags.intersects(RenameFlags::RENAME_EXCHANGE | RenameFlags::RENAME_WHITEOUT) {
+        if flags.contains(RenameFlags::RENAME_WHITEOUT) {
+            return Err(Errno::EINVAL);
+        }
+        let is_exchange = flags.contains(RenameFlags::RENAME_EXCHANGE);
+        if is_exchange && flags.contains(RenameFlags::RENAME_NOREPLACE) {
             return Err(Errno::EINVAL);
         }
         let ws = shared.workspace(parent)?;
@@ -1127,7 +1301,14 @@ impl Mount {
         let moves_dir = {
             let _gate = ws.gate.read().unwrap();
             let from = join(&shared.path(&ws, parent)?, name);
-            shared.find(&ws, &from)?.0.ok_or(Errno::ENOENT)?.is_dir()
+            let src_dir = shared.find(&ws, &from)?.0.ok_or(Errno::ENOENT)?.is_dir();
+            if is_exchange {
+                let to = join(&shared.path(&ws, new_parent)?, new_name);
+                let dst_dir = shared.find(&ws, &to)?.0.ok_or(Errno::ENOENT)?.is_dir();
+                src_dir || dst_dir
+            } else {
+                src_dir
+            }
         };
         let (_rg, _wg) = if moves_dir {
             (None, Some(ws.gate.write().unwrap()))
@@ -1151,13 +1332,120 @@ impl Mount {
         {
             return Err(Errno::EROFS);
         }
+        let ufd = ws.upper_raw_fd();
+        let covered = |f: &Found| matches!(f, Found::Lower(_) | Found::Upper { under: Some(_), .. });
+
+        // Handle renameat2(..., RENAME_EXCHANGE): atomically swap two existing entries (files or dirs).
+        if is_exchange {
+            let target = target.ok_or(Errno::ENOENT)?;
+            if crate::workspace::within(&to, &from) || crate::workspace::within(&from, &to) {
+                return Err(Errno::EINVAL);
+            }
+            if (source.is_dir() || target.is_dir()) != moves_dir {
+                return Err(Errno::EAGAIN);
+            }
+            // Materialize any lower-backed entries on either side into upper before swapping on disk.
+            let ctx = shared.read_ctx();
+            let materialize_side = |side_path: &[u8], side_found: &Found| -> Res<()> {
+                match side_found {
+                    Found::Lower(low) if !low.kind.is_dir() => {
+                        ws.ensure_dirs(split(side_path).0)?;
+                        ws.materialize_rel(&ctx, low, side_path, true, ws.modified(side_path))?;
+                        ws.view.write().unwrap().add_upper(side_path, false);
+                    }
+                    Found::Lower(_) | Found::Upper { dir: true, under: Some(_) } => {
+                        let mut to_mat: Vec<(Vec<u8>, Option<Low>, bool)> = Vec::new();
+                        {
+                            let view = ws.view.read().unwrap();
+                            fn collect_lower(
+                                view: &crate::workspace::View,
+                                ctx: &ReadCtx<'_>,
+                                cur: &[u8],
+                                found: &Found,
+                                out: &mut Vec<(Vec<u8>, Option<Low>, bool)>,
+                            ) -> io::Result<()> {
+                                let Some(listing) = view.list(ctx, cur, found)? else {
+                                    return Ok(());
+                                };
+                                for i in 0..listing.len() {
+                                    let Some((nm, cf)) = listing.get(i) else { continue };
+                                    let cp = join(cur, nm);
+                                    match cf {
+                                        Found::GivMarker | Found::GivVirtual { .. } => {}
+                                        Found::Lower(low) if low.kind.is_dir() => {
+                                            out.push((cp.clone(), Some(low), true));
+                                            collect_lower(view, ctx, &cp, &cf, out)?;
+                                        }
+                                        Found::Lower(low) => out.push((cp, Some(low), false)),
+                                        Found::Upper { dir: true, .. } => {
+                                            if let Some(rf) = view.find(ctx, &cp)? {
+                                                collect_lower(view, ctx, &cp, &rf, out)?;
+                                            }
+                                        }
+                                        Found::Upper { dir: false, .. } => {}
+                                    }
+                                }
+                                Ok(())
+                            }
+                            collect_lower(&view, &ctx, side_path, side_found, &mut to_mat)?;
+                        }
+                        ws.ensure_dirs(side_path)?;
+                        for (p, low_opt, is_dir) in to_mat {
+                            if is_dir {
+                                ws.ensure_dirs(&p)?;
+                            } else if let Some(low) = low_opt {
+                                ws.ensure_dirs(split(&p).0)?;
+                                ws.materialize_rel(&ctx, &low, &p, true, ws.modified(&p))?;
+                                ws.view.write().unwrap().add_upper(&p, false);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            };
+            materialize_side(&from, &source)?;
+            materialize_side(&to, &target)?;
+
+            if let Err(e) = longpath::rename_rel(&ws.upper_dir, ufd, &from, &to, libc::RENAME_EXCHANGE) {
+                if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::EOPNOTSUPP)) {
+                    let tmp = format!(".giv-tmp-exch-{}-{}", std::process::id(), now()).into_bytes();
+                    longpath::rename_rel(&ws.upper_dir, ufd, &from, &tmp, 0)?;
+                    if let Err(e2) = longpath::rename_rel(&ws.upper_dir, ufd, &to, &from, 0) {
+                        let _ = longpath::rename_rel(&ws.upper_dir, ufd, &tmp, &from, 0);
+                        return Err(e2.into());
+                    }
+                    if let Err(e3) = longpath::rename_rel(&ws.upper_dir, ufd, &tmp, &to, 0) {
+                        let _ = longpath::rename_rel(&ws.upper_dir, ufd, &from, &to, 0);
+                        let _ = longpath::rename_rel(&ws.upper_dir, ufd, &tmp, &from, 0);
+                        return Err(e3.into());
+                    }
+                } else {
+                    return Err(e.into());
+                }
+            }
+            let mut view = ws.view.write().unwrap();
+            view.exchange_upper(&from, source.is_dir(), &to, target.is_dir());
+            if covered(&source) {
+                ws.delete(&mut view, &from)?;
+            }
+            if covered(&target) {
+                ws.delete(&mut view, &to)?;
+            }
+            ws.nodes
+                .lock()
+                .unwrap()
+                .exchange(&from, source.is_dir(), &to, target.is_dir());
+            ws.mark_dirty();
+            return Ok(());
+        }
+
         if target.is_some() && flags.contains(RenameFlags::RENAME_NOREPLACE) {
             return Err(Errno::EEXIST);
         }
         if source.is_dir() != moves_dir {
             return Err(Errno::EAGAIN);
         }
-        let covered = |f: &Found| matches!(f, Found::Lower(_) | Found::Upper { under: Some(_), .. });
         if moves_dir {
             if crate::workspace::within(&to, &from) {
                 return Err(Errno::EINVAL);
@@ -1174,7 +1462,7 @@ impl Mount {
             }
             if matches!(source, Found::Upper { dir: true, under: None }) {
                 ws.ensure_dirs(split(&to).0)?;
-                fs::rename(ws.real(&from), ws.real(&to))?;
+                longpath::rename_rel(&ws.upper_dir, ufd, &from, &to, 0)?;
                 let mut view = ws.view.write().unwrap();
                 view.remove_upper(&to);
                 view.rename_tree(&from, &to);
@@ -1219,7 +1507,11 @@ impl Mount {
                             }
                             Found::Upper { dir: true, .. } => {
                                 out.push((child_path.clone(), None, true));
-                                collect_dir(view, ctx, &child_path, &child_found, out)?;
+                                // Look up the full merged Found (preserving `under: Some(low)` for
+                                // lower+upper subdirectories so lower children are never dropped!).
+                                if let Some(real_found) = view.find(ctx, &child_path)? {
+                                    collect_dir(view, ctx, &child_path, &real_found, out)?;
+                                }
                             }
                             Found::Upper { dir: false, .. } => {
                                 out.push((child_path, None, false));
@@ -1231,11 +1523,14 @@ impl Mount {
                 collect_dir(&view, &ctx, &from, &source, &mut entries_to_move)?;
             }
             ws.ensure_dirs(split(&to).0)?;
-            let to_real = ws.real(&to);
-            if target.is_some() && to_real.exists() {
-                let _ = fs::remove_dir(&to_real);
+            if target.is_some() {
+                let _ = longpath::rmdir(&ws.upper_dir, ufd, &to);
             }
-            crate::workspace::make_dir(&to_real, true)?;
+            match longpath::mkdir(&ws.upper_dir, ufd, &to, 0o755) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
             let ctx = shared.read_ctx();
             let mut added_upper: Vec<(Vec<u8>, bool)> = vec![(to.clone(), true)];
             for (src_p, low_opt, is_dir) in &entries_to_move {
@@ -1243,21 +1538,20 @@ impl Mount {
                 let mut dst_p = Vec::with_capacity(to.len() + suffix.len());
                 dst_p.extend_from_slice(&to);
                 dst_p.extend_from_slice(suffix);
-                let dst_real = ws.real(&dst_p);
                 if *is_dir {
-                    crate::workspace::make_dir(&dst_real, true)?;
+                    ws.ensure_dirs(split(&dst_p).0)?;
+                    match longpath::mkdir(&ws.upper_dir, ufd, &dst_p, 0o755) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                        Err(e) => return Err(e.into()),
+                    }
                     added_upper.push((dst_p, true));
                 } else {
-                    if let Some(p) = dst_real.parent() {
-                        crate::workspace::make_dir(p, true)?;
-                    }
+                    ws.ensure_dirs(split(&dst_p).0)?;
                     if let Some(low) = low_opt {
-                        ws.materialize(&ctx, low, &dst_real, false, ws.modified(src_p))?;
-                    } else {
-                        let src_real = ws.real(src_p);
-                        if src_real.exists() || fs::symlink_metadata(&src_real).is_ok() {
-                            fs::rename(&src_real, &dst_real)?;
-                        }
+                        ws.materialize_rel(&ctx, low, &dst_p, false, ws.modified(src_p))?;
+                    } else if longpath::lstat(&ws.upper_dir, ufd, src_p).is_ok() {
+                        longpath::rename_rel(&ws.upper_dir, ufd, src_p, &dst_p, 0)?;
                     }
                     added_upper.push((dst_p, false));
                 }
@@ -1296,26 +1590,60 @@ impl Mount {
         if target.as_ref().is_some_and(Found::is_dir) {
             return Err(Errno::EISDIR);
         }
-        ws.ensure_dirs(split(&to).0)?;
-        let replaced = match (&target, ws.nodes.lock().unwrap().peek(&to)) {
-            (Some(Found::Upper { .. }), Some(id)) => {
-                let kept = Arc::new(ws.orphan_path(id));
-                fs::rename(ws.real(&to), &**kept)?;
-                Some(Orphan::File(kept))
+        // POSIX rename(2): if `from` and `to` are hard links to the exact same existing file, do nothing.
+        if matches!((&source, &target), (Found::Upper { .. }, Some(Found::Upper { .. }))) {
+            let same_node = {
+                let nodes = ws.nodes.lock().unwrap();
+                matches!((nodes.peek(&from), nodes.peek(&to)), (Some(a), Some(b)) if a == b)
+            };
+            let same_disk = same_node
+                || match (
+                    longpath::lstat(&ws.upper_dir, ufd, &from),
+                    longpath::lstat(&ws.upper_dir, ufd, &to),
+                ) {
+                    (Ok(sa), Ok(sb)) => sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino,
+                    _ => false,
+                };
+            if same_disk {
+                return Ok(());
             }
-            (Some(Found::Lower(low)), _) => Some(Orphan::Blob(*low)),
+        }
+        ws.ensure_dirs(split(&to).0)?;
+        let mut target_had_alias = false;
+        let mut replaced_orph_rel: Option<Vec<u8>> = None;
+        let replaced = match &target {
+            Some(Found::Upper { .. }) => {
+                let disk_multi_link = longpath::lstat(&ws.upper_dir, ufd, &to)
+                    .is_ok_and(|st| st.st_nlink > 1);
+                let unlinked_alias = ws.nodes.lock().unwrap().unlink_alias(&to);
+                if unlinked_alias || disk_multi_link {
+                    // Destination has surviving hard links: let rename atomically unlink `to`
+                    // so sibling nlink drops to 1 and ctime updates immediately without orphaning.
+                    target_had_alias = true;
+                    None
+                } else if let Some(id) = ws.nodes.lock().unwrap().peek(&to) {
+                    let orph_rel = ws.orphan_rel(id);
+                    let kept = Arc::new(ws.orphan_path(id));
+                    longpath::rename_rel(&ws.upper_dir, ufd, &to, &orph_rel, 0)?;
+                    replaced_orph_rel = Some(orph_rel);
+                    Some(Orphan::File(kept))
+                } else {
+                    None
+                }
+            }
+            Some(Found::Lower(low)) => Some(Orphan::Blob(*low)),
             _ => None,
         };
         let move_res = match &source {
             Found::Lower(low) => {
                 let ctx = shared.read_ctx();
-                ws.materialize(&ctx, low, &ws.real(&to), false, ws.modified(&from))
+                ws.materialize_rel(&ctx, low, &to, false, ws.modified(&from))
             }
-            _ => fs::rename(ws.real(&from), ws.real(&to)),
+            _ => longpath::rename_rel(&ws.upper_dir, ufd, &from, &to, 0),
         };
         if let Err(e) = move_res {
-            if let Some(Orphan::File(ref kept)) = replaced {
-                let _ = fs::rename(&**kept, ws.real(&to));
+            if let Some(ref orph_rel) = replaced_orph_rel {
+                let _ = longpath::rename_rel(&ws.upper_dir, ufd, orph_rel, &to, 0);
             }
             return Err(e.into());
         }
@@ -1328,6 +1656,8 @@ impl Mount {
         let mut nodes = ws.nodes.lock().unwrap();
         if let Some(r) = replaced {
             nodes.orphan(&to, r);
+        } else if !target_had_alias && target.is_some() {
+            nodes.orphan(&to, Orphan::Gone);
         }
         nodes.rename(&from, &to);
         ws.mark_dirty();
@@ -1357,13 +1687,14 @@ impl Mount {
             Found::Lower(low) => {
                 ws.ensure_dirs(split(&src_path).0)?;
                 let ctx = shared.read_ctx();
-                ws.materialize(&ctx, &low, &ws.real(&src_path), true, ws.modified(&src_path))?;
+                ws.materialize_rel(&ctx, &low, &src_path, true, ws.modified(&src_path))?;
                 ws.view.write().unwrap().add_upper(&src_path, false);
             }
             Found::Upper { .. } => {}
         }
+        let ufd = ws.upper_raw_fd();
         ws.ensure_dirs(split(&dst_path).0)?;
-        fs::hard_link(ws.real(&src_path), ws.real(&dst_path))?;
+        longpath::hard_link(&ws.upper_dir, ufd, &src_path, &dst_path)?;
         ws.view.write().unwrap().add_upper(&dst_path, false);
         let gen = ws
             .nodes
@@ -1371,7 +1702,8 @@ impl Mount {
             .unwrap()
             .link_path(ino, &dst_path)
             .ok_or_else(stale)?;
-        let attr = shared.upper_attr(ino, &fs::symlink_metadata(ws.real(&dst_path))?);
+        let st = longpath::lstat(&ws.upper_dir, ufd, &dst_path)?;
+        let attr = shared.upper_attr_stat(ino, &st);
         ws.mark_dirty();
         Ok((attr, gen))
     }
@@ -1645,24 +1977,17 @@ impl Filesystem for Mount {
         reply: ReplyEntry,
     ) {
         self.0.count(Count::Change);
-        let made = self.make(parent.0, name.as_bytes(), false, |real| {
-            let path = CString::new(real.as_os_str().as_bytes())?;
-            match unsafe { libc::mknod(path.as_ptr(), mode, libc::dev_t::from(device)) } {
-                0 => {
-                    let _ = fs::set_permissions(real, fs::Permissions::from_mode(mode & 0o7777));
-                    Ok(None)
-                }
-                _ => Err(io::Error::last_os_error()),
-            }
+        let made = self.make(parent.0, name.as_bytes(), false, |ws, rel| {
+            longpath::mknod(&ws.upper_dir, ws.upper_raw_fd(), rel, mode, device)?;
+            Ok(None)
         });
         answer!(made, reply, |a| reply.entry(&KEEP, &a, Generation(0)))
     }
 
     fn mkdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, mode: u32, _umask: u32, reply: ReplyEntry) {
         self.0.count(Count::Change);
-        let made = self.make(parent.0, name.as_bytes(), true, |real| {
-            fs::DirBuilder::new().mode(mode & 0o7777).create(real)?;
-            let _ = fs::set_permissions(real, fs::Permissions::from_mode(mode & 0o7777));
+        let made = self.make(parent.0, name.as_bytes(), true, |ws, rel| {
+            longpath::mkdir(&ws.upper_dir, ws.upper_raw_fd(), rel, mode & 0o7777)?;
             Ok(None)
         });
         answer!(made, reply, |a| reply.entry(&KEEP, &a, Generation(0)))
@@ -1680,8 +2005,8 @@ impl Filesystem for Mount {
 
     fn symlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, target: &Path, reply: ReplyEntry) {
         self.0.count(Count::Change);
-        let made = self.make(parent.0, name.as_bytes(), false, |real| {
-            std::os::unix::fs::symlink(target, real)?;
+        let made = self.make(parent.0, name.as_bytes(), false, |ws, rel| {
+            longpath::symlink(&ws.upper_dir, ws.upper_raw_fd(), target.as_os_str().as_bytes(), rel)?;
             Ok(None)
         });
         answer!(made, reply, |a| reply.entry(&KEEP, &a, Generation(0)))
@@ -1925,13 +2250,14 @@ impl Filesystem for Mount {
         reply: ReplyCreate,
     ) {
         self.0.count(Count::Change);
-        let made = self.make(parent.0, name.as_bytes(), false, |real| {
-            let f = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .mode(mode & 0o7777)
-                .open(real)?;
+        let made = self.make(parent.0, name.as_bytes(), false, |ws, rel| {
+            let f = longpath::open_file(
+                &ws.upper_dir,
+                ws.upper_raw_fd(),
+                rel,
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+                mode & 0o7777,
+            )?;
             let _ = f.set_permissions(fs::Permissions::from_mode(mode & 0o7777));
             Ok(Some(f))
         });

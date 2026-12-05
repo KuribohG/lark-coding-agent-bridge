@@ -7,6 +7,7 @@
 use crate::admission;
 use crate::ignore::IgnoreRules;
 use crate::lfs::{self, LfsStore};
+use crate::longpath;
 use crate::meta::{now_unix, MetaStore, Snapshot, SnapshotDelta};
 use crate::oid::Oid;
 use crate::store::{sync_dir, EntryKind, ObjectStore, Tree, TreePatch};
@@ -17,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{CString, OsStr};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -646,6 +648,56 @@ impl View {
         self.white.retain(|dir, _| !within(dir, from));
     }
 
+    pub fn exchange_upper(&mut self, a: &[u8], a_dir: bool, b: &[u8], b_dir: bool) {
+        let a_tree: Vec<(Box<[u8]>, Names)> = if a_dir {
+            let keys: Vec<Box<[u8]>> = self
+                .upper
+                .keys()
+                .filter(|d| within(d, a))
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .map(|k| {
+                    let v = self.upper.remove(&k).unwrap_or_default();
+                    (k, v)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let b_tree: Vec<(Box<[u8]>, Names)> = if b_dir {
+            let keys: Vec<Box<[u8]>> = self
+                .upper
+                .keys()
+                .filter(|d| within(d, b))
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .map(|k| {
+                    let v = self.upper.remove(&k).unwrap_or_default();
+                    (k, v)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.remove_upper(a);
+        self.remove_upper(b);
+        // Move `a` (and its subtree) into `b`, and `b` (and its subtree) into `a`.
+        for (dir, names) in a_tree {
+            let mut np = b.to_vec();
+            np.extend_from_slice(&dir[a.len()..]);
+            self.upper.insert(np.into(), names);
+        }
+        for (dir, names) in b_tree {
+            let mut np = a.to_vec();
+            np.extend_from_slice(&dir[b.len()..]);
+            self.upper.insert(np.into(), names);
+        }
+        self.add_upper(b, a_dir);
+        self.add_upper(a, b_dir);
+    }
+
     pub fn uppers(&self) -> Vec<(Vec<u8>, bool)> {
         let mut paths = Vec::new();
         for (dir, names) in &self.upper {
@@ -826,9 +878,12 @@ impl Nodes {
         }
         if let Some(&id) = self.by_path.get(path) {
             if let Some(n) = self.nodes.get_mut(&id) {
-                n.refs += 1;
-                return id;
+                if n.orphan.is_none() {
+                    n.refs += 1;
+                    return id;
+                }
             }
+            self.by_path.remove(path);
         }
         let slot_prefix = self.slot << HASH_BITS;
         let nodes = &self.nodes;
@@ -902,7 +957,7 @@ impl Nodes {
             return Some(self.root_id());
         }
         if let Some(&id) = self.by_path.get(path) {
-            return Some(id);
+            return self.nodes.get(&id).filter(|n| n.orphan.is_none()).map(|_| id);
         }
         let slot_prefix = self.slot << HASH_BITS;
         let key = self.paths.key(
@@ -940,8 +995,14 @@ impl Nodes {
             if let Some(n) = self.nodes.get_mut(&id) {
                 n.orphan = Some(orphan);
             }
-            if self.renamed.remove(&id).is_some() {
-                self.by_path.remove(path);
+            self.by_path.remove(path);
+            if let Some(old) = self.renamed.remove(&id) {
+                self.by_path.remove(&old);
+            }
+            if let Some(al) = self.aliases.remove(&id) {
+                for p in al {
+                    self.by_path.remove(&p);
+                }
             }
             return Some(id);
         }
@@ -951,16 +1012,62 @@ impl Nodes {
     pub fn rename(&mut self, from: &[u8], to: &[u8]) {
         if let Some(id) = self.peek(from) {
             self.by_path.remove(from);
-            self.renamed.insert(id, to.to_vec());
+            if let Some(list) = self.aliases.get_mut(&id) {
+                if let Some(pos) = list.iter().position(|p| p.as_slice() == from) {
+                    list[pos] = to.to_vec();
+                } else {
+                    list.push(to.to_vec());
+                }
+                let primary = list[0].clone();
+                self.renamed.insert(id, primary);
+            } else {
+                self.renamed.insert(id, to.to_vec());
+            }
             self.by_path.insert(to.to_vec(), id);
         }
     }
 
     pub fn rename_tree(&mut self, from: &[u8], to: &[u8]) {
+        let mut updated_aliases: Vec<(u64, Vec<Vec<u8>>)> = Vec::new();
+        for (&id, list) in &self.aliases {
+            if self.nodes.get(&id).is_some_and(|n| n.orphan.is_none())
+                && list.iter().any(|p| within(p, from))
+            {
+                let new_list: Vec<Vec<u8>> = list
+                    .iter()
+                    .map(|p| {
+                        if within(p, from) {
+                            let mut np = to.to_vec();
+                            np.extend_from_slice(&p[from.len()..]);
+                            np
+                        } else {
+                            p.clone()
+                        }
+                    })
+                    .collect();
+                updated_aliases.push((id, new_list));
+            }
+        }
+        for (id, new_list) in updated_aliases {
+            if let Some(old_list) = self.aliases.insert(id, new_list.clone()) {
+                for p in old_list {
+                    self.by_path.remove(&p);
+                }
+            }
+            if let Some(first) = new_list.first() {
+                self.renamed.insert(id, first.clone());
+            }
+            for p in new_list {
+                self.by_path.insert(p, id);
+            }
+        }
         let ids: Vec<(u64, Vec<u8>)> = self
             .nodes
             .keys()
             .filter_map(|&id| {
+                if self.aliases.contains_key(&id) {
+                    return None;
+                }
                 let (p, orph) = self.at(id)?;
                 if orph.is_none() && within(&p, from) {
                     Some((id, p))
@@ -975,6 +1082,70 @@ impl Nodes {
             self.by_path.remove(&old_path);
             self.renamed.insert(id, new_path.clone());
             self.by_path.insert(new_path, id);
+        }
+    }
+
+    /// Exchanges live inode path mappings between `a` and `b` (including subtrees for directories).
+    pub fn exchange(&mut self, a: &[u8], a_dir: bool, b: &[u8], b_dir: bool) {
+        let remap = |p: &[u8]| -> Option<Vec<u8>> {
+            if p == a || (a_dir && within(p, a)) {
+                let mut np = b.to_vec();
+                np.extend_from_slice(&p[a.len()..]);
+                Some(np)
+            } else if p == b || (b_dir && within(p, b)) {
+                let mut np = a.to_vec();
+                np.extend_from_slice(&p[b.len()..]);
+                Some(np)
+            } else {
+                None
+            }
+        };
+        let mut updated_aliases: Vec<(u64, Vec<Vec<u8>>)> = Vec::new();
+        for (&id, list) in &self.aliases {
+            if self.nodes.get(&id).is_some_and(|n| n.orphan.is_none())
+                && list.iter().any(|p| remap(p).is_some())
+            {
+                let new_list: Vec<Vec<u8>> = list
+                    .iter()
+                    .map(|p| remap(p).unwrap_or_else(|| p.clone()))
+                    .collect();
+                updated_aliases.push((id, new_list));
+            }
+        }
+        let single_updates: Vec<(u64, Vec<u8>, Vec<u8>)> = self
+            .nodes
+            .keys()
+            .filter_map(|&id| {
+                if self.aliases.contains_key(&id) {
+                    return None;
+                }
+                let (p, orph) = self.at(id)?;
+                if orph.is_some() {
+                    return None;
+                }
+                let np = remap(&p)?;
+                Some((id, p, np))
+            })
+            .collect();
+        for (_, old_p, _) in &single_updates {
+            self.by_path.remove(old_p);
+        }
+        for (id, new_list) in updated_aliases {
+            if let Some(old_list) = self.aliases.insert(id, new_list.clone()) {
+                for p in old_list {
+                    self.by_path.remove(&p);
+                }
+            }
+            if let Some(first) = new_list.first() {
+                self.renamed.insert(id, first.clone());
+            }
+            for p in new_list {
+                self.by_path.insert(p, id);
+            }
+        }
+        for (id, _, new_p) in single_updates {
+            self.renamed.insert(id, new_p.clone());
+            self.by_path.insert(new_p, id);
         }
     }
 
@@ -1168,6 +1339,7 @@ pub struct Workspace {
     pub slot: u64,
     pub dir: PathBuf,
     pub upper_dir: PathBuf,
+    pub upper_fd: Option<OwnedFd>,
     pub readonly: bool,
     pub human: bool,
     pub persist: bool,
@@ -1251,11 +1423,17 @@ impl Workspace {
         if !readonly {
             make_dir(&upper_dir, true)?;
         }
+        let upper_fd = if !readonly {
+            longpath::open_dir_fd(&upper_dir).ok()
+        } else {
+            None
+        };
         let ws = Workspace {
             name,
             slot,
             dir,
             upper_dir,
+            upper_fd,
             readonly,
             human,
             persist,
@@ -1393,11 +1571,17 @@ impl Workspace {
             }
         };
         let marker_bytes = marker_fn(&meta.name, meta.readonly, meta.human, &token);
+        let upper_fd = if !meta.readonly {
+            longpath::open_dir_fd(&upper_dir).ok()
+        } else {
+            None
+        };
         let ws = Workspace {
             name: meta.name,
             slot,
             dir,
             upper_dir,
+            upper_fd,
             readonly: meta.readonly,
             human: meta.human,
             persist: true,
@@ -1439,6 +1623,15 @@ impl Workspace {
         } else {
             self.upper_dir.join(OsStr::from_bytes(path))
         }
+    }
+
+    #[inline]
+    pub fn upper_raw_fd(&self) -> Option<RawFd> {
+        self.upper_fd.as_ref().map(AsRawFd::as_raw_fd)
+    }
+
+    pub fn orphan_rel(&self, id: u64) -> Vec<u8> {
+        format!(".giv-tmp-orphan-{id:x}").into_bytes()
     }
 
     pub fn orphan_path(&self, id: u64) -> PathBuf {
@@ -1743,13 +1936,18 @@ impl Workspace {
         }
         let mut cur = Vec::new();
         let mut view = self.view.write().unwrap();
+        let ufd = self.upper_raw_fd();
         for part in dir.split(|&b| b == b'/') {
             if !cur.is_empty() {
                 cur.push(b'/');
             }
             cur.extend_from_slice(part);
             if !view.has_dir(&cur) {
-                make_dir(&self.real(&cur), false)?;
+                match longpath::mkdir(&self.upper_dir, ufd, &cur, 0o755) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e),
+                }
                 view.add_upper(&cur, true);
             }
         }
@@ -1783,16 +1981,84 @@ impl Workspace {
     }
 
     pub fn remove_dir(&self, path: &[u8]) -> io::Result<()> {
-        let real = self.real(path);
-        // Clean any leftover hidden temp files before rmdir.
-        if let Ok(rd) = fs::read_dir(&real) {
-            for e in rd.flatten() {
-                if e.file_name().as_bytes().starts_with(HIDDEN) {
-                    let _ = fs::remove_file(e.path());
+        let ufd = self.upper_raw_fd();
+        if !longpath::needs_dirfd(&self.upper_dir, path) {
+            let real = self.real(path);
+            // Clean any leftover hidden temp files before rmdir.
+            if let Ok(rd) = fs::read_dir(&real) {
+                for e in rd.flatten() {
+                    if e.file_name().as_bytes().starts_with(HIDDEN) {
+                        let _ = fs::remove_file(e.path());
+                    }
                 }
             }
+            return fs::remove_dir(&real);
         }
-        fs::remove_dir(&real)
+        longpath::rmdir(&self.upper_dir, ufd, path)
+    }
+
+    pub fn materialize_rel(
+        &self,
+        ctx: &ReadCtx<'_>,
+        low: &Low,
+        rel: &[u8],
+        writable: bool,
+        mtime_nanos: u64,
+    ) -> io::Result<()> {
+        if !longpath::needs_dirfd(&self.upper_dir, rel) {
+            return self.materialize(ctx, low, &self.real(rel), writable, mtime_nanos);
+        }
+        let ufd = self.upper_raw_fd();
+        let (parent, _leaf) = split(rel);
+        let tmp_name = format!(
+            ".giv-tmp-m-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let tmp_rel = join(parent, tmp_name.as_bytes());
+        if low.kind == EntryKind::Link {
+            let blob = ctx.blob(low.store_id, &low.oid)?;
+            longpath::symlink(&self.upper_dir, ufd, &blob, &tmp_rel)?;
+            longpath::rename_rel(&self.upper_dir, ufd, &tmp_rel, rel, 0)?;
+            return Ok(());
+        }
+        let mode = match low.kind {
+            EntryKind::Exec => 0o755,
+            _ => 0o644,
+        };
+        {
+            let mut f = longpath::open_file(
+                &self.upper_dir,
+                ufd,
+                &tmp_rel,
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                mode,
+            )?;
+            if low.lfs {
+                let raw_ptr = ctx.blob(low.store_id, &low.oid)?;
+                if let Some(ptr) = lfs::parse_pointer(&raw_ptr) {
+                    if let Some(src_path) = ctx.lfs.object_path(&ptr.sha256) {
+                        let mut src = File::open(src_path)?;
+                        io::copy(&mut src, &mut f)?;
+                    } else {
+                        f.write_all(&raw_ptr)?;
+                    }
+                } else {
+                    f.write_all(&raw_ptr)?;
+                }
+            } else {
+                let blob = ctx.blob(low.store_id, &low.oid)?;
+                f.write_all(&blob)?;
+            }
+            f.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        let ts = libc::timespec {
+            tv_sec: (mtime_nanos / 1_000_000_000) as libc::time_t,
+            tv_nsec: (mtime_nanos % 1_000_000_000) as _,
+        };
+        let _ = longpath::utimens(&self.upper_dir, ufd, &tmp_rel, &[ts, ts]);
+        longpath::rename_rel(&self.upper_dir, ufd, &tmp_rel, rel, 0)?;
+        Ok(())
     }
 
     pub fn materialize(
@@ -2008,6 +2274,9 @@ impl Workspace {
                         continue;
                     }
                 }
+                let is_typechange = base_entry
+                    .as_ref()
+                    .is_some_and(|b| b.kind != EntryKind::Link);
                 entries.insert(
                     rel.clone(),
                     StatusEntry {
@@ -2030,6 +2299,8 @@ impl Workspace {
                         },
                         worktree_status: Some(if conflicted {
                             'U'
+                        } else if is_typechange {
+                            'T'
                         } else if tracked {
                             'M'
                         } else {
@@ -2059,6 +2330,7 @@ impl Workspace {
                     entries.remove(&rel);
                     continue;
                 }
+                let is_typechange = base_e.kind == EntryKind::Link;
                 entries.insert(
                     rel.clone(),
                     StatusEntry {
@@ -2069,7 +2341,13 @@ impl Workspace {
                         executable,
                         ignored: false,
                         index_status: if conflicted { Some('U') } else { None },
-                        worktree_status: Some(if conflicted { 'U' } else { 'M' }),
+                        worktree_status: Some(if conflicted {
+                            'U'
+                        } else if is_typechange {
+                            'T'
+                        } else {
+                            'M'
+                        }),
                     },
                 );
             } else {
@@ -2100,6 +2378,7 @@ impl Workspace {
                         let sk = se.kind().unwrap_or(EntryKind::File);
                         match &base_e {
                             None => Some('A'),
+                            Some(b) if (b.kind == EntryKind::Link) != (sk == EntryKind::Link) => Some('T'),
                             Some(b) if b.kind != sk || b.oid != *oid => Some('M'),
                             _ => None,
                         }
@@ -2116,14 +2395,24 @@ impl Workspace {
                         if let Ok(meta) = fs::symlink_metadata(&real) {
                             let exec = meta.is_file() && (meta.mode() & 0o100) != 0;
                             match se {
-                                StagedEntry::Delete => (Some('?'), exec),
+                                StagedEntry::Delete => {
+                                    if ig.is_ignored(rel, false) {
+                                        (None, exec)
+                                    } else {
+                                        (Some('?'), exec)
+                                    }
+                                }
                                 StagedEntry::Set { oid, size, .. } => {
                                     let sk = se.kind().unwrap_or(EntryKind::File);
-                                    let is_lfs = lfs_rules.matches(pb);
-                                    let same = same_blob_content_with_lfs(
-                                        store, &real, &meta, sk, oid, *size, is_lfs,
-                                    )?;
-                                    (if same { None } else { Some('M') }, exec)
+                                    if meta.file_type().is_symlink() != (sk == EntryKind::Link) {
+                                        (Some('T'), exec)
+                                    } else {
+                                        let is_lfs = lfs_rules.matches(pb);
+                                        let same = same_blob_content_with_lfs(
+                                            store, &real, &meta, sk, oid, *size, is_lfs,
+                                        )?;
+                                        (if same { None } else { Some('M') }, exec)
+                                    }
                                 }
                             }
                         } else {
@@ -2133,10 +2422,18 @@ impl Workspace {
                     Some(Found::Lower(low)) => {
                         let exec = low.kind == EntryKind::Exec;
                         match se {
-                            StagedEntry::Delete => (Some('?'), exec),
+                            StagedEntry::Delete => {
+                                if ig.is_ignored(rel, false) {
+                                    (None, exec)
+                                } else {
+                                    (Some('?'), exec)
+                                }
+                            }
                             StagedEntry::Set { oid, .. } => {
                                 let sk = se.kind().unwrap_or(EntryKind::File);
-                                if low.kind == sk && low.oid == *oid {
+                                if (low.kind == EntryKind::Link) != (sk == EntryKind::Link) {
+                                    (Some('T'), exec)
+                                } else if low.kind == sk && low.oid == *oid {
                                     (None, exec)
                                 } else {
                                     (Some('M'), exec)
@@ -2189,7 +2486,7 @@ impl Workspace {
         update_only: bool,
         paths: &[String],
     ) -> io::Result<Vec<String>> {
-        self.stage_paths_in_tx_opt(ctx, all, update_only, paths, true)
+        self.stage_paths_in_tx_full(ctx, all, update_only, paths, false, true)
     }
 
     /// Like [`Self::stage_paths_in_tx`], with optional skip of intermediate slab sync & `staged.json`
@@ -2202,6 +2499,18 @@ impl Workspace {
         paths: &[String],
         persist: bool,
     ) -> io::Result<Vec<String>> {
+        self.stage_paths_in_tx_full(ctx, all, update_only, paths, false, persist)
+    }
+
+    pub fn stage_paths_in_tx_full(
+        &self,
+        ctx: &ReadCtx<'_>,
+        all: bool,
+        update_only: bool,
+        paths: &[String],
+        force: bool,
+        persist: bool,
+    ) -> io::Result<Vec<String>> {
         if self.readonly {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
         }
@@ -2209,6 +2518,7 @@ impl Workspace {
         let status_entries = self.status_locked(ctx, false)?;
         let view = self.view.read().unwrap();
         let store = ctx.store;
+        let ig = IgnoreRules::load_view(store, &view, Some(&self.upper_dir))?;
         let lfs_rules = ctx.lfs.rules_for_tree(store, &view.root)?;
 
         let matches_path = |p: &str| {
@@ -2236,7 +2546,7 @@ impl Workspace {
                 candidates.insert(e.path.clone());
             }
         }
-        // Also allow explicitly naming a path (e.g. a reverted file that is still staged) or an ignored explicit file.
+        // Also allow explicitly naming a path (e.g. a reverted file that is still staged) or an ignored file with `-f`.
         if !all && !update_only {
             let cur_staged = self.staged.read().unwrap();
             for p in cur_staged.keys() {
@@ -2244,17 +2554,35 @@ impl Workspace {
                     candidates.insert(p.clone());
                 }
             }
-            drop(cur_staged);
+            let mut ignored_rejected: Vec<String> = Vec::new();
             for raw in paths {
                 let clean = raw.trim_matches('/');
                 if clean.is_empty() || clean == "." {
                     continue;
                 }
-                if view.find(ctx, clean.as_bytes())?.is_some() {
-                    if let Some(Found::Upper { dir: false, .. }) = view.find(ctx, clean.as_bytes())? {
+                if let Some(Found::Upper { dir: false, .. }) = view.find(ctx, clean.as_bytes())? {
+                    let tracked = store.lookup_path(&view.root, clean.as_bytes())?.is_some()
+                        || cur_staged.contains_key(clean);
+                    if !tracked && ig.is_ignored(clean, false) {
+                        if force {
+                            candidates.insert(clean.to_string());
+                        } else {
+                            ignored_rejected.push(clean.to_string());
+                        }
+                    } else {
                         candidates.insert(clean.to_string());
                     }
                 }
+            }
+            drop(cur_staged);
+            if !ignored_rejected.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "The following paths are ignored by one of your .gitignore files:\n{}\nhint: Use -f if you really want to add them.",
+                        ignored_rejected.join("\n")
+                    ),
+                ));
             }
         }
 
@@ -2370,6 +2698,67 @@ impl Workspace {
             self.save_staged()?;
         }
         Ok(touched)
+    }
+
+    /// Stages deletion of tracked paths from the index without removing them from the working tree
+    /// (matches `git rm --cached <path...>`).
+    pub fn stage_delete_cached(&self, ctx: &ReadCtx<'_>, paths: &[String]) -> io::Result<Vec<String>> {
+        if self.readonly {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
+        }
+        let _gate = self.gate.read().unwrap();
+        let view = self.view.read().unwrap();
+        let store = ctx.store;
+        let mut staged = self.staged.write().unwrap();
+        let mut removed = Vec::new();
+        for raw in paths {
+            let clean = raw.trim_matches('/');
+            if clean.is_empty() || clean == "." {
+                continue;
+            }
+            let mut matched = false;
+            match store.lookup_path(&view.root, clean.as_bytes())? {
+                Some(e) if e.kind == EntryKind::Dir => {
+                    let mut sub = Vec::new();
+                    store.list_files(&e.oid, clean.as_bytes(), &mut sub)?;
+                    for (fp, _) in sub {
+                        let s = String::from_utf8_lossy(&fp).into_owned();
+                        staged.insert(s.clone(), StagedEntry::Delete);
+                        removed.push(s);
+                        matched = true;
+                    }
+                }
+                Some(_) => {
+                    staged.insert(clean.to_string(), StagedEntry::Delete);
+                    removed.push(clean.to_string());
+                    matched = true;
+                }
+                None => {}
+            }
+            // Also remove newly staged (uncommitted) entries matching `clean`.
+            let prefix = format!("{clean}/");
+            let staged_new: Vec<String> = staged
+                .keys()
+                .filter(|k| (*k == clean || k.starts_with(&prefix)) && !removed.contains(*k))
+                .cloned()
+                .collect();
+            for k in staged_new {
+                if store.lookup_path(&view.root, k.as_bytes())?.is_none() {
+                    staged.remove(&k);
+                    removed.push(k);
+                    matched = true;
+                }
+            }
+            if !matched {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("pathspec '{clean}' did not match any files"),
+                ));
+            }
+        }
+        drop(staged);
+        self.save_staged()?;
+        Ok(removed)
     }
 
     /// Builds an immutable `Snapshot` strictly from `HEAD` patched with `self.staged` content blobs,
@@ -3009,6 +3398,36 @@ mod tests {
             assert_eq!(n.peek(b"b.txt"), Some(id));
             assert_eq!(n.at(id).unwrap().0, b"b.txt");
             assert!(!n.unlink_alias(b"b.txt"));
+        }
+        assert_eq!(paths.len(), 0);
+    }
+
+    #[test]
+    fn nodes_hard_link_rename_updates_aliases_and_exchange_swaps_paths() {
+        let paths = Arc::new(Paths::default());
+        {
+            let mut n = Nodes::new(1, paths.clone());
+            let id = n.enter(b"a.txt");
+            assert!(n.link_path(id, b"b.txt").is_some());
+            // Renaming one hardlink alias must update the alias table so the sibling stays intact.
+            n.rename(b"a.txt", b"c.txt");
+            assert_eq!(n.peek(b"a.txt"), None);
+            assert_eq!(n.peek(b"b.txt"), Some(id));
+            assert_eq!(n.peek(b"c.txt"), Some(id));
+            // Unlinking the renamed alias leaves `b.txt` alive as primary path.
+            assert!(n.unlink_alias(b"c.txt"));
+            assert_eq!(n.peek(b"c.txt"), None);
+            assert_eq!(n.peek(b"b.txt"), Some(id));
+            assert_eq!(n.at(id).unwrap().0, b"b.txt");
+
+            // RENAME_EXCHANGE between two distinct nodes swaps both path mappings cleanly.
+            let id2 = n.enter(b"other.txt");
+            assert_ne!(id, id2);
+            n.exchange(b"b.txt", false, b"other.txt", false);
+            assert_eq!(n.peek(b"b.txt"), Some(id2));
+            assert_eq!(n.peek(b"other.txt"), Some(id));
+            assert_eq!(n.at(id).unwrap().0, b"other.txt");
+            assert_eq!(n.at(id2).unwrap().0, b"b.txt");
         }
         assert_eq!(paths.len(), 0);
     }

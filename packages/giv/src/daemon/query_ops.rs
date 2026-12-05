@@ -12,7 +12,7 @@ use crate::oid::{ObjKind, Oid};
 use crate::store::{EntryKind, ObjectStore};
 use crate::workspace::StatusKind;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::sync::atomic::Ordering;
 
@@ -144,6 +144,7 @@ pub(crate) fn op_ls_files(shared: &Shared, req: &Value) -> io::Result<Value> {
     let ws = find_ws(shared, ws_name)?;
     let others = flag(req, "others");
     let exclude_std = flag(req, "exclude_standard");
+    let ignored_only = flag(req, "ignored");
     let modified = flag(req, "modified");
     let deleted = flag(req, "deleted");
     let cached = flag(req, "cached") || (!others && !modified && !deleted);
@@ -172,6 +173,12 @@ pub(crate) fn op_ls_files(shared: &Shared, req: &Value) -> io::Result<Value> {
             let v = ws.view.read().unwrap();
             (v.root, v.sparse.clone())
         };
+        let ig = if ignored_only {
+            let v = ws.view.read().unwrap();
+            Some(crate::ignore::IgnoreRules::load_view(&shared.store, &v, Some(&ws.upper_dir))?)
+        } else {
+            None
+        };
         let mut raw_files = Vec::new();
         shared.store.list_files(&root, b"", &mut raw_files)?;
         for (p, _) in raw_files {
@@ -179,18 +186,47 @@ pub(crate) fn op_ls_files(shared: &Shared, req: &Value) -> io::Result<Value> {
                 continue;
             }
             let s = String::from_utf8_lossy(&p).into_owned();
+            if let Some(ref rules) = ig {
+                if !rules.is_ignored(&s, false) {
+                    continue;
+                }
+            }
             if matches_prefix(&s) {
                 out_set.insert(s);
+            }
+        }
+        let staged = ws.staged.read().unwrap();
+        for (p, se) in staged.iter() {
+            match se {
+                crate::workspace::StagedEntry::Delete => {
+                    out_set.remove(p);
+                }
+                crate::workspace::StagedEntry::Set { .. } => {
+                    if let Some(ref rules) = ig {
+                        if !rules.is_ignored(p, false) {
+                            continue;
+                        }
+                    }
+                    if matches_prefix(p) {
+                        out_set.insert(p.clone());
+                    }
+                }
             }
         }
     }
     if others || modified || deleted {
         let ctx = shared.read_ctx();
-        let entries = ws.status(&ctx, !exclude_std)?;
+        let entries = ws.status(&ctx, !exclude_std || ignored_only)?;
         for e in entries {
-            let want = (others && e.kind == StatusKind::Untracked)
-                || (modified && (e.kind == StatusKind::Modified || e.kind == StatusKind::Deleted))
-                || (deleted && e.kind == StatusKind::Deleted);
+            let is_other = e.kind == StatusKind::Untracked
+                || (e.index_status == Some('D') && e.worktree_status == Some('?'));
+            let want = if ignored_only {
+                others && is_other && e.ignored
+            } else {
+                (others && is_other && (!exclude_std || !e.ignored))
+                    || (modified && (e.kind == StatusKind::Modified || e.kind == StatusKind::Deleted))
+                    || (deleted && e.kind == StatusKind::Deleted)
+            };
             if want && matches_prefix(&e.path) {
                 out_set.insert(e.path);
             }
@@ -221,14 +257,14 @@ fn resolve_tree_spec(
             .map_err(|_| bad(format!("invalid snapshot spec `{trimmed}` (expected @~N, snap~N, or snap_...)")))?;
         let wn = ws_name.ok_or_else(|| bad(format!("workspace is required to resolve `{trimmed}`")))?;
         let ws = find_ws(shared, wn)?;
-        let ring = ws.list_auto_snaps();
+        let ring = super::ws_ops::workspace_snapshot_ids(shared, &ws);
         if steps == 0 || steps > ring.len() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("cannot resolve `{trimmed}`: workspace `{wn}` has {} snapshot(s)", ring.len()),
             ));
         }
-        let sid = &ring[ring.len() - steps].snapshot_id;
+        let sid = &ring[ring.len() - steps];
         return Ok((resolve_snapshot_tree_for_obs(shared, sid)?, true));
     }
 
@@ -569,9 +605,15 @@ pub(crate) fn format_diff_response(
                         None => None,
                     }
                 };
+                let is_bin = old_b.as_deref().is_some_and(merge::is_binary)
+                    || new_b.as_deref().is_some_and(merge::is_binary);
                 let (ins, del) = merge::line_stats(old_b.as_deref(), new_b.as_deref());
                 if mode == "numstat" {
-                    text.push_str(&format!("{ins}\t{del}\t{}\n", e.path));
+                    if is_bin {
+                        text.push_str(&format!("-\t-\t{}\n", e.path));
+                    } else {
+                        text.push_str(&format!("{ins}\t{del}\t{}\n", e.path));
+                    }
                 } else {
                     stat_rows.push((e.path.clone(), ins, del));
                 }
@@ -589,7 +631,14 @@ pub(crate) fn format_diff_response(
                         None => None,
                     }
                 };
-                text.push_str(&merge::unified_diff(&e.path, old_b.as_deref(), new_b.as_deref(), 3));
+                text.push_str(&merge::unified_diff_with_modes(
+                    &e.path,
+                    old_b.as_deref(),
+                    new_b.as_deref(),
+                    e.old_mode,
+                    e.new_mode,
+                    3,
+                ));
             }
         }
     }
@@ -623,6 +672,11 @@ pub(crate) fn op_log(shared: &Shared, req: &Value) -> io::Result<Value> {
     let ws_name = opt_str(req, "workspace");
     let rev = opt_str(req, "rev").unwrap_or("HEAD");
     let stop = opt_str(req, "stop");
+    let symmetric_other = opt_str(req, "symmetric_other");
+    let reverse = flag(req, "reverse");
+    let no_merges = flag(req, "no_merges");
+    let merges_only = flag(req, "merges");
+    let first_parent = flag(req, "first_parent");
     let limit = req.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
     let skip = req.get("skip").and_then(Value::as_u64).unwrap_or(0) as usize;
     let diff_filter = opt_str(req, "diff_filter");
@@ -654,6 +708,12 @@ pub(crate) fn op_log(shared: &Shared, req: &Value) -> io::Result<Value> {
         .unwrap_or_default();
 
     let matches_meta = |c: &crate::store::CommitObj| -> bool {
+        if no_merges && c.parents.len() > 1 {
+            return false;
+        }
+        if merges_only && c.parents.len() < 2 {
+            return false;
+        }
         if !grep_pats.is_empty() {
             let ok = if all_match {
                 grep_pats.iter().all(|re| re.is_match(&c.message))
@@ -684,7 +744,12 @@ pub(crate) fn op_log(shared: &Shared, req: &Value) -> io::Result<Value> {
         }
         true
     };
-    let has_meta_filter = !grep_pats.is_empty() || author_re.is_some() || since_ts.is_some() || until_ts.is_some();
+    let has_meta_filter = !grep_pats.is_empty()
+        || author_re.is_some()
+        || since_ts.is_some()
+        || until_ts.is_some()
+        || no_merges
+        || merges_only;
 
     let tip = resolve_rev_spec(shared, ws_name, rev)?;
     let stop_oid = match stop {
@@ -693,7 +758,12 @@ pub(crate) fn op_log(shared: &Shared, req: &Value) -> io::Result<Value> {
     };
 
     // Fast path via persistent path-inverted history index when filtering by paths (with optional --follow).
-    if !path_filters.is_empty() && diff_filter.is_none() {
+    if !path_filters.is_empty()
+        && diff_filter.is_none()
+        && symmetric_other.is_none()
+        && !reverse
+        && !first_parent
+    {
         let fetch_cap = if has_meta_filter {
             (limit.saturating_add(skip)).saturating_mul(20).max(5000)
         } else {
@@ -758,12 +828,54 @@ pub(crate) fn op_log(shared: &Shared, req: &Value) -> io::Result<Value> {
         return Ok(json!({ "commits": commits, "indexed": true }));
     }
 
-    let walk_cap = if path_filters.is_empty() && diff_filter.is_none() && !has_meta_filter {
+    let walk_cap = if path_filters.is_empty() && diff_filter.is_none() && !has_meta_filter && !reverse {
         limit.saturating_add(skip)
     } else {
         (limit.saturating_add(skip)).saturating_mul(20).max(5000)
     };
-    let oids = merge::rev_walk(&shared.store, &tip, stop_oid.as_ref(), walk_cap)?;
+    let oids = if let Some(other_spec) = symmetric_other {
+        // Symmetric difference `A...B`: commits reachable from either `A` or `B` but not both.
+        let other_oid = resolve_rev_spec(shared, ws_name, other_spec)?;
+        let walk_a = merge::rev_walk(&shared.store, &tip, None, walk_cap.max(10_000))?;
+        let walk_b = merge::rev_walk(&shared.store, &other_oid, None, walk_cap.max(10_000))?;
+        let set_a: HashSet<Oid> = walk_a.iter().copied().collect();
+        let set_b: HashSet<Oid> = walk_b.iter().copied().collect();
+        let mut sym: Vec<(i64, Oid)> = Vec::new();
+        let mut seen: HashSet<Oid> = HashSet::new();
+        for o in walk_a.into_iter().chain(walk_b.into_iter()) {
+            let in_a = set_a.contains(&o);
+            let in_b = set_b.contains(&o);
+            if (in_a ^ in_b) && seen.insert(o) {
+                let ts = shared
+                    .store
+                    .read_commit(&o)
+                    .map(|c| commit_committer_unix(&c.committer))
+                    .unwrap_or(0);
+                sym.push((ts, o));
+            }
+        }
+        sym.sort_by(|a, b| b.0.cmp(&a.0));
+        sym.into_iter().map(|(_, o)| o).collect()
+    } else if first_parent {
+        let mut out = Vec::new();
+        let mut cur = Some(tip);
+        let mut stop_anc: HashSet<Oid> = HashSet::new();
+        if let Some(s) = stop_oid {
+            for a in merge::rev_walk(&shared.store, &s, None, 20_000)? {
+                stop_anc.insert(a);
+            }
+        }
+        while let Some(o) = cur {
+            if stop_anc.contains(&o) || out.len() >= walk_cap {
+                break;
+            }
+            out.push(o);
+            cur = shared.store.read_commit(&o).ok().and_then(|c| c.parents.first().copied());
+        }
+        out
+    } else {
+        merge::rev_walk(&shared.store, &tip, stop_oid.as_ref(), walk_cap)?
+    };
     let mut commits = Vec::new();
     let mut skipped = 0usize;
     for oid in oids {
@@ -815,8 +927,14 @@ pub(crate) fn op_log(shared: &Shared, req: &Value) -> io::Result<Value> {
             "message": c.message,
             "files": files,
         }));
-        if commits.len() >= limit {
+        if !reverse && commits.len() >= limit {
             break;
+        }
+    }
+    if reverse {
+        commits.reverse();
+        if commits.len() > limit {
+            commits.truncate(limit);
         }
     }
     Ok(json!({ "commits": commits }))

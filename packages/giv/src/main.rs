@@ -14,6 +14,7 @@ mod git_bridge;
 mod git_shim;
 mod ignore;
 mod lfs;
+mod longpath;
 mod merge;
 mod meta;
 mod oid;
