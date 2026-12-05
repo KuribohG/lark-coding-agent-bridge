@@ -1294,5 +1294,104 @@ assert_eq "$SHUT_OK" "1" "givd hung on busy-mount shutdown while process held cw
 P3_STOP
 ok "Phase 3 stacked CLs (sync + land --stack), subset obs cache, path-inverted history index, CLI/shim polish, and busy-mount shutdown verified"
 
+echo "=== 22. Directory rename safety, collision conflicts & rename/modify conflict materialization ==="
+mkdir -p "$TMP/dr-repo/z" "$TMP/dr-repo/u" "$TMP/dr-repo/d1"
+printf 'b\n' > "$TMP/dr-repo/z/b.txt"
+printf 'c\n' > "$TMP/dr-repo/z/c.txt"
+printf 'ua\n' > "$TMP/dr-repo/u/a.txt"
+printf 'ub\n' > "$TMP/dr-repo/u/b.txt"
+printf 'stay\n' > "$TMP/dr-repo/u/stay.txt"
+printf 'da\n' > "$TMP/dr-repo/d1/a.txt"
+printf 'db\n' > "$TMP/dr-repo/d1/b.txt"
+printf 'line1\nline2\nline3\nline4\nline5\nline6\n' > "$TMP/dr-repo/orig.txt"
+"$REAL_GIT" -C "$TMP/dr-repo" init -q -b main
+"$REAL_GIT" -C "$TMP/dr-repo" config user.email test@example.com
+"$REAL_GIT" -C "$TMP/dr-repo" config user.name Tester
+"$REAL_GIT" -C "$TMP/dr-repo" add -A
+"$REAL_GIT" -C "$TMP/dr-repo" commit -q -m "dr base"
+
+DR_WS="$(GIV_HOME="$HUMAN_HOME" GIV_MOUNT_ROOT="$HUMAN_MNT_DIR" GIV_SOCK_ROOT="$HUMAN_CTL_DIR" "$GIV" open "$TMP/dr-repo" dev)"
+DR_SHIM="$TMP/dr-shim"
+mkdir -p "$DR_SHIM"
+ln -sf "$GIV" "$DR_SHIM/git"
+dr_git() {
+  (cd "$DR_WS" && PATH="$DR_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git "$@")
+}
+
+# 1) Clean dir rename + notice, AND partial refactor must NOT hijack u/extra.txt
+dr_git switch -c side-clean >/dev/null
+printf 'new\n' > "$DR_WS/z/new.txt"
+printf 'extra\n' > "$DR_WS/u/extra.txt"
+dr_git add -A >/dev/null
+dr_git commit -m "side clean adds" >/dev/null
+
+dr_git switch main >/dev/null
+dr_git mv z y >/dev/null
+mkdir -p "$DR_WS/v"
+dr_git mv u/a.txt v/a.txt >/dev/null
+dr_git mv u/b.txt v/b.txt >/dev/null
+dr_git commit -m "rename z->y and partial move u->v" >/dev/null
+
+DR_MERGE_OUT="$(dr_git merge side-clean -m "merge clean dir rename")"
+grep -q 'Path updated:.*z/new.txt.*y/new.txt' <<<"$DR_MERGE_OUT" || fail "expected Path updated notice: $DR_MERGE_OUT"
+assert_eq "$(cat "$DR_WS/y/new.txt")" "new" "vacated dir rename redirected z/new.txt -> y/new.txt"
+[[ ! -e "$DR_WS/z/new.txt" ]] || fail "z/new.txt must be removed after redirect"
+assert_eq "$(cat "$DR_WS/u/extra.txt")" "extra" "partial refactor must keep u/extra.txt in u/"
+[[ ! -e "$DR_WS/v/extra.txt" ]] || fail "partial refactor must NOT hijack u/extra.txt into v/"
+
+# 2) Directory rename/add collision materializes conflict markers + AA status
+dr_git switch -c side-col >/dev/null
+printf 'theirs clash\n' > "$DR_WS/d1/clash.txt"
+dr_git add -A >/dev/null
+dr_git commit -m "side adds d1/clash.txt" >/dev/null
+
+dr_git switch main >/dev/null
+dr_git mv d1 d2 >/dev/null
+printf 'ours clash\n' > "$DR_WS/d2/clash.txt"
+dr_git add -A >/dev/null
+dr_git commit -m "main renames d1->d2 and adds d2/clash.txt" >/dev/null
+
+set +e
+dr_git merge side-col -m "merge dir rename collision" >/dev/null 2>&1
+DR_COL_RC=$?
+set -e
+assert_eq "$DR_COL_RC" "1" "dir rename/add collision must exit 1"
+grep -q '<<<<<<<' "$DR_WS/d2/clash.txt" || fail "d2/clash.txt missing conflict markers"
+[[ ! -e "$DR_WS/d1/clash.txt" ]] || fail "d1/clash.txt must not linger on collision"
+DR_COL_ST="$(dr_git status --porcelain)"
+grep -q '^AA d2/clash.txt$' <<<"$DR_COL_ST" || fail "expected AA d2/clash.txt in status: $DR_COL_ST"
+printf 'resolved clash\n' > "$DR_WS/d2/clash.txt"
+dr_git add d2/clash.txt >/dev/null
+dr_git commit -m "resolve dir rename collision" >/dev/null
+
+# 3) Rename/modify content conflict materializes conflict markers at dst + UU status
+dr_git switch -c side-rm >/dev/null
+printf 'theirs-line1\nline2\nline3\nline4\nline5\nline6\n' > "$DR_WS/orig.txt"
+dr_git add orig.txt >/dev/null
+dr_git commit -m "side edits orig.txt" >/dev/null
+
+dr_git switch main >/dev/null
+dr_git mv orig.txt moved.txt >/dev/null
+printf 'ours-line1\nline2\nline3\nline4\nline5\nline6\n' > "$DR_WS/moved.txt"
+dr_git add moved.txt >/dev/null
+dr_git commit -m "main renames and edits orig.txt -> moved.txt" >/dev/null
+
+set +e
+dr_git merge side-rm -m "merge rename modify conflict" >/dev/null 2>&1
+DR_RM_RC=$?
+set -e
+assert_eq "$DR_RM_RC" "1" "rename/modify content conflict must exit 1"
+grep -q '<<<<<<<' "$DR_WS/moved.txt" || fail "moved.txt missing conflict markers on rename/modify conflict"
+grep -q 'theirs-line1' "$DR_WS/moved.txt" || fail "moved.txt missing theirs hunk on rename/modify conflict"
+[[ ! -e "$DR_WS/orig.txt" ]] || fail "orig.txt must be deleted on rename/modify conflict"
+DR_RM_ST="$(dr_git status --porcelain)"
+grep -q '^UU moved.txt$' <<<"$DR_RM_ST" || fail "expected UU moved.txt in status: $DR_RM_ST"
+printf 'resolved-line1\nline2\nline3\nline4\nline5\nline6\n' > "$DR_WS/moved.txt"
+dr_git add moved.txt >/dev/null
+dr_git commit -m "resolve rename/modify conflict" >/dev/null
+
+GIV_HOME="$HUMAN_HOME" GIV_MOUNT_ROOT="$HUMAN_MNT_DIR" GIV_SOCK_ROOT="$HUMAN_CTL_DIR" "$GIV" daemon stop "$TMP/dr-repo" >/dev/null
+ok "directory rename safety (partial-refactor guard, notice, collision markers/AA) & rename/modify conflict materialization verified"
+
 echo ""
 echo "ALL $PASS SMOKE CHECKS PASSED!"

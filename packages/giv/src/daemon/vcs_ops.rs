@@ -453,6 +453,7 @@ pub(crate) fn op_merge_tree(shared: &Shared, req: &Value) -> io::Result<Value> {
         "tree_oid": res.tree_oid,
         "clean": res.conflicts.is_empty(),
         "conflicts": res.conflicts,
+        "notices": res.notices,
         "ms": ms(started),
     }))
 }
@@ -507,9 +508,11 @@ pub(crate) fn op_graft(shared: &Shared, req: &Value) -> io::Result<Value> {
     let mut tip_tree = shared.store.commit_tree(&onto)?;
     let mut parent_tree = shared.store.commit_tree(&base)?;
     let mut replayed = 0usize;
+    let mut notices: Vec<String> = Vec::new();
 
     for (_old_oid, c) in chain {
         let merged = merge::merge_trees(&shared.store, Some(parent_tree), Some(tip_tree), Some(c.tree))?;
+        notices.extend(merged.notices);
         if !merged.conflicts.is_empty() {
             let detail = merged
                 .conflicts
@@ -521,6 +524,7 @@ pub(crate) fn op_graft(shared: &Shared, req: &Value) -> io::Result<Value> {
                 "linear": true,
                 "conflict": detail,
                 "conflicts": merged.conflicts,
+                "notices": notices,
                 "ms": ms(started),
             }));
         }
@@ -549,6 +553,7 @@ pub(crate) fn op_graft(shared: &Shared, req: &Value) -> io::Result<Value> {
         "head": tip,
         "tree": tip_tree,
         "commits": replayed,
+        "notices": notices,
         "ms": ms(started),
     }))
 }
@@ -773,12 +778,16 @@ pub(crate) fn op_land(shared: &Shared, req: &Value) -> io::Result<Value> {
                 updated_changes.push(ch.clone());
             }
         }
-        landed_entries.push(json!({
+        let mut entry = json!({
             "id": spec,
             "commit_oid": new_commit_oid,
             "tree_oid": merged.tree_oid,
             "rebased": new_commit_oid != src_commit_oid,
-        }));
+        });
+        if !merged.notices.is_empty() {
+            entry["notices"] = json!(merged.notices);
+        }
+        landed_entries.push(entry);
     }
 
     shared.store.sync_slab()?;

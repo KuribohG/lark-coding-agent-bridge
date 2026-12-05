@@ -994,6 +994,13 @@ pub(super) fn handle_cherry_pick(marker: &WorkspaceMarker, args: &[String]) -> i
             }),
         ) {
             Ok(v) => {
+                if let Some(arr) = v["notices"].as_array() {
+                    for n in arr {
+                        if let Some(s) = n.as_str() {
+                            println!("{s}");
+                        }
+                    }
+                }
                 if v["cherry_picked"].as_bool() != Some(true) {
                     eprintln!("CONFLICT during cherry-pick of `{rev}`: {}", v["conflicts"]);
                     return 1;
@@ -1074,6 +1081,13 @@ pub(super) fn handle_merge(marker: &WorkspaceMarker, args: &[String]) -> i32 {
         }),
     ) {
         Ok(v) => {
+            if let Some(arr) = v["notices"].as_array() {
+                for n in arr {
+                    if let Some(s) = n.as_str() {
+                        println!("{s}");
+                    }
+                }
+            }
             if v["merged"].as_bool() != Some(true) {
                 eprintln!("Automatic merge failed; fix conflicts and run `giv resolve` / `git add`, then commit.");
                 if let Some(arr) = v["conflicts"].as_array() {
@@ -1522,6 +1536,13 @@ pub(super) fn handle_rebase(marker: &WorkspaceMarker, args: &[String]) -> i32 {
         }),
     ) {
         Ok(v) => {
+            if let Some(arr) = v["notices"].as_array() {
+                for n in arr {
+                    if let Some(s) = n.as_str() {
+                        println!("{s}");
+                    }
+                }
+            }
             let status = v["status"].as_str().unwrap_or("");
             if status == "conflicts" {
                 let stopped = v["stopped_at"].as_str().unwrap_or("");
@@ -1599,6 +1620,13 @@ pub(super) fn handle_revert(marker: &WorkspaceMarker, args: &[String]) -> i32 {
             }),
         ) {
             Ok(v) => {
+                if let Some(arr) = v["notices"].as_array() {
+                    for n in arr {
+                        if let Some(s) = n.as_str() {
+                            println!("{s}");
+                        }
+                    }
+                }
                 if v["reverted"].as_bool() != Some(true) {
                     eprintln!("CONFLICT reverting `{rev}`; fix conflicts, run `git add`, then commit.");
                     if let Some(arr) = v["conflicts"].as_array() {

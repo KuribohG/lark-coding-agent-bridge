@@ -89,7 +89,9 @@ pub(super) fn handle_rev_parse(
 
 fn status_xy(e: &Value) -> (char, char) {
     if e["conflicted"].as_bool() == Some(true) {
-        return ('U', 'U');
+        let x = e["index_status"].as_str().and_then(|s| s.chars().next()).unwrap_or('U');
+        let y = e["worktree_status"].as_str().and_then(|s| s.chars().next()).unwrap_or('U');
+        return (x, y);
     }
     if e["ignored"].as_bool() == Some(true) {
         return ('!', '!');
@@ -314,8 +316,17 @@ pub(super) fn handle_status(marker: &WorkspaceMarker, rel_prefix: &str, args: &[
         let mut staged = Vec::new();
         let mut unstaged = Vec::new();
         for (x, y, p) in &tracked_rows {
-            if *x == 'U' || *y == 'U' {
-                conflicted.push(p.as_str());
+            if matches!((x, y), ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D')) {
+                let lbl = match (x, y) {
+                    ('D', 'D') => "both deleted:",
+                    ('A', 'U') => "added by us:",
+                    ('U', 'D') => "deleted by them:",
+                    ('U', 'A') => "added by them:",
+                    ('D', 'U') => "deleted by us:",
+                    ('A', 'A') => "both added:",
+                    _ => "both modified:",
+                };
+                conflicted.push((lbl, p.as_str()));
             } else {
                 if matches!(x, 'M' | 'A' | 'D' | 'T') {
                     let lbl = match x {
@@ -338,8 +349,8 @@ pub(super) fn handle_status(marker: &WorkspaceMarker, rel_prefix: &str, args: &[
         }
         if !conflicted.is_empty() {
             println!("Unmerged paths (fix conflicts and run `git add <file>` / `giv resolve`):");
-            for p in &conflicted {
-                println!("\tboth modified:   {p}");
+            for (lbl, p) in &conflicted {
+                println!("\t{lbl:16} {p}");
             }
         }
         if !staged.is_empty() {

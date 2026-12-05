@@ -428,7 +428,9 @@ pub(crate) fn cmd_status(args: &[String]) {
         } else {
             for e in arr {
                 let xy = if e["conflicted"].as_bool() == Some(true) {
-                    "UU".to_string()
+                    let x = e["index_status"].as_str().unwrap_or("U");
+                    let y = e["worktree_status"].as_str().unwrap_or("U");
+                    format!("{x}{y}")
                 } else if e["ignored"].as_bool() == Some(true) {
                     "!!".to_string()
                 } else {

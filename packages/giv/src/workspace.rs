@@ -1278,6 +1278,21 @@ pub struct ConflictEntry {
     pub theirs: Option<Oid>,
 }
 
+impl ConflictEntry {
+    /// Returns Git-compatible two-column porcelain XY conflict code for this unmerged entry.
+    pub fn porcelain_xy(&self) -> (char, char) {
+        match (self.base.is_some(), self.ours.is_some(), self.theirs.is_some()) {
+            (true, false, false) => ('D', 'D'),
+            (false, true, false) => ('A', 'U'),
+            (true, true, false) => ('U', 'D'),
+            (false, false, true) => ('U', 'A'),
+            (true, false, true) => ('D', 'U'),
+            (false, true, true) => ('A', 'A'),
+            _ => ('U', 'U'),
+        }
+    }
+}
+
 /// Generates a 128-bit random per-workspace capability token (`ws_<32-hex>`).
 pub fn generate_token(name: &str, slot: u64) -> String {
     let mut bytes = [0u8; 16];
@@ -2472,6 +2487,29 @@ impl Workspace {
                     },
                 );
             }
+        }
+
+        // 4. Ensure every unresolved conflict entry appears in status with Git-accurate XY codes,
+        // even if its overlay file was not written (e.g., file/directory or delete/delete conflicts).
+        for (rel, ce) in conflict_map.iter() {
+            let (ix, wy) = ce.porcelain_xy();
+            entries
+                .entry(rel.clone())
+                .and_modify(|e| {
+                    e.conflicted = true;
+                    e.index_status = Some(ix);
+                    e.worktree_status = Some(wy);
+                })
+                .or_insert_with(|| StatusEntry {
+                    path: rel.clone(),
+                    kind: StatusKind::Modified,
+                    executable: false,
+                    ignored: false,
+                    staged: false,
+                    conflicted: true,
+                    index_status: Some(ix),
+                    worktree_status: Some(wy),
+                });
         }
 
         Ok(entries.into_values().collect())

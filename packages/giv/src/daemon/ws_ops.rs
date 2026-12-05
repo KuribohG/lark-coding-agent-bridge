@@ -153,6 +153,91 @@ fn read_tree_blob(shared: &Shared, tree: Option<&Oid>, path: &[u8]) -> io::Resul
     Ok(Some((e.kind, e.oid, data)))
 }
 
+/// Loads one side of a [`merge::MergeConflict`], preferring the tree lookup at `path` when the
+/// OID matches (or wasn't specified) and falling back to loading the blob directly by OID for
+/// rename / directory-rename conflicts whose source blob lived at a different path.
+fn load_conflict_side(
+    shared: &Shared,
+    tree: Option<&Oid>,
+    path: &[u8],
+    oid_opt: Option<Oid>,
+    kind_hint: Option<EntryKind>,
+) -> io::Result<Option<(EntryKind, Oid, Vec<u8>)>> {
+    if let Some(found) = read_tree_blob(shared, tree, path)? {
+        if oid_opt.is_none() || oid_opt == Some(found.1) {
+            return Ok(Some(found));
+        }
+    }
+    let Some(oid) = oid_opt else {
+        return Ok(None);
+    };
+    let (obj_kind, _) = shared.store.object_header(&oid)?;
+    if obj_kind != crate::oid::ObjKind::Blob {
+        return Ok(None);
+    }
+    let kind = kind_hint.unwrap_or(EntryKind::File);
+    let data = shared.store.blob(&oid)?.to_vec();
+    Ok(Some((kind, oid, data)))
+}
+
+/// Materializes a [`merge::MergeConflict`] into the workspace overlay without losing rename or
+/// directory-rename conflict records (whose blobs may come from a different path than `c.path`).
+#[allow(clippy::too_many_arguments)]
+fn materialize_merge_conflict(
+    shared: &Shared,
+    c: &merge::MergeConflict,
+    base_tree: Option<&Oid>,
+    ours_tree: Option<&Oid>,
+    theirs_tree: Option<&Oid>,
+    ours_label: &str,
+    theirs_label: &str,
+) -> io::Result<(Option<OverlayOp>, ConflictEntry)> {
+    let pb = c.path.as_bytes();
+    let ours_is_dir = ours_tree
+        .and_then(|t| shared.store.lookup_path(t, pb).ok().flatten())
+        .is_some_and(|e| e.kind.is_dir());
+    if ours_is_dir {
+        return Ok((
+            None,
+            ConflictEntry {
+                path: c.path.clone(),
+                reason: c.reason.clone(),
+                base: c.base,
+                ours: c.ours,
+                theirs: c.theirs,
+            },
+        ));
+    }
+
+    let base = load_conflict_side(shared, base_tree, pb, c.base, c.base_kind)?;
+    let ours = load_conflict_side(shared, ours_tree, pb, c.ours, c.ours_kind)?
+        .map(|(k, id, b)| (k, Some(id), b));
+    let theirs = load_conflict_side(shared, theirs_tree, pb, c.theirs, c.theirs_kind)?;
+    let has_blob = ours.is_some() || theirs.is_some();
+    let (op, ce_opt) = resolve_3way_path_to_overlay(shared, &c.path, base, ours, theirs, ours_label, theirs_label)?;
+    let overlay_op = if has_blob || (c.ours.is_none() && c.theirs.is_none()) {
+        Some(op)
+    } else {
+        None
+    };
+    let ce = match ce_opt {
+        Some(mut entry) => {
+            if !c.reason.is_empty() && c.reason != "content conflict" && c.reason != "add/add conflict" {
+                entry.reason = c.reason.clone();
+            }
+            entry
+        }
+        None => ConflictEntry {
+            path: c.path.clone(),
+            reason: c.reason.clone(),
+            base: c.base,
+            ours: c.ours,
+            theirs: c.theirs,
+        },
+    };
+    Ok((overlay_op, ce))
+}
+
 fn has_conflict_markers(bytes: &[u8]) -> bool {
     for line in bytes.split(|&b| b == b'\n') {
         let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
@@ -2048,6 +2133,7 @@ pub(crate) fn op_ws_merge(shared: &Shared, req: &Value) -> io::Result<Value> {
                 "status": "no_commit",
                 "tree_oid": res.tree_oid,
                 "conflicts": [],
+                "notices": res.notices,
                 "ms": ms(started),
             }));
         }
@@ -2088,6 +2174,7 @@ pub(crate) fn op_ws_merge(shared: &Shared, req: &Value) -> io::Result<Value> {
             "tree_oid": res.tree_oid,
             "target_ref": target_ref,
             "conflicts": [],
+            "notices": res.notices,
             "ms": ms(started),
         }));
     }
@@ -2137,15 +2224,19 @@ pub(crate) fn op_ws_merge(shared: &Shared, req: &Value) -> io::Result<Value> {
 
     let mut conflict_entries = Vec::new();
     for c in &res.conflicts {
-        let pb = c.path.as_bytes();
-        let base = read_tree_blob(shared, base_tree.as_ref(), pb)?;
-        let ours = read_tree_blob(shared, Some(&head_tree), pb)?.map(|(k, id, b)| (k, Some(id), b));
-        let theirs = read_tree_blob(shared, Some(&theirs_tree), pb)?;
-        let (op, ce) = resolve_3way_path_to_overlay(shared, &c.path, base, ours, theirs, "HEAD", rev)?;
-        ops.push(op);
-        if let Some(entry) = ce {
-            conflict_entries.push(entry);
+        let (op, entry) = materialize_merge_conflict(
+            shared,
+            c,
+            base_tree.as_ref(),
+            Some(&head_tree),
+            Some(&theirs_tree),
+            "HEAD",
+            rev,
+        )?;
+        if let Some(op) = op {
+            ops.push(op);
         }
+        conflict_entries.push(entry);
     }
     shared.store.sync_slab()?;
     setbase::apply_overlay_ops(shared, &ws, &ops)?;
@@ -2165,6 +2256,7 @@ pub(crate) fn op_ws_merge(shared: &Shared, req: &Value) -> io::Result<Value> {
         "ours": head_oid,
         "theirs": theirs_oid,
         "conflicts": conflict_entries,
+        "notices": res.notices,
         "ms": ms(started),
     }))
 }
@@ -2306,6 +2398,7 @@ pub(crate) fn op_ws_cherry_pick(shared: &Shared, req: &Value) -> io::Result<Valu
                 "picked": pick_oid,
                 "tree_oid": res.tree_oid,
                 "conflicts": [],
+                "notices": res.notices,
                 "ms": ms(started),
             }));
         }
@@ -2342,6 +2435,7 @@ pub(crate) fn op_ws_cherry_pick(shared: &Shared, req: &Value) -> io::Result<Valu
             "tree_oid": res.tree_oid,
             "target_ref": target_ref,
             "conflicts": [],
+            "notices": res.notices,
             "ms": ms(started),
         }));
     }
@@ -2392,15 +2486,19 @@ pub(crate) fn op_ws_cherry_pick(shared: &Shared, req: &Value) -> io::Result<Valu
     let mut conflict_entries = Vec::new();
     let label = format!("{} ({})", pick_oid.short(8), pick_c.subject());
     for c in &res.conflicts {
-        let pb = c.path.as_bytes();
-        let base = read_tree_blob(shared, Some(&parent_tree), pb)?;
-        let ours = read_tree_blob(shared, Some(&head_tree), pb)?.map(|(k, id, b)| (k, Some(id), b));
-        let theirs = read_tree_blob(shared, Some(&pick_c.tree), pb)?;
-        let (op, ce) = resolve_3way_path_to_overlay(shared, &c.path, base, ours, theirs, "HEAD", &label)?;
-        ops.push(op);
-        if let Some(entry) = ce {
-            conflict_entries.push(entry);
+        let (op, entry) = materialize_merge_conflict(
+            shared,
+            c,
+            Some(&parent_tree),
+            Some(&head_tree),
+            Some(&pick_c.tree),
+            "HEAD",
+            &label,
+        )?;
+        if let Some(op) = op {
+            ops.push(op);
         }
+        conflict_entries.push(entry);
     }
     shared.store.sync_slab()?;
     setbase::apply_overlay_ops(shared, &ws, &ops)?;
@@ -2425,6 +2523,7 @@ pub(crate) fn op_ws_cherry_pick(shared: &Shared, req: &Value) -> io::Result<Valu
         "cherry_picked": false,
         "picked": pick_oid,
         "conflicts": conflict_entries,
+        "notices": res.notices,
         "ms": ms(started),
     }))
 }
@@ -2798,6 +2897,7 @@ fn advance_rebase(
     started: Instant,
 ) -> io::Result<Value> {
     let _tx = shared.store.begin_write_tx();
+    let mut all_notices: Vec<String> = Vec::new();
     while !state.todo.is_empty() {
         let pick_oid = state.todo.remove(0);
         let pick_c = shared.store.read_commit(&pick_oid)?;
@@ -2811,6 +2911,7 @@ fn advance_rebase(
             Some(state.current_tree),
             Some(pick_c.tree),
         )?;
+        all_notices.extend(res.notices.iter().cloned());
         if res.conflicts.is_empty() {
             // Skip patch that is already applied upstream (empty after replay unless original commit was empty).
             if res.tree_oid == state.current_tree && pick_c.tree != parent_tree {
@@ -2891,16 +2992,19 @@ fn advance_rebase(
         let mut conflict_entries = Vec::new();
         let label = format!("{} ({})", pick_oid.short(8), pick_c.subject());
         for c in &res.conflicts {
-            let pb = c.path.as_bytes();
-            let base = read_tree_blob(shared, Some(&parent_tree), pb)?;
-            let ours = read_tree_blob(shared, Some(&state.current_tree), pb)?
-                .map(|(k, id, b)| (k, Some(id), b));
-            let theirs = read_tree_blob(shared, Some(&pick_c.tree), pb)?;
-            let (op, ce) = resolve_3way_path_to_overlay(shared, &c.path, base, ours, theirs, "HEAD", &label)?;
-            ops.push(op);
-            if let Some(entry) = ce {
-                conflict_entries.push(entry);
+            let (op, entry) = materialize_merge_conflict(
+                shared,
+                c,
+                Some(&parent_tree),
+                Some(&state.current_tree),
+                Some(&pick_c.tree),
+                "HEAD",
+                &label,
+            )?;
+            if let Some(op) = op {
+                ops.push(op);
             }
+            conflict_entries.push(entry);
         }
         shared.store.sync_slab()?;
         setbase::apply_overlay_ops(shared, ws, &ops)?;
@@ -2923,6 +3027,7 @@ fn advance_rebase(
             "remaining": state.todo.len(),
             "replayed": state.replayed,
             "conflicts": conflict_entries,
+            "notices": all_notices,
             "ms": ms(started),
         }));
     }
@@ -2971,6 +3076,7 @@ fn advance_rebase(
         "target_ref": state.orig_ref,
         "replayed": state.replayed,
         "conflicts": [],
+        "notices": all_notices,
         "ms": ms(started),
     }))
 }
@@ -3291,6 +3397,7 @@ pub(crate) fn op_ws_revert(shared: &Shared, req: &Value) -> io::Result<Value> {
                 "target_rev": rev_oid,
                 "tree_oid": res.tree_oid,
                 "conflicts": [],
+                "notices": res.notices,
                 "ms": ms(started),
             }));
         }
@@ -3338,6 +3445,7 @@ pub(crate) fn op_ws_revert(shared: &Shared, req: &Value) -> io::Result<Value> {
             "tree_oid": res.tree_oid,
             "target_ref": target_ref,
             "conflicts": [],
+            "notices": res.notices,
             "ms": ms(started),
         }));
     }
@@ -3388,15 +3496,19 @@ pub(crate) fn op_ws_revert(shared: &Shared, req: &Value) -> io::Result<Value> {
     let mut conflict_entries = Vec::new();
     let label = format!("parent of {} ({})", rev_oid.short(8), rev_c.subject());
     for c in &res.conflicts {
-        let pb = c.path.as_bytes();
-        let base = read_tree_blob(shared, Some(&rev_c.tree), pb)?;
-        let ours = read_tree_blob(shared, Some(&head_tree), pb)?.map(|(k, id, b)| (k, Some(id), b));
-        let theirs = read_tree_blob(shared, Some(&parent_tree), pb)?;
-        let (op, ce) = resolve_3way_path_to_overlay(shared, &c.path, base, ours, theirs, "HEAD", &label)?;
-        ops.push(op);
-        if let Some(entry) = ce {
-            conflict_entries.push(entry);
+        let (op, entry) = materialize_merge_conflict(
+            shared,
+            c,
+            Some(&rev_c.tree),
+            Some(&head_tree),
+            Some(&parent_tree),
+            "HEAD",
+            &label,
+        )?;
+        if let Some(op) = op {
+            ops.push(op);
         }
+        conflict_entries.push(entry);
     }
     shared.store.sync_slab()?;
     setbase::apply_overlay_ops(shared, &ws, &ops)?;
@@ -3413,6 +3525,7 @@ pub(crate) fn op_ws_revert(shared: &Shared, req: &Value) -> io::Result<Value> {
         "status": "conflicts",
         "target_rev": rev_oid,
         "conflicts": conflict_entries,
+        "notices": res.notices,
         "ms": ms(started),
     }))
 }

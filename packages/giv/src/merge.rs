@@ -16,12 +16,19 @@ pub struct MergeConflict {
     pub base: Option<Oid>,
     pub ours: Option<Oid>,
     pub theirs: Option<Oid>,
+    #[serde(skip)]
+    pub base_kind: Option<EntryKind>,
+    #[serde(skip)]
+    pub ours_kind: Option<EntryKind>,
+    #[serde(skip)]
+    pub theirs_kind: Option<EntryKind>,
 }
 
 #[derive(Clone, Debug)]
 pub struct TreeMergeResult {
     pub tree_oid: Oid,
     pub conflicts: Vec<MergeConflict>,
+    pub notices: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -365,9 +372,14 @@ pub fn detect_renames(
     Ok(out)
 }
 
-/// Infers directory renames `old_dir -> new_dir` when at least 2 files (and >= 60% of files moved
+/// Infers directory renames `old_dir -> new_dir` when `old_dir` was completely vacated on
+/// `side_root` (no entries remain at `old_dir`) and at least 2 files (and >= 60% of files moved
 /// out of `old_dir`) landed in `new_dir`.
-fn infer_dir_renames(renames: &[DetectedRename]) -> HashMap<String, String> {
+fn infer_dir_renames(
+    store: &ObjectStore,
+    side_root: &Oid,
+    renames: &[DetectedRename],
+) -> io::Result<HashMap<String, String>> {
     let mut counts: HashMap<String, HashMap<String, usize>> = HashMap::new();
     for r in renames {
         let od = path_dirname(&r.old_path);
@@ -386,13 +398,51 @@ fn infer_dir_renames(renames: &[DetectedRename]) -> HashMap<String, String> {
         if total < 2 {
             continue;
         }
+        // Only treat `od` as a renamed directory if it no longer exists on the renaming side
+        // (matching Git merge-ort: partial refactors that leave files in `od` must not hijack
+        // new files added to `od` on the other branch).
+        if store.lookup_path(side_root, od.as_bytes())?.is_some() {
+            continue;
+        }
         if let Some((best_nd, &best_cnt)) = dests.iter().max_by_key(|(_, &c)| c) {
             if best_cnt * 100 >= total * 60 {
                 out.insert(od, best_nd.clone());
             }
         }
     }
-    out
+    Ok(out)
+}
+
+/// Finds the longest directory prefix of `path` present in `dir_map` and rewrites `path` into the
+/// destination directory while preserving any nested relative subpath.
+fn lookup_dir_rename(dir_map: &HashMap<String, String>, path: &str) -> Option<String> {
+    let mut dir = path_dirname(path);
+    while !dir.is_empty() {
+        if let Some(new_dir) = dir_map.get(dir) {
+            let rest = &path[dir.len() + 1..];
+            return Some(if new_dir.is_empty() {
+                rest.to_string()
+            } else {
+                format!("{new_dir}/{rest}")
+            });
+        }
+        dir = path_dirname(dir);
+    }
+    None
+}
+
+/// Returns true if any strict parent prefix of `path` exists in `tree_oid` as a non-directory.
+fn has_non_dir_ancestor(store: &ObjectStore, tree_oid: &Oid, path: &str) -> io::Result<bool> {
+    let mut dir = path_dirname(path);
+    while !dir.is_empty() {
+        if let Some(e) = store.lookup_path(tree_oid, dir.as_bytes())? {
+            if !e.kind.is_dir() {
+                return Ok(true);
+            }
+        }
+        dir = path_dirname(dir);
+    }
+    Ok(false)
 }
 
 /// Pure in-process rename-aware 3-way tree merge:
@@ -405,6 +455,16 @@ pub fn merge_trees(
     ours: Option<Oid>,
     theirs: Option<Oid>,
 ) -> io::Result<TreeMergeResult> {
+    merge_trees_inner(store, base, ours, theirs, true)
+}
+
+fn merge_trees_inner(
+    store: &ObjectStore,
+    base: Option<Oid>,
+    ours: Option<Oid>,
+    theirs: Option<Oid>,
+    detect_dir_renames: bool,
+) -> io::Result<TreeMergeResult> {
     if ours == theirs {
         return Ok(TreeMergeResult {
             tree_oid: match ours {
@@ -412,6 +472,7 @@ pub fn merge_trees(
                 None => store.empty_tree_oid()?,
             },
             conflicts: Vec::new(),
+            notices: Vec::new(),
         });
     }
     if ours == base {
@@ -421,6 +482,7 @@ pub fn merge_trees(
                 None => store.empty_tree_oid()?,
             },
             conflicts: Vec::new(),
+            notices: Vec::new(),
         });
     }
     if theirs == base {
@@ -430,6 +492,7 @@ pub fn merge_trees(
                 None => store.empty_tree_oid()?,
             },
             conflicts: Vec::new(),
+            notices: Vec::new(),
         });
     }
 
@@ -442,7 +505,7 @@ pub fn merge_trees(
 
     // Only run rename detection when base/ours/theirs are all present and at least one side has both D and A.
     let (Some(b_root), Some(o_root), Some(t_root)) = (base, ours, theirs) else {
-        return Ok(TreeMergeResult { tree_oid, conflicts });
+        return Ok(TreeMergeResult { tree_oid, conflicts, notices: Vec::new() });
     };
     let o_diff = diff_trees(store, Some(&b_root), Some(&o_root))?;
     let t_diff = diff_trees(store, Some(&b_root), Some(&t_root))?;
@@ -450,13 +513,13 @@ pub fn merge_trees(
         d.iter().any(|e| e.status == "D") && d.iter().any(|e| e.status == "A")
     };
     if !has_da(&o_diff) && !has_da(&t_diff) {
-        return Ok(TreeMergeResult { tree_oid, conflicts });
+        return Ok(TreeMergeResult { tree_oid, conflicts, notices: Vec::new() });
     }
 
     let o_renames = detect_renames(store, &o_diff, 50)?;
     let t_renames = detect_renames(store, &t_diff, 50)?;
     if o_renames.is_empty() && t_renames.is_empty() {
-        return Ok(TreeMergeResult { tree_oid, conflicts });
+        return Ok(TreeMergeResult { tree_oid, conflicts, notices: Vec::new() });
     }
 
     let o_by_path: HashMap<&str, &TreeDiffEntry> = o_diff.iter().map(|e| (e.path.as_str(), e)).collect();
@@ -512,6 +575,9 @@ pub fn merge_trees(
                             base: Some(r1.old_oid),
                             ours: Some(r1.new_oid),
                             theirs: Some(r2.new_oid),
+                            base_kind: Some(entry_kind_from_mode(r1.old_mode)),
+                            ours_kind: Some(entry_kind_from_mode(r1.new_mode)),
+                            theirs_kind: Some(entry_kind_from_mode(r2.new_mode)),
                         });
                     }
                 }
@@ -524,6 +590,9 @@ pub fn merge_trees(
                     base: Some(r1.old_oid),
                     ours: Some(r1.new_oid),
                     theirs: Some(r2.new_oid),
+                    base_kind: Some(entry_kind_from_mode(r1.old_mode)),
+                    ours_kind: Some(entry_kind_from_mode(r1.new_mode)),
+                    theirs_kind: Some(entry_kind_from_mode(r2.new_mode)),
                 });
             }
             // Ours renamed `src -> dst`.
@@ -535,9 +604,12 @@ pub fn merge_trees(
                         extra_conflicts.push(MergeConflict {
                             path: dst.to_string(),
                             reason: format!("rename/add conflict: ours renamed {src} -> {dst}"),
-                            base: Some(r.old_oid),
+                            base: None,
                             ours: Some(r.new_oid),
                             theirs: te_dst.new_oid,
+                            base_kind: None,
+                            ours_kind: Some(entry_kind_from_mode(r.new_mode)),
+                            theirs_kind: te_dst.new_mode.map(entry_kind_from_mode),
                         });
                         continue;
                     }
@@ -550,10 +622,11 @@ pub fn merge_trees(
                         let b_bytes = store.blob(&r.old_oid)?;
                         let o_bytes = store.blob(&r.new_oid)?;
                         let t_bytes = store.blob(&t_oid)?;
+                        let t_kind = entry_kind_from_mode(te.new_mode.unwrap_or(r.old_mode));
                         let kind = merge_entry_mode(
                             entry_kind_from_mode(r.old_mode),
                             entry_kind_from_mode(r.new_mode),
-                            entry_kind_from_mode(te.new_mode.unwrap_or(r.old_mode)),
+                            t_kind,
                         );
                         patches.push(TreePatch::Delete { path: src.as_bytes().to_vec() });
                         match merge_blobs_3way(&b_bytes, &o_bytes, &t_bytes) {
@@ -573,6 +646,9 @@ pub fn merge_trees(
                                     base: Some(r.old_oid),
                                     ours: Some(r.new_oid),
                                     theirs: Some(t_oid),
+                                    base_kind: Some(entry_kind_from_mode(r.old_mode)),
+                                    ours_kind: Some(entry_kind_from_mode(r.new_mode)),
+                                    theirs_kind: Some(t_kind),
                                 });
                             }
                         }
@@ -585,6 +661,9 @@ pub fn merge_trees(
                             base: Some(r.old_oid),
                             ours: Some(r.new_oid),
                             theirs: None,
+                            base_kind: Some(entry_kind_from_mode(r.old_mode)),
+                            ours_kind: Some(entry_kind_from_mode(r.new_mode)),
+                            theirs_kind: None,
                         });
                     }
                     _ => {}
@@ -599,9 +678,12 @@ pub fn merge_trees(
                         extra_conflicts.push(MergeConflict {
                             path: dst.to_string(),
                             reason: format!("rename/add conflict: theirs renamed {src} -> {dst}"),
-                            base: Some(r.old_oid),
+                            base: None,
                             ours: oe_dst.new_oid,
                             theirs: Some(r.new_oid),
+                            base_kind: None,
+                            ours_kind: oe_dst.new_mode.map(entry_kind_from_mode),
+                            theirs_kind: Some(entry_kind_from_mode(r.new_mode)),
                         });
                         continue;
                     }
@@ -614,9 +696,10 @@ pub fn merge_trees(
                         let b_bytes = store.blob(&r.old_oid)?;
                         let o_bytes = store.blob(&o_oid)?;
                         let t_bytes = store.blob(&r.new_oid)?;
+                        let o_kind = entry_kind_from_mode(oe.new_mode.unwrap_or(r.old_mode));
                         let kind = merge_entry_mode(
                             entry_kind_from_mode(r.old_mode),
-                            entry_kind_from_mode(oe.new_mode.unwrap_or(r.old_mode)),
+                            o_kind,
                             entry_kind_from_mode(r.new_mode),
                         );
                         patches.push(TreePatch::Delete { path: src.as_bytes().to_vec() });
@@ -637,6 +720,9 @@ pub fn merge_trees(
                                     base: Some(r.old_oid),
                                     ours: Some(o_oid),
                                     theirs: Some(r.new_oid),
+                                    base_kind: Some(entry_kind_from_mode(r.old_mode)),
+                                    ours_kind: Some(o_kind),
+                                    theirs_kind: Some(entry_kind_from_mode(r.new_mode)),
                                 });
                             }
                         }
@@ -649,6 +735,9 @@ pub fn merge_trees(
                             base: Some(r.old_oid),
                             ours: None,
                             theirs: Some(r.new_oid),
+                            base_kind: Some(entry_kind_from_mode(r.old_mode)),
+                            ours_kind: None,
+                            theirs_kind: Some(entry_kind_from_mode(r.new_mode)),
                         });
                     }
                     _ => {}
@@ -658,55 +747,217 @@ pub fn merge_trees(
         }
     }
 
-    // Directory rename redirection: if one side moved dir `D1 -> D2` and the other added `D1/file`,
-    // redirect `D1/file` -> `D2/file` when `D2/file` does not collide.
-    let o_dir_renames = infer_dir_renames(&o_renames);
-    let t_dir_renames = infer_dir_renames(&t_renames);
-    let mut redirect_adds = |adds_diff: &[TreeDiffEntry],
-                             dir_map: &HashMap<String, String>,
-                             side_renames: &[DetectedRename]|
-     -> io::Result<()> {
-        if dir_map.is_empty() {
-            return Ok(());
+    // Apply file-rename patches before directory-rename collision checks so `tree_oid` reflects
+    // all file renames accurately.
+    if !patches.is_empty() {
+        tree_oid = store.patch_tree(tree_oid, &patches)?;
+    }
+
+    let mut notice_slots: Vec<Option<String>> = Vec::new();
+    if detect_dir_renames {
+        // Directory rename redirection: if one side completely vacated `D1 -> D2` and the other
+        // added `D1/...`, redirect `D1/...` -> `D2/...` cleanly when unobstructed, and surface an
+        // explicit conflict on target file/dir or cross-side redirect collisions.
+        let o_dir_renames = infer_dir_renames(store, &o_root, &o_renames)?;
+        let t_dir_renames = infer_dir_renames(store, &t_root, &t_renames)?;
+        struct PendingRedirect {
+            added_by_ours: bool,
+            orig_path: String,
+            kind: EntryKind,
+            oid: Oid,
+            notice_idx: usize,
         }
-        let ren_dests: HashSet<&str> = side_renames.iter().map(|r| r.new_path.as_str()).collect();
-        for e in adds_diff {
-            if e.status != "A" || ren_dests.contains(e.path.as_str()) {
-                continue;
+        let mut pending_redirects: HashMap<String, PendingRedirect> = HashMap::new();
+        let mut dir_patches: Vec<TreePatch> = Vec::new();
+
+        let mut redirect_adds = |adds_diff: &[TreeDiffEntry],
+                                 dir_map: &HashMap<String, String>,
+                                 side_renames: &[DetectedRename],
+                                 added_by_ours: bool|
+         -> io::Result<()> {
+            if dir_map.is_empty() {
+                return Ok(());
             }
-            let dir = path_dirname(&e.path);
-            if let Some(new_dir) = dir_map.get(dir) {
-                let new_path = if new_dir.is_empty() {
-                    path_basename(&e.path).to_string()
-                } else {
-                    format!("{new_dir}/{}", path_basename(&e.path))
+            let (added_side, renamed_side) = if added_by_ours {
+                ("ours", "theirs")
+            } else {
+                ("theirs", "ours")
+            };
+            let ren_dests: HashSet<&str> = side_renames.iter().map(|r| r.new_path.as_str()).collect();
+            for e in adds_diff {
+                if e.status != "A" || ren_dests.contains(e.path.as_str()) || e.new_mode == Some(0o160000) {
+                    continue;
+                }
+                let Some(new_path) = lookup_dir_rename(dir_map, &e.path) else {
+                    continue;
                 };
-                if store.lookup_path(&tree_oid, new_path.as_bytes())?.is_none() {
-                    if let Some(oid) = e.new_oid {
-                        let (_, sz) = store.object_header(&oid)?;
-                        let kind = entry_kind_from_mode(e.new_mode.unwrap_or(0o100644));
-                        patches.push(TreePatch::Delete { path: e.path.as_bytes().to_vec() });
-                        patches.push(TreePatch::Set {
-                            path: new_path.into_bytes(),
-                            kind,
-                            oid,
+                let Some(e_oid) = e.new_oid else {
+                    continue;
+                };
+                let e_kind = entry_kind_from_mode(e.new_mode.unwrap_or(0o100644));
+                let (_, sz) = store.object_header(&e_oid)?;
+
+                // Check collision against an earlier redirect in this merge.
+                if let Some(prev) = pending_redirects.get(&new_path) {
+                    if prev.kind == e_kind && prev.oid == e_oid {
+                        dir_patches.push(TreePatch::Delete { path: e.path.as_bytes().to_vec() });
+                    } else if prev.added_by_ours != added_by_ours {
+                        notice_slots[prev.notice_idx] = None;
+                        dir_patches.push(TreePatch::Delete { path: e.path.as_bytes().to_vec() });
+                        let (ours_kind, ours_oid, theirs_kind, theirs_oid) = if added_by_ours {
+                            dir_patches.push(TreePatch::Set {
+                                path: new_path.as_bytes().to_vec(),
+                                kind: e_kind,
+                                oid: e_oid,
+                                size: sz,
+                            });
+                            (e_kind, e_oid, prev.kind, prev.oid)
+                        } else {
+                            (prev.kind, prev.oid, e_kind, e_oid)
+                        };
+                        extra_conflicts.push(MergeConflict {
+                            path: new_path.clone(),
+                            reason: format!(
+                                "directory rename/rename conflict: {} and {} both redirected to {}",
+                                prev.orig_path, e.path, new_path
+                            ),
+                            base: None,
+                            ours: Some(ours_oid),
+                            theirs: Some(theirs_oid),
+                            base_kind: None,
+                            ours_kind: Some(ours_kind),
+                            theirs_kind: Some(theirs_kind),
+                        });
+                    } else {
+                        extra_conflicts.push(MergeConflict {
+                            path: e.path.clone(),
+                            reason: format!(
+                                "directory rename collision: both {} and {} redirect to {}",
+                                prev.orig_path, e.path, new_path
+                            ),
+                            base: None,
+                            ours: if added_by_ours { Some(e_oid) } else { None },
+                            theirs: if added_by_ours { None } else { Some(e_oid) },
+                            base_kind: None,
+                            ours_kind: if added_by_ours { Some(e_kind) } else { None },
+                            theirs_kind: if added_by_ours { None } else { Some(e_kind) },
+                        });
+                    }
+                    continue;
+                }
+
+                // Guard against file/directory ancestor clashes with other pending redirects or existing tree.
+                let pending_df_clash = pending_redirects.keys().any(|k| {
+                    (k.len() > new_path.len() && k.starts_with(&new_path) && k.as_bytes()[new_path.len()] == b'/')
+                        || (new_path.len() > k.len() && new_path.starts_with(k) && new_path.as_bytes()[k.len()] == b'/')
+                });
+                if pending_df_clash || has_non_dir_ancestor(store, &tree_oid, &new_path)? {
+                    extra_conflicts.push(MergeConflict {
+                        path: e.path.clone(),
+                        reason: format!(
+                            "directory rename/file-directory conflict: {} could not be moved to {}",
+                            e.path, new_path
+                        ),
+                        base: None,
+                        ours: if added_by_ours { Some(e_oid) } else { None },
+                        theirs: if added_by_ours { None } else { Some(e_oid) },
+                        base_kind: None,
+                        ours_kind: if added_by_ours { Some(e_kind) } else { None },
+                        theirs_kind: if added_by_ours { None } else { Some(e_kind) },
+                    });
+                    continue;
+                }
+
+                match store.lookup_path(&tree_oid, new_path.as_bytes())? {
+                    None => {
+                        dir_patches.push(TreePatch::Delete { path: e.path.as_bytes().to_vec() });
+                        dir_patches.push(TreePatch::Set {
+                            path: new_path.as_bytes().to_vec(),
+                            kind: e_kind,
+                            oid: e_oid,
                             size: sz,
+                        });
+                        let notice_idx = notice_slots.len();
+                        notice_slots.push(Some(format!(
+                            "Path updated: {} added in {} inside a directory that was renamed in {}; moving it to {}.",
+                            e.path, added_side, renamed_side, new_path
+                        )));
+                        pending_redirects.insert(
+                            new_path,
+                            PendingRedirect {
+                                added_by_ours,
+                                orig_path: e.path.clone(),
+                                kind: e_kind,
+                                oid: e_oid,
+                                notice_idx,
+                            },
+                        );
+                    }
+                    Some(existing) if existing.kind.is_dir() => {
+                        extra_conflicts.push(MergeConflict {
+                            path: e.path.clone(),
+                            reason: format!(
+                                "directory rename/file-directory conflict: {} could not be moved to {} (directory exists)",
+                                e.path, new_path
+                            ),
+                            base: None,
+                            ours: if added_by_ours { Some(e_oid) } else { None },
+                            theirs: if added_by_ours { None } else { Some(e_oid) },
+                            base_kind: None,
+                            ours_kind: if added_by_ours { Some(e_kind) } else { None },
+                            theirs_kind: if added_by_ours { None } else { Some(e_kind) },
+                        });
+                    }
+                    Some(existing) if existing.kind == e_kind && existing.oid == e_oid => {
+                        dir_patches.push(TreePatch::Delete { path: e.path.as_bytes().to_vec() });
+                        notice_slots.push(Some(format!(
+                            "Path updated: {} added in {} inside a directory that was renamed in {}; matches existing {}.",
+                            e.path, added_side, renamed_side, new_path
+                        )));
+                    }
+                    Some(existing) => {
+                        dir_patches.push(TreePatch::Delete { path: e.path.as_bytes().to_vec() });
+                        let (ours_kind, ours_oid, theirs_kind, theirs_oid) = if added_by_ours {
+                            dir_patches.push(TreePatch::Set {
+                                path: new_path.as_bytes().to_vec(),
+                                kind: e_kind,
+                                oid: e_oid,
+                                size: sz,
+                            });
+                            (e_kind, e_oid, existing.kind, existing.oid)
+                        } else {
+                            (existing.kind, existing.oid, e_kind, e_oid)
+                        };
+                        extra_conflicts.push(MergeConflict {
+                            path: new_path.clone(),
+                            reason: format!(
+                                "directory rename/add conflict: {} redirected to {}",
+                                e.path, new_path
+                            ),
+                            base: None,
+                            ours: Some(ours_oid),
+                            theirs: Some(theirs_oid),
+                            base_kind: None,
+                            ours_kind: Some(ours_kind),
+                            theirs_kind: Some(theirs_kind),
                         });
                     }
                 }
             }
-        }
-        Ok(())
-    };
-    redirect_adds(&t_diff, &o_dir_renames, &t_renames)?;
-    redirect_adds(&o_diff, &t_dir_renames, &o_renames)?;
+            Ok(())
+        };
+        redirect_adds(&t_diff, &o_dir_renames, &t_renames, false)?;
+        redirect_adds(&o_diff, &t_dir_renames, &o_renames, true)?;
 
-    if !patches.is_empty() {
-        tree_oid = store.patch_tree(tree_oid, &patches)?;
+        if !dir_patches.is_empty() {
+            tree_oid = store.patch_tree(tree_oid, &dir_patches)?;
+        }
     }
+
     conflicts.retain(|c| !suppress_conflicts.contains(&c.path));
     conflicts.extend(extra_conflicts);
-    Ok(TreeMergeResult { tree_oid, conflicts })
+    let notices = notice_slots.into_iter().flatten().collect();
+    Ok(TreeMergeResult { tree_oid, conflicts, notices })
 }
 
 fn merge_entry_mode(base: EntryKind, ours: EntryKind, theirs: EntryKind) -> EntryKind {
@@ -836,6 +1087,9 @@ fn merge_trees_rec(
                         base: Some(be.oid),
                         ours: Some(oe.oid),
                         theirs: Some(te.oid),
+                        base_kind: Some(be.kind),
+                        ours_kind: Some(oe.kind),
+                        theirs_kind: Some(te.kind),
                     });
                     result_entries.push(oe.clone());
                     continue;
@@ -860,6 +1114,9 @@ fn merge_trees_rec(
                             base: Some(be.oid),
                             ours: Some(oe.oid),
                             theirs: Some(te.oid),
+                            base_kind: Some(be.kind),
+                            ours_kind: Some(oe.kind),
+                            theirs_kind: Some(te.kind),
                         });
                         result_entries.push(oe.clone());
                     }
@@ -874,6 +1131,9 @@ fn merge_trees_rec(
                     base: Some(be.oid),
                     ours: Some(oe.oid),
                     theirs: Some(te.oid),
+                    base_kind: Some(be.kind),
+                    ours_kind: Some(oe.kind),
+                    theirs_kind: Some(te.kind),
                 });
                 result_entries.push(oe.clone());
             }
@@ -884,6 +1144,9 @@ fn merge_trees_rec(
                     base: None,
                     ours: Some(oe.oid),
                     theirs: Some(te.oid),
+                    base_kind: None,
+                    ours_kind: Some(oe.kind),
+                    theirs_kind: Some(te.kind),
                 });
                 result_entries.push(oe.clone());
             }
@@ -894,6 +1157,9 @@ fn merge_trees_rec(
                     base: b_e.map(|e| e.oid),
                     ours: o_e.map(|e| e.oid),
                     theirs: t_e.map(|e| e.oid),
+                    base_kind: b_e.map(|e| e.kind),
+                    ours_kind: o_e.map(|e| e.kind),
+                    theirs_kind: t_e.map(|e| e.kind),
                 });
                 if let Some(oe) = o_e {
                     result_entries.push(oe.clone());
@@ -1634,7 +1900,7 @@ fn resolve_merge_base_tree_rec(store: &ObjectStore, a: &Oid, b: &Oid, depth: usi
     for &next_base in &bases[1..] {
         let inner_base_tree = resolve_merge_base_tree_rec(store, &acc_commit, &next_base, depth + 1)?;
         let next_tree = store.commit_tree(&next_base)?;
-        let merged = merge_trees(store, inner_base_tree, Some(acc_tree), Some(next_tree))?;
+        let merged = merge_trees_inner(store, inner_base_tree, Some(acc_tree), Some(next_tree), false)?;
         acc_tree = merged.tree_oid;
         acc_commit = next_base;
     }
@@ -2498,5 +2764,279 @@ mod tests {
             3,
         );
         assert!(empty.is_empty(), "identical bytes and mode must produce empty diff: {empty}");
+    }
+
+    #[test]
+    fn directory_rename_skipped_when_old_dir_still_has_files() {
+        let tmp = std::env::temp_dir().join(format!("giv-dir-ren-partial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let store = ObjectStore::open(&tmp.join("objects"), None).unwrap();
+        let empty = store.empty_tree_oid().unwrap();
+        let a = store.write_blob(b"alpha\n").unwrap();
+        let b = store.write_blob(b"beta\n").unwrap();
+        let stay = store.write_blob(b"stay in utils\n").unwrap();
+        let newf = store.write_blob(b"new util\n").unwrap();
+
+        let base_t = store
+            .patch_tree(
+                empty,
+                &[
+                    TreePatch::Set { path: b"src/utils/a.rs".to_vec(), kind: EntryKind::File, oid: a, size: 6 },
+                    TreePatch::Set { path: b"src/utils/b.rs".to_vec(), kind: EntryKind::File, oid: b, size: 5 },
+                    TreePatch::Set { path: b"src/utils/stay.rs".to_vec(), kind: EntryKind::File, oid: stay, size: 14 },
+                ],
+            )
+            .unwrap();
+        // Ours moves 2 files out of src/utils -> src/net, but src/utils/stay.rs remains in src/utils.
+        let ours_t = store
+            .patch_tree(
+                base_t,
+                &[
+                    TreePatch::Delete { path: b"src/utils/a.rs".to_vec() },
+                    TreePatch::Delete { path: b"src/utils/b.rs".to_vec() },
+                    TreePatch::Set { path: b"src/net/a.rs".to_vec(), kind: EntryKind::File, oid: a, size: 6 },
+                    TreePatch::Set { path: b"src/net/b.rs".to_vec(), kind: EntryKind::File, oid: b, size: 5 },
+                ],
+            )
+            .unwrap();
+        // Theirs adds a new file to src/utils/.
+        let theirs_t = store
+            .patch_tree(
+                base_t,
+                &[TreePatch::Set { path: b"src/utils/new.rs".to_vec(), kind: EntryKind::File, oid: newf, size: 9 }],
+            )
+            .unwrap();
+
+        let res = merge_trees(&store, Some(base_t), Some(ours_t), Some(theirs_t)).unwrap();
+        assert!(res.conflicts.is_empty(), "{:?}", res.conflicts);
+        assert!(res.notices.is_empty(), "partial refactor must not emit redirect notice: {:?}", res.notices);
+        assert_eq!(store.lookup_path(&res.tree_oid, b"src/utils/new.rs").unwrap().unwrap().oid, newf);
+        assert!(store.lookup_path(&res.tree_oid, b"src/net/new.rs").unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn directory_rename_nested_subpath_and_collisions() {
+        let tmp = std::env::temp_dir().join(format!("giv-dir-ren-collide-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let store = ObjectStore::open(&tmp.join("objects"), None).unwrap();
+        let empty = store.empty_tree_oid().unwrap();
+        let fb = store.write_blob(b"b\n").unwrap();
+        let fc = store.write_blob(b"c\n").unwrap();
+        let f_ours = store.write_blob(b"ours new\n").unwrap();
+        let f_theirs = store.write_blob(b"theirs new\n").unwrap();
+
+        let base_t = store
+            .patch_tree(
+                empty,
+                &[
+                    TreePatch::Set { path: b"z/b.txt".to_vec(), kind: EntryKind::File, oid: fb, size: 2 },
+                    TreePatch::Set { path: b"z/c.txt".to_vec(), kind: EntryKind::File, oid: fc, size: 2 },
+                ],
+            )
+            .unwrap();
+        let ours_mv = store
+            .patch_tree(
+                base_t,
+                &[
+                    TreePatch::Delete { path: b"z/b.txt".to_vec() },
+                    TreePatch::Delete { path: b"z/c.txt".to_vec() },
+                    TreePatch::Set { path: b"y/b.txt".to_vec(), kind: EntryKind::File, oid: fb, size: 2 },
+                    TreePatch::Set { path: b"y/c.txt".to_vec(), kind: EntryKind::File, oid: fc, size: 2 },
+                ],
+            )
+            .unwrap();
+
+        // 1. Nested subpath under vacated dir redirects cleanly with notice.
+        let theirs_nested = store
+            .patch_tree(
+                base_t,
+                &[TreePatch::Set { path: b"z/sub/deep.txt".to_vec(), kind: EntryKind::File, oid: f_theirs, size: 11 }],
+            )
+            .unwrap();
+        let r_nested = merge_trees(&store, Some(base_t), Some(ours_mv), Some(theirs_nested)).unwrap();
+        assert!(r_nested.conflicts.is_empty(), "{:?}", r_nested.conflicts);
+        assert!(store.lookup_path(&r_nested.tree_oid, b"z/sub/deep.txt").unwrap().is_none());
+        assert_eq!(store.lookup_path(&r_nested.tree_oid, b"y/sub/deep.txt").unwrap().unwrap().oid, f_theirs);
+        assert!(
+            r_nested.notices.iter().any(|n| n.contains("Path updated:") && n.contains("y/sub/deep.txt")),
+            "expected Path updated notice: {:?}",
+            r_nested.notices
+        );
+
+        // 2. Target add collision (different bytes) produces explicit conflict and removes old path.
+        let ours_with_new = store
+            .patch_tree(
+                ours_mv,
+                &[TreePatch::Set { path: b"y/new.txt".to_vec(), kind: EntryKind::File, oid: f_ours, size: 9 }],
+            )
+            .unwrap();
+        let theirs_with_new = store
+            .patch_tree(
+                base_t,
+                &[TreePatch::Set { path: b"z/new.txt".to_vec(), kind: EntryKind::File, oid: f_theirs, size: 11 }],
+            )
+            .unwrap();
+        let r_col = merge_trees(&store, Some(base_t), Some(ours_with_new), Some(theirs_with_new)).unwrap();
+        assert_eq!(r_col.conflicts.len(), 1, "{:?}", r_col.conflicts);
+        assert_eq!(r_col.conflicts[0].path, "y/new.txt");
+        assert!(r_col.conflicts[0].reason.contains("directory rename/add conflict"));
+        assert_eq!(r_col.conflicts[0].ours, Some(f_ours));
+        assert_eq!(r_col.conflicts[0].theirs, Some(f_theirs));
+        assert!(store.lookup_path(&r_col.tree_oid, b"z/new.txt").unwrap().is_none());
+
+        // 3. Target add collision with identical bytes merges cleanly.
+        let theirs_same = store
+            .patch_tree(
+                base_t,
+                &[TreePatch::Set { path: b"z/new.txt".to_vec(), kind: EntryKind::File, oid: f_ours, size: 9 }],
+            )
+            .unwrap();
+        let r_same = merge_trees(&store, Some(base_t), Some(ours_with_new), Some(theirs_same)).unwrap();
+        assert!(r_same.conflicts.is_empty(), "{:?}", r_same.conflicts);
+        assert!(store.lookup_path(&r_same.tree_oid, b"z/new.txt").unwrap().is_none());
+        assert_eq!(store.lookup_path(&r_same.tree_oid, b"y/new.txt").unwrap().unwrap().oid, f_ours);
+
+        // 4. Target directory collision and non-dir ancestor collision surface explicit conflicts without clobbering.
+        let ours_dir_target = store
+            .patch_tree(
+                ours_mv,
+                &[TreePatch::Set { path: b"y/new.txt/child.txt".to_vec(), kind: EntryKind::File, oid: f_ours, size: 9 }],
+            )
+            .unwrap();
+        let r_df = merge_trees(&store, Some(base_t), Some(ours_dir_target), Some(theirs_with_new)).unwrap();
+        assert_eq!(r_df.conflicts.len(), 1, "{:?}", r_df.conflicts);
+        assert_eq!(r_df.conflicts[0].path, "z/new.txt");
+        assert!(r_df.conflicts[0].reason.contains("file-directory conflict"));
+        assert_eq!(store.lookup_path(&r_df.tree_oid, b"y/new.txt/child.txt").unwrap().unwrap().oid, f_ours);
+
+        let ours_file_anc = store
+            .patch_tree(
+                ours_mv,
+                &[TreePatch::Set { path: b"y/sub".to_vec(), kind: EntryKind::File, oid: f_ours, size: 9 }],
+            )
+            .unwrap();
+        let r_anc = merge_trees(&store, Some(base_t), Some(ours_file_anc), Some(theirs_nested)).unwrap();
+        assert_eq!(r_anc.conflicts.len(), 1, "{:?}", r_anc.conflicts);
+        assert_eq!(r_anc.conflicts[0].path, "z/sub/deep.txt");
+        assert_eq!(store.lookup_path(&r_anc.tree_oid, b"y/sub").unwrap().unwrap().oid, f_ours);
+
+        // 5. Cross-side 2-to-1 directory rename collision (ours z->x + adds y/wham, theirs y->x + adds z/wham).
+        let fd = store.write_blob(b"d\n").unwrap();
+        let fe = store.write_blob(b"e\n").unwrap();
+        let base_2to1 = store
+            .patch_tree(
+                base_t,
+                &[
+                    TreePatch::Set { path: b"y/d.txt".to_vec(), kind: EntryKind::File, oid: fd, size: 2 },
+                    TreePatch::Set { path: b"y/e.txt".to_vec(), kind: EntryKind::File, oid: fe, size: 2 },
+                ],
+            )
+            .unwrap();
+        let ours_2to1 = store
+            .patch_tree(
+                base_2to1,
+                &[
+                    TreePatch::Delete { path: b"z/b.txt".to_vec() },
+                    TreePatch::Delete { path: b"z/c.txt".to_vec() },
+                    TreePatch::Set { path: b"x/b.txt".to_vec(), kind: EntryKind::File, oid: fb, size: 2 },
+                    TreePatch::Set { path: b"x/c.txt".to_vec(), kind: EntryKind::File, oid: fc, size: 2 },
+                    TreePatch::Set { path: b"y/wham.txt".to_vec(), kind: EntryKind::File, oid: f_ours, size: 9 },
+                ],
+            )
+            .unwrap();
+        let theirs_2to1 = store
+            .patch_tree(
+                base_2to1,
+                &[
+                    TreePatch::Delete { path: b"y/d.txt".to_vec() },
+                    TreePatch::Delete { path: b"y/e.txt".to_vec() },
+                    TreePatch::Set { path: b"x/d.txt".to_vec(), kind: EntryKind::File, oid: fd, size: 2 },
+                    TreePatch::Set { path: b"x/e.txt".to_vec(), kind: EntryKind::File, oid: fe, size: 2 },
+                    TreePatch::Set { path: b"z/wham.txt".to_vec(), kind: EntryKind::File, oid: f_theirs, size: 11 },
+                ],
+            )
+            .unwrap();
+        let r_2to1 = merge_trees(&store, Some(base_2to1), Some(ours_2to1), Some(theirs_2to1)).unwrap();
+        assert_eq!(r_2to1.conflicts.len(), 1, "{:?}", r_2to1.conflicts);
+        assert_eq!(r_2to1.conflicts[0].path, "x/wham.txt");
+        assert!(r_2to1.conflicts[0].reason.contains("directory rename/rename conflict"));
+        assert_eq!(r_2to1.conflicts[0].ours, Some(f_ours));
+        assert_eq!(r_2to1.conflicts[0].theirs, Some(f_theirs));
+        assert!(store.lookup_path(&r_2to1.tree_oid, b"y/wham.txt").unwrap().is_none());
+        assert!(store.lookup_path(&r_2to1.tree_oid, b"z/wham.txt").unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn criss_cross_virtual_merge_base_skips_directory_rename() {
+        let tmp = std::env::temp_dir().join(format!("giv-cc-dirren-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let store = ObjectStore::open(&tmp.join("objects"), None).unwrap();
+        let empty = store.empty_tree_oid().unwrap();
+        let fb = store.write_blob(b"b\n").unwrap();
+        let fc = store.write_blob(b"c\n").unwrap();
+        let fn1 = store.write_blob(b"new1\n").unwrap();
+
+        let mk_commit = |tree: Oid, parents: Vec<Oid>, ts: i64, msg: &str| {
+            store
+                .write_commit(&crate::store::CommitObj {
+                    tree,
+                    parents,
+                    author: format!("T <t@e> {ts} +0000"),
+                    committer: format!("T <t@e> {ts} +0000"),
+                    message: format!("{msg}\n"),
+                    extra_headers: vec![],
+                })
+                .unwrap()
+        };
+
+        let t_base = store
+            .patch_tree(
+                empty,
+                &[
+                    TreePatch::Set { path: b"z/b.txt".to_vec(), kind: EntryKind::File, oid: fb, size: 2 },
+                    TreePatch::Set { path: b"z/c.txt".to_vec(), kind: EntryKind::File, oid: fc, size: 2 },
+                ],
+            )
+            .unwrap();
+        let t_a1 = store
+            .patch_tree(
+                t_base,
+                &[
+                    TreePatch::Delete { path: b"z/b.txt".to_vec() },
+                    TreePatch::Delete { path: b"z/c.txt".to_vec() },
+                    TreePatch::Set { path: b"y/b.txt".to_vec(), kind: EntryKind::File, oid: fb, size: 2 },
+                    TreePatch::Set { path: b"y/c.txt".to_vec(), kind: EntryKind::File, oid: fc, size: 2 },
+                ],
+            )
+            .unwrap();
+        let t_b1 = store
+            .patch_tree(
+                t_base,
+                &[TreePatch::Set { path: b"z/new.txt".to_vec(), kind: EntryKind::File, oid: fn1, size: 5 }],
+            )
+            .unwrap();
+
+        let c_base = mk_commit(t_base, vec![], 100, "base");
+        let c_a1 = mk_commit(t_a1, vec![c_base], 200, "a1");
+        let c_b1 = mk_commit(t_b1, vec![c_base], 201, "b1");
+        let c_m1 = mk_commit(t_a1, vec![c_a1, c_b1], 300, "m1");
+        let c_m2 = mk_commit(t_b1, vec![c_b1, c_a1], 301, "m2");
+
+        let vbase = resolve_merge_base_tree(&store, &c_m1, &c_m2).unwrap().unwrap();
+        // Virtual merge base construction must not run directory-rename redirection.
+        assert_eq!(store.lookup_path(&vbase, b"z/new.txt").unwrap().unwrap().oid, fn1);
+        assert!(store.lookup_path(&vbase, b"y/new.txt").unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
