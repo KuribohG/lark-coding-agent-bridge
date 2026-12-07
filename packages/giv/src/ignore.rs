@@ -1,12 +1,12 @@
 //! Fast `.gitignore` matcher for workspace status, snapshotting, and `git check-ignore`/`ls-files`.
 
+#![cfg_attr(not(unix), allow(dead_code))]
+
 use crate::oid::Oid;
 use crate::store::ObjectStore;
 use crate::workspace::{Found, View};
 use std::collections::BTreeMap;
-use std::fs::OpenOptions;
 use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 const MAX_IGNORE_FILE_BYTES: usize = 4 << 20;
@@ -14,11 +14,7 @@ const MAX_IGNORE_FILE_BYTES: usize = 4 << 20;
 /// Reads a regular file safely without following symlinks or blocking on FIFOs/device nodes,
 /// tolerating non-UTF-8 bytes (matching gitignore(5)).
 fn read_regular_file_lossy(path: &Path, max_bytes: usize) -> Option<String> {
-    let f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
+    let f = crate::sys::open_read_nofollow(path).ok()?;
     let md = f.metadata().ok()?;
     if !md.file_type().is_file() {
         return None;

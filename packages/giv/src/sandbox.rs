@@ -20,6 +20,7 @@
 //!                UDP, and raw IP while keeping `AF_UNIX` IPC intact).
 
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "linux")]
 use std::collections::HashSet;
 use std::env;
 use std::fs;
@@ -96,6 +97,7 @@ impl SandboxNet {
 }
 
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct SandboxPolicy {
     pub mode: SandboxMode,
     pub net: SandboxNet,
@@ -107,6 +109,7 @@ pub struct SandboxPolicy {
     pub extra_rw: Vec<PathBuf>,
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct SandboxContext<'a> {
     pub workdir: &'a Path,
     pub writable: bool,
@@ -142,6 +145,7 @@ const BASELINE_PASS_ENV: &[&str] = &[
     "FORCE_COLOR",
 ];
 
+#[cfg(target_os = "linux")]
 const SYSTEM_RO_PATHS: &[&str] = &[
     "/usr",
     "/lib",
@@ -173,6 +177,7 @@ const SYSTEM_RO_PATHS: &[&str] = &[
     "/dev/stderr",
 ];
 
+#[cfg(target_os = "linux")]
 const SYSTEM_RW_PATHS: &[&str] = &["/dev/null", "/dev/zero", "/dev/tty", "/dev/shm"];
 
 /// Configures `cmd` environment and (for `strict` mode on Linux) prepares Landlock + Seccomp-BPF
@@ -186,13 +191,7 @@ pub fn apply(
     explicit_env: &[(String, String)],
 ) -> io::Result<Option<PreparedSandbox>> {
     let cur_path = env::var("PATH").unwrap_or_default();
-    let effective_path = if ctx.path_prefixes.is_empty() {
-        cur_path.clone()
-    } else if cur_path.is_empty() {
-        ctx.path_prefixes.join(":")
-    } else {
-        format!("{}:{cur_path}", ctx.path_prefixes.join(":"))
-    };
+    let effective_path = crate::sys::prepend_path_env(ctx.path_prefixes, &cur_path);
 
     if policy.mode == SandboxMode::Off {
         for (k, v) in explicit_env {
@@ -251,12 +250,7 @@ pub fn apply(
             .find(|(k, _)| k == "PATH")
             .map(|(_, v)| v.as_str())
             .unwrap_or(&cur_path);
-        let merged = if base_p.is_empty() {
-            ctx.path_prefixes.join(":")
-        } else {
-            format!("{}:{base_p}", ctx.path_prefixes.join(":"))
-        };
-        cmd.env("PATH", merged);
+        cmd.env("PATH", crate::sys::prepend_path_env(ctx.path_prefixes, base_p));
     }
 
     if policy.mode == SandboxMode::Env {
@@ -346,6 +340,7 @@ fn blocked_prefix_roots() -> Vec<PathBuf> {
     out
 }
 
+#[cfg(target_os = "linux")]
 fn push_with_canonical(out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, path: &Path) {
     if !path.exists() {
         return;
@@ -360,6 +355,7 @@ fn push_with_canonical(out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, path
     }
 }
 
+#[cfg(target_os = "linux")]
 fn allow_bin_or_lib_dir(
     dir: &Path,
     blocked: &[PathBuf],
@@ -381,13 +377,14 @@ fn allow_bin_or_lib_dir(
     }
 }
 
+#[cfg(target_os = "linux")]
 fn resolve_prog_in_path(prog: &str, effective_path: &str) -> Option<PathBuf> {
     let p = Path::new(prog);
-    if prog.contains('/') {
+    if prog.contains('/') || prog.contains('\\') {
         return p.exists().then(|| p.to_path_buf());
     }
-    for dir in effective_path.split(':').filter(|s| !s.is_empty()) {
-        let cand = Path::new(dir).join(prog);
+    for dir in crate::sys::split_path_env(effective_path) {
+        let cand = dir.join(prog);
         if cand.is_file() {
             return Some(cand);
         }

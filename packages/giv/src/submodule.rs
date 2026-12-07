@@ -8,6 +8,8 @@
 //! against `<base_git>/modules/<name>` or `<worktree>/<path>/.git` (read-only, via `pread`),
 //! caching `(store_id, commit_oid) -> tree_oid` in memory.
 
+#![cfg_attr(not(unix), allow(dead_code))]
+
 use crate::oid::Oid;
 use crate::store::{EntryKind, ObjectStore};
 use std::collections::HashMap;

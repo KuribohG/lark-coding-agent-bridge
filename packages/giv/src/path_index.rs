@@ -7,6 +7,8 @@
 //! - Crash-safe append-only JSONL with torn-tail recovery, atomic compaction, and `--readonly`
 //!   incremental tail refresh for cross-node readers.
 
+#![cfg_attr(not(unix), allow(dead_code))]
+
 use crate::merge::{detect_renames, diff_trees};
 use crate::oid::Oid;
 use crate::store::{sync_dir, ObjectStore};
@@ -14,7 +16,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -89,7 +90,7 @@ impl PathIndex {
         if log_path.exists() {
             let file = fs::File::open(&log_path)?;
             let md = file.metadata()?;
-            st.log_ino = md.ino();
+            st.log_ino = crate::sys::file_identity_of(&file).map_or_else(|_| crate::sys::file_identity(&md).1, |(_, i)| i);
             let file_len = md.len();
             let mut reader = BufReader::new(file);
             let mut pos = 0u64;
@@ -133,7 +134,7 @@ impl PathIndex {
         let mut st = self.state.write().unwrap();
         let mut file = fs::File::open(&self.log_path)?;
         let md = file.metadata()?;
-        let ino = md.ino();
+        let ino = crate::sys::file_identity_of(&file).map_or_else(|_| crate::sys::file_identity(&md).1, |(_, i)| i);
         let len = md.len();
         if ino != st.log_ino || len < st.log_offset {
             *st = IndexState {
@@ -389,7 +390,7 @@ impl PathIndex {
             }
             f.sync_all()?;
         }
-        fs::rename(&tmp, &self.log_path)?;
+        crate::sys::atomic_replace(&tmp, &self.log_path)?;
         if let Some(parent) = self.log_path.parent() {
             sync_dir(parent);
         }
@@ -398,7 +399,9 @@ impl PathIndex {
         let mut st = self.state.write().unwrap();
         st.log_offset = bytes;
         if let Ok(md) = fs::metadata(&self.log_path) {
-            st.log_ino = md.ino();
+            st.log_ino = fs::File::open(&self.log_path)
+                .and_then(|f| crate::sys::file_identity_of(&f))
+                .map_or_else(|_| crate::sys::file_identity(&md).1, |(_, i)| i);
         }
         Ok(count)
     }

@@ -616,6 +616,7 @@ pub fn load_tap_config(
 struct TapDaemon {
     sock: Option<PathBuf>,
     child: Option<Child>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     mount: Option<PathBuf>,
     tmp_dir: Option<PathBuf>,
 }
@@ -735,6 +736,7 @@ impl Drop for TapDaemon {
                 }
             }
         }
+        #[cfg(unix)]
         if let Some(mnt) = &self.mount {
             for helper in ["fusermount3", "fusermount"] {
                 if Command::new(helper)
@@ -1036,7 +1038,7 @@ fn apply_link_deps(ws_root: &Path, links: &[(String, PathBuf)]) -> Vec<PathBuf> 
             if let Some(parent) = dst.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            let _ = std::os::unix::fs::symlink(target, &dst);
+            let _ = crate::sys::create_symlink(target, &dst, target.is_dir());
         }
         let bdir = target.join(".bin");
         if bdir.is_dir() && !bin_dirs.contains(&bdir) {
@@ -1339,6 +1341,7 @@ fn run_in_temp_workspace(
     let sandbox_guard = sandbox::apply(sandbox, &sb_ctx, &mut command, &explicit_env)?;
 
     let mut child = command.spawn()?;
+    let _child_job = crate::sys::ChildJob::attach(&child);
     drop(sandbox_guard);
     let mut out_r = child.stdout.take();
     let mut err_r = child.stderr.take();

@@ -4,9 +4,12 @@
 //! hidden `.giv-ws` marker (served on direct lookup, omitted from readdir) so `giv` and the
 //! `git` shim automatically discover the daemon socket and workspace name.
 
+#![cfg_attr(not(unix), allow(dead_code))]
+
 use crate::admission;
 use crate::ignore::IgnoreRules;
 use crate::lfs::{self, LfsStore};
+#[cfg(unix)]
 use crate::longpath;
 use crate::meta::{now_unix, MetaStore, Snapshot, SnapshotDelta};
 use crate::oid::Oid;
@@ -15,12 +18,10 @@ use crate::submodule::SubmoduleRegistry;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::ffi::{CString, OsStr};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -102,7 +103,7 @@ pub fn write_whole(path: &Path, data: &[u8]) -> io::Result<()> {
         f.write_all(data)?;
         f.sync_data()?;
     }
-    fs::rename(&tmp, path)?;
+    crate::sys::atomic_replace(&tmp, path)?;
     if let Some(parent) = path.parent() {
         sync_dir(parent);
     }
@@ -1358,6 +1359,7 @@ pub struct Workspace {
     pub slot: u64,
     pub dir: PathBuf,
     pub upper_dir: PathBuf,
+    #[cfg(unix)]
     pub upper_fd: Option<OwnedFd>,
     pub readonly: bool,
     pub human: bool,
@@ -1442,6 +1444,7 @@ impl Workspace {
         if !readonly {
             make_dir(&upper_dir, true)?;
         }
+        #[cfg(unix)]
         let upper_fd = if !readonly {
             longpath::open_dir_fd(&upper_dir).ok()
         } else {
@@ -1452,6 +1455,7 @@ impl Workspace {
             slot,
             dir,
             upper_dir,
+            #[cfg(unix)]
             upper_fd,
             readonly,
             human,
@@ -1498,15 +1502,12 @@ impl Workspace {
             make_dir(&upper_dir, true)?;
             // Scan upper tree on disk to rebuild in-memory upper index (cleanup leftover temp files).
             fn scan_upper(base: &Path, rel: &[u8], view: &mut View) -> io::Result<()> {
-                let cur = if rel.is_empty() {
-                    base.to_path_buf()
-                } else {
-                    base.join(OsStr::from_bytes(rel))
-                };
+                let cur = crate::sys::join_git_rel(base, rel);
                 for entry in fs::read_dir(&cur)? {
                     let entry = entry?;
                     let name = entry.file_name();
-                    let nb = name.as_bytes();
+                    let nb_cow = crate::sys::os_str_to_bytes(&name);
+                    let nb = nb_cow.as_ref();
                     if nb.starts_with(HIDDEN) {
                         let _ = fs::remove_file(entry.path());
                         continue;
@@ -1590,6 +1591,7 @@ impl Workspace {
             }
         };
         let marker_bytes = marker_fn(&meta.name, meta.readonly, meta.human, &token);
+        #[cfg(unix)]
         let upper_fd = if !meta.readonly {
             longpath::open_dir_fd(&upper_dir).ok()
         } else {
@@ -1600,6 +1602,7 @@ impl Workspace {
             slot,
             dir,
             upper_dir,
+            #[cfg(unix)]
             upper_fd,
             readonly: meta.readonly,
             human: meta.human,
@@ -1637,13 +1640,10 @@ impl Workspace {
     }
 
     pub fn real(&self, path: &[u8]) -> PathBuf {
-        if path.is_empty() {
-            self.upper_dir.clone()
-        } else {
-            self.upper_dir.join(OsStr::from_bytes(path))
-        }
+        crate::sys::join_git_rel(&self.upper_dir, path)
     }
 
+    #[cfg(unix)]
     #[inline]
     pub fn upper_raw_fd(&self) -> Option<RawFd> {
         self.upper_fd.as_ref().map(AsRawFd::as_raw_fd)
@@ -1993,6 +1993,7 @@ impl Workspace {
         }
         let mut cur = Vec::new();
         let mut view = self.view.write().unwrap();
+        #[cfg(unix)]
         let ufd = self.upper_raw_fd();
         for part in dir.split(|&b| b == b'/') {
             if !cur.is_empty() {
@@ -2000,7 +2001,11 @@ impl Workspace {
             }
             cur.extend_from_slice(part);
             if !view.has_dir(&cur) {
-                match longpath::mkdir(&self.upper_dir, ufd, &cur, 0o755) {
+                #[cfg(unix)]
+                let mk = longpath::mkdir(&self.upper_dir, ufd, &cur, 0o755);
+                #[cfg(not(unix))]
+                let mk = fs::create_dir(crate::sys::verbatim_path(&self.real(&cur)));
+                match mk {
                     Ok(()) => {}
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                     Err(e) => return Err(e),
@@ -2038,20 +2043,23 @@ impl Workspace {
     }
 
     pub fn remove_dir(&self, path: &[u8]) -> io::Result<()> {
-        let ufd = self.upper_raw_fd();
-        if !longpath::needs_dirfd(&self.upper_dir, path) {
-            let real = self.real(path);
-            // Clean any leftover hidden temp files before rmdir.
-            if let Ok(rd) = fs::read_dir(&real) {
-                for e in rd.flatten() {
-                    if e.file_name().as_bytes().starts_with(HIDDEN) {
-                        let _ = fs::remove_file(e.path());
-                    }
+        #[cfg(unix)]
+        {
+            let ufd = self.upper_raw_fd();
+            if longpath::needs_dirfd(&self.upper_dir, path) {
+                return longpath::rmdir(&self.upper_dir, ufd, path);
+            }
+        }
+        let real = crate::sys::verbatim_path(&self.real(path));
+        // Clean any leftover hidden temp files before rmdir.
+        if let Ok(rd) = fs::read_dir(&real) {
+            for e in rd.flatten() {
+                if crate::sys::os_str_to_bytes(&e.file_name()).starts_with(HIDDEN) {
+                    let _ = fs::remove_file(e.path());
                 }
             }
-            return fs::remove_dir(&real);
         }
-        longpath::rmdir(&self.upper_dir, ufd, path)
+        fs::remove_dir(&real)
     }
 
     pub fn materialize_rel(
@@ -2062,60 +2070,68 @@ impl Workspace {
         writable: bool,
         mtime_nanos: u64,
     ) -> io::Result<()> {
-        if !longpath::needs_dirfd(&self.upper_dir, rel) {
+        #[cfg(not(unix))]
+        {
             return self.materialize(ctx, low, &self.real(rel), writable, mtime_nanos);
         }
-        let ufd = self.upper_raw_fd();
-        let (parent, _leaf) = split(rel);
-        let tmp_name = format!(
-            ".giv-tmp-m-{}-{}",
-            std::process::id(),
-            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        );
-        let tmp_rel = join(parent, tmp_name.as_bytes());
-        if low.kind == EntryKind::Link {
-            let blob = ctx.blob(low.store_id, &low.oid)?;
-            longpath::symlink(&self.upper_dir, ufd, &blob, &tmp_rel)?;
-            longpath::rename_rel(&self.upper_dir, ufd, &tmp_rel, rel, 0)?;
-            return Ok(());
-        }
-        let mode = match low.kind {
-            EntryKind::Exec => 0o755,
-            _ => 0o644,
-        };
+        #[cfg(unix)]
         {
-            let mut f = longpath::open_file(
-                &self.upper_dir,
-                ufd,
-                &tmp_rel,
-                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
-                mode,
-            )?;
-            if low.lfs {
-                let raw_ptr = ctx.blob(low.store_id, &low.oid)?;
-                if let Some(ptr) = lfs::parse_pointer(&raw_ptr) {
-                    if let Some(src_path) = ctx.lfs.object_path(&ptr.sha256) {
-                        let mut src = File::open(src_path)?;
-                        io::copy(&mut src, &mut f)?;
+            use std::os::unix::fs::PermissionsExt;
+            if !longpath::needs_dirfd(&self.upper_dir, rel) {
+                return self.materialize(ctx, low, &self.real(rel), writable, mtime_nanos);
+            }
+            let ufd = self.upper_raw_fd();
+            let (parent, _leaf) = split(rel);
+            let tmp_name = format!(
+                ".giv-tmp-m-{}-{}",
+                std::process::id(),
+                TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+            );
+            let tmp_rel = join(parent, tmp_name.as_bytes());
+            if low.kind == EntryKind::Link {
+                let blob = ctx.blob(low.store_id, &low.oid)?;
+                longpath::symlink(&self.upper_dir, ufd, &blob, &tmp_rel)?;
+                longpath::rename_rel(&self.upper_dir, ufd, &tmp_rel, rel, 0)?;
+                return Ok(());
+            }
+            let mode = match low.kind {
+                EntryKind::Exec => 0o755,
+                _ => 0o644,
+            };
+            {
+                let mut f = longpath::open_file(
+                    &self.upper_dir,
+                    ufd,
+                    &tmp_rel,
+                    libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                    mode,
+                )?;
+                if low.lfs {
+                    let raw_ptr = ctx.blob(low.store_id, &low.oid)?;
+                    if let Some(ptr) = lfs::parse_pointer(&raw_ptr) {
+                        if let Some(src_path) = ctx.lfs.object_path(&ptr.sha256) {
+                            let mut src = File::open(src_path)?;
+                            io::copy(&mut src, &mut f)?;
+                        } else {
+                            f.write_all(&raw_ptr)?;
+                        }
                     } else {
                         f.write_all(&raw_ptr)?;
                     }
                 } else {
-                    f.write_all(&raw_ptr)?;
+                    let blob = ctx.blob(low.store_id, &low.oid)?;
+                    f.write_all(&blob)?;
                 }
-            } else {
-                let blob = ctx.blob(low.store_id, &low.oid)?;
-                f.write_all(&blob)?;
+                f.set_permissions(fs::Permissions::from_mode(mode))?;
             }
-            f.set_permissions(fs::Permissions::from_mode(mode))?;
+            let ts = libc::timespec {
+                tv_sec: (mtime_nanos / 1_000_000_000) as libc::time_t,
+                tv_nsec: (mtime_nanos % 1_000_000_000) as _,
+            };
+            let _ = longpath::utimens(&self.upper_dir, ufd, &tmp_rel, &[ts, ts]);
+            longpath::rename_rel(&self.upper_dir, ufd, &tmp_rel, rel, 0)?;
+            Ok(())
         }
-        let ts = libc::timespec {
-            tv_sec: (mtime_nanos / 1_000_000_000) as libc::time_t,
-            tv_nsec: (mtime_nanos % 1_000_000_000) as _,
-        };
-        let _ = longpath::utimens(&self.upper_dir, ufd, &tmp_rel, &[ts, ts]);
-        longpath::rename_rel(&self.upper_dir, ufd, &tmp_rel, rel, 0)?;
-        Ok(())
     }
 
     pub fn materialize(
@@ -2133,8 +2149,9 @@ impl Workspace {
         ));
         if low.kind == EntryKind::Link {
             let blob = ctx.blob(low.store_id, &low.oid)?;
-            std::os::unix::fs::symlink(OsStr::from_bytes(&blob), &tmp)?;
-            fs::rename(&tmp, dest)?;
+            let target = PathBuf::from(crate::sys::bytes_to_os_string(&blob));
+            crate::sys::create_symlink(&target, &tmp, false)?;
+            crate::sys::atomic_replace(&tmp, dest)?;
             return Ok(());
         }
         let mode = match low.kind {
@@ -2148,12 +2165,7 @@ impl Workspace {
             }
         };
         {
-            let mut f = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(mode)
-                .open(&tmp)?;
+            let mut f = crate::sys::create_file_with_mode(&tmp, mode)?;
             if low.lfs {
                 let raw_ptr = ctx.blob(low.store_id, &low.oid)?;
                 if let Some(ptr) = lfs::parse_pointer(&raw_ptr) {
@@ -2170,21 +2182,12 @@ impl Workspace {
                 let blob = ctx.blob(low.store_id, &low.oid)?;
                 f.write_all(&blob)?;
             }
-            // Explicitly set permissions so daemon process umask does not strip mode bits.
-            f.set_permissions(fs::Permissions::from_mode(mode))?;
         }
+        // Explicitly set permissions so daemon process umask does not strip mode bits.
+        crate::sys::set_permissions_mode(&tmp, mode)?;
         // Set mtime to match lower file timestamp.
-        if let Ok(cpath) = CString::new(tmp.as_os_str().as_bytes()) {
-            let ts = libc::timespec {
-                tv_sec: (mtime_nanos / 1_000_000_000) as libc::time_t,
-                tv_nsec: (mtime_nanos % 1_000_000_000) as _,
-            };
-            let times = [ts, ts];
-            unsafe {
-                libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW);
-            }
-        }
-        fs::rename(&tmp, dest)?;
+        crate::sys::set_mtime_nanos(&tmp, mtime_nanos as i128);
+        crate::sys::atomic_replace(&tmp, dest)?;
         Ok(())
     }
 
@@ -2370,7 +2373,7 @@ impl Workspace {
             if !meta.is_file() {
                 continue;
             }
-            let executable = (meta.mode() & 0o100) != 0;
+            let executable = crate::sys::is_executable(&meta);
             if let Some(base_e) = base_entry {
                 let is_lfs = lfs_rules.matches(&up_path);
                 if !conflicted
@@ -2450,7 +2453,7 @@ impl Workspace {
                     Some(Found::Upper { dir: false, .. }) => {
                         let real = self.real(pb);
                         if let Ok(meta) = fs::symlink_metadata(&real) {
-                            let exec = meta.is_file() && (meta.mode() & 0o100) != 0;
+                            let exec = meta.is_file() && crate::sys::is_executable(&meta);
                             match se {
                                 StagedEntry::Delete => {
                                     if ig.is_ignored(rel, false) {
@@ -2706,7 +2709,8 @@ impl Workspace {
                             }
                         }
                         let target = fs::read_link(&real)?;
-                        let tb = target.as_os_str().as_bytes();
+                        let tb_cow = crate::sys::os_str_to_bytes(target.as_os_str());
+                        let tb = tb_cow.as_ref();
                         let oid = store.write_blob(tb)?;
                         staged.insert(
                             rel.clone(),
@@ -2723,7 +2727,7 @@ impl Workspace {
                     if !meta.is_file() {
                         continue;
                     }
-                    let executable = (meta.mode() & 0o100) != 0;
+                    let executable = crate::sys::is_executable(&meta);
                     let is_lfs = lfs_rules.matches(pb);
                     if let Some(ref b) = base_e {
                         if same_blob_content_with_lfs(store, &real, &meta, b.kind, &b.oid, b.size, is_lfs)? {
@@ -2738,10 +2742,7 @@ impl Workspace {
                         let oid = store.write_blob(&ptr_bytes)?;
                         (oid, ptr_bytes.len() as u64)
                     } else {
-                        let mut f = OpenOptions::new()
-                            .read(true)
-                            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                            .open(&real)?;
+                        let mut f = crate::sys::open_read_nofollow(&real)?;
                         if !f.metadata()?.file_type().is_file() {
                             continue;
                         }
@@ -3093,7 +3094,8 @@ impl Workspace {
                     }
                 }
                 let target = fs::read_link(&real)?;
-                let target_bytes = target.as_os_str().as_bytes();
+                let tb_cow = crate::sys::os_str_to_bytes(target.as_os_str());
+                let target_bytes = tb_cow.as_ref();
                 let blob_oid = store.write_blob(target_bytes)?;
                 let size = target_bytes.len() as u64;
                 delta_map.insert(
@@ -3111,7 +3113,7 @@ impl Workspace {
             if !meta.is_file() {
                 continue;
             }
-            let executable = (meta.mode() & 0o100) != 0;
+            let executable = crate::sys::is_executable(&meta);
             let is_lfs = lfs_rules.matches(&up_path);
             if let Some(base_e) = &base_entry {
                 if same_blob_content_with_lfs(
@@ -3133,10 +3135,7 @@ impl Workspace {
                 let oid = store.write_blob(&ptr_bytes)?;
                 (oid, ptr_bytes.len() as u64)
             } else {
-                let mut f = OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                    .open(&real)?;
+                let mut f = crate::sys::open_read_nofollow(&real)?;
                 if !f.metadata()?.file_type().is_file() {
                     continue;
                 }
@@ -3249,7 +3248,8 @@ pub fn same_blob_content_with_lfs(
             return Ok(false);
         }
         let target = fs::read_link(real)?;
-        let tb = target.as_os_str().as_bytes();
+        let tb_cow = crate::sys::os_str_to_bytes(target.as_os_str());
+        let tb = tb_cow.as_ref();
         if tb.len() as u64 != size {
             return Ok(false);
         }
@@ -3261,9 +3261,12 @@ pub fn same_blob_content_with_lfs(
     if !matches!(kind, EntryKind::File | EntryKind::Exec) || !meta.is_file() {
         return Ok(false);
     }
-    let exec = (meta.mode() & 0o100) != 0;
-    if exec != (kind == EntryKind::Exec) {
-        return Ok(false);
+    #[cfg(unix)]
+    {
+        let exec = crate::sys::is_executable(meta);
+        if exec != (kind == EntryKind::Exec) {
+            return Ok(false);
+        }
     }
     if is_lfs && (64..=1024).contains(&size) {
         if let Ok(raw) = store.blob(oid) {
@@ -3281,10 +3284,7 @@ pub fn same_blob_content_with_lfs(
     }
     let mut hash = Sha1::new();
     hash.update(format!("blob {}\0", meta.len()).as_bytes());
-    let mut f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(real)?;
+    let mut f = crate::sys::open_read_nofollow(real)?;
     if !f.metadata()?.file_type().is_file() {
         return Ok(false);
     }
@@ -3339,7 +3339,8 @@ fn materialize_tree_rec(
         }
     }
     for d in &dirs {
-        fs::create_dir_all(dest.join(OsStr::from_bytes(d)))?;
+        let dir_path = crate::sys::join_git_rel(dest, d);
+        fs::create_dir_all(crate::sys::verbatim_path(&dir_path))?;
     }
 
     let lfs_rules = if store_id == 0 {
@@ -3358,14 +3359,15 @@ fn materialize_tree_rec(
                 let lfs_rules_ref = &lfs_rules;
                 scope.spawn(move || {
                     for (path, entry) in part {
-                        let out = dest.join(OsStr::from_bytes(path));
+                        let out = crate::sys::join_git_rel(dest, path);
                         if entry.kind == EntryKind::Module {
-                            make_dir(&out, true)?;
+                            make_dir(&crate::sys::verbatim_path(&out), true)?;
                             continue;
                         }
                         if entry.kind == EntryKind::Link {
                             let data = store.blob(&entry.oid)?;
-                            std::os::unix::fs::symlink(OsStr::from_bytes(&data), &out)?;
+                            let target = PathBuf::from(crate::sys::bytes_to_os_string(&data));
+                            crate::sys::create_symlink(&target, &out, false)?;
                             continue;
                         }
                         let mode = if entry.kind == EntryKind::Exec { 0o755 } else { 0o644 };
@@ -3373,27 +3375,19 @@ fn materialize_tree_rec(
                             if let Some(ptr) = ctx.lfs.resolve_pointer(store, root_tree, path, &entry.oid, entry.size) {
                                 if let Some(src_path) = ctx.lfs.object_path(&ptr.sha256) {
                                     let mut src = File::open(src_path)?;
-                                    let mut f = OpenOptions::new()
-                                        .create(true)
-                                        .write(true)
-                                        .truncate(true)
-                                        .mode(mode)
-                                        .open(&out)?;
+                                    let mut f = crate::sys::create_file_with_mode(&out, mode)?;
                                     io::copy(&mut src, &mut f)?;
-                                    f.set_permissions(fs::Permissions::from_mode(mode))?;
+                                    drop(f);
+                                    crate::sys::set_permissions_mode(&out, mode)?;
                                     continue;
                                 }
                             }
                         }
                         let data = store.blob(&entry.oid)?;
-                        let mut f = OpenOptions::new()
-                            .create(true)
-                            .write(true)
-                            .truncate(true)
-                            .mode(mode)
-                            .open(&out)?;
+                        let mut f = crate::sys::create_file_with_mode(&out, mode)?;
                         f.write_all(&data)?;
-                        f.set_permissions(fs::Permissions::from_mode(mode))?;
+                        drop(f);
+                        crate::sys::set_permissions_mode(&out, mode)?;
                     }
                     Ok(())
                 })
@@ -3413,7 +3407,7 @@ fn materialize_tree_rec(
         if let Some((child_id, child_tree)) =
             ctx.submodules.resolve_module_tree(ctx.store, root_tree, store_id, &mod_path, mod_commit)?
         {
-            let sub_dest = dest.join(OsStr::from_bytes(&mod_path));
+            let sub_dest = crate::sys::join_git_rel(dest, &mod_path);
             total += materialize_tree_rec(ctx, child_id, &child_tree, &sub_dest, threads)?;
         }
     }

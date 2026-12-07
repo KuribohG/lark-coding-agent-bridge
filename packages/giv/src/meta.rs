@@ -3,6 +3,8 @@
 //!
 //! All mutations are appended to crash-safe JSONL logs under `<repo>/meta/` and kept indexed in memory.
 
+#![cfg_attr(not(unix), allow(dead_code))]
+
 use crate::oid::{make_id, ObjKind, Oid};
 use crate::store::sync_dir;
 use serde::{Deserialize, Serialize};
@@ -10,7 +12,6 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
@@ -468,7 +469,7 @@ fn write_atomic_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
         f.write_all(&data)?;
         f.sync_all()?;
     }
-    fs::rename(&tmp, path)?;
+    crate::sys::atomic_replace(&tmp, path)?;
     if let Some(parent) = path.parent() {
         sync_dir(parent);
     }
@@ -552,7 +553,7 @@ impl MetaStore {
         if events_path.exists() {
             let file = fs::File::open(&events_path)?;
             let md = file.metadata()?;
-            st.events_ino = md.ino();
+            st.events_ino = crate::sys::file_identity_of(&file).map_or_else(|_| crate::sys::file_identity(&md).1, |(_, i)| i);
             let file_len = md.len();
             let mut reader = BufReader::new(file);
             let mut pos = 0u64;
@@ -589,7 +590,7 @@ impl MetaStore {
         if ops_path.exists() {
             let file = fs::File::open(&ops_path)?;
             let md = file.metadata()?;
-            st.ops_ino = md.ino();
+            st.ops_ino = crate::sys::file_identity_of(&file).map_or_else(|_| crate::sys::file_identity(&md).1, |(_, i)| i);
             let file_len = md.len();
             let mut reader = BufReader::new(file);
             let mut pos = 0u64;
@@ -640,7 +641,7 @@ impl MetaStore {
         if events_path.exists() {
             let mut file = fs::File::open(&events_path)?;
             let md = file.metadata()?;
-            let cur_ino = md.ino();
+            let cur_ino = crate::sys::file_identity_of(&file).map_or_else(|_| crate::sys::file_identity(&md).1, |(_, i)| i);
             let len = md.len();
             let replaced = (st.events_ino != 0 && cur_ino != st.events_ino) || len < st.events_offset;
             if replaced {
@@ -683,7 +684,7 @@ impl MetaStore {
         if ops_path.exists() {
             let mut file = fs::File::open(&ops_path)?;
             let md = file.metadata()?;
-            let cur_ino = md.ino();
+            let cur_ino = crate::sys::file_identity_of(&file).map_or_else(|_| crate::sys::file_identity(&md).1, |(_, i)| i);
             let len = md.len();
             let replaced = (st.ops_ino != 0 && cur_ino != st.ops_ino) || len < st.ops_offset;
             if replaced {
@@ -1268,7 +1269,7 @@ impl MetaStore {
             f.write_all(&data)?;
             f.sync_all()?;
         }
-        fs::rename(&tmp_path, &final_path)?;
+        crate::sys::atomic_replace(&tmp_path, &final_path)?;
         sync_dir(&dir);
         Ok(())
     }
@@ -1356,7 +1357,7 @@ impl MetaStore {
             f.write_all(&data)?;
             f.sync_all()?;
         }
-        fs::rename(&tmp_path, &final_path)?;
+        crate::sys::atomic_replace(&tmp_path, &final_path)?;
         sync_dir(&dir);
         Ok(())
     }
@@ -1453,7 +1454,7 @@ impl MetaStore {
                 f.write_all(&data)?;
                 f.sync_all()?;
             }
-            fs::rename(&tmp_path, &final_path)?;
+            crate::sys::atomic_replace(&tmp_path, &final_path)?;
             sync_dir(dir);
             Ok(())
         };
@@ -1783,11 +1784,13 @@ impl MetaStore {
             f.write_all(out.as_bytes())?;
             f.sync_all()?;
         }
-        fs::rename(&tmp, &events_path)?;
+        crate::sys::atomic_replace(&tmp, &events_path)?;
         sync_dir(&self.meta_dir);
         let md = fs::metadata(&events_path)?;
         st.events_offset = md.len();
-        st.events_ino = md.ino();
+        st.events_ino = fs::File::open(&events_path)
+            .and_then(|f| crate::sys::file_identity_of(&f))
+            .map_or_else(|_| crate::sys::file_identity(&md).1, |(_, i)| i);
 
         // Compact `ops.jsonl` if it has grown past `OPS_COMPACT_BYTES`, keeping the recent in-memory ring.
         let ops_path = self.meta_dir.join("ops.jsonl");
@@ -1804,12 +1807,14 @@ impl MetaStore {
             if let Ok(mut f) = OpenOptions::new().create(true).write(true).truncate(true).open(&ops_tmp) {
                 if f.write_all(ops_out.as_bytes()).is_ok()
                     && f.sync_all().is_ok()
-                    && fs::rename(&ops_tmp, &ops_path).is_ok()
+                    && crate::sys::atomic_replace(&ops_tmp, &ops_path).is_ok()
                 {
                     sync_dir(&self.meta_dir);
                     if let Ok(omd) = fs::metadata(&ops_path) {
                         st.ops_offset = omd.len();
-                        st.ops_ino = omd.ino();
+                        st.ops_ino = fs::File::open(&ops_path)
+                            .and_then(|f| crate::sys::file_identity_of(&f))
+                            .map_or_else(|_| crate::sys::file_identity(&omd).1, |(_, i)| i);
                     }
                 } else {
                     let _ = fs::remove_file(&ops_tmp);

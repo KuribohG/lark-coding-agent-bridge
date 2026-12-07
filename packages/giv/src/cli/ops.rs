@@ -3,7 +3,6 @@
 use super::{die, discover_ctx, get_opt, has_flag, parse_opt, parse_opt_some, positional, rpc_call_ctx};
 use crate::daemon::{self, rpc_call};
 use crate::exec;
-use crate::fs as giv_fs;
 use crate::git_bridge;
 use crate::git_shim;
 use crate::lfs::LfsStore;
@@ -310,7 +309,7 @@ pub(crate) fn cmd_daemon_serve(args: &[String]) {
     let worker_control = get_opt(args, "--worker-control").map(PathBuf::from);
     let threads: usize = parse_opt(args, "--threads", 64);
     let readonly = has_flag(args, "--readonly");
-    let mut maintenance = giv_fs::MaintenanceConfig::default();
+    let mut maintenance = daemon::MaintenanceConfig::default();
     if let Some(v) = parse_opt_some(args, "--gc-interval-secs") {
         maintenance.gc_interval_secs = v;
     }

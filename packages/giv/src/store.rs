@@ -8,6 +8,8 @@
 //! external locking. Optionally layers over an immutable read-only Git ODB for instant zero-copy
 //! onboarding of multi-GB repositories while directing all writes strictly to giv segments.
 
+#![cfg_attr(not(unix), allow(dead_code))]
+
 use crate::oid::{ObjKind, Oid};
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
@@ -17,8 +19,6 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomOrd};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
@@ -348,7 +348,7 @@ impl SealedIndex {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated GIV2 header"));
         }
         let mut hdr = [0u8; IDX_V2_HEADER_LEN];
-        file.read_exact_at(&mut hdr, 0)?;
+        crate::sys::read_exact_at(&file, &mut hdr, 0)?;
         if &hdr[0..4] != IDX_V2_MAGIC {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "not a GIV2 index"));
         }
@@ -408,7 +408,7 @@ impl SealedIndex {
         while hi - lo > 64 {
             let mid = lo + (hi - lo) / 2;
             let off = IDX_V2_HEADER_LEN as u64 + u64::from(mid) * IDX_ENTRY_LEN as u64;
-            self.file.read_exact_at(&mut probe, off)?;
+            crate::sys::read_exact_at(&self.file, &mut probe, off)?;
             match probe[0..20].cmp(target_bytes) {
                 Ordering::Equal => return Ok(Some(Self::parse_entry(self.seg_id, &probe)?.1)),
                 Ordering::Less => lo = mid + 1,
@@ -421,7 +421,7 @@ impl SealedIndex {
         }
         let mut buf = vec![0u8; span * IDX_ENTRY_LEN];
         let off = IDX_V2_HEADER_LEN as u64 + u64::from(lo) * IDX_ENTRY_LEN as u64;
-        self.file.read_exact_at(&mut buf, off)?;
+        crate::sys::read_exact_at(&self.file, &mut buf, off)?;
         let (mut l, mut r) = (0usize, span);
         while l < r {
             let m = l + (r - l) / 2;
@@ -448,7 +448,7 @@ impl SealedIndex {
         let span = (hi - lo) as usize;
         let mut buf = vec![0u8; span * IDX_ENTRY_LEN];
         let off = IDX_V2_HEADER_LEN as u64 + u64::from(lo) * IDX_ENTRY_LEN as u64;
-        self.file.read_exact_at(&mut buf, off)?;
+        crate::sys::read_exact_at(&self.file, &mut buf, off)?;
         let mut hits = Vec::new();
         for i in 0..span {
             let e = &buf[i * IDX_ENTRY_LEN..(i + 1) * IDX_ENTRY_LEN];
@@ -469,7 +469,7 @@ impl SealedIndex {
             return Ok(Vec::new());
         }
         let mut buf = vec![0u8; count * IDX_ENTRY_LEN];
-        self.file.read_exact_at(&mut buf, IDX_V2_HEADER_LEN as u64)?;
+        crate::sys::read_exact_at(&self.file, &mut buf, IDX_V2_HEADER_LEN as u64)?;
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
             let e = &buf[i * IDX_ENTRY_LEN..(i + 1) * IDX_ENTRY_LEN];
@@ -717,9 +717,7 @@ impl Drop for ObjectStore {
         // Explicitly release the open-file-description flock before closing so concurrent pre-exec
         // forked children do not hold the writer lock past `ObjectStore` drop.
         if let Some(ref f) = self.writer_lock {
-            unsafe {
-                libc::flock(f.as_raw_fd(), libc::LOCK_UN);
-            }
+            crate::sys::unlock_file(f);
         }
     }
 }
@@ -799,19 +797,14 @@ fn acquire_writer_lock(objects_dir: &Path) -> io::Result<File> {
         .read(true)
         .write(true)
         .open(&lock_path)?;
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc != 0 {
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::WouldBlock {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                format!(
-                    "repository {} is locked by another writable giv process (use --control <sock> if givd is running)",
-                    objects_dir.display()
-                ),
-            ));
-        }
-        return Err(err);
+    if !crate::sys::try_lock_exclusive(&file)? {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!(
+                "repository {} is locked by another writable giv process (use --control <sock> if givd is running)",
+                objects_dir.display()
+            ),
+        ));
     }
     Ok(file)
 }
@@ -859,7 +852,7 @@ fn write_manifest(dir: &Path, manifest: &SegmentManifest) -> io::Result<()> {
         f.write_all(&data)?;
         f.sync_all()?;
     }
-    fs::rename(&tmp, manifest_path(dir))?;
+    crate::sys::atomic_replace(&tmp, &manifest_path(dir))?;
     let _ = fs::remove_file(legacy_retired_path(dir));
     sync_dir(dir);
     Ok(())
@@ -1012,7 +1005,7 @@ fn write_idx_file(dir: &Path, seg_id: u32, records: &[(Oid, ObjLoc)]) -> io::Res
         f.sync_all()?;
     }
     let final_path = idx_path(dir, seg_id);
-    fs::rename(&tmp, &final_path)?;
+    crate::sys::atomic_replace(&tmp, &final_path)?;
     sync_dir(dir);
     let sealed = SealedIndex::open(&final_path, seg_id)?;
     Ok(Arc::new(sealed))
@@ -1724,7 +1717,7 @@ impl ObjectStore {
                 return depth;
             }
             let mut stored = vec![0u8; loc.stored_len as usize];
-            if file.read_exact_at(&mut stored, loc.payload_offset).is_err() {
+            if crate::sys::read_exact_at(&file, &mut stored, loc.payload_offset).is_err() {
                 return MAX_DELTA_CHAIN;
             }
             let payload = if loc.flags & FLAG_ZLIB != 0 {
@@ -1921,7 +1914,7 @@ impl ObjectStore {
         let mut frame = Vec::with_capacity(RECORD_HEADER_LEN + stored_buf.len());
         frame.extend_from_slice(&hdr);
         frame.extend_from_slice(stored_buf);
-        if let Err(e) = writer.file.write_all_at(&frame, rec_start) {
+        if let Err(e) = crate::sys::write_all_at(&writer.file, &frame, rec_start) {
             let _ = writer.file.set_len(rec_start);
             return Err(e);
         }
@@ -2210,7 +2203,7 @@ impl ObjectStore {
                         )
                     })?;
                     let mut stored = vec![0u8; loc.stored_len as usize];
-                    sf.read_exact_at(&mut stored, loc.payload_offset)?;
+                    crate::sys::read_exact_at(&sf, &mut stored, loc.payload_offset)?;
                     emit_rec(*oid, loc.kind, loc.flags, loc.raw_len, &stored)?;
                 }
             }
@@ -2382,7 +2375,7 @@ impl ObjectStore {
         }
         if let Some((loc, file)) = self.lookup_slab_with_file(oid) {
             let mut stored = vec![0u8; loc.stored_len as usize];
-            file.read_exact_at(&mut stored, loc.payload_offset)?;
+            crate::sys::read_exact_at(&file, &mut stored, loc.payload_offset)?;
             let payload = if loc.flags & FLAG_ZLIB != 0 {
                 let mut dec = ZlibDecoder::new(&stored[..]);
                 let mut raw = Vec::with_capacity(if loc.flags & FLAG_DELTA != 0 {
@@ -2607,10 +2600,7 @@ impl ObjectStore {
         if let Some(base) = &self.base_git {
             base.trim_pools();
         }
-        #[cfg(target_env = "gnu")]
-        unsafe {
-            libc::malloc_trim(0);
-        }
+        crate::sys::trim_allocator();
     }
 
     /// Path to `<base_git>/info/exclude` if this store layers over a Git repository.
@@ -2881,10 +2871,7 @@ impl ObjectStore {
                 .collect();
         }
         if loaded >= 64 {
-            #[cfg(target_env = "gnu")]
-            unsafe {
-                libc::malloc_trim(0);
-            }
+            crate::sys::trim_allocator();
         }
         Ok(loaded)
     }

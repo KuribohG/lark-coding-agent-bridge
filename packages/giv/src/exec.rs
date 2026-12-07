@@ -23,10 +23,8 @@ use crate::submodule::SubmoduleRegistry;
 use crate::workspace::{materialize_tree_with_ctx, ReadCtx, ReadTrace};
 use serde_json::{json, Value};
 use std::env;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::symlink;
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
@@ -36,6 +34,7 @@ static EXEC_CHILD_PID: AtomicI32 = AtomicI32::new(0);
 static EXEC_GOT_SIGNAL: AtomicI32 = AtomicI32::new(0);
 static EXEC_TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(unix)]
 extern "C" fn exec_signal_handler(sig: libc::c_int) {
     EXEC_GOT_SIGNAL.store(sig, Ordering::Relaxed);
     let pid = EXEC_CHILD_PID.load(Ordering::Relaxed);
@@ -48,6 +47,7 @@ extern "C" fn exec_signal_handler(sig: libc::c_int) {
 
 fn install_exec_signal_handlers() {
     EXEC_GOT_SIGNAL.store(0, Ordering::Relaxed);
+    #[cfg(unix)]
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
         sa.sa_sigaction = exec_signal_handler as *const () as usize;
@@ -59,13 +59,7 @@ fn install_exec_signal_handlers() {
 }
 
 fn exit_code_of(status: std::process::ExitStatus) -> i32 {
-    if let Some(code) = status.code() {
-        code
-    } else if let Some(sig) = status.signal() {
-        128 + sig
-    } else {
-        1
-    }
+    crate::sys::exit_code_of(status)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,6 +159,7 @@ impl Drop for ExecGuard {
                 }
             }
         }
+        #[cfg(unix)]
         if let Some(mnt) = &self.ephemeral_mount {
             for helper in ["fusermount3", "fusermount"] {
                 if Command::new(helper)
@@ -186,16 +181,23 @@ impl Drop for ExecGuard {
 }
 
 pub(crate) fn fuse_available() -> bool {
-    if OpenOptions::new().read(true).write(true).open("/dev/fuse").is_err() {
-        return false;
+    #[cfg(not(unix))]
+    {
+        false
     }
-    let path_var = env::var_os("PATH").unwrap_or_default();
-    for dir in env::split_paths(&path_var) {
-        if dir.join("fusermount3").exists() || dir.join("fusermount").exists() {
-            return true;
+    #[cfg(unix)]
+    {
+        if fs::OpenOptions::new().read(true).write(true).open("/dev/fuse").is_err() {
+            return false;
         }
+        let path_var = env::var_os("PATH").unwrap_or_default();
+        for dir in env::split_paths(&path_var) {
+            if dir.join("fusermount3").exists() || dir.join("fusermount").exists() {
+                return true;
+            }
+        }
+        false
     }
-    false
 }
 
 fn hostname_str() -> String {
@@ -205,7 +207,9 @@ fn hostname_str() -> String {
             return t.to_string();
         }
     }
-    env::var("HOSTNAME").unwrap_or_else(|_| "unknown".into())
+    env::var("HOSTNAME")
+        .or_else(|_| env::var("COMPUTERNAME"))
+        .unwrap_or_else(|_| "unknown".into())
 }
 
 pub(crate) fn make_unique_token(prefix: &str) -> String {
@@ -225,12 +229,15 @@ fn setup_shim_dir(base_tmp: &Path) -> io::Result<PathBuf> {
     let shim_dir = base_tmp.join("shim");
     fs::create_dir_all(&shim_dir)?;
     let exe = env::current_exe()?;
-    let git_link = shim_dir.join("git");
-    let giv_link = shim_dir.join("giv");
-    let _ = fs::remove_file(&git_link);
-    let _ = fs::remove_file(&giv_link);
-    symlink(&exe, &git_link)?;
-    symlink(&exe, &giv_link)?;
+    crate::sys::install_git_shim(&exe, &shim_dir)?;
+    let giv_dst = shim_dir.join(if cfg!(windows) { "giv.exe" } else { "giv" });
+    let _ = fs::remove_file(&giv_dst);
+    #[cfg(unix)]
+    crate::sys::create_symlink(&exe, &giv_dst, false)?;
+    #[cfg(windows)]
+    if fs::hard_link(&exe, &giv_dst).is_err() {
+        fs::copy(&exe, &giv_dst)?;
+    }
     Ok(shim_dir)
 }
 
@@ -564,6 +571,7 @@ pub fn run_exec_result(opts: ExecOptions) -> io::Result<ExecResult> {
                         let _ = c.kill();
                         let _ = c.wait();
                     }
+                    #[cfg(unix)]
                     if let Some(m) = guard.ephemeral_mount.take() {
                         for helper in ["fusermount3", "fusermount"] {
                             let _ = Command::new(helper)
@@ -598,7 +606,7 @@ pub fn run_exec_result(opts: ExecOptions) -> io::Result<ExecResult> {
                 if let Some(parent) = dst.parent() {
                     let _ = fs::create_dir_all(parent);
                 }
-                let _ = std::os::unix::fs::symlink(target, &dst);
+                let _ = crate::sys::create_symlink(target, &dst, target.is_dir());
             }
             let bin_dir = target.join(".bin");
             if bin_dir.is_dir() && !link_bin_dirs.contains(&bin_dir) {
@@ -665,6 +673,7 @@ pub fn run_exec_result(opts: ExecOptions) -> io::Result<ExecResult> {
     let (exit_code, stdout_tail, stderr_tail) = if capture {
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = cmd.spawn()?;
+        let _child_job = crate::sys::ChildJob::attach(&child);
         drop(sandbox_guard);
         if !opts.capture_output {
             EXEC_CHILD_PID.store(child.id() as i32, Ordering::Release);
@@ -721,6 +730,7 @@ pub fn run_exec_result(opts: ExecOptions) -> io::Result<ExecResult> {
         code_out
     } else {
         let mut child = cmd.spawn()?;
+        let _child_job = crate::sys::ChildJob::attach(&child);
         drop(sandbox_guard);
         EXEC_CHILD_PID.store(child.id() as i32, Ordering::Release);
         let status = child.wait()?;

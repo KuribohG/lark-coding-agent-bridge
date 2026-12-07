@@ -2,6 +2,8 @@
 //!
 //! Zero working trees, zero `git` subprocess spawns, O(changed subtrees) cost even on 125k-file repos.
 
+#![cfg_attr(not(unix), allow(dead_code))]
+
 use crate::oid::Oid;
 use crate::path_index::PathIndex;
 use crate::store::{git_tree_cmp, EntryKind, ObjectStore, Tree, TreeEntry, TreePatch};

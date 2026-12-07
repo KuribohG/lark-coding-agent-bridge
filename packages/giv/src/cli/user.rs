@@ -17,8 +17,6 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io;
-use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -61,8 +59,15 @@ fn giv_mount_root() -> PathBuf {
             return PathBuf::from(v);
         }
     }
-    let uid = unsafe { libc::geteuid() };
-    PathBuf::from(format!("/tmp/giv-mnt-{uid}"))
+    let tag = crate::sys::current_user_tag();
+    #[cfg(unix)]
+    {
+        PathBuf::from(format!("/tmp/giv-mnt-{tag}"))
+    }
+    #[cfg(not(unix))]
+    {
+        env::temp_dir().join(format!("giv-mnt-{tag}"))
+    }
 }
 
 fn giv_sock_root() -> PathBuf {
@@ -71,8 +76,15 @@ fn giv_sock_root() -> PathBuf {
             return PathBuf::from(v);
         }
     }
-    let uid = unsafe { libc::geteuid() };
-    PathBuf::from(format!("/tmp/giv-ctl-{uid}"))
+    let tag = crate::sys::current_user_tag();
+    #[cfg(unix)]
+    {
+        PathBuf::from(format!("/tmp/giv-ctl-{tag}"))
+    }
+    #[cfg(not(unix))]
+    {
+        env::temp_dir().join(format!("giv-ctl-{tag}"))
+    }
 }
 
 fn registry_path() -> PathBuf {
@@ -132,11 +144,14 @@ fn ensure_daemon(entry: &DaemonEntry) -> io::Result<bool> {
         make_dir(parent, true)?;
     }
     let log_path = entry.state_dir.join("givd.log");
-    let log_file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(&log_path)?;
+    let mut log_opts = OpenOptions::new();
+    log_opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        log_opts.mode(0o600);
+    }
+    let log_file = log_opts.open(&log_path)?;
     let log_err = log_file.try_clone()?;
 
     let exe = env::current_exe()?;
@@ -156,12 +171,7 @@ fn ensure_daemon(entry: &DaemonEntry) -> io::Result<bool> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err));
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
+    crate::sys::detach_daemon_cmd(&mut cmd);
     let mut child = cmd.spawn()?;
 
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -212,11 +222,10 @@ fn ensure_git_shim_symlink() -> Option<PathBuf> {
     let exe = env::current_exe().ok().and_then(|p| fs::canonicalize(p).ok())?;
     let shim_dir = giv_home().join("shim");
     let _ = make_dir(&shim_dir, true);
-    let link = shim_dir.join("git");
+    let link = shim_dir.join(if cfg!(windows) { "git.exe" } else { "git" });
     let up_to_date = fs::canonicalize(&link).ok().as_ref() == Some(&exe);
     if !up_to_date {
-        let _ = fs::remove_file(&link);
-        let _ = std::os::unix::fs::symlink(&exe, &link);
+        let _ = crate::sys::install_git_shim(&exe, &shim_dir);
     }
     Some(shim_dir)
 }
@@ -228,8 +237,9 @@ fn is_git_shim_first_on_path() -> bool {
     let Ok(path_var) = env::var("PATH") else {
         return false;
     };
+    let git_bin = if cfg!(windows) { "git.exe" } else { "git" };
     for dir in env::split_paths(&path_var) {
-        let cand = dir.join("git");
+        let cand = dir.join(git_bin);
         if cand.is_file() {
             return fs::canonicalize(&cand).ok().as_ref() == Some(&me);
         }

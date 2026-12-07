@@ -24,7 +24,6 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::env;
 use std::fs;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
 
@@ -60,11 +59,12 @@ pub fn find_real_git() -> PathBuf {
             }
         }
     }
+    let git_bin = if cfg!(windows) { "git.exe" } else { "git" };
     if let Ok(path_var) = env::var("PATH") {
         let mut first_non_self: Option<PathBuf> = None;
         let mut saw_self = false;
         for dir in env::split_paths(&path_var) {
-            let cand = dir.join("git");
+            let cand = dir.join(git_bin);
             if !cand.is_file() {
                 continue;
             }
@@ -85,7 +85,7 @@ pub fn find_real_git() -> PathBuf {
             }
         }
     }
-    PathBuf::from("/usr/bin/git")
+    PathBuf::from(if cfg!(windows) { "git.exe" } else { "/usr/bin/git" })
 }
 
 /// Detects the user's configured Git identity (`Name <email>`) from env vars or global `~/.gitconfig`.
@@ -143,9 +143,15 @@ pub fn discover_giv_workspace(start_dir: &Path) -> Option<(PathBuf, WorkspaceMar
 
 fn passthrough_real_git(args: &[String]) -> ! {
     let real = find_real_git();
-    let err = Command::new(&real).args(args).exec();
-    eprintln!("giv-git-shim: failed to exec {}: {err}", real.display());
-    exit(127);
+    let mut cmd = Command::new(&real);
+    cmd.args(args);
+    match crate::sys::exec_or_run(&mut cmd) {
+        Ok(code) => exit(code),
+        Err(err) => {
+            eprintln!("giv-git-shim: failed to exec {}: {err}", real.display());
+            exit(127);
+        }
+    }
 }
 
 /// Parses leading Git global flags (`-C`, `-c`, `--git-dir`, `--work-tree`, `--no-pager`, etc.)

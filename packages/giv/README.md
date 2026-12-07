@@ -8,7 +8,8 @@ Developed as a standalone Rust module (`packages/giv`) with zero runtime depende
 
 ```
 packages/giv/src/
-├── main.rs            # Multi-call entrypoint (`git` -> git_shim, else -> cli)
+├── main.rs            # Multi-call entrypoint (`git`/`git.exe` -> git_shim, else -> cli)
+├── sys.rs             # Cross-platform OS layer (`unix` + `windows`: offset IO, locks, MoveFileExW, \\?\ paths, Job Objects, IPC)
 ├── delta.rs           # Pure-Rust Git pack-delta binary encoder/decoder
 ├── store.rs           # Pack-only Git SHA-1 store (`pread`, delta compaction, disk-backed GIV2 fanout `.gidx`)
 ├── meta.rs            # Event-sourced refs/tags, stacked ChangeIds, snapshots, stashes, op-log, subset obs cache
@@ -27,7 +28,8 @@ packages/giv/src/
 ├── tap.rs             # Universal TAP (`run`/`list`/`affected`/`suspects`/`bisect`/`watch`, build gating, trace-drift verify)
 ├── tap_index.rs       # String-interned `meta/tap-index.json`, inverted `path -> targets/builds` index, build-dir stamps & trace pruning
 ├── daemon/
-│   ├── mod.rs         # `givd` lifecycle, dual admin/worker socket auth, RPC dispatch, background GC
+│   ├── mod.rs         # Cross-platform daemon facade (`rpc_call`, `MaintenanceConfig`, Unix/Windows dispatch)
+│   ├── unix_server.rs # Unix `givd` FUSE3 server lifecycle, dual admin/worker socket auth, RPC dispatch, background GC
 │   ├── ws_ops.rs      # Workspace, snapshot, commit, stage, restore, stash, merge, cherry-pick, resolve
 │   ├── vcs_ops.rs     # Repo-wide ChangeId, graft, land, revert, ref, import/export/sync, compact
 │   └── query_ops.rs   # Read-only diff, log, blame, describe, ls-files, ls-tree, cat-file, obs, stat

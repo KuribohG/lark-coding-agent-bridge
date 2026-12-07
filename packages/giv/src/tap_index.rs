@@ -578,7 +578,7 @@ impl TapIndex {
             f.write_all(&data)?;
             f.sync_all()?;
         }
-        fs::rename(&tmp_path, &final_path)?;
+        crate::sys::atomic_replace(&tmp_path, &final_path)?;
         sync_dir(&meta_dir);
         Ok(())
     }
@@ -832,7 +832,7 @@ pub fn write_build_stamp(build_dir: &Path, stamp: &BuildDirStamp) -> io::Result<
         f.write_all(&data)?;
         f.sync_all()?;
     }
-    fs::rename(&tmp_path, &final_path)?;
+    crate::sys::atomic_replace(&tmp_path, &final_path)?;
     Ok(())
 }
 

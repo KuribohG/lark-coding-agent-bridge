@@ -9,20 +9,24 @@ mod cli;
 mod daemon;
 mod delta;
 mod exec;
+#[cfg(unix)]
 mod fs;
 mod git_bridge;
 mod git_shim;
 mod ignore;
 mod lfs;
+#[cfg(unix)]
 mod longpath;
 mod merge;
 mod meta;
 mod oid;
 mod path_index;
 mod sandbox;
+#[cfg(unix)]
 mod setbase;
 mod store;
 mod submodule;
+mod sys;
 mod tap;
 mod tap_index;
 mod workspace;
@@ -37,8 +41,8 @@ fn main() {
         .and_then(|s| s.to_str())
         .unwrap_or("giv");
 
-    // Multi-call entrypoint: when invoked via `git` symlink, act as the Tier-2 git shim!
-    if exe_name == "git" {
+    // Multi-call entrypoint: when invoked via `git` / `git.exe` shim, act as the Tier-2 git shim!
+    if exe_name.eq_ignore_ascii_case("git") || exe_name.eq_ignore_ascii_case("git.exe") {
         git_shim::run_git_shim(&raw_args[1..]);
     }
 

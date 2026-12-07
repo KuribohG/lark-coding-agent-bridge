@@ -8,6 +8,8 @@
 //!   or working Git repo via `git index-pack --stdin` (0 loose objects!), updates the ref fast-forward, and
 //!   optionally pushes to a remote (auto-handling non-FF by importing + in-memory rebasing).
 
+#![cfg_attr(not(unix), allow(dead_code))]
+
 use crate::admission;
 use crate::merge;
 use crate::meta::MetaStore;
@@ -19,7 +21,6 @@ use sha1::{Digest, Sha1};
 use std::collections::{HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -729,15 +730,11 @@ pub fn sync_remote(
         .read(true)
         .write(true)
         .open(repo_dir.join("git-mirror.lock"))?;
-    if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    crate::sys::lock_exclusive(&lock_file)?;
     struct FlockGuard(fs::File);
     impl Drop for FlockGuard {
         fn drop(&mut self) {
-            unsafe {
-                libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
-            }
+            crate::sys::unlock_file(&self.0);
         }
     }
     let _mirror_guard = FlockGuard(lock_file);
