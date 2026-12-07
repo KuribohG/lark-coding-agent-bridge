@@ -71,6 +71,9 @@ pub struct TapDefaults {
     pub writable: bool,
     #[serde(default)]
     pub watch_env: Vec<String>,
+    /// Default environment variables injected into builds, targets, and discovery (overridden per-item).
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub fingerprint_cmd: Vec<String>,
     /// Repo-relative gitignored dependency dirs (e.g. `["node_modules"]`) to symlink from host/base checkout into ephemeral workspaces.
@@ -110,6 +113,7 @@ impl Default for TapDefaults {
             trace_reads: true,
             writable: true,
             watch_env: Vec::new(),
+            env: BTreeMap::new(),
             fingerprint_cmd: Vec::new(),
             link_deps: Vec::new(),
             sandbox: SandboxMode::Off,
@@ -761,13 +765,101 @@ impl Drop for TapDaemon {
 // Variable expansion & deterministic extra fingerprinting
 // ============================================================================
 
+fn host_home_string() -> String {
+    env::var("HOME")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| env::var("USERPROFILE").ok().filter(|v| !v.is_empty()))
+        .unwrap_or_default()
+}
+
+/// Expands `${VAR}` / `$VAR` placeholders from `vars`, plus language-agnostic host placeholders:
+/// - `${HOST_HOME}` -> host `HOME` (or `USERPROFILE` on Windows)
+/// - `${HOST_ENV:NAME}` -> host env `NAME` (empty string if unset or empty)
+/// - `${HOST_ENV:NAME:-fallback}` -> host env `NAME` if set and non-empty, else recursively expanded `fallback`
+///
+/// Unknown `${...}` expressions (e.g. shell parameter expansions) are preserved verbatim, and
+/// substituted values are never re-scanned.
 fn expand_vars(raw: &str, vars: &[(&str, &str)]) -> String {
-    let mut s = raw.to_string();
-    for (k, v) in vars {
-        s = s.replace(&format!("${{{k}}}"), v);
-        s = s.replace(&format!("${k}"), v);
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                let mut depth = 1usize;
+                let mut j = i + 2;
+                while j < bytes.len() && depth > 0 {
+                    if bytes[j] == b'$' && j + 1 < bytes.len() && bytes[j + 1] == b'{' {
+                        depth += 1;
+                        j += 2;
+                        continue;
+                    }
+                    if bytes[j] == b'}' {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                if depth == 0 {
+                    let inner = &raw[i + 2..j];
+                    if let Some((_, val)) = vars.iter().find(|(k, _)| *k == inner) {
+                        out.push_str(val);
+                    } else if inner == "HOST_HOME" {
+                        out.push_str(&host_home_string());
+                    } else if let Some(spec) = inner.strip_prefix("HOST_ENV:") {
+                        let (name, fallback) = match spec.split_once(":-") {
+                            Some((n, fb)) => (n, Some(fb)),
+                            None => (spec, None),
+                        };
+                        if let Some(v) = env::var(name).ok().filter(|v| !v.is_empty()) {
+                            out.push_str(&v);
+                        } else if let Some(fb) = fallback {
+                            out.push_str(&expand_vars(fb, vars));
+                        }
+                    } else {
+                        out.push_str(&raw[i..=j]);
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            } else {
+                let rest = &raw[i + 1..];
+                if let Some((k, v)) = vars
+                    .iter()
+                    .filter(|(k, _)| {
+                        rest.starts_with(k)
+                            && !rest[k.len()..]
+                                .chars()
+                                .next()
+                                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                    })
+                    .max_by_key(|(k, _)| k.len())
+                {
+                    out.push_str(v);
+                    i += 1 + k.len();
+                    continue;
+                }
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
-    s
+    out
+}
+
+fn merge_env_maps(
+    defaults: &BTreeMap<String, String>,
+    specific: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut out = defaults.clone();
+    for (k, v) in specific {
+        out.insert(k.clone(), v.clone());
+    }
+    out
 }
 
 fn hash_fs_path(path: &Path, out: &mut Vec<u8>) -> io::Result<()> {
@@ -876,7 +968,8 @@ fn compute_build_extra_fingerprint(
     buf.push(b'\n');
     buf.extend_from_slice(b"CMD\0");
     for arg in &bspec.cmd {
-        buf.extend_from_slice(arg.as_bytes());
+        let exp = expand_vars(arg, &[]);
+        buf.extend_from_slice(exp.as_bytes());
         buf.push(0);
     }
     buf.push(b'\n');
@@ -885,11 +978,13 @@ fn compute_build_extra_fingerprint(
         buf.extend_from_slice(cwd.as_bytes());
         buf.push(b'\n');
     }
-    for (k, v) in &bspec.env {
+    let merged_env = merge_env_maps(&defaults.env, &bspec.env);
+    for (k, v) in &merged_env {
+        let exp = expand_vars(v, &[]);
         buf.extend_from_slice(b"E\0");
         buf.extend_from_slice(k.as_bytes());
         buf.push(b'=');
-        buf.extend_from_slice(v.as_bytes());
+        buf.extend_from_slice(exp.as_bytes());
         buf.push(b'\n');
     }
     let mut watch_sorted = defaults.watch_env.clone();
@@ -1075,7 +1170,8 @@ fn compute_extra_fingerprint(
     }
     buf.extend_from_slice(b"CMD\0");
     for arg in &target.cmd {
-        buf.extend_from_slice(arg.as_bytes());
+        let exp = expand_vars(arg, &[]);
+        buf.extend_from_slice(exp.as_bytes());
         buf.push(0);
     }
     buf.push(b'\n');
@@ -1085,10 +1181,11 @@ fn compute_extra_fingerprint(
         buf.push(b'\n');
     }
     for (k, v) in &target.env {
+        let exp = expand_vars(v, &[]);
         buf.extend_from_slice(b"E\0");
         buf.extend_from_slice(k.as_bytes());
         buf.push(b'=');
-        buf.extend_from_slice(v.as_bytes());
+        buf.extend_from_slice(exp.as_bytes());
         buf.push(b'\n');
     }
     let mut watch_sorted = target.watch_env.clone();
@@ -1115,7 +1212,9 @@ fn compute_extra_fingerprint(
     fps.dedup();
     for raw_p in &fps {
         let exp = expand_vars(raw_p, &var_refs);
-        hash_fs_path(Path::new(&exp), &mut buf)?;
+        if !exp.is_empty() {
+            hash_fs_path(Path::new(&exp), &mut buf)?;
+        }
     }
     if sandbox_mode != SandboxMode::Off {
         buf.extend_from_slice(b"SB\0");
@@ -1144,7 +1243,7 @@ fn resolve_static_target(spec: &TapTargetSpec, defaults: &TapDefaults) -> Resolv
         inputs: spec.inputs.clone(),
         extra_fingerprints: spec.extra_fingerprints.clone(),
         watch_env,
-        env: spec.env.clone(),
+        env: merge_env_maps(&defaults.env, &spec.env),
         link_deps: merge_string_lists(&defaults.link_deps, &spec.link_deps),
         build: spec.build.clone().filter(|s| !s.is_empty()),
         hermetic: spec.hermetic.unwrap_or(defaults.hermetic),
@@ -1533,7 +1632,7 @@ fn discover_targets_for_spec(
             inputs: disc.inputs.clone(),
             extra_fingerprints: all_fp,
             watch_env,
-            env: disc.env.clone(),
+            env: merge_env_maps(&defaults.env, &disc.env),
             link_deps: merged_links.clone(),
             build: disc.build.clone().filter(|s| !s.is_empty()),
             hermetic: disc.hermetic.unwrap_or(defaults.hermetic),
@@ -1550,7 +1649,7 @@ fn discover_targets_for_spec(
         }
     };
 
-    let mut disc_env = disc.env.clone();
+    let mut disc_env = merge_env_maps(&defaults.env, &disc.env);
     if preset == Some("cargo") && !disc_env.contains_key("CARGO_TARGET_DIR") {
         disc_env.insert("CARGO_TARGET_DIR".into(), "$GIV_TAP_BUILD_DIR/cargo".into());
     }
@@ -2316,13 +2415,18 @@ fn run_tap_with_daemon(opts: &TapRunOptions, daemon: &TapDaemon) -> io::Result<T
             b_pass_env.dedup();
             let b_extra_ro: Vec<PathBuf> = merge_string_lists(&cfg.defaults.sandbox_ro, &bspec.sandbox_ro)
                 .iter()
-                .map(|p| PathBuf::from(expand_vars(p, &bvars)))
+                .map(|p| expand_vars(p, &bvars))
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
                 .collect();
             let mut b_extra_rw: Vec<PathBuf> = merge_string_lists(&cfg.defaults.sandbox_rw, &bspec.sandbox_rw)
                 .iter()
-                .map(|p| PathBuf::from(expand_vars(p, &bvars)))
+                .map(|p| expand_vars(p, &bvars))
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
                 .collect();
             b_extra_rw.push(build_dir.clone());
+            let b_env = merge_env_maps(&cfg.defaults.env, &bspec.env);
             let b_sandbox = SandboxPolicy {
                 mode: b_sb_mode,
                 net: b_sb_net,
@@ -2394,7 +2498,7 @@ fn run_tap_with_daemon(opts: &TapRunOptions, daemon: &TapDaemon) -> io::Result<T
                 &build_dir,
                 &bspec.cmd,
                 bspec.cwd.as_deref(),
-                &bspec.env,
+                &b_env,
                 &b_links,
                 &b_sandbox,
                 capture_build_trace,
@@ -2990,11 +3094,16 @@ fn execute_single_target(
     let mut sandbox_ro: Vec<PathBuf> = target
         .sandbox_ro
         .iter()
-        .map(|p| PathBuf::from(expand_vars(p, &static_vars)))
+        .map(|p| expand_vars(p, &static_vars))
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
         .collect();
     // Explicitly fingerprinted external files and build_dir artifacts are declared read-only inputs.
     for fp in &target.extra_fingerprints {
-        sandbox_ro.push(PathBuf::from(expand_vars(fp, &static_vars)));
+        let exp = expand_vars(fp, &static_vars);
+        if !exp.is_empty() {
+            sandbox_ro.push(PathBuf::from(exp));
+        }
     }
     if build_dir.exists() {
         sandbox_ro.push(build_dir.to_path_buf());
@@ -3002,7 +3111,9 @@ fn execute_single_target(
     let sandbox_rw: Vec<PathBuf> = target
         .sandbox_rw
         .iter()
-        .map(|p| PathBuf::from(expand_vars(p, &static_vars)))
+        .map(|p| expand_vars(p, &static_vars))
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
         .collect();
     let sandbox_policy = SandboxPolicy {
         mode: sb_mode,
@@ -4469,5 +4580,53 @@ sandbox_net = "allow"
         assert_eq!(drift.run2_only_reads, vec!["cases/c2.json"]);
         // Once `cases` is declared as a Merkle static input, random sampling within `cases/` is sound!
         assert!(compute_uncovered_trace_drift(&["cases".into()], &t1, &t2).is_none());
+    }
+
+    #[test]
+    fn expand_vars_supports_host_home_host_env_nesting_and_defaults_env() {
+        let vars = [("GIV_TAP_BUILD_DIR", "/tmp/build"), ("GIV_REPO", "/srv/repo")];
+        let host_home = host_home_string();
+        assert_eq!(expand_vars("${GIV_TAP_BUILD_DIR}/out", &vars), "/tmp/build/out");
+        assert_eq!(expand_vars("$GIV_REPO/a:$GIV_REPO_OTHER", &vars), "/srv/repo/a:$GIV_REPO_OTHER");
+        assert_eq!(expand_vars("${HOST_HOME}/.sdk", &vars), format!("{host_home}/.sdk"));
+        // Unset host env expands to empty without fallback, or recursively expands nested fallback.
+        assert_eq!(expand_vars("${HOST_ENV:GIV_TAP_UNSET_VAR_8821}", &vars), "");
+        assert_eq!(
+            expand_vars("${HOST_ENV:GIV_TAP_UNSET_A:-${HOST_ENV:GIV_TAP_UNSET_B:-${HOST_HOME}/.tool}}", &vars),
+            format!("{host_home}/.tool")
+        );
+        assert_eq!(
+            expand_vars("${HOST_ENV:GIV_TAP_UNSET_CACHE:-${GIV_TAP_BUILD_DIR}/cache}", &vars),
+            "/tmp/build/cache"
+        );
+        // Existing host env wins over fallback.
+        if let Ok(path_val) = env::var("PATH") {
+            if !path_val.is_empty() {
+                assert_eq!(expand_vars("${HOST_ENV:PATH:-/fallback}", &vars), path_val);
+            }
+        }
+        // Unknown shell parameter expansions are preserved verbatim.
+        assert_eq!(expand_vars("echo ${SHELL_ONLY:-keep}", &vars), "echo ${SHELL_ONLY:-keep}");
+
+        // `[defaults] env` merges into targets with target-level override.
+        let raw = r#"
+[defaults]
+sandbox = "strict"
+env = { SDK_ROOT = "${HOST_ENV:GIV_TAP_UNSET_SDK:-${HOST_HOME}/.sdk}", MODE = "default" }
+sandbox_ro = ["${HOST_ENV:GIV_TAP_UNSET_SDK:-${HOST_HOME}/.sdk}"]
+
+[[target]]
+name = "t_merged"
+cmd = ["true"]
+env = { MODE = "override", EXTRA = "1" }
+"#;
+        let cfg = parse_tap_config(raw).unwrap();
+        let resolved = resolve_static_target(&cfg.target[0], &cfg.defaults);
+        assert_eq!(
+            resolved.env.get("SDK_ROOT").map(String::as_str),
+            Some("${HOST_ENV:GIV_TAP_UNSET_SDK:-${HOST_HOME}/.sdk}")
+        );
+        assert_eq!(resolved.env.get("MODE").map(String::as_str), Some("override"));
+        assert_eq!(resolved.env.get("EXTRA").map(String::as_str), Some("1"));
     }
 }

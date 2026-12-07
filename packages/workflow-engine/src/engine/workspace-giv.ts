@@ -209,13 +209,17 @@ function formatTapCommand(argv: string[], report: WorkspaceTapReport): Workspace
       : target.status === 'flaky_pass' ? `FLAKY(${target.attempts})`
       : target.status === 'pass' ? 'PASS'
       : target.status === 'build_failed' ? 'BUILD_FAIL'
+      : target.status === 'nondeterministic' ? 'NONDET'
       : `FAIL(${target.exit_code})`;
     lines.push(`  [${tag}] ${target.name} (${target.duration_ms} ms)`);
   }
-  const failedTargets = report.targets.filter(target => target.status === 'fail' || target.status === 'build_failed');
+  const failedTargets = report.targets.filter(
+    target => target.status === 'fail' || target.status === 'build_failed' || target.status === 'nondeterministic',
+  );
   const errChunks: string[] = [];
   for (const target of failedTargets) {
-    const detail = (target.stderr_tail || target.stdout_tail || '').trim();
+    const driftSummary = target.trace_drift ? `trace_drift: ${JSON.stringify(target.trace_drift)}` : '';
+    const detail = (target.stderr_tail || target.stdout_tail || driftSummary).trim();
     errChunks.push(`--- ${target.name} (${target.status}, exit ${target.exit_code}) ---${detail ? `\n${detail}` : ''}`);
   }
   const code = report.ok ? 0 : (failedTargets.find(target => target.exit_code !== 0)?.exit_code ?? 1);
@@ -678,10 +682,16 @@ export class GivMounts {
       if (options.jobs !== undefined) args.push('--jobs', String(options.jobs));
       if (options.buildDir) args.push('--build-dir', options.buildDir);
       if (options.noCache) args.push('--no-cache');
+      if (options.sandbox) args.push('--sandbox', options.sandbox);
+      if (options.sandboxNet) args.push('--sandbox-net', options.sandboxNet);
+      if (options.verifyDeterminism) args.push('--verify-determinism');
       const displayArgv = ['giv', 'tap', 'run',
         ...(options.stage ? ['--stage', options.stage] : []),
         ...(options.filter ? ['--filter', options.filter] : []),
         ...(options.config ? ['--config', options.config] : []),
+        ...(options.sandbox ? ['--sandbox', options.sandbox] : []),
+        ...(options.sandboxNet ? ['--sandbox-net', options.sandboxNet] : []),
+        ...(options.verifyDeterminism ? ['--verify-determinism'] : []),
       ];
       const env: NodeJS.ProcessEnv = { ...(extraEnv ?? daemonEnv()), RUST_BACKTRACE: '1' };
       const res = await workspaceCommand(command(), args, place.mount, signal, Math.max(1, timeoutMs), env, this.processes, { name: 'giv tap run' });

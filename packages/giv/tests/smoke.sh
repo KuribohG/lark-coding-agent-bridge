@@ -1644,12 +1644,14 @@ wait "$TAP23_PID" 2>/dev/null || true
 ok "TAP inverted path index (index_cache + affected), [[build]] change gating (explicit + traced + output verify), and Trace dependency pruning + clustering verified"
 
 echo "=== 24. Zero-sudo hermetic sandbox (env + Landlock FS + Seccomp net) & --verify-determinism trace-drift ==="
-mkdir -p "$TMP/sb24-repo/cases" "$TMP/sb24-repo/.giv" "$TMP/sb24-ext"
+mkdir -p "$TMP/sb24-repo/cases" "$TMP/sb24-repo/.giv" "$TMP/sb24-ext" "$TMP/sb24-sdk-a" "$TMP/sb24-sdk-b" "$TMP/sb24-rw-cache"
 printf 'case-one\n' > "$TMP/sb24-repo/cases/c1.txt"
 printf 'case-two\n' > "$TMP/sb24-repo/cases/c2.txt"
 printf 'secret-outside\n' > "$TMP/sb24-ext/secret.txt"
 printf 'declared-ro\n' > "$TMP/sb24-ext/declared.txt"
 printf '0\n' > "$TMP/sb24-ext/counter.txt"
+printf 'sdk-alpha\n' > "$TMP/sb24-sdk-a/ver.txt"
+printf 'sdk-beta\n' > "$TMP/sb24-sdk-b/ver.txt"
 
 cat > "$TMP/sb24-repo/.giv/tap.toml" <<TOML
 [defaults]
@@ -1677,6 +1679,13 @@ cmd = ["python3", "-S", "-c", "import pathlib; c = pathlib.Path('$TMP/sb24-ext/c
 name = "t_random_covered"
 inputs = ["cases"]
 cmd = ["python3", "-S", "-c", "import pathlib; c = pathlib.Path('$TMP/sb24-ext/counter.txt'); n = int(c.read_text().strip()); c.write_text(str(n + 1)); pick = 'cases/c1.txt' if (n % 2 == 0) else 'cases/c2.txt'; assert pathlib.Path(pick).read_text().strip().startswith('case-')"]
+
+[[target]]
+name = "t_generic_sdk"
+sandbox_ro = ["\${HOST_ENV:SB24_SDK_DIR:-$TMP/sb24-sdk-a}"]
+sandbox_rw = ["\${HOST_ENV:SB24_RW_CACHE:-$TMP/sb24-rw-cache}"]
+env = { TOOL_SDK = "\${HOST_ENV:SB24_SDK_DIR:-$TMP/sb24-sdk-a}", TOOL_CACHE = "\${HOST_ENV:SB24_RW_CACHE:-$TMP/sb24-rw-cache}" }
+cmd = ["python3", "-S", "-c", "import os, pathlib; sdk = pathlib.Path(os.environ['TOOL_SDK']); cache = pathlib.Path(os.environ['TOOL_CACHE']); ver = (sdk / 'ver.txt').read_text().strip(); assert ver in ('sdk-alpha', 'sdk-beta'), ver; (cache / 'seen.txt').write_text(ver); print(ver)"]
 TOML
 
 "$REAL_GIT" -C "$TMP/sb24-repo" init -q -b main
@@ -1740,6 +1749,22 @@ import sys, json
 r = json.load(sys.stdin)
 assert r["ok"] is True and r["targets"][0]["status"] == "pass", r
 ' <<<"$SB24_NET_OK"
+  # Language-agnostic HOST_ENV / HOST_HOME placeholder expansion with sandbox_ro + sandbox_rw + cache invalidation
+  SB24_SDK_FB="$("$GIV" tap run --repo "$TMP/sb24.giv" --daemon-socket "$TMP/sb24.sock" --rev main --filter '^t_generic_sdk$' --sandbox strict --json)"
+  python3 -S -c '
+import sys, json, pathlib
+r = json.load(sys.stdin)
+assert r["ok"] is True and r["targets"][0]["status"] == "pass", r
+assert pathlib.Path("'"$TMP/sb24-rw-cache/seen.txt"'").read_text().strip() == "sdk-alpha"
+' <<<"$SB24_SDK_FB"
+  # Switching HOST_ENV invalidates the Constructive Trace cache and grants RO access to the new SDK dir!
+  SB24_SDK_B="$(SB24_SDK_DIR="$TMP/sb24-sdk-b" "$GIV" tap run --repo "$TMP/sb24.giv" --daemon-socket "$TMP/sb24.sock" --rev main --filter '^t_generic_sdk$' --sandbox strict --json)"
+  python3 -S -c '
+import sys, json, pathlib
+r = json.load(sys.stdin)
+assert r["ok"] is True and r["targets"][0]["status"] == "pass" and r["targets"][0]["cached"] is False, r
+assert pathlib.Path("'"$TMP/sb24-rw-cache/seen.txt"'").read_text().strip() == "sdk-beta"
+' <<<"$SB24_SDK_B"
 fi
 
 # 3) --verify-determinism: catches uncovered random file sampling, refuses to cache, and accepts Merkle-covered inputs!

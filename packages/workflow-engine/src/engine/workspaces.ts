@@ -889,7 +889,7 @@ export class WorkflowWorkspaces {
   private async performInner(ctx: WorkspaceContext, input: Record<string, unknown>): Promise<unknown> {
     const { kind, key, wait, ...args } = input;
     const allowed: Record<string, string[]> = { create: ['base', 'change', 'snapshot', 'repo', 'isolation'], snapshot: ['workspace', 'label'], freeze: ['workspace'], approve: ['change', 'taskId'],
-      integrate: ['base', 'approvals', 'target'], landing: ['checks', 'target', 'precheck', 'tap', 'protect', 'batch'], check: ['workspace', 'commands', 'tap'], tap: ['workspace', 'config', 'filter', 'stage', 'jobs', 'buildDir', 'noCache', 'timeoutMs'], accept: ['workspace', 'checks'], cleanup: ['workspace'] };
+      integrate: ['base', 'approvals', 'target'], landing: ['checks', 'target', 'precheck', 'tap', 'protect', 'batch'], check: ['workspace', 'commands', 'tap'], tap: ['workspace', 'config', 'filter', 'stage', 'jobs', 'buildDir', 'noCache', 'sandbox', 'sandboxNet', 'verifyDeterminism', 'timeoutMs'], accept: ['workspace', 'checks'], cleanup: ['workspace'] };
     if (!Object.hasOwn(allowed, String(kind)) || Object.keys(args).some(key => !allowed[String(kind)]!.includes(key))) throw new Error('Unsupported workspace operation or option');
     // Whether the caller waits for the files says nothing about the worktree: the same key asks for the same one either way.
     if (wait !== undefined && (kind !== 'create' || typeof wait !== 'boolean')) throw new Error('wait is true or false, and only a creation takes it');
@@ -1306,13 +1306,13 @@ export class WorkflowWorkspaces {
     if (value === true) return {};
     if (value === false || value === null) {
       if (allowDisable) return null;
-      throw new Error('tap is true or {config?,filter?,stage?,precheck?,precheckStage?,jobs?,buildDir?,noCache?,timeoutMs?}');
+      throw new Error('tap is true or {config?,filter?,stage?,precheck?,precheckStage?,jobs?,buildDir?,noCache?,sandbox?,sandboxNet?,verifyDeterminism?,timeoutMs?}');
     }
     if (typeof value !== 'object' || Array.isArray(value)) {
-      throw new Error('tap is true or {config?,filter?,stage?,precheck?,precheckStage?,jobs?,buildDir?,noCache?,timeoutMs?}');
+      throw new Error('tap is true or {config?,filter?,stage?,precheck?,precheckStage?,jobs?,buildDir?,noCache?,sandbox?,sandboxNet?,verifyDeterminism?,timeoutMs?}');
     }
     const item = value as Record<string, unknown>;
-    const allowedKeys = ['config', 'filter', 'stage', 'precheck', 'precheckStage', 'jobs', 'buildDir', 'noCache', 'timeoutMs'];
+    const allowedKeys = ['config', 'filter', 'stage', 'precheck', 'precheckStage', 'jobs', 'buildDir', 'noCache', 'sandbox', 'sandboxNet', 'verifyDeterminism', 'timeoutMs'];
     if (Object.keys(item).some(key => !allowedKeys.includes(key))) {
       throw new Error(`Unsupported tap option; allowed: ${allowedKeys.join(', ')}`);
     }
@@ -1346,6 +1346,22 @@ export class WorkflowWorkspaces {
     if (item.noCache !== undefined) {
       if (typeof item.noCache !== 'boolean') throw new Error('tap.noCache must be boolean');
       out.noCache = item.noCache;
+    }
+    if (item.sandbox !== undefined) {
+      if (item.sandbox !== 'off' && item.sandbox !== 'env' && item.sandbox !== 'strict') {
+        throw new Error('tap.sandbox must be "off", "env", or "strict"');
+      }
+      out.sandbox = item.sandbox;
+    }
+    if (item.sandboxNet !== undefined) {
+      if (item.sandboxNet !== 'deny' && item.sandboxNet !== 'allow') {
+        throw new Error('tap.sandboxNet must be "deny" or "allow"');
+      }
+      out.sandboxNet = item.sandboxNet;
+    }
+    if (item.verifyDeterminism !== undefined) {
+      if (typeof item.verifyDeterminism !== 'boolean') throw new Error('tap.verifyDeterminism must be boolean');
+      out.verifyDeterminism = item.verifyDeterminism;
     }
     if (item.timeoutMs !== undefined) out.timeoutMs = boundedInteger(item.timeoutMs, CHECK_TIMEOUT_DEFAULT_MS, 100, CHECK_TIMEOUT_MAX_MS);
     return out;
@@ -2274,10 +2290,15 @@ export class WorkflowWorkspaces {
           const tapRes = await this.runTap(this.trainOwner(ws), landing.tap, givSnap.snapshotId, runSignal, deadlineAt);
           rawResults.push(tapRes.command);
           if (tapRes.command.code && tapRes.report) {
-            const failedNames = tapRes.report.targets
-              .filter(target => target.status === 'fail' || target.status === 'build_failed')
-              .map(target => target.name);
-            if (failedNames.length) lastTapFailedTargets = failedNames;
+            // Do not invoke Constructive Trace suspect pruning when any target drifted nondeterministically:
+            // let standard binary search pinpoint the culprit commit or halt on a nondeterministic head.
+            const hasNondeterministic = tapRes.report.targets.some(target => target.status === 'nondeterministic');
+            if (!hasNondeterministic) {
+              const failedNames = tapRes.report.targets
+                .filter(target => target.status === 'fail' || target.status === 'build_failed')
+                .map(target => target.name);
+              if (failedNames.length) lastTapFailedTargets = failedNames;
+            }
           }
         }
         if ((!rawResults.length || rawResults.every(result => !result.code)) && checks.length) {

@@ -739,6 +739,119 @@ describe.skipIf(!mounts)('giv workspaces', () => {
       expect(await h.op('cleanup', 'clean-' + id, { workspace: id })).toMatchObject({ removed: true });
     }
   }, 120_000);
+
+  it('forwards tap sandbox, sandboxNet, and verifyDeterminism through workflow-engine and surfaces nondeterministic trace_drift', async () => {
+    const h = await fixture();
+    await mkdir(join(h.repo, '.giv'), { recursive: true });
+    await mkdir(join(h.repo, 'cases'), { recursive: true });
+    await writeFile(join(h.repo, 'cases/c1.txt'), 'one\n');
+    await writeFile(join(h.repo, 'cases/c2.txt'), 'two\n');
+    const outsideSecret = join(h.dir, 'outside-secret.txt');
+    const driftCounter = join(h.dir, 'drift-counter.txt');
+    await writeFile(outsideSecret, 'top-secret\n');
+    await writeFile(driftCounter, '0\n');
+    const nodeBin = JSON.stringify(process.execPath);
+    const cleanJs = "const fs=require('fs'); if (fs.readFileSync('cases/c1.txt','utf8').trim() !== 'one') process.exit(2);";
+    const outsideJs = `const fs=require('fs'); if (fs.readFileSync(${JSON.stringify(outsideSecret)},'utf8').trim() !== 'top-secret') process.exit(3);`;
+    const netJs = "const net=require('net'); const s=net.createServer(); s.on('error', e => { console.error(e.code || e.message); process.exit(4); }); s.listen(0, '127.0.0.1', () => s.close());";
+    const driftJs = `const fs=require('fs'); const p=${JSON.stringify(driftCounter)}; const n=Number(fs.readFileSync(p,'utf8').trim()); fs.writeFileSync(p, String(n+1)); const f = n % 2 === 0 ? 'cases/c1.txt' : 'cases/c2.txt'; fs.readFileSync(f,'utf8');`;
+    await writeFile(join(h.repo, '.giv/tap.toml'), [
+      '[defaults]',
+      'jobs = 2',
+      '',
+      '[[target]]',
+      'name = "t_clean"',
+      `cmd = [${nodeBin}, "-e", ${JSON.stringify(cleanJs)}]`,
+      '',
+      '[[target]]',
+      'name = "t_outside"',
+      `cmd = [${nodeBin}, "-e", ${JSON.stringify(outsideJs)}]`,
+      '',
+      '[[target]]',
+      'name = "t_net"',
+      `cmd = [${nodeBin}, "-e", ${JSON.stringify(netJs)}]`,
+      '',
+      '[[target]]',
+      'name = "t_drift"',
+      `cmd = [${nodeBin}, "-e", ${JSON.stringify(driftJs)}]`,
+      '',
+    ].join('\n'));
+    await git(h.repo, 'add', '.');
+    await git(h.repo, 'commit', '-m', 'add sandbox and determinism tap targets');
+    const base = await git(h.repo, 'rev-parse', 'HEAD');
+
+    const ws = await h.op<WorkspaceBinding>('create', 'sb-ws', { isolation: 'giv', base });
+
+    // 1. Validation rejects bogus sandbox / sandboxNet / verifyDeterminism values.
+    await expect(h.op('tap', 'bad-sb', { workspace: ws.id, sandbox: 'bogus' })).rejects.toThrow('tap.sandbox');
+    await expect(h.op('tap', 'bad-net', { workspace: ws.id, sandboxNet: 'bogus' })).rejects.toThrow('tap.sandboxNet');
+    await expect(h.op('tap', 'bad-det', { workspace: ws.id, verifyDeterminism: 'yes' })).rejects.toThrow('tap.verifyDeterminism');
+    await expect(h.op('landing', 'bad-land-sb', { tap: { sandbox: 'bogus' } })).rejects.toThrow('tap.sandbox');
+
+    // 2. Clean target passes under strict sandbox + net=deny + verifyDeterminism, and argv reflects forwarded flags.
+    const cleanCheck = await h.op<WorkspaceChecks>('check', 'check-clean-strict', {
+      workspace: ws.id,
+      tap: { filter: '^t_clean$', sandbox: 'strict', sandboxNet: 'deny', verifyDeterminism: true },
+    });
+    expect(cleanCheck.passed).toBe(true);
+    expect(cleanCheck.tap?.ok).toBe(true);
+    expect(cleanCheck.tap?.targets[0]).toMatchObject({ name: 't_clean', status: 'pass', attempts: 2 });
+    expect(cleanCheck.commands[0]?.argv).toEqual([
+      'giv', 'tap', 'run', '--filter', '^t_clean$', '--sandbox', 'strict', '--sandbox-net', 'deny', '--verify-determinism',
+    ]);
+
+    // 3. Undeclared outside file read passes with sandbox=off, fails under sandbox=strict.
+    const outOff = await h.op<WorkspaceTapReport>('tap', 'tap-out-off', { workspace: ws.id, filter: '^t_outside$', sandbox: 'off' });
+    expect(outOff.ok).toBe(true);
+    const outStrict = await h.op<WorkspaceTapReport>('tap', 'tap-out-strict', { workspace: ws.id, filter: '^t_outside$', sandbox: 'strict' });
+    expect(outStrict.ok).toBe(false);
+    expect(outStrict.targets[0]?.status).toBe('fail');
+
+    // 4. Loopback network fails under sandbox=strict + sandboxNet=deny, succeeds under sandboxNet=allow.
+    const netDeny = await h.op<WorkspaceTapReport>('tap', 'tap-net-deny', { workspace: ws.id, filter: '^t_net$', sandbox: 'strict', sandboxNet: 'deny' });
+    expect(netDeny.ok).toBe(false);
+    const netAllow = await h.op<WorkspaceTapReport>('tap', 'tap-net-allow', { workspace: ws.id, filter: '^t_net$', sandbox: 'strict', sandboxNet: 'allow' });
+    expect(netAllow.ok).toBe(true);
+
+    // 5. verifyDeterminism catches trace_drift and checkWorkspace formats [NONDET] + trace_drift into stderr.
+    const driftCheck = await h.op<WorkspaceChecks>('check', 'check-drift', {
+      workspace: ws.id,
+      tap: { filter: '^t_drift$', sandbox: 'env', verifyDeterminism: true },
+    });
+    expect(driftCheck.passed).toBe(false);
+    expect(driftCheck.tap?.ok).toBe(false);
+    expect(driftCheck.tap?.targets[0]).toMatchObject({ name: 't_drift', status: 'nondeterministic' });
+    const drift = driftCheck.tap?.targets[0]?.trace_drift;
+    const driftedFiles = new Set([...(drift?.run1_only_reads ?? []), ...(drift?.run2_only_reads ?? [])]);
+    expect(driftedFiles).toEqual(new Set(['cases/c1.txt', 'cases/c2.txt']));
+    expect(driftCheck.commands[0]?.stdout).toContain('[NONDET] t_drift');
+    expect(driftCheck.commands[0]?.stderr).toContain('t_drift (nondeterministic');
+    expect(driftCheck.commands[0]?.stderr).toContain('verify-determinism');
+    expect(driftCheck.commands[0]?.stderr).toContain('cases/c1.txt');
+
+    // 6. configureLanding + configure_landing forward sandbox/sandboxNet/verifyDeterminism and land cleanly.
+    const landing = await h.op<WorkspaceLanding>('landing', 'land-strict', {
+      tap: { filter: '^t_clean$', sandbox: 'strict', sandboxNet: 'deny', verifyDeterminism: true },
+    });
+    expect(landing.tap).toEqual({ filter: '^t_clean$', sandbox: 'strict', sandboxNet: 'deny', verifyDeterminism: true });
+    const tok = h.manager.begin(ws, 'sb-member');
+    const workerEnv = { ...process.env, ...(h.manager.workerEnv(ws) ?? {}) };
+    await writeFile(join(ws.path, 'note.txt'), 'strict ok\n');
+    const commitRes = await workspaceCommand(binary, ['commit', '-m', 'clean change'], ws.path, signal(), 60_000, workerEnv);
+    expect(commitRes.code).toBe(0);
+    expect(await h.manager.land(h.ctx, { workspace: ws.id, taskId: 'sb-member' })).toMatchObject({ status: 'landed', commits: 1 });
+
+    // Dynamic configure_landing update persists and exposes sandbox/verifyDeterminism in LandingView.
+    const updated = await h.manager.configure(h.ctx, {
+      tap: { filter: '^t_net$', sandbox: 'strict', sandboxNet: 'allow', verifyDeterminism: false },
+    }) as LandingChange;
+    expect(updated.changed).toBe(true);
+    expect(updated.refused).toBeUndefined();
+    expect(updated.landing.tap).toEqual({ filter: '^t_net$', sandbox: 'strict', sandboxNet: 'allow', verifyDeterminism: false });
+
+    h.manager.end(ws, tok);
+    expect(await h.op('cleanup', 'clean-sb', { workspace: ws.id })).toMatchObject({ removed: true });
+  }, 90_000);
 });
 
 describe('nextTrainProbe (Trace suspect-guided landing train bisect)', () => {

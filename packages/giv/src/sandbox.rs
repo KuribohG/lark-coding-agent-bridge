@@ -458,12 +458,16 @@ fn collect_strict_paths(
         push_with_canonical(&mut rw, &mut rw_seen, sock);
     }
 
-    // Explicit user policy paths.
+    // Explicit user policy paths (skip empty entries produced by unset optional env expansions).
     for p in &policy.extra_ro {
-        push_with_canonical(&mut ro, &mut ro_seen, p);
+        if !p.as_os_str().is_empty() {
+            push_with_canonical(&mut ro, &mut ro_seen, p);
+        }
     }
     for p in &policy.extra_rw {
-        push_with_canonical(&mut rw, &mut rw_seen, p);
+        if !p.as_os_str().is_empty() {
+            push_with_canonical(&mut rw, &mut rw_seen, p);
+        }
     }
 
     // Ephemeral workspace & isolated scratch directories.
@@ -967,6 +971,75 @@ print("NET_ALLOW_OK")
             String::from_utf8_lossy(&out2.stderr)
         );
         assert!(String::from_utf8_lossy(&out2.stdout).contains("NET_ALLOW_OK"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn strict_sandbox_allows_declared_subdirs_without_exposing_parent_or_host_home() {
+        if landlock_abi_version() < 1 {
+            return;
+        }
+        let root = mk_tmp("declared-subdirs");
+        let work = root.join("work");
+        let scratch = root.join("scratch");
+        let fake_home = root.join("fake-home");
+        let sdk_ro = fake_home.join(".sdk-ro");
+        let cache_rw = fake_home.join(".cache-rw");
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&scratch).unwrap();
+        fs::create_dir_all(&sdk_ro).unwrap();
+        fs::create_dir_all(&cache_rw).unwrap();
+        fs::write(fake_home.join("secret.txt"), "private").unwrap();
+        fs::write(sdk_ro.join("tool.dat"), "sdk-v1").unwrap();
+
+        let policy = SandboxPolicy {
+            mode: SandboxMode::Strict,
+            net: SandboxNet::Deny,
+            pass_env: Vec::new(),
+            extra_ro: vec![sdk_ro.clone(), PathBuf::new()],
+            extra_rw: vec![cache_rw.clone(), PathBuf::new()],
+        };
+        let explicit = vec![
+            ("SDK_ROOT".to_string(), sdk_ro.to_string_lossy().into_owned()),
+            ("CACHE_DIR".to_string(), cache_rw.to_string_lossy().into_owned()),
+        ];
+        let ctx = SandboxContext {
+            workdir: &work,
+            writable: true,
+            scratch_root: &scratch,
+            command_prog: "/bin/sh",
+            path_prefixes: &[],
+            link_dep_targets: &[],
+            shim_dir: None,
+            daemon_sock: None,
+        };
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "test \"$(cat \"$SDK_ROOT/tool.dat\")\" = sdk-v1 && \
+             ! touch \"$SDK_ROOT/mutate\" 2>/dev/null && \
+             echo ok > \"$CACHE_DIR/out.txt\" && \
+             ! cat \"$1\" >/dev/null 2>&1 && \
+             if [ -n \"$2\" ] && ls \"$2\" >/dev/null 2>&1; then exit 22; fi",
+            "_",
+            &fake_home.join("secret.txt").to_string_lossy(),
+            &env::var("HOME").unwrap_or_default(),
+        ])
+        .current_dir(&work)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let guard = apply(&policy, &ctx, &mut cmd, &explicit).unwrap();
+        let out = cmd.output().unwrap();
+        drop(guard);
+        assert!(
+            out.status.success(),
+            "declared subdir policy failed (code={:?}, stderr={})",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(fs::read_to_string(cache_rw.join("out.txt")).unwrap().trim(), "ok");
 
         let _ = fs::remove_dir_all(&root);
     }

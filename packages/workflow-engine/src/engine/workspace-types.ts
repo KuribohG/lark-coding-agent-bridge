@@ -67,6 +67,18 @@ export interface WorkspaceChecks {
   tap?: WorkspaceTapReport;
 }
 
+export type WorkspaceTapSandboxMode = 'off' | 'env' | 'strict';
+export type WorkspaceTapSandboxNet = 'deny' | 'allow';
+
+export interface WorkspaceTapTraceDrift {
+  run1_only_reads?: string[];
+  run2_only_reads?: string[];
+  run1_only_dirs?: string[];
+  run2_only_dirs?: string[];
+  run1_only_missing?: string[];
+  run2_only_missing?: string[];
+}
+
 /**
  * `giv tap` execution settings (requires `isolation: "giv"` workspaces).
  * Runs `giv tap run` against immutable `giv` snapshots via the workflow's `givd` daemon,
@@ -89,13 +101,19 @@ export interface WorkspaceTapConfig {
   buildDir?: string;
   /** Disable Constructive Trace cache (`--no-cache`). */
   noCache?: boolean;
+  /** Zero-sudo execution sandbox mode (`"off"` | `"env"` | `"strict"`; `--sandbox`). */
+  sandbox?: WorkspaceTapSandboxMode;
+  /** Network policy inside `sandbox: "strict"` (`"deny"` | `"allow"`; `--sandbox-net`). */
+  sandboxNet?: WorkspaceTapSandboxNet;
+  /** Run cache-missed hermetic targets twice on the same tree to catch Constructive Trace drift (`--verify-determinism`). */
+  verifyDeterminism?: boolean;
   /** Timeout per `giv tap run` invocation in ms (100ms–4h, default 5min). */
   timeoutMs?: number;
 }
 
 export interface WorkspaceTapTargetResult {
   name: string;
-  status: 'cached_pass' | 'pass' | 'flaky_pass' | 'fail' | 'build_failed' | string;
+  status: 'cached_pass' | 'pass' | 'flaky_pass' | 'fail' | 'build_failed' | 'nondeterministic' | string;
   cached: boolean;
   flaky: boolean;
   attempts: number;
@@ -104,6 +122,7 @@ export interface WorkspaceTapTargetResult {
   mode: string;
   input_digest?: string;
   trace_counts?: { read_files?: number; listed_dirs?: number; missing_paths?: number; truncated?: boolean };
+  trace_drift?: WorkspaceTapTraceDrift;
   stderr_tail?: string;
   stdout_tail?: string;
 }
