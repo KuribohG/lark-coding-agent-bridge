@@ -1588,6 +1588,57 @@ reasons = {c["prune_reason"] for c in w["culprits"]}
 assert "cluster_culprit_verified" in reasons, f"expected clustered culprit reuse across sibling targets: {w}"
 ' <<<"$T23_WATCH"
 
+# 7) Non-hermetic target (`hermetic = false`): never writes pass/fail traces, never pruned (even with stale traces), always affected
+cat > "$TMP/tap23-nonherm.toml" <<'EOF'
+[defaults]
+jobs = 2
+
+[[target]]
+name = "t_alpha"
+cmd = ["python3", "-S", "-c", "import sys; sys.path.insert(0, 'lib'); import alpha; assert alpha.val() == 10"]
+hermetic = false
+
+[[target]]
+name = "t_nonherm"
+cmd = ["python3", "-S", "-c", "import sys; sys.path.insert(0, 'lib'); import alpha; sys.exit(0 if alpha.val() > 0 else 1)"]
+hermetic = false
+EOF
+set +e
+"$GIV" tap run --repo "$TMP/tap23.giv" --config "$TMP/tap23-nonherm.toml" --daemon-socket "$TMP/tap23.sock" --build-dir "$T23_BDIR" --rev main --filter '^t_nonherm$' --json >/dev/null
+T23_NHRC=$?
+set -e
+assert_eq "$T23_NHRC" "1" "non-hermetic target fails on broken alpha"
+python3 -S -c '
+import json, pathlib
+idx = json.loads(pathlib.Path("'"$TMP/tap23.giv/meta/tap-index.json"'").read_text())
+tkeys = sorted(idx.get("targets", {}).keys())
+assert "t_nonherm" not in tkeys, f"non-hermetic target must not record fail trace in tap-index: {tkeys}"
+traces_root = pathlib.Path("'"$TMP/tap23.giv/meta/tap-traces"'")
+if traces_root.exists():
+    for p in traces_root.rglob("*.json"):
+        data = json.loads(p.read_text())
+        assert data.get("target") != "t_nonherm", f"non-hermetic target must not record legacy trace: {p}"
+'
+T23_NHSUSP="$("$GIV" tap suspects --repo "$TMP/tap23.giv" --config "$TMP/tap23-nonherm.toml" --targets t_nonherm --good "$T23_GOOD_OID" --bad main --json)"
+python3 -S -c '
+import sys, json
+s = json.load(sys.stdin)
+assert s["pruned"] is False and s["reason"] == "non_hermetic_target", s
+' <<<"$T23_NHSUSP"
+T23_STALESUSP="$("$GIV" tap suspects --repo "$TMP/tap23.giv" --config "$TMP/tap23-nonherm.toml" --targets t_alpha --good "$T23_GOOD_OID" --bad main --json)"
+python3 -S -c '
+import sys, json
+s = json.load(sys.stdin)
+assert s["pruned"] is False and s["reason"] == "non_hermetic_target", s
+' <<<"$T23_STALESUSP"
+T23_NHAFF="$("$GIV" tap affected --repo "$TMP/tap23.giv" --config "$TMP/tap23-nonherm.toml" --from main --to main --json)"
+python3 -S -c '
+import sys, json
+a = json.load(sys.stdin)
+assert "t_nonherm" in a["affected_targets"] and "t_nonherm" not in a["unaffected_targets"], a
+assert "t_alpha" in a["affected_targets"] and "t_alpha" not in a["unaffected_targets"], a
+' <<<"$T23_NHAFF"
+
 "$GIV" ctl --control "$TMP/tap23.sock" shutdown >/dev/null
 wait "$TAP23_PID" 2>/dev/null || true
 ok "TAP inverted path index (index_cache + affected), [[build]] change gating (explicit + traced + output verify), and Trace dependency pruning + clustering verified"

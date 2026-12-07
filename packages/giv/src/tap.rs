@@ -2610,7 +2610,7 @@ fn execute_single_target(
         }
     };
 
-    let use_trace = target.trace_reads && !no_trace && daemon_sock.is_some();
+    let use_trace = target.hermetic && target.trace_reads && !no_trace && daemon_sock.is_some();
 
     // Fast Constructive Trace cache probe BEFORE acquiring serial lock or creating a workspace!
     // 1. O(1) Inverted-Index delta hit / in-memory TapIndex lookup (0 per-target `read_dir` syscalls)
@@ -2781,7 +2781,7 @@ fn execute_single_target(
             env_vars: env_vars.clone(),
             link_deps: resolved_links.clone(),
             timeout_secs: Some(target.timeout_secs),
-            cache_target: Some(target.name.clone()),
+            cache_target: target.hermetic.then(|| target.name.clone()),
             input_paths: target.inputs.clone(),
             skip_if_cached: false,
             record_obs: target.hermetic,
@@ -2844,7 +2844,7 @@ fn execute_single_target(
         // Record failing trace into TapIndex (with `last_pass: None`) so Trace dependency pruning
         // has BOTH `T_good` and `T_bad` when locating the culprit commit!
         if let (Some(ref tr), Some(td)) = (&r.trace, r.input_digest) {
-            if !tr.truncated {
+            if !tr.truncated && target.hermetic {
                 index_updates.lock().unwrap().targets.push(IndexedTargetTemplate {
                     target: target.name.clone(),
                     extra_fingerprint: Some(extra_fp.clone()),
@@ -2921,6 +2921,54 @@ pub fn run_tap(opts: TapRunOptions) -> io::Result<TapRunReport> {
 // Phase 2: Trace Dependency Pruning (`giv tap suspects`, `giv tap affected`),
 //          Automatic Culprit Bisect (`giv tap bisect`) & Postsubmit Batch Watch (`giv tap watch`)
 // ============================================================================
+
+fn is_build_hermetic(cfg: &TapConfig, bname: &str) -> bool {
+    cfg.build
+        .iter()
+        .find(|b| b.name == bname)
+        .and_then(|b| b.hermetic)
+        .unwrap_or(cfg.defaults.hermetic)
+}
+
+fn is_target_hermetic(
+    cfg: &TapConfig,
+    tname: &str,
+    target_builds: &HashMap<String, Option<String>>,
+) -> bool {
+    let t_herm = if let Some(t) = cfg.target.iter().find(|t| t.name == tname) {
+        t.hermetic.unwrap_or(cfg.defaults.hermetic)
+    } else if let Some(d) = cfg
+        .discover
+        .iter()
+        .find(|d| tname.starts_with(&format!("{}:", d.name)))
+    {
+        d.hermetic.unwrap_or(cfg.defaults.hermetic)
+    } else {
+        cfg.defaults.hermetic
+    };
+    if !t_herm {
+        return false;
+    }
+    if let Some(Some(bname)) = target_builds.get(tname) {
+        if !is_build_hermetic(cfg, bname) {
+            return false;
+        }
+    }
+    true
+}
+
+fn any_non_hermetic(
+    cfg_opt: Option<&TapConfig>,
+    target_names: &[String],
+    target_builds: &HashMap<String, Option<String>>,
+) -> bool {
+    let Some(cfg) = cfg_opt else {
+        return false;
+    };
+    target_names
+        .iter()
+        .any(|t| !is_target_hermetic(cfg, t, target_builds))
+}
 
 fn build_maps_for_config(
     cfg_opt: Option<&TapConfig>,
@@ -3031,6 +3079,18 @@ pub fn run_tap_suspects(opts: TapSuspectsOptions) -> io::Result<SuspectAnalysis>
     let cfg_src = cfg_loaded.as_ref().map(|(_, s)| s.as_str());
     let (target_builds, build_inputs) = build_maps_for_config(cfg_opt, &tap_index, &opts.target_names);
 
+    if any_non_hermetic(cfg_opt, &opts.target_names, &target_builds) {
+        let total_steps = chain.len() - 1;
+        return Ok(SuspectAnalysis {
+            pruned: false,
+            reason: "non_hermetic_target".into(),
+            total_steps,
+            suspects: (1..=total_steps).collect(),
+            skipped_steps: 0,
+            matched_paths: BTreeMap::new(),
+        });
+    }
+
     tap_index::compute_suspects(
         &store,
         &meta,
@@ -3088,31 +3148,53 @@ pub fn run_tap_affected(opts: TapAffectedOptions) -> io::Result<TapAffectedRepor
     let tap_index = TapIndex::load(&repo_dir);
     let inv = InvertedPathIndex::from_index(&tap_index);
 
-    let cfg_src = load_tap_config(&store, &to_tree, opts.config_path.as_deref())
-        .ok()
-        .map(|(_, s)| s);
+    let cfg_loaded = load_tap_config(&store, &to_tree, opts.config_path.as_deref()).ok();
+    let cfg_opt = cfg_loaded.as_ref().map(|(c, _)| c);
+    let cfg_src = cfg_loaded.as_ref().map(|(_, s)| s.as_str());
     let config_changed = cfg_src
-        .as_deref()
         .filter(|s| !s.starts_with('/'))
         .is_some_and(|src| diff.iter().any(|d| d.path.trim_matches('/') == src.trim_matches('/')));
+
+    let all_indexed_targets: Vec<String> = tap_index.targets.keys().cloned().collect();
+    let (target_builds, _) = build_maps_for_config(cfg_opt, &tap_index, &all_indexed_targets);
 
     let aff = inv.affected_for_detailed_diff(&diff, Some(&changed_dirs));
     let mut affected_targets = Vec::new();
     let mut unaffected_targets = Vec::new();
+    let mut seen_targets: BTreeSet<String> = BTreeSet::new();
     for tname in tap_index.targets.keys() {
-        if config_changed || aff.targets.contains(tname) {
+        seen_targets.insert(tname.clone());
+        let non_hermetic = cfg_opt.is_some_and(|cfg| !is_target_hermetic(cfg, tname, &target_builds));
+        if config_changed || non_hermetic || aff.targets.contains(tname) {
             affected_targets.push(tname.clone());
         } else {
             unaffected_targets.push(tname.clone());
         }
     }
+    if let Some(cfg) = cfg_opt {
+        for t in &cfg.target {
+            if !seen_targets.contains(&t.name) && !is_target_hermetic(cfg, &t.name, &target_builds) {
+                affected_targets.push(t.name.clone());
+            }
+        }
+    }
     let mut affected_builds = Vec::new();
     let mut unaffected_builds = Vec::new();
+    let mut seen_builds: BTreeSet<String> = BTreeSet::new();
     for bname in tap_index.builds.keys() {
-        if config_changed || aff.builds.contains(bname) {
+        seen_builds.insert(bname.clone());
+        let non_hermetic = cfg_opt.is_some_and(|cfg| !is_build_hermetic(cfg, bname));
+        if config_changed || non_hermetic || aff.builds.contains(bname) {
             affected_builds.push(bname.clone());
         } else {
             unaffected_builds.push(bname.clone());
+        }
+    }
+    if let Some(cfg) = cfg_opt {
+        for b in &cfg.build {
+            if !seen_builds.contains(&b.name) && !is_build_hermetic(cfg, &b.name) {
+                affected_builds.push(b.name.clone());
+            }
         }
     }
 
@@ -3261,25 +3343,29 @@ fn run_bisect_with_daemon(opts: &TapBisectOptions, daemon: &TapDaemon) -> io::Re
         let cfg_src = cfg_loaded.as_ref().map(|(_, s)| s.as_str());
         let target_list = vec![opts.target_name.clone()];
         let (target_builds, build_inputs) = build_maps_for_config(cfg_opt, &tap_index, &target_list);
-        match tap_index::compute_suspects(
-            &store,
-            &meta,
-            &tap_index,
-            cfg_src,
-            &target_list,
-            &target_builds,
-            &build_inputs,
-            &chain,
-        ) {
-            Ok(an) if an.pruned && !an.suspects.is_empty() => (
-                true,
-                an.suspects.len(),
-                an.skipped_steps,
-                an.reason,
-                an.suspects,
-            ),
-            Ok(an) => (false, an.total_steps, 0, an.reason, Vec::new()),
-            Err(_) => (false, chain.len() - 1, 0, "analysis_error".into(), Vec::new()),
+        if any_non_hermetic(cfg_opt, &target_list, &target_builds) {
+            (false, chain.len() - 1, 0, "non_hermetic_target".to_string(), Vec::new())
+        } else {
+            match tap_index::compute_suspects(
+                &store,
+                &meta,
+                &tap_index,
+                cfg_src,
+                &target_list,
+                &target_builds,
+                &build_inputs,
+                &chain,
+            ) {
+                Ok(an) if an.pruned && !an.suspects.is_empty() => (
+                    true,
+                    an.suspects.len(),
+                    an.skipped_steps,
+                    an.reason,
+                    an.suspects,
+                ),
+                Ok(an) => (false, an.total_steps, 0, an.reason, Vec::new()),
+                Err(_) => (false, chain.len() - 1, 0, "analysis_error".into(), Vec::new()),
+            }
         }
     };
 
@@ -3841,5 +3927,60 @@ stage = "presubmit"
         assert_eq!(cfg.discover.len(), 1);
         assert_eq!(cfg.discover[0].preset.as_deref(), Some("ctest"));
         assert_eq!(cfg.discover[0].stage.as_deref(), Some("presubmit"));
+    }
+
+    #[test]
+    fn non_hermetic_helper_covers_targets_discovers_and_builds() {
+        let raw = r#"
+[defaults]
+hermetic = true
+
+[[build]]
+name = "b_ok"
+cmd = ["true"]
+
+[[build]]
+name = "b_impure"
+cmd = ["true"]
+hermetic = false
+
+[[target]]
+name = "t_ok"
+cmd = ["true"]
+build = "b_ok"
+
+[[target]]
+name = "t_impure"
+cmd = ["true"]
+hermetic = false
+
+[[target]]
+name = "t_via_impure_build"
+cmd = ["true"]
+build = "b_impure"
+
+[[discover]]
+name = "ext"
+cmd = ["true"]
+hermetic = false
+"#;
+        let cfg = parse_tap_config(raw).unwrap();
+        let idx = TapIndex::default();
+        let names = vec![
+            "t_ok".to_string(),
+            "t_impure".to_string(),
+            "t_via_impure_build".to_string(),
+            "ext:case1".to_string(),
+        ];
+        let (target_builds, _) = build_maps_for_config(Some(&cfg), &idx, &names);
+        assert!(is_build_hermetic(&cfg, "b_ok"));
+        assert!(!is_build_hermetic(&cfg, "b_impure"));
+        assert!(is_target_hermetic(&cfg, "t_ok", &target_builds));
+        assert!(!is_target_hermetic(&cfg, "t_impure", &target_builds));
+        assert!(!is_target_hermetic(&cfg, "t_via_impure_build", &target_builds));
+        assert!(!is_target_hermetic(&cfg, "ext:case1", &target_builds));
+        assert!(!any_non_hermetic(Some(&cfg), &["t_ok".to_string()], &target_builds));
+        assert!(any_non_hermetic(Some(&cfg), &["t_ok".to_string(), "t_impure".to_string()], &target_builds));
+        assert!(any_non_hermetic(Some(&cfg), &["t_via_impure_build".to_string()], &target_builds));
     }
 }
