@@ -110,6 +110,7 @@ pub struct ExecOptions {
     pub json_output: bool,
     pub capture_output: bool,
     pub threads: usize,
+    pub sandbox: crate::sandbox::SandboxPolicy,
     pub command: Vec<String>,
 }
 
@@ -618,44 +619,53 @@ pub fn run_exec_result(opts: ExecOptions) -> io::Result<ExecResult> {
     };
     let expanded_cmd: Vec<String> = opts.command.iter().map(|a| expand_ws(a)).collect();
     let mut cmd = Command::new(&expanded_cmd[0]);
-    cmd.args(&expanded_cmd[1..])
-        .current_dir(&run_cwd)
-        .env("GIV_REPO", &repo_dir)
-        .env("GIV_TREE_OID", tree_oid.to_hex())
-        .env("GIV_COMMIT_OID", commit_oid.to_hex())
-        .env("GIV_WS_ROOT", &workdir)
-        .env("GIV_EXEC_MODE", actual_mode);
+    cmd.args(&expanded_cmd[1..]).current_dir(&run_cwd);
+
+    let mut explicit_env: Vec<(String, String)> = vec![
+        ("GIV_REPO".into(), repo_dir.to_string_lossy().into_owned()),
+        ("GIV_TREE_OID".into(), tree_oid.to_hex()),
+        ("GIV_COMMIT_OID".into(), commit_oid.to_hex()),
+        ("GIV_WS_ROOT".into(), workdir_str.clone()),
+        ("GIV_EXEC_MODE".into(), actual_mode.into()),
+    ];
     for (k, v) in &opts.env_vars {
-        cmd.env(k, expand_ws(v));
+        explicit_env.push((k.clone(), expand_ws(v)));
     }
     if let Some(sid) = &snapshot_id {
-        cmd.env("GIV_SNAPSHOT_ID", sid);
+        explicit_env.push(("GIV_SNAPSHOT_ID".into(), sid.clone()));
     }
     let mut path_prefixes: Vec<String> = Vec::new();
+    let mut shim_dir_opt: Option<PathBuf> = None;
     if use_shim {
         let shim_dir = setup_shim_dir(&tmp_root)?;
         let real_git = git_shim::find_real_git();
-        cmd.env("GIV_REAL_GIT", &real_git);
+        explicit_env.push(("GIV_REAL_GIT".into(), real_git.to_string_lossy().into_owned()));
         path_prefixes.push(shim_dir.to_string_lossy().into_owned());
+        shim_dir_opt = Some(shim_dir);
     }
     for bin_dir in &link_bin_dirs {
         path_prefixes.push(bin_dir.to_string_lossy().into_owned());
     }
-    if !path_prefixes.is_empty() {
-        let cur_path = env::var("PATH").unwrap_or_default();
-        let new_path = if cur_path.is_empty() {
-            path_prefixes.join(":")
-        } else {
-            format!("{}:{cur_path}", path_prefixes.join(":"))
-        };
-        cmd.env("PATH", new_path);
-    }
+
+    let link_dep_targets: Vec<PathBuf> = opts.link_deps.iter().map(|(_, p)| p.clone()).collect();
+    let sb_ctx = crate::sandbox::SandboxContext {
+        workdir: &workdir,
+        writable: opts.writable,
+        scratch_root: &tmp_root,
+        command_prog: &expanded_cmd[0],
+        path_prefixes: &path_prefixes,
+        link_dep_targets: &link_dep_targets,
+        shim_dir: shim_dir_opt.as_deref(),
+        daemon_sock: guard.daemon_sock.as_deref(),
+    };
+    let sandbox_guard = crate::sandbox::apply(&opts.sandbox, &sb_ctx, &mut cmd, &explicit_env)?;
 
     let started = Instant::now();
     let capture = opts.json_output || opts.capture_output;
     let (exit_code, stdout_tail, stderr_tail) = if capture {
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = cmd.spawn()?;
+        drop(sandbox_guard);
         if !opts.capture_output {
             EXEC_CHILD_PID.store(child.id() as i32, Ordering::Release);
         }
@@ -711,6 +721,7 @@ pub fn run_exec_result(opts: ExecOptions) -> io::Result<ExecResult> {
         code_out
     } else {
         let mut child = cmd.spawn()?;
+        drop(sandbox_guard);
         EXEC_CHILD_PID.store(child.id() as i32, Ordering::Release);
         let status = child.wait()?;
         EXEC_CHILD_PID.store(0, Ordering::Release);

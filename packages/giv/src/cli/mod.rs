@@ -65,8 +65,8 @@ usage:
     giv export-git --repo <giv-repo> --to-git <git-repo> [--ref <giv-ref>] [--as <git-ref>]
     giv sync-remote --repo <giv-repo> --remote <url> [--ref <giv-ref>] [--remote-ref <git-ref>]
     giv materialize --repo <giv-repo> (--snapshot <sid> | --rev <rev>) [--threads <n>] <dest>
-    giv exec [--repo <giv-repo>|--control <sock>] (--snapshot <sid>|--rev <rev>) [--mode auto|fuse|materialize] [--trace-reads] ... -- <cmd...>
-    giv tap run|list [--repo <giv-repo>] [--snapshot <sid>|--rev <rev>] [--config <path>] [--filter <re>] [--stage <s >] [-j <N>] [--shard i/k] [--no-cache] [--json]
+    giv exec [--repo <giv-repo>|--control <sock>] (--snapshot <sid>|--rev <rev>) [--mode auto|fuse|materialize] [--trace-reads] [--sandbox off|env|strict] [--sandbox-net deny|allow] ... -- <cmd...>
+    giv tap run|list [--repo <giv-repo>] [--snapshot <sid>|--rev <rev>] [--config <path>] [--filter <re>] [--stage <s>] [-j <N>] [--shard i/k] [--sandbox off|env|strict] [--sandbox-net deny|allow] [--verify-determinism] [--no-cache] [--json]
     giv tap affected --from <revA> [--to <revB>] [--repo <giv-repo>] [--config <path>] [--json]
     giv tap suspects --targets <t1,t2,...> (--heads <h0,h1,...> | --good <rev> --bad <rev>) [--repo <giv-repo>] [--config <path>] [--json]
     giv tap bisect --good <rev> --bad <rev> --target <name> [--repo <giv-repo>] [--config <path>] [--no-prune] [--json]

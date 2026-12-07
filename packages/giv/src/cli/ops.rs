@@ -8,6 +8,7 @@ use crate::git_bridge;
 use crate::git_shim;
 use crate::lfs::LfsStore;
 use crate::meta::{self, MetaStore, RepoConfig};
+use crate::sandbox::{SandboxMode, SandboxNet, SandboxPolicy};
 use crate::store::{self, ObjectStore};
 use crate::submodule::SubmoduleRegistry;
 use crate::tap;
@@ -586,6 +587,43 @@ pub(crate) fn cmd_exec(args: &[String]) {
         }
     }
 
+    let sandbox_mode = SandboxMode::parse(get_opt(opt_args, "--sandbox").unwrap_or("off")).unwrap_or_else(|e| die(e));
+    let sandbox_net = SandboxNet::parse(get_opt(opt_args, "--sandbox-net").unwrap_or("deny")).unwrap_or_else(|e| die(e));
+    let collect_multi = |flag: &str| -> Vec<String> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < opt_args.len() {
+            if opt_args[i] == flag {
+                if let Some(v) = opt_args.get(i + 1) {
+                    for part in v.split(',') {
+                        let t = part.trim();
+                        if !t.is_empty() {
+                            out.push(t.to_string());
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+            } else if let Some(v) = opt_args[i].strip_prefix(&format!("{flag}=")) {
+                for part in v.split(',') {
+                    let t = part.trim();
+                    if !t.is_empty() {
+                        out.push(t.to_string());
+                    }
+                }
+            }
+            i += 1;
+        }
+        out
+    };
+    let sandbox = SandboxPolicy {
+        mode: sandbox_mode,
+        net: sandbox_net,
+        pass_env: collect_multi("--sandbox-pass-env"),
+        extra_ro: collect_multi("--sandbox-ro").into_iter().map(PathBuf::from).collect(),
+        extra_rw: collect_multi("--sandbox-rw").into_iter().map(PathBuf::from).collect(),
+    };
+
     let opts = exec::ExecOptions {
         repo_dir,
         snapshot_id: get_opt(opt_args, "--snapshot").map(str::to_string),
@@ -606,6 +644,7 @@ pub(crate) fn cmd_exec(args: &[String]) {
         json_output: has_flag(opt_args, "--json"),
         capture_output: false,
         threads,
+        sandbox,
         command: cmd_args,
     };
 
@@ -699,6 +738,8 @@ pub(crate) fn cmd_tap(args: &[String]) {
             let jobs: Option<usize> = parse_opt_some(rest, "--jobs").or_else(|| parse_opt_some(rest, "-j"));
             let shard = get_opt(rest, "--shard").map(parse_shard_opt);
             let threads: usize = parse_opt(rest, "--threads", 16);
+            let sandbox = get_opt(rest, "--sandbox").map(|s| SandboxMode::parse(s).unwrap_or_else(|e| die(e)));
+            let sandbox_net = get_opt(rest, "--sandbox-net").map(|s| SandboxNet::parse(s).unwrap_or_else(|e| die(e)));
             let opts = tap::TapRunOptions {
                 repo_dir,
                 snapshot_id,
@@ -715,6 +756,9 @@ pub(crate) fn cmd_tap(args: &[String]) {
                 no_trace: has_flag(rest, "--no-trace"),
                 list_only: action == "list",
                 threads,
+                sandbox,
+                sandbox_net,
+                verify_determinism: has_flag(rest, "--verify-determinism"),
             };
             let report = tap::run_tap(opts).unwrap_or_else(|e| die(e));
             if has_flag(rest, "--json") {

@@ -1340,6 +1340,10 @@ pub struct TraceAccumulator {
     pub read_files: HashSet<Vec<u8>>,
     pub listed_dirs: HashSet<Vec<u8>>,
     pub missing_paths: HashSet<Vec<u8>>,
+    /// Paths created inside the workspace during this traced run (used with `removed_paths` to
+    /// filter ephemeral scratch temp files such as Vite `.timestamp-*.mjs` out of `missing_paths`).
+    pub created_paths: HashSet<Vec<u8>>,
+    pub removed_paths: HashSet<Vec<u8>>,
     pub truncated: bool,
 }
 
@@ -1752,6 +1756,8 @@ impl Workspace {
             tr.read_files.clear();
             tr.listed_dirs.clear();
             tr.missing_paths.clear();
+            tr.created_paths.clear();
+            tr.removed_paths.clear();
             tr.truncated = false;
         }
         self.trace_enabled.store(enable, Ordering::Relaxed);
@@ -1805,26 +1811,59 @@ impl Workspace {
         tr.missing_paths.insert(path.to_vec());
     }
 
+    #[inline]
+    pub fn record_created_path(&self, path: &[u8]) {
+        if !self.trace_enabled.load(Ordering::Relaxed) || path.is_empty() || is_trace_ignored_path(path) {
+            return;
+        }
+        let mut tr = self.trace.lock().unwrap();
+        if tr.created_paths.len() < MAX_TRACE_PATHS {
+            tr.created_paths.insert(path.to_vec());
+        }
+    }
+
+    #[inline]
+    pub fn record_removed_path(&self, path: &[u8]) {
+        if !self.trace_enabled.load(Ordering::Relaxed) || path.is_empty() || is_trace_ignored_path(path) {
+            return;
+        }
+        let mut tr = self.trace.lock().unwrap();
+        if tr.created_paths.contains(path) && tr.removed_paths.len() < MAX_TRACE_PATHS {
+            tr.removed_paths.insert(path.to_vec());
+        }
+    }
+
     /// Exports the normalized, repo-tree-filtered FUSE read trace for this workspace:
     /// - `read_files`: only files present in `root` (excludes scratch build artifacts in `upper/`).
     /// - `listed_dirs`: `""` or directories present in `root`.
     /// - `missing_paths`: paths absent from `root` whose immediate parent exists in `root`
-    ///   (eliminates noise from probes inside scratch-created dirs like `target/` or `__pycache__/`).
+    ///   (excludes scratch-created-and-removed ephemeral temp files and probes inside scratch dirs).
     pub fn take_trace(&self, store: &ObjectStore, root: &Oid, reset: bool) -> io::Result<ReadTrace> {
-        let (raw_reads, raw_dirs, raw_missing, truncated) = {
+        let (raw_reads, raw_dirs, raw_missing, raw_ephemeral, truncated) = {
             let mut tr = self.trace.lock().unwrap();
             let out = if reset {
+                let created = std::mem::take(&mut tr.created_paths);
+                let removed = std::mem::take(&mut tr.removed_paths);
+                let ephemeral: HashSet<Vec<u8>> = removed.into_iter().filter(|p| created.contains(p)).collect();
                 (
                     std::mem::take(&mut tr.read_files),
                     std::mem::take(&mut tr.listed_dirs),
                     std::mem::take(&mut tr.missing_paths),
+                    ephemeral,
                     std::mem::replace(&mut tr.truncated, false),
                 )
             } else {
+                let ephemeral: HashSet<Vec<u8>> = tr
+                    .removed_paths
+                    .iter()
+                    .filter(|p| tr.created_paths.contains(*p))
+                    .cloned()
+                    .collect();
                 (
                     tr.read_files.clone(),
                     tr.listed_dirs.clone(),
                     tr.missing_paths.clone(),
+                    ephemeral,
                     tr.truncated,
                 )
             };
@@ -1862,6 +1901,9 @@ impl Workspace {
 
         let mut missing_paths = Vec::new();
         for m in raw_missing {
+            if raw_ephemeral.contains(&m) {
+                continue;
+            }
             if store.lookup_path(root, &m)?.is_some() {
                 continue;
             }

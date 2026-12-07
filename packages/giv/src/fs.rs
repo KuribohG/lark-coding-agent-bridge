@@ -1190,6 +1190,7 @@ impl Mount {
                 .files
                 .put(attr.ino.0, f, true, shared.late_times, &shared.dirty_mtime);
         }
+        ws.record_created_path(&path);
         ws.mark_dirty();
         Ok(attr)
     }
@@ -1230,6 +1231,7 @@ impl Mount {
                     .lock()
                     .unwrap()
                     .orphan(&path, if dir { Orphan::Gone } else { Orphan::Blob(low) });
+                ws.record_removed_path(&path);
                 ws.mark_dirty();
                 Ok(())
             }
@@ -1246,6 +1248,7 @@ impl Mount {
                     if under.is_some() {
                         ws.delete(&mut view, &path)?;
                     }
+                    ws.record_removed_path(&path);
                     ws.mark_dirty();
                     return Ok(());
                 }
@@ -1270,6 +1273,7 @@ impl Mount {
                     .lock()
                     .unwrap()
                     .orphan(&path, kept.map_or(Orphan::Gone, |(_, p)| Orphan::File(p)));
+                ws.record_removed_path(&path);
                 ws.mark_dirty();
                 Ok(())
             }
@@ -1584,6 +1588,7 @@ impl Mount {
             let mut nodes = ws.nodes.lock().unwrap();
             nodes.orphan(&to, Orphan::Gone);
             nodes.rename_tree(&from, &to);
+            ws.record_removed_path(&from);
             ws.mark_dirty();
             return Ok(());
         }
@@ -1660,6 +1665,7 @@ impl Mount {
             nodes.orphan(&to, Orphan::Gone);
         }
         nodes.rename(&from, &to);
+        ws.record_removed_path(&from);
         ws.mark_dirty();
         Ok(())
     }

@@ -1119,6 +1119,7 @@ impl InvertedPathIndex {
         inv
     }
 
+    #[allow(dead_code)]
     pub fn affected_for_diff(&self, diff: &[TreeDiffEntry]) -> AffectedSet {
         self.affected_for_detailed_diff(diff, None)
     }

@@ -19,6 +19,7 @@ mod merge;
 mod meta;
 mod oid;
 mod path_index;
+mod sandbox;
 mod setbase;
 mod store;
 mod submodule;

@@ -20,6 +20,7 @@ use crate::exec::{self, ExecMode, ExecOptions};
 use crate::merge;
 use crate::meta::{self, DiscoverCacheEntry, MetaStore};
 use crate::oid::{ObjKind, Oid};
+use crate::sandbox::{self, SandboxContext, SandboxMode, SandboxNet, SandboxPolicy};
 use crate::store::ObjectStore;
 use crate::tap_index::{
     self, BuildDirStamp, DiffAffectedCache, IndexedBuildEntry, IndexedDiscoverEntry, IndexedTargetTemplate,
@@ -75,6 +76,18 @@ pub struct TapDefaults {
     /// Repo-relative gitignored dependency dirs (e.g. `["node_modules"]`) to symlink from host/base checkout into ephemeral workspaces.
     #[serde(default)]
     pub link_deps: Vec<String>,
+    /// Optional zero-sudo execution sandbox (`"off"` | `"env"` | `"strict"`).
+    #[serde(default)]
+    pub sandbox: SandboxMode,
+    /// Network policy inside `sandbox = "strict"` (`"deny"` | `"allow"`).
+    #[serde(default)]
+    pub sandbox_net: SandboxNet,
+    /// Extra host read-only paths allowed inside `sandbox = "strict"`.
+    #[serde(default)]
+    pub sandbox_ro: Vec<String>,
+    /// Extra host read-write paths allowed inside `sandbox = "strict"`.
+    #[serde(default)]
+    pub sandbox_rw: Vec<String>,
 }
 
 fn default_jobs() -> usize {
@@ -99,6 +112,10 @@ impl Default for TapDefaults {
             watch_env: Vec::new(),
             fingerprint_cmd: Vec::new(),
             link_deps: Vec::new(),
+            sandbox: SandboxMode::Off,
+            sandbox_net: SandboxNet::Deny,
+            sandbox_ro: Vec::new(),
+            sandbox_rw: Vec::new(),
         }
     }
 }
@@ -131,6 +148,14 @@ pub struct TapBuildSpec {
     /// Capture FUSE read trace when `inputs` is empty for zero-config build change gating (default: `defaults.trace_reads`).
     #[serde(default)]
     pub trace_reads: Option<bool>,
+    #[serde(default)]
+    pub sandbox: Option<SandboxMode>,
+    #[serde(default)]
+    pub sandbox_net: Option<SandboxNet>,
+    #[serde(default)]
+    pub sandbox_ro: Vec<String>,
+    #[serde(default)]
+    pub sandbox_rw: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -166,6 +191,14 @@ pub struct TapTargetSpec {
     pub trace_reads: Option<bool>,
     #[serde(default)]
     pub stage: Option<String>,
+    #[serde(default)]
+    pub sandbox: Option<SandboxMode>,
+    #[serde(default)]
+    pub sandbox_net: Option<SandboxNet>,
+    #[serde(default)]
+    pub sandbox_ro: Vec<String>,
+    #[serde(default)]
+    pub sandbox_rw: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -210,6 +243,14 @@ pub struct TapDiscoverSpec {
     pub trace_reads: Option<bool>,
     #[serde(default)]
     pub stage: Option<String>,
+    #[serde(default)]
+    pub sandbox: Option<SandboxMode>,
+    #[serde(default)]
+    pub sandbox_net: Option<SandboxNet>,
+    #[serde(default)]
+    pub sandbox_ro: Vec<String>,
+    #[serde(default)]
+    pub sandbox_rw: Vec<String>,
 }
 
 /// Fully resolved target ready for cache lookup and execution.
@@ -232,6 +273,14 @@ pub struct ResolvedTarget {
     pub writable: bool,
     pub trace_reads: bool,
     pub stage: String,
+    #[serde(default)]
+    pub sandbox: SandboxMode,
+    #[serde(default)]
+    pub sandbox_net: SandboxNet,
+    #[serde(default)]
+    pub sandbox_ro: Vec<String>,
+    #[serde(default)]
+    pub sandbox_rw: Vec<String>,
 }
 
 // ============================================================================
@@ -810,6 +859,8 @@ fn compute_build_extra_fingerprint(
     resolved_links: &[(String, PathBuf)],
     global_fp: &str,
     build_dir: &Path,
+    sandbox_mode: SandboxMode,
+    sandbox_net: SandboxNet,
 ) -> String {
     let mut buf = Vec::with_capacity(512);
     buf.extend_from_slice(b"giv-tap-build-fp-v1\n");
@@ -862,6 +913,13 @@ fn compute_build_extra_fingerprint(
     for out_p in &bspec.outputs {
         buf.extend_from_slice(b"O\0");
         buf.extend_from_slice(out_p.as_bytes());
+        buf.push(b'\n');
+    }
+    if sandbox_mode != SandboxMode::Off {
+        buf.extend_from_slice(b"SB\0");
+        buf.extend_from_slice(sandbox_mode.as_str().as_bytes());
+        buf.push(b':');
+        buf.extend_from_slice(sandbox_net.as_str().as_bytes());
         buf.push(b'\n');
     }
     Oid::hash_git_object(ObjKind::Blob, &buf).to_hex()
@@ -997,6 +1055,8 @@ fn compute_extra_fingerprint(
     global_fp: &str,
     build_dir: &Path,
     repo_dir: &Path,
+    sandbox_mode: SandboxMode,
+    sandbox_net: SandboxNet,
 ) -> io::Result<String> {
     let vars = [
         ("GIV_TAP_BUILD_DIR", build_dir.to_string_lossy()),
@@ -1055,6 +1115,13 @@ fn compute_extra_fingerprint(
         let exp = expand_vars(raw_p, &var_refs);
         hash_fs_path(Path::new(&exp), &mut buf)?;
     }
+    if sandbox_mode != SandboxMode::Off {
+        buf.extend_from_slice(b"SB\0");
+        buf.extend_from_slice(sandbox_mode.as_str().as_bytes());
+        buf.push(b':');
+        buf.extend_from_slice(sandbox_net.as_str().as_bytes());
+        buf.push(b'\n');
+    }
 
     Ok(Oid::hash_git_object(ObjKind::Blob, &buf).to_hex())
 }
@@ -1085,6 +1152,10 @@ fn resolve_static_target(spec: &TapTargetSpec, defaults: &TapDefaults) -> Resolv
         writable: spec.writable.unwrap_or(defaults.writable),
         trace_reads: spec.trace_reads.unwrap_or(defaults.trace_reads),
         stage: spec.stage.clone().unwrap_or_else(|| "all".into()),
+        sandbox: spec.sandbox.unwrap_or(defaults.sandbox),
+        sandbox_net: spec.sandbox_net.unwrap_or(defaults.sandbox_net),
+        sandbox_ro: merge_string_lists(&defaults.sandbox_ro, &spec.sandbox_ro),
+        sandbox_rw: merge_string_lists(&defaults.sandbox_rw, &spec.sandbox_rw),
     }
 }
 
@@ -1110,6 +1181,7 @@ fn run_in_temp_workspace(
     cwd: Option<&str>,
     env_map: &BTreeMap<String, String>,
     link_deps: &[(String, PathBuf)],
+    sandbox: &SandboxPolicy,
     capture_trace: bool,
     timeout_secs: u64,
     threads: usize,
@@ -1234,33 +1306,40 @@ fn run_in_temp_workspace(
     command
         .args(&expanded_cmd[1..])
         .current_dir(&run_cwd)
-        .env("GIV_WS_ROOT", &ws_root)
-        .env("GIV_TAP_BUILD_DIR", build_dir)
-        .env("GIV_REPO", repo_dir)
-        .env("GIV_COMMIT_OID", commit_oid.to_hex())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if !link_bin_dirs.is_empty() {
-        let prefixes: Vec<String> = link_bin_dirs
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
-        let cur_path = env::var("PATH").unwrap_or_default();
-        let new_path = if cur_path.is_empty() {
-            prefixes.join(":")
-        } else {
-            format!("{}:{cur_path}", prefixes.join(":"))
-        };
-        command.env("PATH", new_path);
-    }
+
+    let mut explicit_env: Vec<(String, String)> = vec![
+        ("GIV_WS_ROOT".into(), ws_root_str.clone()),
+        ("GIV_TAP_BUILD_DIR".into(), build_str.clone()),
+        ("GIV_REPO".into(), repo_str.clone()),
+        ("GIV_COMMIT_OID".into(), commit_oid.to_hex()),
+    ];
     if let Some(sid) = snapshot_id {
-        command.env("GIV_SNAPSHOT_ID", sid);
+        explicit_env.push(("GIV_SNAPSHOT_ID".into(), sid.to_string()));
     }
     for (k, v) in env_map {
-        command.env(k, expand_vars(v, &vars));
+        explicit_env.push((k.clone(), expand_vars(v, &vars)));
     }
+    let path_prefixes: Vec<String> = link_bin_dirs
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let link_dep_targets: Vec<PathBuf> = link_deps.iter().map(|(_, p)| p.clone()).collect();
+    let sb_ctx = SandboxContext {
+        workdir: &ws_root,
+        writable: true,
+        scratch_root: &ws_tmp,
+        command_prog: &expanded_cmd[0],
+        path_prefixes: &path_prefixes,
+        link_dep_targets: &link_dep_targets,
+        shim_dir: None,
+        daemon_sock,
+    };
+    let sandbox_guard = sandbox::apply(sandbox, &sb_ctx, &mut command, &explicit_env)?;
 
     let mut child = command.spawn()?;
+    drop(sandbox_guard);
     let mut out_r = child.stdout.take();
     let mut err_r = child.stderr.take();
     let out_t = std::thread::spawn(move || {
@@ -1461,6 +1540,10 @@ fn discover_targets_for_spec(
             writable: disc.writable.unwrap_or(defaults.writable),
             trace_reads: disc.trace_reads.unwrap_or(defaults.trace_reads),
             stage: disc.stage.clone().unwrap_or_else(|| "all".into()),
+            sandbox: disc.sandbox.unwrap_or(defaults.sandbox),
+            sandbox_net: disc.sandbox_net.unwrap_or(defaults.sandbox_net),
+            sandbox_ro: merge_string_lists(&defaults.sandbox_ro, &disc.sandbox_ro),
+            sandbox_rw: merge_string_lists(&defaults.sandbox_rw, &disc.sandbox_rw),
         }
     };
 
@@ -1534,6 +1617,7 @@ fn discover_targets_for_spec(
         disc.cwd.as_deref(),
         &disc_env,
         &resolved_links,
+        &SandboxPolicy::default(),
         can_cache_discover && !use_stable_ws,
         disc.timeout_secs.unwrap_or(defaults.timeout_secs),
         threads,
@@ -1783,6 +1867,14 @@ fn discover_targets_for_spec(
                 if s.stage.is_none() {
                     s.stage = disc.stage.clone();
                 }
+                if s.sandbox.is_none() {
+                    s.sandbox = disc.sandbox;
+                }
+                if s.sandbox_net.is_none() {
+                    s.sandbox_net = disc.sandbox_net;
+                }
+                s.sandbox_ro = merge_string_lists(&disc.sandbox_ro, &s.sandbox_ro);
+                s.sandbox_rw = merge_string_lists(&disc.sandbox_rw, &s.sandbox_rw);
                 for fp in &disc.extra_fingerprints {
                     if !s.extra_fingerprints.contains(fp) {
                         s.extra_fingerprints.push(fp.clone());
@@ -1888,12 +1980,89 @@ pub struct TapRunOptions {
     pub no_trace: bool,
     pub list_only: bool,
     pub threads: usize,
+    /// Optional CLI override for target/build execution sandbox mode.
+    pub sandbox: Option<SandboxMode>,
+    /// Optional CLI override for strict sandbox network policy.
+    pub sandbox_net: Option<SandboxNet>,
+    /// When true, runs each passing traced target twice on the same tree and rejects caching
+    /// if the Constructive Trace drifts outside declared `inputs` (catches random file sampling).
+    pub verify_determinism: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TraceDrift {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run1_only_reads: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run2_only_reads: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run1_only_dirs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run2_only_dirs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run1_only_missing: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run2_only_missing: Vec<String>,
+}
+
+fn path_covered_by_static_inputs(path: &str, static_inputs: &[String]) -> bool {
+    let norm = path.trim().trim_matches('/');
+    for raw in static_inputs {
+        let p = raw.trim().trim_matches('/');
+        if p.is_empty() || p == "." {
+            return true;
+        }
+        if norm == p || norm.starts_with(&format!("{p}/")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn sym_diff_uncovered(a: &[String], b: &[String], static_inputs: &[String]) -> (Vec<String>, Vec<String>) {
+    let sa: BTreeSet<&str> = a
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !path_covered_by_static_inputs(p, static_inputs))
+        .collect();
+    let sb: BTreeSet<&str> = b
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !path_covered_by_static_inputs(p, static_inputs))
+        .collect();
+    let only_a: Vec<String> = sa.difference(&sb).map(|s| (*s).to_string()).collect();
+    let only_b: Vec<String> = sb.difference(&sa).map(|s| (*s).to_string()).collect();
+    (only_a, only_b)
+}
+
+/// Compares two FUSE traces captured on the exact same tree, ignoring paths already covered by
+/// declared Merkle `static_inputs`. Returns `Some(TraceDrift)` when uncovered read/dir/missing sets differ.
+fn compute_uncovered_trace_drift(
+    static_inputs: &[String],
+    t1: &ReadTrace,
+    t2: &ReadTrace,
+) -> Option<TraceDrift> {
+    let (r1, r2) = sym_diff_uncovered(&t1.read_files, &t2.read_files, static_inputs);
+    let (d1, d2) = sym_diff_uncovered(&t1.listed_dirs, &t2.listed_dirs, static_inputs);
+    let (m1, m2) = sym_diff_uncovered(&t1.missing_paths, &t2.missing_paths, static_inputs);
+    if r1.is_empty() && r2.is_empty() && d1.is_empty() && d2.is_empty() && m1.is_empty() && m2.is_empty() {
+        None
+    } else {
+        Some(TraceDrift {
+            run1_only_reads: r1,
+            run2_only_reads: r2,
+            run1_only_dirs: d1,
+            run2_only_dirs: d2,
+            run1_only_missing: m1,
+            run2_only_missing: m2,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TargetRunResult {
     pub name: String,
-    /// `"cached_pass"` | `"pass"` | `"flaky_pass"` | `"fail"` | `"build_failed"`
+    /// `"cached_pass"` | `"pass"` | `"flaky_pass"` | `"fail"` | `"build_failed"` | `"nondeterministic"`
     pub status: String,
     pub cached: bool,
     pub flaky: bool,
@@ -1905,6 +2074,8 @@ pub struct TargetRunResult {
     pub input_digest: Option<Oid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trace_counts: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_drift: Option<TraceDrift>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stderr_tail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2046,6 +2217,7 @@ fn run_tap_with_daemon(opts: &TapRunOptions, daemon: &TapDaemon) -> io::Result<T
             None,
             &BTreeMap::new(),
             &default_links,
+            &SandboxPolicy::default(),
             false,
             60,
             opts.threads,
@@ -2122,8 +2294,39 @@ fn run_tap_with_daemon(opts: &TapRunOptions, daemon: &TapDaemon) -> io::Result<T
             );
             let b_hermetic = bspec.hermetic.unwrap_or(cfg.defaults.hermetic);
             let b_trace_reads = bspec.trace_reads.unwrap_or(cfg.defaults.trace_reads);
-            let b_extra_fp =
-                compute_build_extra_fingerprint(bspec, &cfg.defaults, &b_links, &global_fp, &build_dir);
+            let b_sb_mode = opts.sandbox.unwrap_or(bspec.sandbox.unwrap_or(cfg.defaults.sandbox));
+            let b_sb_net = opts
+                .sandbox_net
+                .unwrap_or(bspec.sandbox_net.unwrap_or(cfg.defaults.sandbox_net));
+            let b_extra_fp = compute_build_extra_fingerprint(
+                bspec,
+                &cfg.defaults,
+                &b_links,
+                &global_fp,
+                &build_dir,
+                b_sb_mode,
+                b_sb_net,
+            );
+            let mut b_pass_env = cfg.defaults.watch_env.clone();
+            b_pass_env.extend(bspec.watch_env.iter().cloned());
+            b_pass_env.sort();
+            b_pass_env.dedup();
+            let b_extra_ro: Vec<PathBuf> = merge_string_lists(&cfg.defaults.sandbox_ro, &bspec.sandbox_ro)
+                .iter()
+                .map(|p| PathBuf::from(expand_vars(p, &bvars)))
+                .collect();
+            let mut b_extra_rw: Vec<PathBuf> = merge_string_lists(&cfg.defaults.sandbox_rw, &bspec.sandbox_rw)
+                .iter()
+                .map(|p| PathBuf::from(expand_vars(p, &bvars)))
+                .collect();
+            b_extra_rw.push(build_dir.clone());
+            let b_sandbox = SandboxPolicy {
+                mode: b_sb_mode,
+                net: b_sb_net,
+                pass_env: b_pass_env,
+                extra_ro: b_extra_ro,
+                extra_rw: b_extra_rw,
+            };
 
             // [[build]] Change Gating: skip build when active build-dir stamp + inputs/trace + outputs match!
             if b_hermetic && !opts.no_cache {
@@ -2190,6 +2393,7 @@ fn run_tap_with_daemon(opts: &TapRunOptions, daemon: &TapDaemon) -> io::Result<T
                 bspec.cwd.as_deref(),
                 &bspec.env,
                 &b_links,
+                &b_sandbox,
                 capture_build_trace,
                 bspec.timeout_secs.unwrap_or(cfg.defaults.timeout_secs),
                 opts.threads,
@@ -2361,6 +2565,10 @@ fn run_tap_with_daemon(opts: &TapRunOptions, daemon: &TapDaemon) -> io::Result<T
                     writable: true,
                     trace_reads: false,
                     stage: disc.stage.clone().unwrap_or_else(|| "all".into()),
+                    sandbox: SandboxMode::Off,
+                    sandbox_net: SandboxNet::Deny,
+                    sandbox_ro: Vec::new(),
+                    sandbox_rw: Vec::new(),
                 });
                 let _ = msg;
                 continue;
@@ -2432,6 +2640,7 @@ fn run_tap_with_daemon(opts: &TapRunOptions, daemon: &TapDaemon) -> io::Result<T
                 mode: "list".into(),
                 input_digest: None,
                 trace_counts: None,
+                trace_drift: None,
                 stderr_tail: None,
                 stdout_tail: None,
             })
@@ -2503,6 +2712,9 @@ fn run_tap_with_daemon(opts: &TapRunOptions, daemon: &TapDaemon) -> io::Result<T
                     opts.mode,
                     opts.no_cache,
                     opts.no_trace,
+                    opts.sandbox,
+                    opts.sandbox_net,
+                    opts.verify_determinism,
                     opts.threads,
                     &s_lock,
                 );
@@ -2526,7 +2738,10 @@ fn run_tap_with_daemon(opts: &TapRunOptions, daemon: &TapDaemon) -> io::Result<T
     let total = targets.len();
     let cached = targets.iter().filter(|r| r.cached).count();
     let flaky = targets.iter().filter(|r| r.flaky).count();
-    let failed = targets.iter().filter(|r| r.status == "fail" || r.status == "build_failed").count();
+    let failed = targets
+        .iter()
+        .filter(|r| r.status == "fail" || r.status == "build_failed" || r.status == "nondeterministic")
+        .count();
     let passed = total - failed;
 
     Ok(TapRunReport {
@@ -2567,6 +2782,9 @@ fn execute_single_target(
     mode: ExecMode,
     no_cache: bool,
     no_trace: bool,
+    sandbox_override: Option<SandboxMode>,
+    sandbox_net_override: Option<SandboxNet>,
+    verify_determinism: bool,
     threads: usize,
     serial_lock: &Mutex<()>,
 ) -> TargetRunResult {
@@ -2583,14 +2801,25 @@ fn execute_single_target(
                 mode: "build".into(),
                 input_digest: None,
                 trace_counts: None,
+                trace_drift: None,
                 stderr_tail: Some(msg.clone()),
                 stdout_tail: None,
             };
         }
     }
 
+    let sb_mode = sandbox_override.unwrap_or(target.sandbox);
+    let sb_net = sandbox_net_override.unwrap_or(target.sandbox_net);
     let resolved_links = resolve_link_deps(base_git_dir, &target.link_deps);
-    let extra_fp = match compute_extra_fingerprint(target, &resolved_links, global_fp, build_dir, repo_dir) {
+    let extra_fp = match compute_extra_fingerprint(
+        target,
+        &resolved_links,
+        global_fp,
+        build_dir,
+        repo_dir,
+        sb_mode,
+        sb_net,
+    ) {
         Ok(fp) => fp,
         Err(e) => {
             return TargetRunResult {
@@ -2604,6 +2833,7 @@ fn execute_single_target(
                 mode: "fingerprint".into(),
                 input_digest: None,
                 trace_counts: None,
+                trace_drift: None,
                 stderr_tail: Some(format!("fingerprint error: {e}")),
                 stdout_tail: None,
             };
@@ -2615,7 +2845,7 @@ fn execute_single_target(
     // Fast Constructive Trace cache probe BEFORE acquiring serial lock or creating a workspace!
     // 1. O(1) Inverted-Index delta hit / in-memory TapIndex lookup (0 per-target `read_dir` syscalls)
     // 2. Fallback to legacy per-target `meta/tap-traces/` directory (backfilling into TapIndex on hit)
-    if target.hermetic && !no_cache {
+    if target.hermetic && !no_cache && !verify_determinism {
         if use_trace {
             if let Ok(Some((hit_obs, tmpl, hit_mode))) =
                 tap_index.lookup_target(store, tree_oid, &target.name, &extra_fp, Some(diff_cache))
@@ -2658,6 +2888,7 @@ fn execute_single_target(
                         "listed_dirs": tmpl.listed_dirs.len(),
                         "missing_paths": tmpl.missing_paths.len(),
                     })),
+                    trace_drift: None,
                     stderr_tail: None,
                     stdout_tail: None,
                 };
@@ -2696,6 +2927,7 @@ fn execute_single_target(
                         "listed_dirs": tmpl.listed_dirs.len(),
                         "missing_paths": tmpl.missing_paths.len(),
                     })),
+                    trace_drift: None,
                     stderr_tail: None,
                     stdout_tail: None,
                 };
@@ -2727,6 +2959,7 @@ fn execute_single_target(
                     mode: "cache".into(),
                     input_digest: Some(key),
                     trace_counts: None,
+                    trace_drift: None,
                     stderr_tail: None,
                     stdout_tail: None,
                 };
@@ -2751,20 +2984,45 @@ fn execute_single_target(
         env_vars.push((k.clone(), expand_vars(v, &static_vars)));
     }
 
+    let mut sandbox_ro: Vec<PathBuf> = target
+        .sandbox_ro
+        .iter()
+        .map(|p| PathBuf::from(expand_vars(p, &static_vars)))
+        .collect();
+    // Explicitly fingerprinted external files and build_dir artifacts are declared read-only inputs.
+    for fp in &target.extra_fingerprints {
+        sandbox_ro.push(PathBuf::from(expand_vars(fp, &static_vars)));
+    }
+    if build_dir.exists() {
+        sandbox_ro.push(build_dir.to_path_buf());
+    }
+    let sandbox_rw: Vec<PathBuf> = target
+        .sandbox_rw
+        .iter()
+        .map(|p| PathBuf::from(expand_vars(p, &static_vars)))
+        .collect();
+    let sandbox_policy = SandboxPolicy {
+        mode: sb_mode,
+        net: sb_net,
+        pass_env: target.watch_env.clone(),
+        extra_ro: sandbox_ro,
+        extra_rw: sandbox_rw,
+    };
+
+    let defer_record_for_det = verify_determinism && target.hermetic && use_trace;
     let max_attempts = target.retries + 1;
     let mut total_ms = 0u64;
     let mut last_res: Option<exec::ExecResult> = None;
     let mut last_err: Option<String> = None;
 
-    for attempt in 1..=max_attempts {
+    let build_exec_opts = |record: bool| -> ExecOptions {
         let cmd_expanded: Vec<String> = target
             .cmd
             .iter()
             .map(|a| expand_vars(a, &static_vars))
             .collect();
         let cwd_expanded = target.cwd.as_deref().map(|c| expand_vars(c, &static_vars));
-
-        let exec_opts = ExecOptions {
+        ExecOptions {
             repo_dir: repo_dir.to_path_buf(),
             snapshot_id: snapshot_id.map(str::to_string),
             rev: if snapshot_id.is_none() {
@@ -2781,15 +3039,20 @@ fn execute_single_target(
             env_vars: env_vars.clone(),
             link_deps: resolved_links.clone(),
             timeout_secs: Some(target.timeout_secs),
-            cache_target: target.hermetic.then(|| target.name.clone()),
+            cache_target: record.then(|| target.name.clone()),
             input_paths: target.inputs.clone(),
             skip_if_cached: false,
-            record_obs: target.hermetic,
+            record_obs: record,
             json_output: false,
             capture_output: true,
             threads,
+            sandbox: sandbox_policy.clone(),
             command: cmd_expanded,
-        };
+        }
+    };
+
+    for attempt in 1..=max_attempts {
+        let exec_opts = build_exec_opts(target.hermetic && !defer_record_for_det);
         match exec::run_exec_result(exec_opts) {
             Ok(res) => {
                 total_ms += res.duration_ms;
@@ -2798,7 +3061,158 @@ fn execute_single_target(
                 if ok {
                     let flaky = attempt > 1;
                     let r = last_res.unwrap();
-                    if let (Some(ref tr), Some(td)) = (&r.trace, r.input_digest) {
+                    if defer_record_for_det {
+                        // Second independent run on the exact same tree to detect random file sampling / trace drift!
+                        let r2 = match exec::run_exec_result(build_exec_opts(false)) {
+                            Ok(res2) => res2,
+                            Err(e) => {
+                                return TargetRunResult {
+                                    name: target.name.clone(),
+                                    status: "nondeterministic".into(),
+                                    cached: false,
+                                    flaky: true,
+                                    attempts: attempt + 1,
+                                    exit_code: 1,
+                                    duration_ms: total_ms,
+                                    mode: r.mode,
+                                    input_digest: None,
+                                    trace_counts: trace_counts_json(r.trace.as_ref()),
+                                    trace_drift: None,
+                                    stderr_tail: Some(format!(
+                                        "verify-determinism: run #2 execution error after run #1 passed: {e}"
+                                    )),
+                                    stdout_tail: None,
+                                };
+                            }
+                        };
+                        total_ms += r2.duration_ms;
+                        if r2.exit_code != 0 {
+                            return TargetRunResult {
+                                name: target.name.clone(),
+                                status: "nondeterministic".into(),
+                                cached: false,
+                                flaky: true,
+                                attempts: attempt + 1,
+                                exit_code: r2.exit_code,
+                                duration_ms: total_ms,
+                                mode: r2.mode,
+                                input_digest: None,
+                                trace_counts: trace_counts_json(r.trace.as_ref()),
+                                trace_drift: None,
+                                stderr_tail: Some(format!(
+                                    "verify-determinism: run #1 passed but run #2 failed (exit {}): {}",
+                                    r2.exit_code,
+                                    r2.stderr_tail.as_deref().unwrap_or("").trim()
+                                )),
+                                stdout_tail: r2.stdout_tail,
+                            };
+                        }
+                        if let (Some(tr1), Some(tr2)) = (&r.trace, &r2.trace) {
+                            if !tr1.truncated && !tr2.truncated {
+                                if let Some(drift) = compute_uncovered_trace_drift(&r.input_paths, tr1, tr2) {
+                                    let msg = format!(
+                                        "verify-determinism: Constructive Trace drifted across two identical runs on the same tree (run1_only_reads={:?}, run2_only_reads={:?}, run1_only_dirs={:?}, run2_only_dirs={:?}, run1_only_missing={:?}, run2_only_missing={:?}). Fix the RNG seed, declare the sampled subtree in `inputs = [...]`, or set `hermetic = false`.",
+                                        drift.run1_only_reads,
+                                        drift.run2_only_reads,
+                                        drift.run1_only_dirs,
+                                        drift.run2_only_dirs,
+                                        drift.run1_only_missing,
+                                        drift.run2_only_missing,
+                                    );
+                                    return TargetRunResult {
+                                        name: target.name.clone(),
+                                        status: "nondeterministic".into(),
+                                        cached: false,
+                                        flaky: false,
+                                        attempts: attempt + 1,
+                                        exit_code: 1,
+                                        duration_ms: total_ms,
+                                        mode: r.mode,
+                                        input_digest: None,
+                                        trace_counts: trace_counts_json(r.trace.as_ref()),
+                                        trace_drift: Some(drift),
+                                        stderr_tail: Some(msg),
+                                        stdout_tail: None,
+                                    };
+                                }
+                                // Verified deterministic! Persist Constructive Trace template + observation now.
+                                if let Ok(td) = meta::compute_trace_digest(
+                                    store,
+                                    tree_oid,
+                                    &target.name,
+                                    Some(&extra_fp),
+                                    &r.input_paths,
+                                    &tr1.read_files,
+                                    &tr1.listed_dirs,
+                                    &tr1.missing_paths,
+                                ) {
+                                    let ts = meta::now_unix();
+                                    let ts_ms = meta::now_unix_ms();
+                                    let tmpl = meta::TraceTemplate {
+                                        target: target.name.clone(),
+                                        extra_fingerprint: Some(extra_fp.clone()),
+                                        static_inputs: r.input_paths.clone(),
+                                        read_files: tr1.read_files.clone(),
+                                        listed_dirs: tr1.listed_dirs.clone(),
+                                        missing_paths: tr1.missing_paths.clone(),
+                                        trace_digest: td,
+                                        recorded_at: ts,
+                                    };
+                                    let _ = meta.record_trace_template(&tmpl);
+                                    let obs = meta::Observation {
+                                        id: meta::make_obs_id(tree_oid, &target.name),
+                                        tree_oid: *tree_oid,
+                                        input_digest: Some(td),
+                                        input_paths: r.input_paths.clone(),
+                                        snapshot_id: snapshot_id.map(str::to_string),
+                                        change_id: None,
+                                        target: target.name.clone(),
+                                        status: "pass".into(),
+                                        duration_ms: r.duration_ms,
+                                        recorded_at: ts,
+                                        recorded_at_ms: ts_ms,
+                                        meta: json!({
+                                            "exit_code": 0,
+                                            "mode": r.mode,
+                                            "verified_determinism": true,
+                                        }),
+                                    };
+                                    let saved_obs = meta.record_observation(obs).ok();
+                                    index_updates.lock().unwrap().targets.push(IndexedTargetTemplate {
+                                        target: target.name.clone(),
+                                        extra_fingerprint: Some(extra_fp.clone()),
+                                        static_inputs: r.input_paths.clone(),
+                                        read_files: tr1.read_files.clone(),
+                                        listed_dirs: tr1.listed_dirs.clone(),
+                                        missing_paths: tr1.missing_paths.clone(),
+                                        trace_digest: td,
+                                        verified_tree_oid: Some(*tree_oid),
+                                        last_status: "pass".into(),
+                                        last_pass: saved_obs,
+                                        last_duration_ms: r.duration_ms,
+                                        build_name: target.build.clone(),
+                                        recorded_at: ts,
+                                        recorded_at_ms: ts_ms,
+                                    });
+                                    return TargetRunResult {
+                                        name: target.name.clone(),
+                                        status: if flaky { "flaky_pass".into() } else { "pass".into() },
+                                        cached: false,
+                                        flaky,
+                                        attempts: attempt + 1,
+                                        exit_code: 0,
+                                        duration_ms: total_ms,
+                                        mode: r.mode,
+                                        input_digest: Some(td),
+                                        trace_counts: trace_counts_json(r.trace.as_ref()),
+                                        trace_drift: None,
+                                        stderr_tail: None,
+                                        stdout_tail: None,
+                                    };
+                                }
+                            }
+                        }
+                    } else if let (Some(ref tr), Some(td)) = (&r.trace, r.input_digest) {
                         if !tr.truncated && target.hermetic {
                             index_updates.lock().unwrap().targets.push(IndexedTargetTemplate {
                                 target: target.name.clone(),
@@ -2823,12 +3237,13 @@ fn execute_single_target(
                         status: if flaky { "flaky_pass".into() } else { "pass".into() },
                         cached: false,
                         flaky,
-                        attempts: attempt,
+                        attempts: if defer_record_for_det { attempt + 1 } else { attempt },
                         exit_code: 0,
                         duration_ms: total_ms,
                         mode: r.mode,
                         input_digest: r.input_digest,
                         trace_counts: trace_counts_json(r.trace.as_ref()),
+                        trace_drift: None,
                         stderr_tail: None,
                         stdout_tail: None,
                     };
@@ -2844,7 +3259,7 @@ fn execute_single_target(
         // Record failing trace into TapIndex (with `last_pass: None`) so Trace dependency pruning
         // has BOTH `T_good` and `T_bad` when locating the culprit commit!
         if let (Some(ref tr), Some(td)) = (&r.trace, r.input_digest) {
-            if !tr.truncated && target.hermetic {
+            if !tr.truncated && target.hermetic && !defer_record_for_det {
                 index_updates.lock().unwrap().targets.push(IndexedTargetTemplate {
                     target: target.name.clone(),
                     extra_fingerprint: Some(extra_fp.clone()),
@@ -2874,6 +3289,7 @@ fn execute_single_target(
             mode: r.mode,
             input_digest: r.input_digest,
             trace_counts: trace_counts_json(r.trace.as_ref()),
+            trace_drift: None,
             stderr_tail: r.stderr_tail,
             stdout_tail: r.stdout_tail,
         }
@@ -2889,6 +3305,7 @@ fn execute_single_target(
             mode: "error".into(),
             input_digest: None,
             trace_counts: None,
+            trace_drift: None,
             stderr_tail: last_err,
             stdout_tail: None,
         }
@@ -3396,6 +3813,9 @@ fn run_bisect_with_daemon(opts: &TapBisectOptions, daemon: &TapDaemon) -> io::Re
             no_trace: false,
             list_only: false,
             threads: opts.threads,
+            sandbox: None,
+            sandbox_net: None,
+            verify_determinism: false,
         };
         let rep = run_tap_with_daemon(&run_opts, daemon)?;
         let (st, cached, dur) = match rep.targets.first() {
@@ -3584,6 +4004,9 @@ pub fn run_tap_watch(opts: TapWatchOptions) -> io::Result<Option<TapWatchTick>> 
             no_trace: false,
             list_only: false,
             threads: opts.threads,
+            sandbox: None,
+            sandbox_net: None,
+            verify_determinism: false,
         };
         if let Some(sock) = daemon.socket() {
             let _ = rpc_call(sock, &json!({ "op": "refresh" }));
@@ -3648,6 +4071,9 @@ pub fn run_tap_watch(opts: TapWatchOptions) -> io::Result<Option<TapWatchTick>> 
                         no_trace: false,
                         list_only: false,
                         threads: opts.threads,
+                        sandbox: None,
+                        sandbox_net: None,
+                        verify_determinism: false,
                     };
                     let rep = run_tap_with_daemon(&ro, &daemon)?;
                     let (st, cached, dur) = match rep.targets.first() {
@@ -3843,6 +4269,7 @@ pub fn print_human_report(rep: &TapRunReport) {
             "flaky_pass" => "FLAKY ",
             "listed" => "TARGET",
             "build_failed" => "BFAIL ",
+            "nondeterministic" => "NONDET",
             _ => "FAIL  ",
         };
         let extra = match &t.trace_counts {
@@ -3855,7 +4282,7 @@ pub fn print_human_report(rep: &TapRunReport) {
             None => String::new(),
         };
         println!("  [{tag}] {:36} {:>6} ms{extra}", t.name, t.duration_ms);
-        if t.status == "fail" || t.status == "build_failed" {
+        if t.status == "fail" || t.status == "build_failed" || t.status == "nondeterministic" {
             if let Some(ref err) = t.stderr_tail {
                 for line in err.lines().rev().take(8).collect::<Vec<_>>().into_iter().rev() {
                     println!("           | {line}");
@@ -3982,5 +4409,62 @@ hermetic = false
         assert!(!any_non_hermetic(Some(&cfg), &["t_ok".to_string()], &target_builds));
         assert!(any_non_hermetic(Some(&cfg), &["t_ok".to_string(), "t_impure".to_string()], &target_builds));
         assert!(any_non_hermetic(Some(&cfg), &["t_via_impure_build".to_string()], &target_builds));
+    }
+
+    #[test]
+    fn toml_sandbox_config_and_trace_drift_detection() {
+        let raw = r#"
+[defaults]
+sandbox = "strict"
+sandbox_net = "deny"
+sandbox_ro = ["/opt/shared"]
+
+[[build]]
+name = "b1"
+cmd = ["true"]
+sandbox = "env"
+
+[[target]]
+name = "t1"
+cmd = ["true"]
+sandbox_ro = ["/opt/extra"]
+sandbox_rw = ["/tmp/custom"]
+
+[[target]]
+name = "t_net"
+cmd = ["true"]
+sandbox_net = "allow"
+"#;
+        let cfg = parse_tap_config(raw).unwrap();
+        assert_eq!(cfg.defaults.sandbox, SandboxMode::Strict);
+        assert_eq!(cfg.defaults.sandbox_net, SandboxNet::Deny);
+        assert_eq!(cfg.build[0].sandbox, Some(SandboxMode::Env));
+        let r1 = resolve_static_target(&cfg.target[0], &cfg.defaults);
+        assert_eq!(r1.sandbox, SandboxMode::Strict);
+        assert_eq!(r1.sandbox_net, SandboxNet::Deny);
+        assert_eq!(r1.sandbox_ro, vec!["/opt/shared", "/opt/extra"]);
+        assert_eq!(r1.sandbox_rw, vec!["/tmp/custom"]);
+        let r2 = resolve_static_target(&cfg.target[1], &cfg.defaults);
+        assert_eq!(r2.sandbox_net, SandboxNet::Allow);
+
+        // Trace drift checks: catches random sampling outside `inputs`, ignores drift covered by `inputs`.
+        let t1 = ReadTrace {
+            read_files: vec!["src/runner.py".into(), "cases/c1.json".into()],
+            listed_dirs: vec!["cases".into()],
+            missing_paths: vec![],
+            truncated: false,
+        };
+        let t2 = ReadTrace {
+            read_files: vec!["src/runner.py".into(), "cases/c2.json".into()],
+            listed_dirs: vec!["cases".into()],
+            missing_paths: vec![],
+            truncated: false,
+        };
+        assert!(compute_uncovered_trace_drift(&[], &t1, &t1).is_none());
+        let drift = compute_uncovered_trace_drift(&[], &t1, &t2).expect("must catch uncovered drift");
+        assert_eq!(drift.run1_only_reads, vec!["cases/c1.json"]);
+        assert_eq!(drift.run2_only_reads, vec!["cases/c2.json"]);
+        // Once `cases` is declared as a Merkle static input, random sampling within `cases/` is sound!
+        assert!(compute_uncovered_trace_drift(&["cases".into()], &t1, &t2).is_none());
     }
 }

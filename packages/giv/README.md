@@ -23,7 +23,8 @@ packages/giv/src/
 ├── fs.rs              # FUSE3 server (writeback cache, lower dir rename, hard links, sparse views, virtual `.giv/` browser)
 ├── git_bridge.rs      # Bidirectional Git packfile import/export, tag import, remote mirror sync
 ├── exec.rs            # Hermetic execution over immutable `snap_id` (`daemon`/`fuse`/`materialize`)
-├── tap.rs             # Universal TAP (`run`/`list`/`affected`/`suspects`/`bisect`/`watch`, build gating, failure clustering)
+├── sandbox.rs         # Zero-sudo execution sandbox (`env` whitelist + Linux Landlock v1..v4 FS + Seccomp-BPF IP deny)
+├── tap.rs             # Universal TAP (`run`/`list`/`affected`/`suspects`/`bisect`/`watch`, build gating, trace-drift verify)
 ├── tap_index.rs       # String-interned `meta/tap-index.json`, inverted `path -> targets/builds` index, build-dir stamps & trace pruning
 ├── daemon/
 │   ├── mod.rs         # `givd` lifecycle, dual admin/worker socket auth, RPC dispatch, background GC

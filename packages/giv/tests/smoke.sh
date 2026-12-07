@@ -1643,5 +1643,133 @@ assert "t_alpha" in a["affected_targets"] and "t_alpha" not in a["unaffected_tar
 wait "$TAP23_PID" 2>/dev/null || true
 ok "TAP inverted path index (index_cache + affected), [[build]] change gating (explicit + traced + output verify), and Trace dependency pruning + clustering verified"
 
+echo "=== 24. Zero-sudo hermetic sandbox (env + Landlock FS + Seccomp net) & --verify-determinism trace-drift ==="
+mkdir -p "$TMP/sb24-repo/cases" "$TMP/sb24-repo/.giv" "$TMP/sb24-ext"
+printf 'case-one\n' > "$TMP/sb24-repo/cases/c1.txt"
+printf 'case-two\n' > "$TMP/sb24-repo/cases/c2.txt"
+printf 'secret-outside\n' > "$TMP/sb24-ext/secret.txt"
+printf 'declared-ro\n' > "$TMP/sb24-ext/declared.txt"
+printf '0\n' > "$TMP/sb24-ext/counter.txt"
+
+cat > "$TMP/sb24-repo/.giv/tap.toml" <<TOML
+[defaults]
+jobs = 2
+
+[[target]]
+name = "t_clean"
+cmd = ["python3", "-S", "-c", "import os, pathlib; assert pathlib.Path('cases/c1.txt').read_text().strip() == 'case-one'; assert pathlib.Path('$TMP/sb24-ext/declared.txt').read_text().strip() == 'declared-ro'; assert os.environ.get('SB24_WATCH') == 'ok42'; assert 'SB24_LEAK' not in os.environ"]
+watch_env = ["SB24_WATCH"]
+extra_fingerprints = ["$TMP/sb24-ext/declared.txt"]
+
+[[target]]
+name = "t_sneak_outside"
+cmd = ["python3", "-S", "-c", "import pathlib; assert pathlib.Path('$TMP/sb24-ext/secret.txt').read_text().strip() == 'secret-outside'"]
+
+[[target]]
+name = "t_sneak_net"
+cmd = ["python3", "-S", "-c", "import socket; s = socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.bind(('127.0.0.1', 0)); s.close()"]
+
+[[target]]
+name = "t_random_uncovered"
+cmd = ["python3", "-S", "-c", "import pathlib; c = pathlib.Path('$TMP/sb24-ext/counter.txt'); n = int(c.read_text().strip()); c.write_text(str(n + 1)); pick = 'cases/c1.txt' if (n % 2 == 0) else 'cases/c2.txt'; assert pathlib.Path(pick).read_text().strip().startswith('case-')"]
+
+[[target]]
+name = "t_random_covered"
+inputs = ["cases"]
+cmd = ["python3", "-S", "-c", "import pathlib; c = pathlib.Path('$TMP/sb24-ext/counter.txt'); n = int(c.read_text().strip()); c.write_text(str(n + 1)); pick = 'cases/c1.txt' if (n % 2 == 0) else 'cases/c2.txt'; assert pathlib.Path(pick).read_text().strip().startswith('case-')"]
+TOML
+
+"$REAL_GIT" -C "$TMP/sb24-repo" init -q -b main
+"$REAL_GIT" -C "$TMP/sb24-repo" config user.email test@example.com
+"$REAL_GIT" -C "$TMP/sb24-repo" config user.name Tester
+"$REAL_GIT" -C "$TMP/sb24-repo" add -A
+"$REAL_GIT" -C "$TMP/sb24-repo" commit -q -m "sb24 base"
+
+"$GIV" init --from-git "$TMP/sb24-repo" "$TMP/sb24.giv" >/dev/null
+"$GIV" daemon --repo "$TMP/sb24.giv" --state "$TMP/sb24.state" --control "$TMP/sb24.sock" "$TMP/sb24.mnt" >/dev/null 2>&1 &
+SB24_PID=$!
+for _ in $(seq 1 50); do [ -S "$TMP/sb24.sock" ] && "$GIV" ctl --control "$TMP/sb24.sock" stat >/dev/null 2>&1 && break; sleep 0.05; done
+
+# 1) giv exec --sandbox env strips undeclared env vars and isolates HOME/TMPDIR
+SB24_ENV_OUT="$(SB24_LEAK=nope SB24_KEEP=yes "$GIV" exec --repo "$TMP/sb24.giv" --daemon-socket "$TMP/sb24.sock" --rev main --sandbox env --sandbox-pass-env SB24_KEEP -- python3 -S -c 'import os; assert "SB24_LEAK" not in os.environ; assert os.environ.get("SB24_KEEP") == "yes"; assert "sandbox-home" in os.environ["HOME"]; print("ENV_OK")')"
+assert_eq "$SB24_ENV_OUT" "ENV_OK" "giv exec --sandbox env"
+
+# 2) giv exec --sandbox strict on live FUSE workspace (when kernel Landlock ABI >= 1)
+LANDLOCK_ABI="$(python3 -S -c 'import ctypes; libc = ctypes.CDLL("libc.so.6"); print(libc.syscall(444, 0, 0, 1))')"
+if [ "$LANDLOCK_ABI" -ge 1 ]; then
+  # Clean target with watch_env + extra_fingerprints passes under strict sandbox on live FUSE!
+  SB24_R1="$(SB24_LEAK=nope SB24_WATCH=ok42 "$GIV" tap run --repo "$TMP/sb24.giv" --daemon-socket "$TMP/sb24.sock" --rev main --filter '^t_clean$' --sandbox strict --json)"
+  python3 -S -c '
+import sys, json
+r = json.load(sys.stdin)
+assert r["ok"] is True and r["targets"][0]["status"] == "pass", r
+' <<<"$SB24_R1"
+  # Second strict run hits index_cache
+  SB24_R2="$(SB24_LEAK=nope SB24_WATCH=ok42 "$GIV" tap run --repo "$TMP/sb24.giv" --daemon-socket "$TMP/sb24.sock" --rev main --filter '^t_clean$' --sandbox strict --json)"
+  python3 -S -c '
+import sys, json
+r = json.load(sys.stdin)
+assert r["ok"] is True and r["targets"][0]["status"] == "cached_pass", r
+' <<<"$SB24_R2"
+  # Undeclared external file read passes when sandbox=off, MUST FAIL under --sandbox strict (and off cache MUST NOT bypass strict!)
+  SB24_OFF="$("$GIV" tap run --repo "$TMP/sb24.giv" --daemon-socket "$TMP/sb24.sock" --rev main --filter '^t_sneak_outside$' --sandbox off --json)"
+  python3 -S -c '
+import sys, json
+r = json.load(sys.stdin)
+assert r["ok"] is True and r["targets"][0]["status"] == "pass", r
+' <<<"$SB24_OFF"
+  set +e
+  SB24_STRICT_FAIL="$("$GIV" tap run --repo "$TMP/sb24.giv" --daemon-socket "$TMP/sb24.sock" --rev main --filter '^t_sneak_outside$' --sandbox strict --json)"
+  SB24_SF_RC=$?
+  set -e
+  assert_eq "$SB24_SF_RC" "1" "strict sandbox blocks undeclared external file read and ignores off cache"
+  python3 -S -c '
+import sys, json
+r = json.load(sys.stdin)
+assert r["ok"] is False and r["targets"][0]["cached"] is False and "PermissionError" in (r["targets"][0].get("stderr_tail") or ""), r
+' <<<"$SB24_STRICT_FAIL"
+  # Network deny blocks AF_INET under --sandbox strict; --sandbox-net allow permits loopback TCP
+  set +e
+  SB24_NET_FAIL="$("$GIV" tap run --repo "$TMP/sb24.giv" --daemon-socket "$TMP/sb24.sock" --rev main --filter '^t_sneak_net$' --sandbox strict --sandbox-net deny --json)"
+  SB24_NF_RC=$?
+  set -e
+  assert_eq "$SB24_NF_RC" "1" "strict sandbox net=deny blocks AF_INET socket"
+  SB24_NET_OK="$("$GIV" tap run --repo "$TMP/sb24.giv" --daemon-socket "$TMP/sb24.sock" --rev main --filter '^t_sneak_net$' --sandbox strict --sandbox-net allow --json)"
+  python3 -S -c '
+import sys, json
+r = json.load(sys.stdin)
+assert r["ok"] is True and r["targets"][0]["status"] == "pass", r
+' <<<"$SB24_NET_OK"
+fi
+
+# 3) --verify-determinism: catches uncovered random file sampling, refuses to cache, and accepts Merkle-covered inputs!
+set +e
+SB24_DET_FAIL="$("$GIV" tap run --repo "$TMP/sb24.giv" --daemon-socket "$TMP/sb24.sock" --rev main --filter '^t_random_uncovered$' --verify-determinism --json)"
+SB24_DF_RC=$?
+set -e
+assert_eq "$SB24_DF_RC" "1" "verify-determinism rejects random uncovered file sampling"
+python3 -S -c '
+import sys, json, pathlib
+r = json.load(sys.stdin)
+t = r["targets"][0]
+assert r["ok"] is False and t["status"] == "nondeterministic", r
+drift = t.get("trace_drift") or {}
+drifted = set(drift.get("run1_only_reads", [])) | set(drift.get("run2_only_reads", []))
+assert drifted == {"cases/c1.txt", "cases/c2.txt"}, f"unexpected drift: {drift}"
+idx = json.loads(pathlib.Path("'"$TMP/sb24.giv/meta/tap-index.json"'").read_text())
+assert "t_random_uncovered" not in idx.get("targets", {}), "drifting target must not be cached"
+' <<<"$SB24_DET_FAIL"
+
+SB24_DET_OK="$("$GIV" tap run --repo "$TMP/sb24.giv" --daemon-socket "$TMP/sb24.sock" --rev main --filter '^t_random_covered$' --verify-determinism --json)"
+python3 -S -c '
+import sys, json
+r = json.load(sys.stdin)
+assert r["ok"] is True and r["targets"][0]["status"] == "pass" and r["targets"][0]["attempts"] == 2, r
+' <<<"$SB24_DET_OK"
+
+"$GIV" ctl --control "$TMP/sb24.sock" shutdown >/dev/null
+wait "$SB24_PID" 2>/dev/null || true
+ok "Zero-sudo hermetic sandbox (env + Landlock FS + Seccomp net) & --verify-determinism trace-drift verified"
+
 echo ""
 echo "ALL $PASS SMOKE CHECKS PASSED!"
