@@ -615,7 +615,10 @@ pub(crate) fn cmd_exec(args: &[String]) {
     }
 }
 
-fn resolve_tap_repo_and_target(args: &[String]) -> (PathBuf, Option<PathBuf>, Option<String>, Option<String>) {
+fn resolve_tap_repo_and_target(
+    args: &[String],
+    allow_auto_snap: bool,
+) -> (PathBuf, Option<PathBuf>, Option<String>, Option<String>) {
     let explicit_snap = get_opt(args, "--snapshot").map(str::to_string);
     let explicit_rev = get_opt(args, "--rev").map(str::to_string);
     let explicit_dsock = get_opt(args, "--daemon-socket").map(PathBuf::from);
@@ -640,7 +643,7 @@ fn resolve_tap_repo_and_target(args: &[String]) -> (PathBuf, Option<PathBuf>, Op
         .unwrap_or_else(|| die("daemon stat did not report repo path"));
     let admin_sock = st["control"].as_str().map(PathBuf::from);
 
-    if explicit_snap.is_some() || explicit_rev.is_some() {
+    if !allow_auto_snap || explicit_snap.is_some() || explicit_rev.is_some() {
         return (repo, admin_sock, explicit_snap, explicit_rev);
     }
 
@@ -684,13 +687,13 @@ fn parse_shard_opt(raw: &str) -> (usize, usize) {
 pub(crate) fn cmd_tap(args: &[String]) {
     let sub = args.first().map(String::as_str).unwrap_or("run");
     let (action, rest) = match sub {
-        "run" | "list" | "bisect" | "watch" => (sub, &args[1..]),
+        "run" | "list" | "bisect" | "watch" | "suspects" | "affected" => (sub, &args[1..]),
         _ => ("run", args),
     };
 
     match action {
         "run" | "list" => {
-            let (repo_dir, daemon_socket, snapshot_id, rev) = resolve_tap_repo_and_target(rest);
+            let (repo_dir, daemon_socket, snapshot_id, rev) = resolve_tap_repo_and_target(rest, true);
             let mode = exec::ExecMode::parse(get_opt(rest, "--mode").unwrap_or("auto"))
                 .unwrap_or_else(|e| die(e));
             let jobs: Option<usize> = parse_opt_some(rest, "--jobs").or_else(|| parse_opt_some(rest, "-j"));
@@ -724,7 +727,7 @@ pub(crate) fn cmd_tap(args: &[String]) {
             }
         }
         "bisect" => {
-            let (repo_dir, daemon_socket, _, _) = resolve_tap_repo_and_target(rest);
+            let (repo_dir, daemon_socket, _, _) = resolve_tap_repo_and_target(rest, false);
             let good_rev = get_opt(rest, "--good")
                 .unwrap_or_else(|| die("tap bisect requires --good <rev>"))
                 .to_string();
@@ -747,18 +750,25 @@ pub(crate) fn cmd_tap(args: &[String]) {
                 build_dir: get_opt(rest, "--build-dir").map(PathBuf::from),
                 mode,
                 no_cache: has_flag(rest, "--no-cache"),
+                no_prune: has_flag(rest, "--no-prune"),
                 threads,
             };
             let rep = tap::run_tap_bisect(opts).unwrap_or_else(|e| die(e));
             if has_flag(rest, "--json") {
                 println!("{}", serde_json::to_string_pretty(&rep).unwrap());
             } else {
+                let prune_note = if rep.pruned {
+                    format!(", pruned {}/{} commits", rep.pruned_commits, rep.chain_len.saturating_sub(1))
+                } else {
+                    String::new()
+                };
                 println!(
-                    "giv tap bisect: target={} culprit={} change={} ({} steps, {} ms)",
+                    "giv tap bisect: target={} culprit={} change={} ({} steps{}, {} ms)",
                     rep.target,
                     rep.culprit_commit.short(12),
                     rep.culprit_change_id.as_deref().unwrap_or("-"),
                     rep.steps.len(),
+                    prune_note,
                     rep.duration_ms
                 );
                 println!("  author : {}", rep.culprit_author);
@@ -766,8 +776,84 @@ pub(crate) fn cmd_tap(args: &[String]) {
                 println!("  last_ok: {}", rep.last_good_commit.short(12));
             }
         }
+        "suspects" => {
+            let (repo_dir, _, _, _) = resolve_tap_repo_and_target(rest, false);
+            let targets_raw = get_opt(rest, "--targets")
+                .or_else(|| get_opt(rest, "--target"))
+                .unwrap_or_else(|| die("tap suspects requires --targets <t1,t2,...>"));
+            let target_names: Vec<String> = targets_raw
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let heads: Vec<String> = get_opt(rest, "--heads")
+                .map(|raw| {
+                    raw.split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let opts = tap::TapSuspectsOptions {
+                repo_dir,
+                target_names,
+                heads,
+                good_rev: get_opt(rest, "--good").map(str::to_string),
+                bad_rev: get_opt(rest, "--bad").map(str::to_string),
+                config_path: get_opt(rest, "--config").map(PathBuf::from),
+            };
+            let analysis = tap::run_tap_suspects(opts).unwrap_or_else(|e| die(e));
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&analysis).unwrap());
+            } else {
+                println!(
+                    "giv tap suspects: pruned={} reason={} suspects={:?} ({}/{} steps skipped)",
+                    analysis.pruned,
+                    analysis.reason,
+                    analysis.suspects,
+                    analysis.skipped_steps,
+                    analysis.total_steps
+                );
+            }
+        }
+        "affected" => {
+            let (repo_dir, _, _, _) = resolve_tap_repo_and_target(rest, false);
+            let from_rev = get_opt(rest, "--from")
+                .or_else(|| get_opt(rest, "--base"))
+                .unwrap_or_else(|| die("tap affected requires --from <rev>"))
+                .to_string();
+            let opts = tap::TapAffectedOptions {
+                repo_dir,
+                from_rev,
+                to_rev: get_opt(rest, "--to").or_else(|| get_opt(rest, "--rev")).map(str::to_string),
+                config_path: get_opt(rest, "--config").map(PathBuf::from),
+            };
+            let rep = tap::run_tap_affected(opts).unwrap_or_else(|e| die(e));
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+            } else {
+                println!(
+                    "giv tap affected: {}..{} ({} changed files, config_changed={}) -> {}/{} targets, {}/{} builds ({} ms)",
+                    rep.from_commit.short(12),
+                    rep.to_commit.short(12),
+                    rep.changed_files,
+                    rep.config_changed,
+                    rep.affected_targets.len(),
+                    rep.indexed_targets,
+                    rep.affected_builds.len(),
+                    rep.indexed_builds,
+                    rep.duration_ms
+                );
+                for b in &rep.affected_builds {
+                    println!("  [BUILD ] {b}");
+                }
+                for t in &rep.affected_targets {
+                    println!("  [TARGET] {t}");
+                }
+            }
+        }
         "watch" => {
-            let (repo_dir, daemon_socket, _, _) = resolve_tap_repo_and_target(rest);
+            let (repo_dir, daemon_socket, _, _) = resolve_tap_repo_and_target(rest, false);
             let admin_control = get_opt(rest, "--control")
                 .map(PathBuf::from)
                 .or_else(|| daemon_socket.clone());

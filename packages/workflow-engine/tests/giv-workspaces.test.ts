@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { WorkflowKernel } from '../src/engine/kernel';
 import { GivMounts } from '../src/engine/workspace-giv';
 import { workspaceCommand } from '../src/engine/workspace-process';
-import { WorkflowWorkspaces, type WorkspacePlaces } from '../src/engine/workspaces';
+import { WorkflowWorkspaces, nextTrainProbe, type WorkspacePlaces } from '../src/engine/workspaces';
 import type { LandingChange, WorkspaceBinding, WorkspaceChange, WorkspaceChecks, WorkspaceLanding, WorkspaceSnapshot, WorkspaceTapReport } from '../src/engine/workspace-types';
 
 const closes: Array<() => Promise<unknown>> = [];
@@ -610,4 +610,162 @@ describe.skipIf(!mounts)('giv workspaces', () => {
 
     expect(await h.op('cleanup', 'clean-bisect', { workspace: givWs.id })).toMatchObject({ removed: true });
   }, 90_000);
+
+  it('uses Trace dependency pruning (giv tap suspects) to jump straight to the culprit submission on a failing landing train', async () => {
+    const h = await fixture();
+    await mkdir(join(h.repo, '.giv'), { recursive: true });
+    const releaseFile = join(h.dir, 'release-gate');
+    const gateStartedFile = join(h.dir, 'gate-started');
+    await writeFile(join(h.repo, 'src/a.js'), 'export const A = 1;\n');
+    await writeFile(join(h.repo, 'src/b.js'), 'export const B = 2;\n');
+    await writeFile(join(h.repo, 'src/test_a.mjs'), "import { A } from './a.js'; if (A < 1) { console.error('A_FAIL:' + A); process.exit(2); }\n");
+    await writeFile(join(h.repo, 'src/test_b.mjs'), [
+      "import fs from 'node:fs';",
+      "import { B } from './b.js';",
+      `if (B === 999) { fs.writeFileSync(${JSON.stringify(gateStartedFile)}, '1\\n'); const until = Date.now() + 30_000; const sab = new Int32Array(new SharedArrayBuffer(4)); while (!fs.existsSync(${JSON.stringify(releaseFile)}) && Date.now() < until) Atomics.wait(sab, 0, 0, 20); }`,
+      "if (B < 1) { console.error('B_FAIL:' + B); process.exit(3); }",
+      '',
+    ].join('\n'));
+    const nodeBin = JSON.stringify(process.execPath);
+    await writeFile(join(h.repo, '.giv/tap.toml'), [
+      '[defaults]',
+      'jobs = 2',
+      '',
+      '[[target]]',
+      'name = "mod_a"',
+      `cmd = [${nodeBin}, "src/test_a.mjs"]`,
+      '',
+      '[[target]]',
+      'name = "mod_b"',
+      `cmd = [${nodeBin}, "src/test_b.mjs"]`,
+      '',
+    ].join('\n'));
+    await git(h.repo, 'add', '.');
+    await git(h.repo, 'commit', '-m', 'init tap pruning train repo');
+    const base = await git(h.repo, 'rev-parse', 'HEAD');
+
+    // Train-only TAP (`precheck: false`) so the bad commit reaches the batch train together with innocent submissions.
+    await h.op<WorkspaceLanding>('landing', 'landing-prune', { tap: { precheck: false }, batch: 8 });
+
+    const createMember = async (name: string) => {
+      const ws = await h.op<WorkspaceBinding>('create', name, { isolation: 'giv', base });
+      const tok = h.manager.begin(ws, name);
+      const workerEnv = { ...process.env, ...(h.manager.workerEnv(ws) ?? {}) };
+      return {
+        ws,
+        commit: async (file: string, content: string) => {
+          await writeFile(join(ws.path, file), content);
+          const res = await workspaceCommand(binary, ['commit', '-m', `${name}:${file}`], ws.path, signal(), 60_000, workerEnv);
+          if (res.code) throw new Error(res.stderr || res.stdout);
+        },
+        land: () => h.manager.land(h.ctx, { workspace: ws.id, taskId: name }),
+        idle: () => h.manager.end(ws, tok),
+      };
+    };
+
+    // Seed Constructive Trace index on the landing branch via one initial clean landing (`seed`).
+    const seed = await createMember('seed');
+    await seed.commit('seed.txt', 'warm tap index\n');
+    const seedRes = await seed.land();
+    expect(seedRes).toMatchObject({ status: 'landed', commits: 1 });
+    seed.idle();
+    const tip = seedRes.status === 'landed' ? seedRes.headCommit : base;
+
+    // Prepare 6 members based on `tip`: m1..m4 and m6 edit innocent files, while m5 breaks `src/a.js` (`mod_a`)!
+    const members = await Promise.all(['m1', 'm2', 'm3', 'm4', 'm5', 'm6'].map(async name => {
+      const ws = await h.op<WorkspaceBinding>('create', name, { isolation: 'giv', base: tip });
+      const tok = h.manager.begin(ws, name);
+      const workerEnv = { ...process.env, ...(h.manager.workerEnv(ws) ?? {}) };
+      const file = name === 'm5' ? 'src/a.js' : `docs/${name}.txt`;
+      const content = name === 'm5' ? 'export const A = -7;\n' : `harmless ${name}\n`;
+      await mkdir(dirname(join(ws.path, file)), { recursive: true });
+      await writeFile(join(ws.path, file), content);
+      const res = await workspaceCommand(binary, ['commit', '-m', `${name} change`], ws.path, signal(), 60_000, workerEnv);
+      if (res.code) throw new Error(res.stderr || res.stdout);
+      return { name, ws, land: () => h.manager.land(h.ctx, { workspace: ws.id, taskId: name }), idle: () => h.manager.end(ws, tok) };
+    }));
+
+    // Hold train #1 deterministically at `mod_b` while enqueuing m1..m6 in strict order [m1..m6]!
+    const gate = await createMember('gate');
+    expect(await h.manager.position(h.ctx, { workspace: gate.ws.id, taskId: 'gate' })).toMatchObject({ worktree: 'tip' });
+    await gate.commit('src/b.js', 'export const B = 999;\n');
+    const gateLand = gate.land();
+    const waitForGateStarted = async () => {
+      for (let i = 0; i < 1000; i++) {
+        if (existsSync(gateStartedFile)) return;
+        await new Promise(done => setTimeout(done, 15));
+      }
+      throw new Error('timed out waiting for gate train to enter mod_b');
+    };
+    const waitForWaiting = async (want: number) => {
+      for (let i = 0; i < 1000; i++) {
+        const { landing: cur } = await h.manager.configure(h.ctx, {});
+        if ((cur.branches[0]?.waiting ?? 0) >= want) return;
+        await new Promise(done => setTimeout(done, 15));
+      }
+      throw new Error(`timed out waiting for ${want} queued submissions`);
+    };
+    const pending: Array<ReturnType<typeof members[number]['land']>> = [];
+    try {
+      await waitForGateStarted();
+      for (let i = 0; i < members.length; i++) {
+        pending.push(members[i]!.land());
+        await waitForWaiting(i + 1);
+      }
+    } finally {
+      await writeFile(releaseFile, 'go\n').catch(() => {});
+    }
+    expect(await gateLand).toMatchObject({ status: 'landed' });
+    const results = await Promise.all(pending);
+
+    // m1..m4 and m6 land; m5 is caught as `check_failed` on `mod_a`!
+    for (const i of [0, 1, 2, 3, 5]) expect(results[i]).toMatchObject({ status: 'landed', commits: 1 });
+    expect(results[4]).toMatchObject({ status: 'check_failed' });
+    if (results[4]?.status === 'check_failed') {
+      expect(results[4].commands[0]?.stderr).toContain('mod_a');
+    }
+
+    // Verify from the landing ledger that the failing 6-submission train jumped straight
+    // to suspect `5` -> `4` (probes = [6, 5, 4]), completely skipping blind midpoint `3`!
+    const { landing: view } = await h.manager.configure(h.ctx, {});
+    const recent = view.branches[0]?.recent ?? [];
+    const failingBatch = recent.find(train => train.submissions === 6 && train.turnedBack?.length);
+    expect(failingBatch).toBeDefined();
+    expect(failingBatch!.checks.map(c => c.submissions)).toEqual([6, 5, 4]);
+
+    gate.idle();
+    for (const m of members) m.idle();
+    for (const id of [seed.ws.id, gate.ws.id, ...members.map(m => m.ws.id)]) {
+      expect(await h.op('cleanup', 'clean-' + id, { workspace: id })).toMatchObject({ removed: true });
+    }
+  }, 120_000);
+});
+
+describe('nextTrainProbe (Trace suspect-guided landing train bisect)', () => {
+  it('converges to every culprit in 1..=32 under exact, multi, adversarial, and empty suspects', () => {
+    const n = 32;
+    for (let culprit = 1; culprit <= n; culprit++) {
+      for (const suspects of [
+        [culprit],
+        Array.from(new Set([1, culprit, n])).sort((a, b) => a - b),
+        [culprit === 17 ? 6 : 17],
+        [],
+        undefined,
+      ]) {
+        let good = 0, bad = n + 1, steps = 0;
+        for (let probe = n; bad - good > 1; probe = nextTrainProbe(good, bad, suspects)) {
+          if (steps > 0) expect(probe).toBeGreaterThan(good);
+          if (steps > 0) expect(probe).toBeLessThan(bad);
+          steps++;
+          expect(steps).toBeLessThanOrEqual(12);
+          if (probe >= culprit) bad = probe; else good = probe;
+        }
+        expect(bad).toBe(culprit);
+        if (suspects && suspects.length === 1 && suspects[0] === culprit) {
+          // Initial batch probe (n) + at most 2 suspect probes (culprit, culprit - 1)!
+          expect(steps).toBeLessThanOrEqual(3);
+        }
+      }
+    }
+  });
 });

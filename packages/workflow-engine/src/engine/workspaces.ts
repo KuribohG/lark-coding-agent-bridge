@@ -97,6 +97,21 @@ const largeCheckouts = new Slots(WORKSPACE_LARGE_CHECKOUTS);
 /** Detaches the HEAD of a checkout where it stands. It writes that one file: the index and the files stay as they are. */
 const DETACH = ['update-ref', '--no-deref', '-m', 'bridge-workflow: taken off the landing branch, which only the landing queue moves', 'HEAD', 'HEAD'];
 
+/**
+ * Selects the next landing-train probe strictly inside `(good, bad)` when Trace dependency pruning
+ * has narrowed the suspect submissions; falls back cleanly to standard binary search midpoint when
+ * no suspects lie in `(good, bad]` (non-TAP failure, incomplete trace coverage, or untracked dep).
+ */
+export function nextTrainProbe(good: number, bad: number, suspects?: readonly number[]): number {
+  const cand = suspects?.filter(index => index > good && index <= bad) ?? [];
+  if (!cand.length) return Math.floor((good + bad) / 2);
+  if (cand.length === 1) {
+    const only = cand[0]!;
+    return only === bad ? bad - 1 : only;
+  }
+  return cand[Math.floor((cand.length - 1) / 2)]!;
+}
+
 /** A submission waiting for a train: the member's commits `base..head`, already rebased onto the branch as it was then. */
 interface Candidate { ws: WorkspaceBinding; base: string; head: string; commits: number; ctx: WorkspaceContext; resolve(report: LandReport): void; reject(error: unknown): void;
   /** When it joined the queue. */
@@ -2227,9 +2242,11 @@ export class WorkflowWorkspaces {
     this.mirror(key);
     // What stopped the run says why: a withdrawal, or a submission that was put at the head of the queue.
     const withdrawn = () => { if (run.stop.signal.aborted) throw run.stop.signal.reason; };
+    let lastTapFailedTargets: string[] | undefined;
     /** Runs the checks on `commit`, the stack after `count` submissions, and writes the run down for the ledger. */
     const check = async (commit: string, count: number): Promise<CheckFailure | undefined> => {
       withdrawn();
+      lastTapFailedTargets = undefined;
       run.step = 'checking'; run.checks++; run.checking = { submissions: count, since: Date.now() };
       this.mirror(key);
       await at(commit);
@@ -2256,6 +2273,12 @@ export class WorkflowWorkspaces {
           expectedCommands++;
           const tapRes = await this.runTap(this.trainOwner(ws), landing.tap, givSnap.snapshotId, runSignal, deadlineAt);
           rawResults.push(tapRes.command);
+          if (tapRes.command.code && tapRes.report) {
+            const failedNames = tapRes.report.targets
+              .filter(target => target.status === 'fail' || target.status === 'build_failed')
+              .map(target => target.name);
+            if (failedNames.length) lastTapFailedTargets = failedNames;
+          }
         }
         if ((!rawResults.length || rawResults.every(result => !result.code)) && checks.length) {
           expectedCommands += checks.length;
@@ -2316,13 +2339,32 @@ export class WorkflowWorkspaces {
     };
     // heads[n] is the stack after n submissions, each of which added to it.
     let good = 0, bad = stack.length + 1, failure: CheckFailure | undefined, vetted = false;
+    let suspects: number[] | undefined, suspectsKey: string | undefined;
     // A head the checks failed on is looked at before a search on top of it. What was put at the head of the queue is
     // not held up by it: it may be the repair, and whoever put it there hears when it fails as well.
     const front = batch[0]!.front !== undefined;
     if (train.red && stack.length && !front) { await sound(); vetted = true; }
-    for (let probe = stack.length; bad - good > 1; probe = Math.floor((good + bad) / 2)) {
+    for (let probe = stack.length; bad - good > 1; probe = nextTrainProbe(good, bad, suspects)) {
       const failed = await check(heads[probe]!, probe);
-      if (failed) { bad = probe; failure = failed; } else good = probe;
+      if (failed) {
+        bad = probe; failure = failed;
+        if (trainIsGiv && landing.tap && lastTapFailedTargets?.length && bad - good > 1) {
+          const nextKey = [...lastTapFailedTargets].sort().join('\0');
+          if (nextKey !== suspectsKey) {
+            const runSignal = AbortSignal.any([signal, run.stop.signal]);
+            const analysis = await this.givTrainCall(() => this.givMounts.tapSuspects(
+              this.trainOwner(ws),
+              { targets: lastTapFailedTargets!, heads: heads.slice(0, bad + 1), config: landing.tap!.config },
+              runSignal,
+            )).catch(() => undefined);
+            suspects = analysis?.pruned && analysis.suspects.length ? analysis.suspects : undefined;
+            suspectsKey = nextKey;
+          }
+        } else if (!lastTapFailedTargets?.length) {
+          suspects = undefined;
+          suspectsKey = undefined;
+        }
+      } else good = probe;
     }
     // The search ended at the first submission: it is to blame only if the head it stands on passes.
     if (failure && !good && !vetted && !front) await sound();

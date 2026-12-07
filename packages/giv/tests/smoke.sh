@@ -1393,5 +1393,204 @@ dr_git commit -m "resolve rename/modify conflict" >/dev/null
 GIV_HOME="$HUMAN_HOME" GIV_MOUNT_ROOT="$HUMAN_MNT_DIR" GIV_SOCK_ROOT="$HUMAN_CTL_DIR" "$GIV" daemon stop "$TMP/dr-repo" >/dev/null
 ok "directory rename safety (partial-refactor guard, notice, collision markers/AA) & rename/modify conflict materialization verified"
 
+echo "=== 23. TAP inverted path index, [[build]] change gating & Trace dependency pruning ==="
+mkdir -p "$TMP/tap23-repo/.giv" "$TMP/tap23-repo/src" "$TMP/tap23-repo/lib" "$TMP/tap23-repo/docs" "$TMP/tap23-counts"
+printf 'exp-v1\n' > "$TMP/tap23-repo/src/gen_src.txt"
+printf 'trc-v1\n' > "$TMP/tap23-repo/src/traced_src.txt"
+printf 'def val(): return 10\n' > "$TMP/tap23-repo/lib/alpha.py"
+printf 'hello\n' > "$TMP/tap23-repo/docs/readme.md"
+cat > "$TMP/tap23-repo/.giv/tap.toml" <<TOML
+[defaults]
+jobs = 2
+
+[[build]]
+name = "gen_explicit"
+cmd = ["python3", "-S", "-c", "import os, pathlib; pathlib.Path('$TMP/tap23-counts/explicit.log').open('a').write('1' + chr(10)); pathlib.Path(os.environ['GIV_TAP_BUILD_DIR'], 'explicit.out').write_text(pathlib.Path('src/gen_src.txt').read_text())"]
+inputs = ["src/gen_src.txt"]
+outputs = ["\$GIV_TAP_BUILD_DIR/explicit.out"]
+
+[[build]]
+name = "gen_traced"
+cmd = ["python3", "-S", "-c", "import os, pathlib; pathlib.Path('$TMP/tap23-counts/traced.log').open('a').write('1' + chr(10)); pathlib.Path(os.environ['GIV_TAP_BUILD_DIR'], 'traced.out').write_text(pathlib.Path('src/traced_src.txt').read_text())"]
+
+[[target]]
+name = "t_explicit"
+build = "gen_explicit"
+extra_fingerprints = ["\$GIV_TAP_BUILD_DIR/explicit.out"]
+cmd = ["python3", "-S", "-c", "import os, pathlib; assert pathlib.Path(os.environ['GIV_TAP_BUILD_DIR'], 'explicit.out').read_text().strip().startswith('exp-')"]
+
+[[target]]
+name = "t_traced"
+build = "gen_traced"
+extra_fingerprints = ["\$GIV_TAP_BUILD_DIR/traced.out"]
+cmd = ["python3", "-S", "-c", "import os, pathlib; assert pathlib.Path(os.environ['GIV_TAP_BUILD_DIR'], 'traced.out').read_text().strip().startswith('trc-')"]
+
+[[target]]
+name = "t_alpha"
+cmd = ["python3", "-S", "-c", "import sys; sys.path.insert(0, 'lib'); import alpha; assert alpha.val() == 10"]
+
+[[target]]
+name = "t_alpha2"
+cmd = ["python3", "-S", "-c", "import sys; sys.path.insert(0, 'lib'); import alpha; assert alpha.val() > 0"]
+TOML
+
+"$REAL_GIT" -C "$TMP/tap23-repo" init -q -b main
+"$REAL_GIT" -C "$TMP/tap23-repo" config user.email test@example.com
+"$REAL_GIT" -C "$TMP/tap23-repo" config user.name Tester
+"$REAL_GIT" -C "$TMP/tap23-repo" add -A
+"$REAL_GIT" -C "$TMP/tap23-repo" commit -q -m "tap23 base"
+
+"$GIV" init --from-git "$TMP/tap23-repo" "$TMP/tap23.giv" >/dev/null
+"$GIV" daemon --repo "$TMP/tap23.giv" --state "$TMP/tap23.state" --control "$TMP/tap23.sock" "$TMP/tap23.mnt" >/dev/null 2>&1 &
+TAP23_PID=$!
+for _ in $(seq 1 50); do [ -S "$TMP/tap23.sock" ] && "$GIV" ctl --control "$TMP/tap23.sock" stat >/dev/null 2>&1 && break; sleep 0.05; done
+
+T23_BDIR="$TMP/tap23-build"
+# 1) Cold run: both builds execute once, meta/tap-index.json is created
+T23_R1="$("$GIV" tap run --repo "$TMP/tap23.giv" --daemon-socket "$TMP/tap23.sock" --build-dir "$T23_BDIR" --rev main --json)"
+python3 -S -c '
+import sys, json
+r = json.load(sys.stdin)
+assert r["ok"] is True and r["total"] == 4 and r["cached"] == 0, r
+b = {x["name"]: x for x in r["builds"]}
+assert b["gen_explicit"]["status"] == "pass" and b["gen_explicit"]["cached"] is False, b
+assert b["gen_traced"]["status"] == "pass" and b["gen_traced"]["cached"] is False, b
+' <<<"$T23_R1"
+[[ -f "$TMP/tap23.giv/meta/tap-index.json" ]] || fail "meta/tap-index.json missing after cold tap run"
+assert_eq "$(wc -l < "$TMP/tap23-counts/explicit.log" | tr -d ' ')" "1" "gen_explicit cold count"
+assert_eq "$(wc -l < "$TMP/tap23-counts/traced.log" | tr -d ' ')" "1" "gen_traced cold count"
+
+T23_BASE_OID="$("$GIV" ctl --control "$TMP/tap23.sock" resolve_rev rev=main | python3 -S -c 'import sys,json; print(json.load(sys.stdin)["oid"])')"
+"$GIV" ctl --control "$TMP/tap23.sock" ws_create name=w23 base=main human=false >/dev/null
+
+# 2) Unrelated edit (`docs/readme.md`): affected == 0, BOTH [[build]] steps gated/skipped, all targets hit O(1) index_cache!
+printf 'hello doc update\n' > "$TMP/tap23.mnt/w23/docs/readme.md"
+C_DOC="$("$GIV" commit --control "$TMP/tap23.sock" --ws w23 --new -m "docs only" | python3 -S -c 'import sys,json; print(json.load(sys.stdin)["change_id"])')"
+"$GIV" land "$C_DOC" --control "$TMP/tap23.sock" >/dev/null
+
+T23_AFF_DOC="$("$GIV" tap affected --repo "$TMP/tap23.giv" --from "$T23_BASE_OID" --to main --json)"
+python3 -S -c '
+import sys, json
+a = json.load(sys.stdin)
+assert a["changed_files"] == 1 and a["affected_targets"] == [] and a["affected_builds"] == [], a
+assert len(a["unaffected_targets"]) == 4 and len(a["unaffected_builds"]) == 2, a
+' <<<"$T23_AFF_DOC"
+
+T23_R2="$("$GIV" tap run --repo "$TMP/tap23.giv" --daemon-socket "$TMP/tap23.sock" --build-dir "$T23_BDIR" --rev main --json)"
+python3 -S -c '
+import sys, json
+r = json.load(sys.stdin)
+assert r["ok"] is True and r["cached"] == 4, r
+b = {x["name"]: x for x in r["builds"]}
+assert b["gen_explicit"]["status"] == "cached" and b["gen_explicit"]["cached"] is True, b
+assert b["gen_traced"]["status"] == "cached" and b["gen_traced"]["cached"] is True, b
+for t in r["targets"]:
+    assert t["mode"] == "index_cache", t
+' <<<"$T23_R2"
+assert_eq "$(wc -l < "$TMP/tap23-counts/explicit.log" | tr -d ' ')" "1" "gen_explicit skipped on unrelated doc edit"
+assert_eq "$(wc -l < "$TMP/tap23-counts/traced.log" | tr -d ' ')" "1" "gen_traced skipped on unrelated doc edit"
+
+# 3) Edit `src/gen_src.txt`: ONLY gen_explicit + t_explicit re-run; gen_traced & other targets stay cached!
+T23_PRE_EXP="$("$GIV" ctl --control "$TMP/tap23.sock" resolve_rev rev=main | python3 -S -c 'import sys,json; print(json.load(sys.stdin)["oid"])')"
+"$GIV" sync --control "$TMP/tap23.sock" --ws w23 main --mode reset >/dev/null
+printf 'exp-v2\n' > "$TMP/tap23.mnt/w23/src/gen_src.txt"
+C_EXP="$("$GIV" commit --control "$TMP/tap23.sock" --ws w23 --new -m "edit gen_src" | python3 -S -c 'import sys,json; print(json.load(sys.stdin)["change_id"])')"
+"$GIV" land "$C_EXP" --control "$TMP/tap23.sock" >/dev/null
+
+T23_AFF_EXP="$("$GIV" tap affected --repo "$TMP/tap23.giv" --from "$T23_PRE_EXP" --to main --json)"
+python3 -S -c '
+import sys, json
+a = json.load(sys.stdin)
+assert a["affected_builds"] == ["gen_explicit"], a
+assert a["affected_targets"] == ["t_explicit"], a
+' <<<"$T23_AFF_EXP"
+
+T23_R3="$("$GIV" tap run --repo "$TMP/tap23.giv" --daemon-socket "$TMP/tap23.sock" --build-dir "$T23_BDIR" --rev main --json)"
+python3 -S -c '
+import sys, json
+r = json.load(sys.stdin)
+assert r["ok"] is True and r["cached"] == 3, r
+b = {x["name"]: x for x in r["builds"]}
+assert b["gen_explicit"]["cached"] is False and b["gen_traced"]["cached"] is True, b
+by_t = {t["name"]: t for t in r["targets"]}
+assert by_t["t_explicit"]["cached"] is False, by_t
+assert by_t["t_traced"]["mode"] == "index_cache", by_t
+' <<<"$T23_R3"
+assert_eq "$(wc -l < "$TMP/tap23-counts/explicit.log" | tr -d ' ')" "2" "gen_explicit rebuilt on input edit"
+assert_eq "$(wc -l < "$TMP/tap23-counts/traced.log" | tr -d ' ')" "1" "gen_traced still skipped"
+
+# 4) Edit `src/traced_src.txt`: zero-config traced build `gen_traced` detects change and rebuilds; `gen_explicit` stays skipped!
+"$GIV" sync --control "$TMP/tap23.sock" --ws w23 main --mode reset >/dev/null
+printf 'trc-v2\n' > "$TMP/tap23.mnt/w23/src/traced_src.txt"
+C_TRC="$("$GIV" commit --control "$TMP/tap23.sock" --ws w23 --new -m "edit traced_src" | python3 -S -c 'import sys,json; print(json.load(sys.stdin)["change_id"])')"
+"$GIV" land "$C_TRC" --control "$TMP/tap23.sock" >/dev/null
+T23_R4="$("$GIV" tap run --repo "$TMP/tap23.giv" --daemon-socket "$TMP/tap23.sock" --build-dir "$T23_BDIR" --rev main --json)"
+python3 -S -c '
+import sys, json
+r = json.load(sys.stdin)
+assert r["ok"] is True and r["cached"] == 3, r
+b = {x["name"]: x for x in r["builds"]}
+assert b["gen_explicit"]["cached"] is True and b["gen_traced"]["cached"] is False, b
+' <<<"$T23_R4"
+assert_eq "$(wc -l < "$TMP/tap23-counts/explicit.log" | tr -d ' ')" "2" "gen_explicit skipped on traced_src edit"
+assert_eq "$(wc -l < "$TMP/tap23-counts/traced.log" | tr -d ' ')" "2" "gen_traced rebuilt on traced_src edit"
+
+# 5) Delete declared output on disk: build gate MUST detect missing output and rebuild!
+rm -f "$T23_BDIR/explicit.out"
+"$GIV" tap run --repo "$TMP/tap23.giv" --daemon-socket "$TMP/tap23.sock" --build-dir "$T23_BDIR" --rev main --json >/dev/null
+assert_eq "$(wc -l < "$TMP/tap23-counts/explicit.log" | tr -d ' ')" "3" "gen_explicit rebuilt after output deleted"
+
+# 6) Trace dependency pruning + multi-target failure clustering over 10 commits (culprit at #7 breaks BOTH t_alpha & t_alpha2)
+"$GIV" tap watch --repo "$TMP/tap23.giv" --daemon-socket "$TMP/tap23.sock" --build-dir "$T23_BDIR" --ref refs/heads/main --once --json >/dev/null
+T23_GOOD_OID="$("$GIV" ctl --control "$TMP/tap23.sock" resolve_rev rev=main | python3 -S -c 'import sys,json; print(json.load(sys.stdin)["oid"])')"
+for k in 1 2 3 4 5 6 7 8 9 10; do
+  "$GIV" sync --control "$TMP/tap23.sock" --ws w23 main --mode reset >/dev/null
+  if [ "$k" -eq 7 ]; then
+    printf 'def val(): return -99\n' > "$TMP/tap23.mnt/w23/lib/alpha.py"
+    BAD23_CHG="$("$GIV" commit --control "$TMP/tap23.sock" --ws w23 --new -m "culprit 7 breaks alpha" | python3 -S -c 'import sys,json; print(json.load(sys.stdin)["change_id"])')"
+    "$GIV" land "$BAD23_CHG" --control "$TMP/tap23.sock" >/dev/null
+  else
+    printf 'doc %s\n' "$k" > "$TMP/tap23.mnt/w23/docs/n_$k.md"
+    OK23_CHG="$("$GIV" commit --control "$TMP/tap23.sock" --ws w23 --new -m "doc $k" | python3 -S -c 'import sys,json; print(json.load(sys.stdin)["change_id"])')"
+    "$GIV" land "$OK23_CHG" --control "$TMP/tap23.sock" >/dev/null
+  fi
+done
+
+T23_SUSP="$("$GIV" tap suspects --repo "$TMP/tap23.giv" --targets t_alpha,t_alpha2 --good "$T23_GOOD_OID" --bad main --json)"
+python3 -S -c '
+import sys, json
+s = json.load(sys.stdin)
+assert s["pruned"] is True and s["suspects"] == [7] and s["skipped_steps"] == 9, s
+' <<<"$T23_SUSP"
+
+T23_BISECT="$("$GIV" tap bisect --repo "$TMP/tap23.giv" --daemon-socket "$TMP/tap23.sock" --build-dir "$T23_BDIR" --good "$T23_GOOD_OID" --bad main --target t_alpha --json)"
+python3 -S -c '
+import sys, json
+b = json.load(sys.stdin)
+assert b["pruned"] is True and b["pruned_commits"] == 9 and b["suspect_count"] == 1, b
+assert b["culprit_change_id"] == "'"$BAD23_CHG"'", b
+assert len(b["steps"]) <= 2, f"pruned bisect should take <=2 steps on 10 commits: {b}"
+' <<<"$T23_BISECT"
+
+set +e
+T23_WATCH="$("$GIV" tap watch --repo "$TMP/tap23.giv" --daemon-socket "$TMP/tap23.sock" --build-dir "$T23_BDIR" --ref refs/heads/main --once --auto-bisect --json)"
+T23_WRC=$?
+set -e
+assert_eq "$T23_WRC" "1" "tap23 watch must exit 1 on broken batch"
+python3 -S -c '
+import sys, json
+w = json.load(sys.stdin)
+assert w["batch_commits"] == 10 and len(w["culprits"]) == 2, w
+by_t = {c["target"]: c for c in w["culprits"]}
+assert by_t["t_alpha"]["culprit_change_id"] == "'"$BAD23_CHG"'", by_t
+assert by_t["t_alpha2"]["culprit_change_id"] == "'"$BAD23_CHG"'", by_t
+reasons = {c["prune_reason"] for c in w["culprits"]}
+assert "cluster_culprit_verified" in reasons, f"expected clustered culprit reuse across sibling targets: {w}"
+' <<<"$T23_WATCH"
+
+"$GIV" ctl --control "$TMP/tap23.sock" shutdown >/dev/null
+wait "$TAP23_PID" 2>/dev/null || true
+ok "TAP inverted path index (index_cache + affected), [[build]] change gating (explicit + traced + output verify), and Trace dependency pruning + clustering verified"
+
 echo ""
 echo "ALL $PASS SMOKE CHECKS PASSED!"

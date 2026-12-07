@@ -23,6 +23,8 @@ packages/giv/src/
 ├── fs.rs              # FUSE3 server (writeback cache, lower dir rename, hard links, sparse views, virtual `.giv/` browser)
 ├── git_bridge.rs      # Bidirectional Git packfile import/export, tag import, remote mirror sync
 ├── exec.rs            # Hermetic execution over immutable `snap_id` (`daemon`/`fuse`/`materialize`)
+├── tap.rs             # Universal TAP (`run`/`list`/`affected`/`suspects`/`bisect`/`watch`, build gating, failure clustering)
+├── tap_index.rs       # String-interned `meta/tap-index.json`, inverted `path -> targets/builds` index, build-dir stamps & trace pruning
 ├── daemon/
 │   ├── mod.rs         # `givd` lifecycle, dual admin/worker socket auth, RPC dispatch, background GC
 │   ├── ws_ops.rs      # Workspace, snapshot, commit, stage, restore, stash, merge, cherry-pick, resolve
@@ -50,6 +52,7 @@ packages/giv/src/
    - Every logical change has a stable `chg_<hex>` ID that survives rebases and landing replays (`Giv-Change-Id` trailer), with optional `parent_change_id` dependency links (`giv stack show|sync|reparent`, `giv land --stack`) supporting in-memory cascade rebase & atomic bottom-up stack landing.
    - Automatic workspace safety snapshots (`auto_snaps.json`, pre-op + debounced periodic) + CitC time-travel `giv rewind` / `giv undo --workspace` restore both base commit and uncommitted `upper/` + `white.log`.
    - `obs_record` / `obs_query` and `giv exec --inputs <paths...>` attach build/test results either to `(tree_oid, target)` or fine-grained `(input_digest, target)` under `meta/obs-input/` (Merkle subtree OID hashing so unrelated edits still hit cache!).
+   - Aggregated Constructive Trace index (`meta/tap-index.json`, `src/tap_index.rs`) + in-memory inverted `path -> targets/builds` index power O(1) unaffected-target cache hits (`index_cache`), `[[build]]` change gating (explicit `inputs`/`outputs` or zero-config FUSE trace + active build-dir stamps), `giv tap affected`, and Trace dependency pruning (`giv tap suspects`, pruned `giv tap bisect`, clustered `giv tap watch`, and suspect-guided landing-train bisects).
    - Persistent path-inverted commit history index (`meta/path_index.jsonl`) accelerates `log -- <path>`, `log --follow`, and `blame` across renames in O(1) per untouched commit.
 
 3. **CitC-Style FUSE3 Thin Workspaces, Writeback Cache, Sparse Views & Virtual `.giv/` (`src/fs.rs`, `src/workspace.rs`, `src/submodule.rs`, `src/lfs.rs`)**:

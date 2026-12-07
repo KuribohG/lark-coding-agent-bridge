@@ -23,6 +23,7 @@ mod setbase;
 mod store;
 mod submodule;
 mod tap;
+mod tap_index;
 mod workspace;
 
 use std::env;

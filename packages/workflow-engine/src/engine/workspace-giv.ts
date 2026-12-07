@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { workflowDigest } from './digest';
 import type { WorkflowProcesses } from './ports';
 import { workspaceCommand } from './workspace-process';
-import type { WorkspaceChecks, WorkspaceTapBisectReport, WorkspaceTapConfig, WorkspaceTapReport } from './workspace-types';
+import type { WorkspaceChecks, WorkspaceTapBisectReport, WorkspaceTapConfig, WorkspaceTapReport, WorkspaceTapSuspectsReport } from './workspace-types';
 
 /** The workspace a request is about: its workflow, its ID, and the Git directory of the repository it is made from. */
 type GivOwner = { workflowId: string; id: string; commonDir: string };
@@ -736,6 +736,37 @@ export class GivMounts {
         return JSON.parse(res.stdout.trim()) as WorkspaceTapBisectReport;
       } catch {
         throw new Error(`giv tap bisect returned invalid JSON: ${res.stdout.trim().slice(-600)}`);
+      }
+    });
+  }
+
+  /**
+   * Queries `giv tap suspects` using the aggregated Constructive Trace inverted index to prune
+   * landing-train stack steps whose diffs do not intersect the failed TAP target(s)' dependencies.
+   */
+  async tapSuspects(
+    ws: GivOwner,
+    options: { targets: string[]; heads: string[]; config?: string },
+    signal: AbortSignal,
+    timeoutMs = 15_000,
+    extraEnv?: NodeJS.ProcessEnv,
+  ): Promise<WorkspaceTapSuspectsReport> {
+    return this.served(ws, async place => {
+      const args: string[] = [
+        'tap', 'suspects',
+        '--repo', place.repo,
+        '--targets', options.targets.join(','),
+        '--heads', options.heads.join(','),
+        '--json',
+      ];
+      if (options.config) args.push('--config', isAbsolute(options.config) ? options.config : join(place.mount, ws.id, options.config));
+      const env: NodeJS.ProcessEnv = { ...(extraEnv ?? daemonEnv()), RUST_BACKTRACE: '1' };
+      const res = await workspaceCommand(command(), args, place.mount, signal, Math.max(1, timeoutMs), env, this.processes, { name: 'giv tap suspects' });
+      if (res.code) throw new Error(`giv tap suspects failed (exit ${res.code}): ${(res.stderr || res.stdout).trim().slice(-1200)}`);
+      try {
+        return JSON.parse(res.stdout.trim()) as WorkspaceTapSuspectsReport;
+      } catch {
+        throw new Error(`giv tap suspects returned invalid JSON: ${res.stdout.trim().slice(-600)}`);
       }
     });
   }

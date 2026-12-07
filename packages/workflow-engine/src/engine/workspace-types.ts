@@ -135,8 +135,22 @@ export interface WorkspaceTapBisectReport {
   culprit_author: string;
   culprit_subject: string;
   chain_len: number;
+  pruned?: boolean;
+  suspect_count?: number;
+  pruned_commits?: number;
+  prune_reason?: string;
   steps: Array<{ commit: string; status: string; cached: boolean; duration_ms: number }>;
   duration_ms: number;
+}
+
+export interface WorkspaceTapSuspectsReport {
+  pruned: boolean;
+  reason: string;
+  total_steps: number;
+  /** 1-based step indices into the supplied `heads` array (`heads[i - 1] -> heads[i]`). */
+  suspects: number[];
+  skipped_steps: number;
+  matched_paths?: Record<string, string[]>;
 }
 
 export interface WorkspaceIntegration {

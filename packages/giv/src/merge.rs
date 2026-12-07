@@ -49,8 +49,22 @@ pub fn diff_trees(
     new_root: Option<&Oid>,
 ) -> io::Result<Vec<TreeDiffEntry>> {
     let mut out = Vec::new();
-    diff_trees_rec(store, old_root, new_root, b"", &mut out)?;
+    diff_trees_rec(store, old_root, new_root, b"", &mut out, None)?;
     Ok(out)
+}
+
+/// Computes diff entries AND the exact set of directory paths (`""` for repo root) whose shallow
+/// immediate children `(name, is_dir)` changed (or which were created/deleted as directories).
+/// Zero extra object reads compared to `diff_trees`.
+pub fn diff_trees_detailed(
+    store: &ObjectStore,
+    old_root: Option<&Oid>,
+    new_root: Option<&Oid>,
+) -> io::Result<(Vec<TreeDiffEntry>, Vec<String>)> {
+    let mut out = Vec::new();
+    let mut changed_dirs = Vec::new();
+    diff_trees_rec(store, old_root, new_root, b"", &mut out, Some(&mut changed_dirs))?;
+    Ok((out, changed_dirs))
 }
 
 fn diff_trees_rec(
@@ -59,10 +73,12 @@ fn diff_trees_rec(
     new_oid: Option<&Oid>,
     prefix: &[u8],
     out: &mut Vec<TreeDiffEntry>,
+    mut changed_dirs: Option<&mut Vec<String>>,
 ) -> io::Result<()> {
     if old_oid == new_oid {
         return Ok(());
     }
+    let mut dir_shallow_changed = old_oid.is_none() || new_oid.is_none();
     let old_entries: Vec<TreeEntry> = match old_oid {
         Some(o) => store.tree(o)?.entries.clone(),
         None => Vec::new(),
@@ -86,9 +102,10 @@ fn diff_trees_rec(
                 if a.oid != b.oid || a.kind != b.kind {
                     let p = join_path(prefix, &a.name);
                     if a.kind == EntryKind::Dir && b.kind == EntryKind::Dir {
-                        diff_trees_rec(store, Some(&a.oid), Some(&b.oid), &p, out)?;
+                        diff_trees_rec(store, Some(&a.oid), Some(&b.oid), &p, out, changed_dirs.as_deref_mut())?;
                     } else if a.kind == EntryKind::Dir {
-                        diff_trees_rec(store, Some(&a.oid), None, &p, out)?;
+                        dir_shallow_changed = true;
+                        diff_trees_rec(store, Some(&a.oid), None, &p, out, changed_dirs.as_deref_mut())?;
                         out.push(TreeDiffEntry {
                             path: String::from_utf8_lossy(&p).into_owned(),
                             status: "A".into(),
@@ -98,6 +115,7 @@ fn diff_trees_rec(
                             new_mode: Some(b.kind.git_mode()),
                         });
                     } else if b.kind == EntryKind::Dir {
+                        dir_shallow_changed = true;
                         out.push(TreeDiffEntry {
                             path: String::from_utf8_lossy(&p).into_owned(),
                             status: "D".into(),
@@ -106,7 +124,7 @@ fn diff_trees_rec(
                             old_mode: Some(a.kind.git_mode()),
                             new_mode: None,
                         });
-                        diff_trees_rec(store, None, Some(&b.oid), &p, out)?;
+                        diff_trees_rec(store, None, Some(&b.oid), &p, out, changed_dirs.as_deref_mut())?;
                     } else {
                         out.push(TreeDiffEntry {
                             path: String::from_utf8_lossy(&p).into_owned(),
@@ -122,10 +140,11 @@ fn diff_trees_rec(
                 j += 1;
             }
             std::cmp::Ordering::Less => {
+                dir_shallow_changed = true;
                 let a = &old_entries[i];
                 let p = join_path(prefix, &a.name);
                 if a.kind == EntryKind::Dir {
-                    diff_trees_rec(store, Some(&a.oid), None, &p, out)?;
+                    diff_trees_rec(store, Some(&a.oid), None, &p, out, changed_dirs.as_deref_mut())?;
                 } else {
                     out.push(TreeDiffEntry {
                         path: String::from_utf8_lossy(&p).into_owned(),
@@ -139,10 +158,11 @@ fn diff_trees_rec(
                 i += 1;
             }
             std::cmp::Ordering::Greater => {
+                dir_shallow_changed = true;
                 let b = &new_entries[j];
                 let p = join_path(prefix, &b.name);
                 if b.kind == EntryKind::Dir {
-                    diff_trees_rec(store, None, Some(&b.oid), &p, out)?;
+                    diff_trees_rec(store, None, Some(&b.oid), &p, out, changed_dirs.as_deref_mut())?;
                 } else {
                     out.push(TreeDiffEntry {
                         path: String::from_utf8_lossy(&p).into_owned(),
@@ -155,6 +175,11 @@ fn diff_trees_rec(
                 }
                 j += 1;
             }
+        }
+    }
+    if dir_shallow_changed {
+        if let Some(dirs) = changed_dirs {
+            dirs.push(String::from_utf8_lossy(prefix).into_owned());
         }
     }
     Ok(())
