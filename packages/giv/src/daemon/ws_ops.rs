@@ -2086,7 +2086,17 @@ pub(crate) fn op_ws_merge(shared: &Shared, req: &Value) -> io::Result<Value> {
     let _tx = shared.store.begin_write_tx();
     let base_oid = merge::merge_base(&shared.store, &head_oid, &theirs_oid)?;
     let base_tree = merge::resolve_merge_base_tree(&shared.store, &head_oid, &theirs_oid)?;
-    let res = merge::merge_trees(&shared.store, base_tree, Some(head_tree), Some(theirs_tree))?;
+    let merge_opts = merge::MergeOptions::for_branch_merge(
+        merge::commit_timestamp(&shared.store, &head_oid),
+        merge::commit_timestamp(&shared.store, &theirs_oid),
+    );
+    let res = merge::merge_trees_with_options(
+        &shared.store,
+        base_tree,
+        Some(head_tree),
+        Some(theirs_tree),
+        merge_opts,
+    )?;
 
     if res.conflicts.is_empty() {
         if no_commit {
@@ -2350,7 +2360,17 @@ pub(crate) fn op_ws_cherry_pick(shared: &Shared, req: &Value) -> io::Result<Valu
     };
 
     let _tx = shared.store.begin_write_tx();
-    let res = merge::merge_trees(&shared.store, Some(parent_tree), Some(head_tree), Some(pick_c.tree))?;
+    let merge_opts = merge::MergeOptions::for_commit_replay(
+        merge::commit_timestamp(&shared.store, &head_oid),
+        merge::parse_git_timestamp(&pick_c.committer),
+    );
+    let res = merge::merge_trees_with_options(
+        &shared.store,
+        Some(parent_tree),
+        Some(head_tree),
+        Some(pick_c.tree),
+        merge_opts,
+    )?;
 
     if res.conflicts.is_empty() {
         if no_commit {
@@ -2905,11 +2925,16 @@ fn advance_rebase(
             Some(p) => shared.store.commit_tree(p)?,
             None => shared.store.empty_tree_oid()?,
         };
-        let res = merge::merge_trees(
+        let merge_opts = merge::MergeOptions::for_commit_replay(
+            merge::commit_timestamp(&shared.store, &state.current_base),
+            merge::parse_git_timestamp(&pick_c.committer),
+        );
+        let res = merge::merge_trees_with_options(
             &shared.store,
             Some(parent_tree),
             Some(state.current_tree),
             Some(pick_c.tree),
+            merge_opts,
         )?;
         all_notices.extend(res.notices.iter().cloned());
         if res.conflicts.is_empty() {
@@ -3349,7 +3374,17 @@ pub(crate) fn op_ws_revert(shared: &Shared, req: &Value) -> io::Result<Value> {
     };
 
     let _tx = shared.store.begin_write_tx();
-    let res = merge::merge_trees(&shared.store, Some(rev_c.tree), Some(head_tree), Some(parent_tree))?;
+    let merge_opts = merge::MergeOptions::for_commit_replay(
+        merge::commit_timestamp(&shared.store, &head_oid),
+        Some(now_unix() as i64),
+    );
+    let res = merge::merge_trees_with_options(
+        &shared.store,
+        Some(rev_c.tree),
+        Some(head_tree),
+        Some(parent_tree),
+        merge_opts,
+    )?;
 
     if res.conflicts.is_empty() {
         if no_commit {

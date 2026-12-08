@@ -33,6 +33,322 @@ pub struct TreeMergeResult {
     pub notices: Vec<String>,
 }
 
+/// Path-level conflict resolution strategy configured via `.gitattributes` (`merge=<driver>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MergePolicy {
+    /// Git-native `merge=union`: 3-way line-level text merge keeping both sides (`ours` then
+    /// `theirs`) on overlapping hunks without conflict markers; binary files still conflict.
+    Union,
+    /// Keep target (`ours`) side on conflict.
+    Ours,
+    /// Take incoming (`theirs`) side on conflict.
+    Theirs,
+    /// Last-Write-Wins by commit committer timestamp (`theirs_timestamp` vs `ours_timestamp`).
+    Lww,
+}
+
+/// Options controlling path-level `.gitattributes` merge policy evaluation.
+#[derive(Clone, Copy, Debug)]
+pub struct MergeOptions {
+    pub ours_timestamp: Option<i64>,
+    pub theirs_timestamp: Option<i64>,
+    /// Tie-breaker for `merge=lww` when timestamps are equal or unavailable:
+    /// `true` in commit-replay flows (`graft`/`land`/`cherry-pick`/`rebase`/`stack sync`/`export`),
+    /// `false` in branch `merge`.
+    pub lww_tie_prefers_theirs: bool,
+    /// Whether to evaluate `.gitattributes` merge policies (disabled for virtual merge-base trees).
+    pub apply_policies: bool,
+}
+
+impl Default for MergeOptions {
+    fn default() -> Self {
+        Self {
+            ours_timestamp: None,
+            theirs_timestamp: None,
+            lww_tie_prefers_theirs: false,
+            apply_policies: true,
+        }
+    }
+}
+
+impl MergeOptions {
+    pub fn for_commit_replay(ours_ts: Option<i64>, theirs_ts: Option<i64>) -> Self {
+        Self {
+            ours_timestamp: ours_ts,
+            theirs_timestamp: theirs_ts,
+            lww_tie_prefers_theirs: true,
+            apply_policies: true,
+        }
+    }
+
+    pub fn for_branch_merge(ours_ts: Option<i64>, theirs_ts: Option<i64>) -> Self {
+        Self {
+            ours_timestamp: ours_ts,
+            theirs_timestamp: theirs_ts,
+            lww_tie_prefers_theirs: false,
+            apply_policies: true,
+        }
+    }
+
+    pub fn without_policies() -> Self {
+        Self {
+            apply_policies: false,
+            ..Self::default()
+        }
+    }
+}
+
+/// Extracts the Unix timestamp (seconds) from a Git identity line (`Name <email> 1700000000 +0800`).
+pub fn parse_git_timestamp(ident: &str) -> Option<i64> {
+    let mut parts = ident.split_whitespace().rev();
+    let last = parts.next()?;
+    if (last.starts_with('+') || last.starts_with('-')) && last.len() == 5 {
+        parts.next()?.parse::<i64>().ok()
+    } else {
+        last.parse::<i64>().ok()
+    }
+}
+
+/// Reads the committer Unix timestamp of a commit object, if present and valid.
+pub fn commit_timestamp(store: &ObjectStore, commit_oid: &Oid) -> Option<i64> {
+    store
+        .read_commit(commit_oid)
+        .ok()
+        .and_then(|c| parse_git_timestamp(&c.committer))
+}
+
+#[derive(Clone, Debug)]
+struct PolicyLayer {
+    scope_prefix: String,
+    entries: Vec<(String, Option<MergePolicy>)>,
+}
+
+/// Scoped `.gitattributes` merge policy rules loaded strictly from `ours` (target side).
+///
+/// Deeper directory `.gitattributes` layers override shallower ones, and later rules within the
+/// same file override earlier ones (last-match-wins, matching Git `.gitattributes` semantics).
+#[derive(Clone, Debug, Default)]
+struct MergePolicyRules {
+    layers: Vec<PolicyLayer>,
+}
+
+impl MergePolicyRules {
+    fn empty() -> Self {
+        Self { layers: Vec::new() }
+    }
+
+    fn load_root_from_tree(store: &ObjectStore, ours_root: Option<Oid>) -> io::Result<Self> {
+        let mut rules = Self::empty();
+        let Some(root_oid) = ours_root else {
+            return Ok(rules);
+        };
+        if let Some(entry) = store.lookup_path(&root_oid, b".gitattributes")? {
+            if matches!(entry.kind, EntryKind::File | EntryKind::Exec) {
+                let data = store.blob(&entry.oid)?;
+                rules.push_layer("", &data);
+            }
+        }
+        Ok(rules)
+    }
+
+    fn push_layer(&mut self, scope_prefix: &str, data: &[u8]) -> bool {
+        let entries = parse_merge_policy_lines(data);
+        if entries.is_empty() {
+            return false;
+        }
+        self.layers.push(PolicyLayer {
+            scope_prefix: scope_prefix.to_string(),
+            entries,
+        });
+        true
+    }
+
+    fn pop_layer(&mut self) {
+        self.layers.pop();
+    }
+
+    fn resolve(&self, rel_path: &str) -> Option<MergePolicy> {
+        if self.layers.is_empty() {
+            return None;
+        }
+        let mut matched: Option<MergePolicy> = None;
+        for layer in &self.layers {
+            let scoped_path = if layer.scope_prefix.is_empty() {
+                rel_path
+            } else if let Some(rest) = rel_path.strip_prefix(&layer.scope_prefix) {
+                if let Some(sub) = rest.strip_prefix('/') {
+                    sub
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            };
+            let basename = scoped_path.rsplit('/').next().unwrap_or(scoped_path);
+            for (pat, policy) in &layer.entries {
+                let (anchored, clean_pat) = match pat.strip_prefix('/') {
+                    Some(p) => (true, p),
+                    None => (false, pat.as_str()),
+                };
+                let target = if anchored || clean_pat.contains('/') {
+                    scoped_path
+                } else {
+                    basename
+                };
+                if attr_glob_match(clean_pat, target) {
+                    matched = *policy;
+                }
+            }
+        }
+        matched
+    }
+}
+
+fn parse_merge_policy_lines(data: &[u8]) -> Vec<(String, Option<MergePolicy>)> {
+    let mut entries = Vec::new();
+    let text = String::from_utf8_lossy(data);
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(pat) = parts.next() else { continue };
+        let mut rule: Option<Option<MergePolicy>> = None;
+        for tok in parts {
+            if tok.eq_ignore_ascii_case("merge=union") {
+                rule = Some(Some(MergePolicy::Union));
+            } else if tok.eq_ignore_ascii_case("merge=ours") {
+                rule = Some(Some(MergePolicy::Ours));
+            } else if tok.eq_ignore_ascii_case("merge=theirs") {
+                rule = Some(Some(MergePolicy::Theirs));
+            } else if tok.eq_ignore_ascii_case("merge=lww") {
+                rule = Some(Some(MergePolicy::Lww));
+            } else if tok.eq_ignore_ascii_case("-merge")
+                || tok.eq_ignore_ascii_case("!merge")
+                || tok.eq_ignore_ascii_case("merge")
+                || tok.eq_ignore_ascii_case("merge=text")
+                || tok.eq_ignore_ascii_case("merge=binary")
+            {
+                rule = Some(None);
+            }
+        }
+        if let Some(policy) = rule {
+            entries.push((pat.to_string(), policy));
+        }
+    }
+    entries
+}
+
+/// Glob matcher for `.gitattributes` patterns supporting `*`, `?`, and `**` path-segment wildcards.
+fn attr_glob_match(pattern: &str, text: &str) -> bool {
+    fn rec(p: &[u8], t: &[u8]) -> bool {
+        let mut pi = 0;
+        let mut ti = 0;
+        while pi < p.len() {
+            if p[pi] == b'*' {
+                if pi + 1 < p.len() && p[pi + 1] == b'*' {
+                    let mut next_pi = pi + 2;
+                    while next_pi < p.len() && p[next_pi] == b'*' {
+                        next_pi += 1;
+                    }
+                    // `**/` matches zero or more directory prefixes.
+                    if next_pi < p.len() && p[next_pi] == b'/' {
+                        if rec(&p[next_pi + 1..], &t[ti..]) {
+                            return true;
+                        }
+                        for k in ti..t.len() {
+                            if t[k] == b'/' && rec(&p[next_pi + 1..], &t[k + 1..]) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                    // Trailing or mid-pattern `**` matches across `/`.
+                    for k in ti..=t.len() {
+                        if rec(&p[next_pi..], &t[k..]) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                // Single `*` matches zero or more non-`/` characters.
+                for k in ti..=t.len() {
+                    if rec(&p[pi + 1..], &t[k..]) {
+                        return true;
+                    }
+                    if k < t.len() && t[k] == b'/' {
+                        break;
+                    }
+                }
+                return false;
+            } else if p[pi] == b'?' {
+                if ti >= t.len() || t[ti] == b'/' {
+                    return false;
+                }
+                pi += 1;
+                ti += 1;
+            } else {
+                if ti >= t.len() || p[pi] != t[ti] {
+                    return false;
+                }
+                pi += 1;
+                ti += 1;
+            }
+        }
+        ti == t.len()
+    }
+    rec(pattern.as_bytes(), text.as_bytes())
+}
+
+fn pick_lww_theirs(opts: &MergeOptions) -> bool {
+    match (opts.ours_timestamp, opts.theirs_timestamp) {
+        (Some(o), Some(t)) if t > o => true,
+        (Some(o), Some(t)) if o > t => false,
+        _ => opts.lww_tie_prefers_theirs,
+    }
+}
+
+/// Resolves the effective policy for `rel_path` using root `rules` plus any nested `.gitattributes`
+/// along `rel_path`'s ancestor directories in `ours_root`. Used only on rename-conflict paths.
+fn resolve_policy_with_ancestors(
+    store: &ObjectStore,
+    ours_root: Option<Oid>,
+    root_rules: &MergePolicyRules,
+    opts: &MergeOptions,
+    rel_path: &str,
+) -> io::Result<Option<MergePolicy>> {
+    if !opts.apply_policies {
+        return Ok(None);
+    }
+    let Some(root_oid) = ours_root else {
+        return Ok(root_rules.resolve(rel_path));
+    };
+    if !rel_path.contains('/') {
+        return Ok(root_rules.resolve(rel_path));
+    }
+    let mut scoped = root_rules.clone();
+    let mut prefix = String::new();
+    let mut parts = rel_path.split('/').peekable();
+    while let Some(seg) = parts.next() {
+        if parts.peek().is_none() {
+            break;
+        }
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(seg);
+        let attr_path = format!("{prefix}/.gitattributes");
+        if let Some(entry) = store.lookup_path(&root_oid, attr_path.as_bytes())? {
+            if matches!(entry.kind, EntryKind::File | EntryKind::Exec) {
+                let data = store.blob(&entry.oid)?;
+                scoped.push_layer(&prefix, &data);
+            }
+        }
+    }
+    Ok(scoped.resolve(rel_path))
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct TreeDiffEntry {
     pub path: String,
@@ -476,13 +792,25 @@ fn has_non_dir_ancestor(store: &ObjectStore, tree_oid: &Oid, path: &str) -> io::
 /// - Skips untouched subtrees in O(1) by comparing tree OIDs.
 /// - Detects exact & similarity renames + directory renames on both sides, cleanly resolving
 ///   modify+rename, rename+modify, identical rename+rename, and reporting explicit rename conflicts.
+#[allow(dead_code)]
 pub fn merge_trees(
     store: &ObjectStore,
     base: Option<Oid>,
     ours: Option<Oid>,
     theirs: Option<Oid>,
 ) -> io::Result<TreeMergeResult> {
-    merge_trees_inner(store, base, ours, theirs, true)
+    merge_trees_inner(store, base, ours, theirs, true, MergeOptions::default())
+}
+
+/// Same as `merge_trees`, with explicit `MergeOptions` (e.g. commit timestamps and LWW tie-breaker).
+pub fn merge_trees_with_options(
+    store: &ObjectStore,
+    base: Option<Oid>,
+    ours: Option<Oid>,
+    theirs: Option<Oid>,
+    opts: MergeOptions,
+) -> io::Result<TreeMergeResult> {
+    merge_trees_inner(store, base, ours, theirs, true, opts)
 }
 
 fn merge_trees_inner(
@@ -491,6 +819,7 @@ fn merge_trees_inner(
     ours: Option<Oid>,
     theirs: Option<Oid>,
     detect_dir_renames: bool,
+    opts: MergeOptions,
 ) -> io::Result<TreeMergeResult> {
     if ours == theirs {
         return Ok(TreeMergeResult {
@@ -523,8 +852,24 @@ fn merge_trees_inner(
         });
     }
 
+    let mut rules = if opts.apply_policies {
+        MergePolicyRules::load_root_from_tree(store, ours)?
+    } else {
+        MergePolicyRules::empty()
+    };
     let mut conflicts = Vec::new();
-    let merged = merge_trees_rec(store, base, ours, theirs, b"", &mut conflicts)?;
+    let mut policy_notices = Vec::new();
+    let merged = merge_trees_rec(
+        store,
+        base,
+        ours,
+        theirs,
+        b"",
+        &mut rules,
+        &opts,
+        &mut conflicts,
+        &mut policy_notices,
+    )?;
     let mut tree_oid = match merged {
         Some(oid) => oid,
         None => store.empty_tree_oid()?,
@@ -532,7 +877,7 @@ fn merge_trees_inner(
 
     // Only run rename detection when base/ours/theirs are all present and at least one side has both D and A.
     let (Some(b_root), Some(o_root), Some(t_root)) = (base, ours, theirs) else {
-        return Ok(TreeMergeResult { tree_oid, conflicts, notices: Vec::new() });
+        return Ok(TreeMergeResult { tree_oid, conflicts, notices: policy_notices });
     };
     let o_diff = diff_trees(store, Some(&b_root), Some(&o_root))?;
     let t_diff = diff_trees(store, Some(&b_root), Some(&t_root))?;
@@ -540,13 +885,13 @@ fn merge_trees_inner(
         d.iter().any(|e| e.status == "D") && d.iter().any(|e| e.status == "A")
     };
     if !has_da(&o_diff) && !has_da(&t_diff) {
-        return Ok(TreeMergeResult { tree_oid, conflicts, notices: Vec::new() });
+        return Ok(TreeMergeResult { tree_oid, conflicts, notices: policy_notices });
     }
 
     let o_renames = detect_renames(store, &o_diff, 50)?;
     let t_renames = detect_renames(store, &t_diff, 50)?;
     if o_renames.is_empty() && t_renames.is_empty() {
-        return Ok(TreeMergeResult { tree_oid, conflicts, notices: Vec::new() });
+        return Ok(TreeMergeResult { tree_oid, conflicts, notices: policy_notices });
     }
 
     let o_by_path: HashMap<&str, &TreeDiffEntry> = o_diff.iter().map(|e| (e.path.as_str(), e)).collect();
@@ -596,16 +941,41 @@ fn merge_trees_inner(
                         });
                     }
                     BlobMerge::Conflict => {
-                        extra_conflicts.push(MergeConflict {
-                            path: r1.new_path.clone(),
-                            reason: "rename/rename content conflict".into(),
-                            base: Some(r1.old_oid),
-                            ours: Some(r1.new_oid),
-                            theirs: Some(r2.new_oid),
-                            base_kind: Some(entry_kind_from_mode(r1.old_mode)),
-                            ours_kind: Some(entry_kind_from_mode(r1.new_mode)),
-                            theirs_kind: Some(entry_kind_from_mode(r2.new_mode)),
-                        });
+                        let resolved = resolve_blob_conflict_with_policy(
+                            store,
+                            &r1.new_path,
+                            resolve_policy_with_ancestors(store, Some(o_root), &rules, &opts, &r1.new_path)?,
+                            &opts,
+                            &b_bytes,
+                            &o_bytes,
+                            &t_bytes,
+                            r1.new_oid,
+                            entry_kind_from_mode(r1.new_mode),
+                            r2.new_oid,
+                            entry_kind_from_mode(r2.new_mode),
+                            kind,
+                            &mut policy_notices,
+                        )?;
+                        if let Some((res_kind, res_oid, res_size)) = resolved {
+                            patches.push(TreePatch::Delete { path: src.as_bytes().to_vec() });
+                            patches.push(TreePatch::Set {
+                                path: r1.new_path.as_bytes().to_vec(),
+                                kind: res_kind,
+                                oid: res_oid,
+                                size: res_size,
+                            });
+                        } else {
+                            extra_conflicts.push(MergeConflict {
+                                path: r1.new_path.clone(),
+                                reason: "rename/rename content conflict".into(),
+                                base: Some(r1.old_oid),
+                                ours: Some(r1.new_oid),
+                                theirs: Some(r2.new_oid),
+                                base_kind: Some(entry_kind_from_mode(r1.old_mode)),
+                                ours_kind: Some(entry_kind_from_mode(r1.new_mode)),
+                                theirs_kind: Some(entry_kind_from_mode(r2.new_mode)),
+                            });
+                        }
                     }
                 }
             }
@@ -667,16 +1037,40 @@ fn merge_trees_inner(
                                 });
                             }
                             BlobMerge::Conflict => {
-                                extra_conflicts.push(MergeConflict {
-                                    path: dst.to_string(),
-                                    reason: format!("rename/modify content conflict ({src} -> {dst})"),
-                                    base: Some(r.old_oid),
-                                    ours: Some(r.new_oid),
-                                    theirs: Some(t_oid),
-                                    base_kind: Some(entry_kind_from_mode(r.old_mode)),
-                                    ours_kind: Some(entry_kind_from_mode(r.new_mode)),
-                                    theirs_kind: Some(t_kind),
-                                });
+                                let resolved = resolve_blob_conflict_with_policy(
+                                    store,
+                                    dst,
+                                    resolve_policy_with_ancestors(store, Some(o_root), &rules, &opts, dst)?,
+                                    &opts,
+                                    &b_bytes,
+                                    &o_bytes,
+                                    &t_bytes,
+                                    r.new_oid,
+                                    entry_kind_from_mode(r.new_mode),
+                                    t_oid,
+                                    t_kind,
+                                    kind,
+                                    &mut policy_notices,
+                                )?;
+                                if let Some((res_kind, res_oid, res_size)) = resolved {
+                                    patches.push(TreePatch::Set {
+                                        path: dst.as_bytes().to_vec(),
+                                        kind: res_kind,
+                                        oid: res_oid,
+                                        size: res_size,
+                                    });
+                                } else {
+                                    extra_conflicts.push(MergeConflict {
+                                        path: dst.to_string(),
+                                        reason: format!("rename/modify content conflict ({src} -> {dst})"),
+                                        base: Some(r.old_oid),
+                                        ours: Some(r.new_oid),
+                                        theirs: Some(t_oid),
+                                        base_kind: Some(entry_kind_from_mode(r.old_mode)),
+                                        ours_kind: Some(entry_kind_from_mode(r.new_mode)),
+                                        theirs_kind: Some(t_kind),
+                                    });
+                                }
                             }
                         }
                     }
@@ -741,16 +1135,40 @@ fn merge_trees_inner(
                                 });
                             }
                             BlobMerge::Conflict => {
-                                extra_conflicts.push(MergeConflict {
-                                    path: dst.to_string(),
-                                    reason: format!("rename/modify content conflict ({src} -> {dst})"),
-                                    base: Some(r.old_oid),
-                                    ours: Some(o_oid),
-                                    theirs: Some(r.new_oid),
-                                    base_kind: Some(entry_kind_from_mode(r.old_mode)),
-                                    ours_kind: Some(o_kind),
-                                    theirs_kind: Some(entry_kind_from_mode(r.new_mode)),
-                                });
+                                let resolved = resolve_blob_conflict_with_policy(
+                                    store,
+                                    dst,
+                                    resolve_policy_with_ancestors(store, Some(o_root), &rules, &opts, dst)?,
+                                    &opts,
+                                    &b_bytes,
+                                    &o_bytes,
+                                    &t_bytes,
+                                    o_oid,
+                                    o_kind,
+                                    r.new_oid,
+                                    entry_kind_from_mode(r.new_mode),
+                                    kind,
+                                    &mut policy_notices,
+                                )?;
+                                if let Some((res_kind, res_oid, res_size)) = resolved {
+                                    patches.push(TreePatch::Set {
+                                        path: dst.as_bytes().to_vec(),
+                                        kind: res_kind,
+                                        oid: res_oid,
+                                        size: res_size,
+                                    });
+                                } else {
+                                    extra_conflicts.push(MergeConflict {
+                                        path: dst.to_string(),
+                                        reason: format!("rename/modify content conflict ({src} -> {dst})"),
+                                        base: Some(r.old_oid),
+                                        ours: Some(o_oid),
+                                        theirs: Some(r.new_oid),
+                                        base_kind: Some(entry_kind_from_mode(r.old_mode)),
+                                        ours_kind: Some(o_kind),
+                                        theirs_kind: Some(entry_kind_from_mode(r.new_mode)),
+                                    });
+                                }
                             }
                         }
                     }
@@ -983,8 +1401,57 @@ fn merge_trees_inner(
 
     conflicts.retain(|c| !suppress_conflicts.contains(&c.path));
     conflicts.extend(extra_conflicts);
-    let notices = notice_slots.into_iter().flatten().collect();
+    let mut notices = policy_notices;
+    notices.extend(notice_slots.into_iter().flatten());
     Ok(TreeMergeResult { tree_oid, conflicts, notices })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_blob_conflict_with_policy(
+    store: &ObjectStore,
+    rel: &str,
+    policy: Option<MergePolicy>,
+    opts: &MergeOptions,
+    b_data: &[u8],
+    o_data: &[u8],
+    t_data: &[u8],
+    o_oid: Oid,
+    o_kind: EntryKind,
+    t_oid: Oid,
+    t_kind: EntryKind,
+    merged_kind: EntryKind,
+    notices: &mut Vec<String>,
+) -> io::Result<Option<(EntryKind, Oid, u64)>> {
+    let Some(policy) = policy else {
+        return Ok(None);
+    };
+    match policy {
+        MergePolicy::Union => match merge_blobs_3way_union(b_data, o_data, t_data) {
+            BlobMerge::Clean(bytes) => {
+                let new_oid = store.write_blob(&bytes)?;
+                notices.push(format!("Auto-merged {rel} via merge=union"));
+                Ok(Some((merged_kind, new_oid, bytes.len() as u64)))
+            }
+            BlobMerge::Conflict => Ok(None),
+        },
+        MergePolicy::Ours => {
+            notices.push(format!("Auto-resolved {rel} via merge=ours"));
+            Ok(Some((o_kind, o_oid, o_data.len() as u64)))
+        }
+        MergePolicy::Theirs => {
+            notices.push(format!("Auto-resolved {rel} via merge=theirs"));
+            Ok(Some((t_kind, t_oid, t_data.len() as u64)))
+        }
+        MergePolicy::Lww => {
+            if pick_lww_theirs(opts) {
+                notices.push(format!("Auto-resolved {rel} via merge=lww (theirs)"));
+                Ok(Some((t_kind, t_oid, t_data.len() as u64)))
+            } else {
+                notices.push(format!("Auto-resolved {rel} via merge=lww (ours)"));
+                Ok(Some((o_kind, o_oid, o_data.len() as u64)))
+            }
+        }
+    }
 }
 
 fn merge_entry_mode(base: EntryKind, ours: EntryKind, theirs: EntryKind) -> EntryKind {
@@ -997,13 +1464,17 @@ fn merge_entry_mode(base: EntryKind, ours: EntryKind, theirs: EntryKind) -> Entr
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn merge_trees_rec(
     store: &ObjectStore,
     base: Option<Oid>,
     ours: Option<Oid>,
     theirs: Option<Oid>,
     prefix: &[u8],
+    rules: &mut MergePolicyRules,
+    opts: &MergeOptions,
     conflicts: &mut Vec<MergeConflict>,
+    notices: &mut Vec<String>,
 ) -> io::Result<Option<Oid>> {
     // Fast O(1) subtree-sharing rules!
     if ours == theirs {
@@ -1030,114 +1501,114 @@ fn merge_trees_rec(
     let o_map = load(ours)?;
     let t_map = load(theirs)?;
 
-    let mut all_names: BTreeMap<Vec<u8>, ()> = BTreeMap::new();
-    for k in b_map.keys().chain(o_map.keys()).chain(t_map.keys()) {
-        all_names.entry(k.clone()).or_insert(());
-    }
-
-    let mut result_entries = Vec::new();
-    for name in all_names.keys() {
-        let b_e = b_map.get(name);
-        let o_e = o_map.get(name);
-        let t_e = t_map.get(name);
-        let eq = |x: Option<&TreeEntry>, y: Option<&TreeEntry>| match (x, y) {
-            (Some(a), Some(b)) => a.oid == b.oid && a.kind == b.kind,
-            (None, None) => true,
-            _ => false,
-        };
-
-        if eq(o_e, t_e) {
-            if let Some(e) = o_e {
-                result_entries.push(e.clone());
+    // Load nested `.gitattributes` strictly from `ours` (zero extra tree reads).
+    let pushed_layer = if opts.apply_policies && !prefix.is_empty() {
+        if let Some(attr_entry) = o_map.get(b".gitattributes".as_slice()) {
+            if matches!(attr_entry.kind, EntryKind::File | EntryKind::Exec) {
+                let data = store.blob(&attr_entry.oid)?;
+                let scope = String::from_utf8_lossy(prefix);
+                rules.push_layer(&scope, &data)
+            } else {
+                false
             }
-            continue;
+        } else {
+            false
         }
-        if eq(o_e, b_e) {
-            if let Some(e) = t_e {
-                result_entries.push(e.clone());
-            }
-            continue;
-        }
-        if eq(t_e, b_e) {
-            if let Some(e) = o_e {
-                result_entries.push(e.clone());
-            }
-            continue;
+    } else {
+        false
+    };
+
+    let res = (|| -> io::Result<Option<Oid>> {
+        let mut all_names: BTreeMap<Vec<u8>, ()> = BTreeMap::new();
+        for k in b_map.keys().chain(o_map.keys()).chain(t_map.keys()) {
+            all_names.entry(k.clone()).or_insert(());
         }
 
-        let path = join_path(prefix, name);
-        let rel = String::from_utf8_lossy(&path).into_owned();
+        let mut result_entries = Vec::new();
+        for name in all_names.keys() {
+            let b_e = b_map.get(name);
+            let o_e = o_map.get(name);
+            let t_e = t_map.get(name);
+            let eq = |x: Option<&TreeEntry>, y: Option<&TreeEntry>| match (x, y) {
+                (Some(a), Some(b)) => a.oid == b.oid && a.kind == b.kind,
+                (None, None) => true,
+                _ => false,
+            };
 
-        // Both sides modified this entry differently.
-        let b_dir = b_e.is_some_and(|e| e.kind == EntryKind::Dir);
-        let o_dir = o_e.is_some_and(|e| e.kind == EntryKind::Dir);
-        let t_dir = t_e.is_some_and(|e| e.kind == EntryKind::Dir);
-
-        // If all present entries are directories, recurse into subtree!
-        if (o_e.is_none() || o_dir) && (t_e.is_none() || t_dir) && (b_e.is_none() || b_dir) {
-            if let Some(sub_oid) = merge_trees_rec(
-                store,
-                b_e.map(|e| e.oid),
-                o_e.map(|e| e.oid),
-                t_e.map(|e| e.oid),
-                &path,
-                conflicts,
-            )? {
-                result_entries.push(TreeEntry {
-                    name: name.clone().into_boxed_slice(),
-                    kind: EntryKind::Dir,
-                    oid: sub_oid,
-                    size: 0,
-                });
+            if eq(o_e, t_e) {
+                if let Some(e) = o_e {
+                    result_entries.push(e.clone());
+                }
+                continue;
             }
-            continue;
-        }
+            if eq(o_e, b_e) {
+                if let Some(e) = t_e {
+                    result_entries.push(e.clone());
+                }
+                continue;
+            }
+            if eq(t_e, b_e) {
+                if let Some(e) = o_e {
+                    result_entries.push(e.clone());
+                }
+                continue;
+            }
 
-        // Regular-file vs regular-file 3-way content merge. Symlinks must never be line-merged
-        // (nor merged with regular files); report a conflict instead.
-        match (b_e, o_e, t_e) {
-            (Some(be), Some(oe), Some(te))
-                if matches!(be.kind, EntryKind::File | EntryKind::Exec)
-                    && matches!(oe.kind, EntryKind::File | EntryKind::Exec)
-                    && matches!(te.kind, EntryKind::File | EntryKind::Exec) =>
-            {
-                let kind = if oe.kind == te.kind {
-                    oe.kind
-                } else if oe.kind == be.kind {
-                    te.kind
-                } else if te.kind == be.kind {
-                    oe.kind
-                } else {
-                    conflicts.push(MergeConflict {
-                        path: rel,
-                        reason: "mode conflict".into(),
-                        base: Some(be.oid),
-                        ours: Some(oe.oid),
-                        theirs: Some(te.oid),
-                        base_kind: Some(be.kind),
-                        ours_kind: Some(oe.kind),
-                        theirs_kind: Some(te.kind),
+            let path = join_path(prefix, name);
+            let rel = String::from_utf8_lossy(&path).into_owned();
+
+            // Both sides modified this entry differently.
+            let b_dir = b_e.is_some_and(|e| e.kind == EntryKind::Dir);
+            let o_dir = o_e.is_some_and(|e| e.kind == EntryKind::Dir);
+            let t_dir = t_e.is_some_and(|e| e.kind == EntryKind::Dir);
+
+            // If all present entries are directories, recurse into subtree!
+            if (o_e.is_none() || o_dir) && (t_e.is_none() || t_dir) && (b_e.is_none() || b_dir) {
+                if let Some(sub_oid) = merge_trees_rec(
+                    store,
+                    b_e.map(|e| e.oid),
+                    o_e.map(|e| e.oid),
+                    t_e.map(|e| e.oid),
+                    &path,
+                    rules,
+                    opts,
+                    conflicts,
+                    notices,
+                )? {
+                    result_entries.push(TreeEntry {
+                        name: name.clone().into_boxed_slice(),
+                        kind: EntryKind::Dir,
+                        oid: sub_oid,
+                        size: 0,
                     });
-                    result_entries.push(oe.clone());
-                    continue;
-                };
-                let b_data = store.blob(&be.oid)?;
-                let o_data = store.blob(&oe.oid)?;
-                let t_data = store.blob(&te.oid)?;
-                match merge_blobs_3way(&b_data, &o_data, &t_data) {
-                    BlobMerge::Clean(merged_bytes) => {
-                        let new_oid = store.write_blob(&merged_bytes)?;
-                        result_entries.push(TreeEntry {
-                            name: name.clone().into_boxed_slice(),
-                            kind,
-                            oid: new_oid,
-                            size: merged_bytes.len() as u64,
-                        });
-                    }
-                    BlobMerge::Conflict => {
+                }
+                continue;
+            }
+
+            let policy = if opts.apply_policies {
+                rules.resolve(&rel)
+            } else {
+                None
+            };
+
+            // Regular-file vs regular-file 3-way content merge. Symlinks must never be line-merged
+            // (nor merged with regular files); report a conflict unless a non-union policy applies.
+            match (b_e, o_e, t_e) {
+                (Some(be), Some(oe), Some(te))
+                    if matches!(be.kind, EntryKind::File | EntryKind::Exec)
+                        && matches!(oe.kind, EntryKind::File | EntryKind::Exec)
+                        && matches!(te.kind, EntryKind::File | EntryKind::Exec) =>
+                {
+                    let kind = if oe.kind == te.kind {
+                        oe.kind
+                    } else if oe.kind == be.kind {
+                        te.kind
+                    } else if te.kind == be.kind {
+                        oe.kind
+                    } else {
                         conflicts.push(MergeConflict {
                             path: rel,
-                            reason: "content conflict".into(),
+                            reason: "mode conflict".into(),
                             base: Some(be.oid),
                             ours: Some(oe.oid),
                             theirs: Some(te.oid),
@@ -1146,59 +1617,218 @@ fn merge_trees_rec(
                             theirs_kind: Some(te.kind),
                         });
                         result_entries.push(oe.clone());
+                        continue;
+                    };
+                    let b_data = store.blob(&be.oid)?;
+                    let o_data = store.blob(&oe.oid)?;
+                    let t_data = store.blob(&te.oid)?;
+                    match merge_blobs_3way(&b_data, &o_data, &t_data) {
+                        BlobMerge::Clean(merged_bytes) => {
+                            let new_oid = store.write_blob(&merged_bytes)?;
+                            result_entries.push(TreeEntry {
+                                name: name.clone().into_boxed_slice(),
+                                kind,
+                                oid: new_oid,
+                                size: merged_bytes.len() as u64,
+                            });
+                        }
+                        BlobMerge::Conflict => {
+                            if let Some((res_kind, res_oid, res_size)) = resolve_blob_conflict_with_policy(
+                                store,
+                                &rel,
+                                policy,
+                                opts,
+                                &b_data,
+                                &o_data,
+                                &t_data,
+                                oe.oid,
+                                oe.kind,
+                                te.oid,
+                                te.kind,
+                                kind,
+                                notices,
+                            )? {
+                                result_entries.push(TreeEntry {
+                                    name: name.clone().into_boxed_slice(),
+                                    kind: res_kind,
+                                    oid: res_oid,
+                                    size: res_size,
+                                });
+                            } else {
+                                conflicts.push(MergeConflict {
+                                    path: rel,
+                                    reason: "content conflict".into(),
+                                    base: Some(be.oid),
+                                    ours: Some(oe.oid),
+                                    theirs: Some(te.oid),
+                                    base_kind: Some(be.kind),
+                                    ours_kind: Some(oe.kind),
+                                    theirs_kind: Some(te.kind),
+                                });
+                                result_entries.push(oe.clone());
+                            }
+                        }
+                    }
+                }
+                (Some(be), Some(oe), Some(te))
+                    if be.kind == EntryKind::Link || oe.kind == EntryKind::Link || te.kind == EntryKind::Link =>
+                {
+                    match policy {
+                        Some(MergePolicy::Ours) => {
+                            notices.push(format!("Auto-resolved {rel} via merge=ours"));
+                            result_entries.push(oe.clone());
+                        }
+                        Some(MergePolicy::Theirs) => {
+                            notices.push(format!("Auto-resolved {rel} via merge=theirs"));
+                            result_entries.push(te.clone());
+                        }
+                        Some(MergePolicy::Lww) => {
+                            if pick_lww_theirs(opts) {
+                                notices.push(format!("Auto-resolved {rel} via merge=lww (theirs)"));
+                                result_entries.push(te.clone());
+                            } else {
+                                notices.push(format!("Auto-resolved {rel} via merge=lww (ours)"));
+                                result_entries.push(oe.clone());
+                            }
+                        }
+                        _ => {
+                            conflicts.push(MergeConflict {
+                                path: rel,
+                                reason: "symlink conflict".into(),
+                                base: Some(be.oid),
+                                ours: Some(oe.oid),
+                                theirs: Some(te.oid),
+                                base_kind: Some(be.kind),
+                                ours_kind: Some(oe.kind),
+                                theirs_kind: Some(te.kind),
+                            });
+                            result_entries.push(oe.clone());
+                        }
+                    }
+                }
+                (None, Some(oe), Some(te)) if !oe.kind.is_dir() && !te.kind.is_dir() => {
+                    let resolved = match policy {
+                        Some(MergePolicy::Union)
+                            if matches!(oe.kind, EntryKind::File | EntryKind::Exec)
+                                && matches!(te.kind, EntryKind::File | EntryKind::Exec) =>
+                        {
+                            let o_data = store.blob(&oe.oid)?;
+                            let t_data = store.blob(&te.oid)?;
+                            match merge_blobs_3way_union(b"", &o_data, &t_data) {
+                                BlobMerge::Clean(merged_bytes) => {
+                                    let new_oid = store.write_blob(&merged_bytes)?;
+                                    notices.push(format!("Auto-merged {rel} via merge=union"));
+                                    Some(TreeEntry {
+                                        name: name.clone().into_boxed_slice(),
+                                        kind: oe.kind,
+                                        oid: new_oid,
+                                        size: merged_bytes.len() as u64,
+                                    })
+                                }
+                                BlobMerge::Conflict => None,
+                            }
+                        }
+                        Some(MergePolicy::Ours) => {
+                            notices.push(format!("Auto-resolved {rel} via merge=ours"));
+                            Some(oe.clone())
+                        }
+                        Some(MergePolicy::Theirs) => {
+                            notices.push(format!("Auto-resolved {rel} via merge=theirs"));
+                            Some(te.clone())
+                        }
+                        Some(MergePolicy::Lww) => {
+                            if pick_lww_theirs(opts) {
+                                notices.push(format!("Auto-resolved {rel} via merge=lww (theirs)"));
+                                Some(te.clone())
+                            } else {
+                                notices.push(format!("Auto-resolved {rel} via merge=lww (ours)"));
+                                Some(oe.clone())
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(entry) = resolved {
+                        result_entries.push(entry);
+                    } else {
+                        conflicts.push(MergeConflict {
+                            path: rel,
+                            reason: "add/add conflict".into(),
+                            base: None,
+                            ours: Some(oe.oid),
+                            theirs: Some(te.oid),
+                            base_kind: None,
+                            ours_kind: Some(oe.kind),
+                            theirs_kind: Some(te.kind),
+                        });
+                        result_entries.push(oe.clone());
+                    }
+                }
+                _ => {
+                    // Non-directory modify/delete conflicts can be resolved by ours/theirs/lww;
+                    // file/directory conflicts always require manual resolution.
+                    let is_non_dir_md = !b_dir && !o_dir && !t_dir && (o_e.is_none() || t_e.is_none());
+                    let handled = if is_non_dir_md {
+                        match policy {
+                            Some(MergePolicy::Ours) => {
+                                notices.push(format!("Auto-resolved {rel} via merge=ours"));
+                                if let Some(oe) = o_e {
+                                    result_entries.push(oe.clone());
+                                }
+                                true
+                            }
+                            Some(MergePolicy::Theirs) => {
+                                notices.push(format!("Auto-resolved {rel} via merge=theirs"));
+                                if let Some(te) = t_e {
+                                    result_entries.push(te.clone());
+                                }
+                                true
+                            }
+                            Some(MergePolicy::Lww) => {
+                                let take_theirs = pick_lww_theirs(opts);
+                                notices.push(format!(
+                                    "Auto-resolved {rel} via merge=lww ({})",
+                                    if take_theirs { "theirs" } else { "ours" }
+                                ));
+                                let winner = if take_theirs { t_e } else { o_e };
+                                if let Some(e) = winner {
+                                    result_entries.push(e.clone());
+                                }
+                                true
+                            }
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if !handled {
+                        conflicts.push(MergeConflict {
+                            path: rel,
+                            reason: "modify/delete or file/directory conflict".into(),
+                            base: b_e.map(|e| e.oid),
+                            ours: o_e.map(|e| e.oid),
+                            theirs: t_e.map(|e| e.oid),
+                            base_kind: b_e.map(|e| e.kind),
+                            ours_kind: o_e.map(|e| e.kind),
+                            theirs_kind: t_e.map(|e| e.kind),
+                        });
+                        if let Some(oe) = o_e {
+                            result_entries.push(oe.clone());
+                        }
                     }
                 }
             }
-            (Some(be), Some(oe), Some(te))
-                if be.kind == EntryKind::Link || oe.kind == EntryKind::Link || te.kind == EntryKind::Link =>
-            {
-                conflicts.push(MergeConflict {
-                    path: rel,
-                    reason: "symlink conflict".into(),
-                    base: Some(be.oid),
-                    ours: Some(oe.oid),
-                    theirs: Some(te.oid),
-                    base_kind: Some(be.kind),
-                    ours_kind: Some(oe.kind),
-                    theirs_kind: Some(te.kind),
-                });
-                result_entries.push(oe.clone());
-            }
-            (None, Some(oe), Some(te)) if !oe.kind.is_dir() && !te.kind.is_dir() => {
-                conflicts.push(MergeConflict {
-                    path: rel,
-                    reason: "add/add conflict".into(),
-                    base: None,
-                    ours: Some(oe.oid),
-                    theirs: Some(te.oid),
-                    base_kind: None,
-                    ours_kind: Some(oe.kind),
-                    theirs_kind: Some(te.kind),
-                });
-                result_entries.push(oe.clone());
-            }
-            _ => {
-                conflicts.push(MergeConflict {
-                    path: rel,
-                    reason: "modify/delete or file/directory conflict".into(),
-                    base: b_e.map(|e| e.oid),
-                    ours: o_e.map(|e| e.oid),
-                    theirs: t_e.map(|e| e.oid),
-                    base_kind: b_e.map(|e| e.kind),
-                    ours_kind: o_e.map(|e| e.kind),
-                    theirs_kind: t_e.map(|e| e.kind),
-                });
-                if let Some(oe) = o_e {
-                    result_entries.push(oe.clone());
-                }
-            }
         }
-    }
 
-    if result_entries.is_empty() {
-        return Ok(None);
+        if result_entries.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(store.write_tree(Tree::from_entries(result_entries))?))
+    })();
+
+    if pushed_layer {
+        rules.pop_layer();
     }
-    Ok(Some(store.write_tree(Tree::from_entries(result_entries))?))
+    res
 }
 
 enum BlobMerge {
@@ -1458,6 +2088,150 @@ fn merge_blobs_3way(base: &[u8], ours: &[u8], theirs: &[u8]) -> BlobMerge {
             out.extend_from_slice(line);
         }
         pos = h.a_end;
+    }
+    for line in &b_lines[pos..] {
+        out.extend_from_slice(line);
+    }
+    BlobMerge::Clean(out)
+}
+
+/// Git-native `merge=union`: 3-way line-level text merge that keeps both sides (`ours` then
+/// `theirs`) on overlapping/abutting hunks without conflict markers. Binary inputs still conflict.
+fn merge_blobs_3way_union(base: &[u8], ours: &[u8], theirs: &[u8]) -> BlobMerge {
+    if ours == theirs {
+        return BlobMerge::Clean(ours.to_vec());
+    }
+    if ours == base {
+        return BlobMerge::Clean(theirs.to_vec());
+    }
+    if theirs == base {
+        return BlobMerge::Clean(ours.to_vec());
+    }
+    if is_binary(base) || is_binary(ours) || is_binary(theirs) {
+        return BlobMerge::Conflict;
+    }
+    let b_lines = split_lines(base);
+    let o_lines = split_lines(ours);
+    let t_lines = split_lines(theirs);
+    let o_hunks = diff_hunks(&b_lines, &o_lines);
+    let t_hunks = diff_hunks(&b_lines, &t_lines);
+
+    let mut out = Vec::with_capacity(ours.len() + theirs.len() + 64);
+    let mut pos = 0usize;
+    let (mut oi, mut ti) = (0usize, 0usize);
+
+    while oi < o_hunks.len() || ti < t_hunks.len() {
+        match (o_hunks.get(oi), t_hunks.get(ti)) {
+            (Some(o), Some(t)) if o.a_start <= t.a_end && t.a_start <= o.a_end => {
+                if o.a_start == t.a_start && o.a_end == t.a_end && o.b_lines == t.b_lines {
+                    for line in &b_lines[pos..o.a_start] {
+                        out.extend_from_slice(line);
+                    }
+                    for line in &o.b_lines {
+                        out.extend_from_slice(line);
+                    }
+                    pos = o.a_end;
+                    oi += 1;
+                    ti += 1;
+                    continue;
+                }
+                let cluster_start = o.a_start.min(t.a_start);
+                let mut cluster_end = o.a_end.max(t.a_end);
+                let o_start_idx = oi;
+                let t_start_idx = ti;
+                oi += 1;
+                ti += 1;
+                loop {
+                    let mut grew = false;
+                    while oi < o_hunks.len() && o_hunks[oi].a_start <= cluster_end {
+                        cluster_end = cluster_end.max(o_hunks[oi].a_end);
+                        oi += 1;
+                        grew = true;
+                    }
+                    while ti < t_hunks.len() && t_hunks[ti].a_start <= cluster_end {
+                        cluster_end = cluster_end.max(t_hunks[ti].a_end);
+                        ti += 1;
+                        grew = true;
+                    }
+                    if !grew {
+                        break;
+                    }
+                }
+                for line in &b_lines[pos..cluster_start] {
+                    out.extend_from_slice(line);
+                }
+                let reconstruct = |hunks: &[EditHunk<'_>]| -> Vec<u8> {
+                    let mut side = Vec::new();
+                    let mut cur = cluster_start;
+                    for h in hunks {
+                        for line in &b_lines[cur..h.a_start] {
+                            side.extend_from_slice(line);
+                        }
+                        for line in &h.b_lines {
+                            side.extend_from_slice(line);
+                        }
+                        cur = h.a_end;
+                    }
+                    for line in &b_lines[cur..cluster_end] {
+                        side.extend_from_slice(line);
+                    }
+                    side
+                };
+                let ours_side = reconstruct(&o_hunks[o_start_idx..oi]);
+                let theirs_side = reconstruct(&t_hunks[t_start_idx..ti]);
+                if ours_side == theirs_side {
+                    out.extend_from_slice(&ours_side);
+                } else {
+                    out.extend_from_slice(&ours_side);
+                    if !ours_side.is_empty() && !theirs_side.is_empty() && !ours_side.ends_with(b"\n") {
+                        out.push(b'\n');
+                    }
+                    out.extend_from_slice(&theirs_side);
+                }
+                pos = cluster_end;
+            }
+            (Some(o), Some(t)) if o.a_start < t.a_start => {
+                for line in &b_lines[pos..o.a_start] {
+                    out.extend_from_slice(line);
+                }
+                for line in &o.b_lines {
+                    out.extend_from_slice(line);
+                }
+                pos = o.a_end;
+                oi += 1;
+            }
+            (Some(_), Some(t)) => {
+                for line in &b_lines[pos..t.a_start] {
+                    out.extend_from_slice(line);
+                }
+                for line in &t.b_lines {
+                    out.extend_from_slice(line);
+                }
+                pos = t.a_end;
+                ti += 1;
+            }
+            (Some(o), None) => {
+                for line in &b_lines[pos..o.a_start] {
+                    out.extend_from_slice(line);
+                }
+                for line in &o.b_lines {
+                    out.extend_from_slice(line);
+                }
+                pos = o.a_end;
+                oi += 1;
+            }
+            (None, Some(t)) => {
+                for line in &b_lines[pos..t.a_start] {
+                    out.extend_from_slice(line);
+                }
+                for line in &t.b_lines {
+                    out.extend_from_slice(line);
+                }
+                pos = t.a_end;
+                ti += 1;
+            }
+            (None, None) => break,
+        }
     }
     for line in &b_lines[pos..] {
         out.extend_from_slice(line);
@@ -1779,13 +2553,8 @@ pub fn line_stats(old_bytes: Option<&[u8]>, new_bytes: Option<&[u8]>) -> (usize,
     (ins, del)
 }
 
-fn commit_timestamp(c: &crate::store::CommitObj) -> i64 {
-    let mut parts = c.committer.split_whitespace().rev();
-    let _tz = parts.next();
-    parts
-        .next()
-        .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(0)
+fn commit_obj_timestamp(c: &crate::store::CommitObj) -> i64 {
+    parse_git_timestamp(&c.committer).unwrap_or(0)
 }
 
 /// Checks if `ancestor` is an ancestor of `descendant` in the commit DAG.
@@ -1796,7 +2565,7 @@ pub fn is_ancestor(store: &ObjectStore, ancestor: &Oid, descendant: &Oid) -> io:
     let _ = store.read_commit(ancestor)?;
     let mut seen = HashSet::new();
     let mut heap = std::collections::BinaryHeap::new();
-    let desc_ts = commit_timestamp(&store.read_commit(descendant)?);
+    let desc_ts = commit_obj_timestamp(&store.read_commit(descendant)?);
     heap.push((desc_ts, *descendant));
     seen.insert(*descendant);
     while let Some((_, cur)) = heap.pop() {
@@ -1806,7 +2575,7 @@ pub fn is_ancestor(store: &ObjectStore, ancestor: &Oid, descendant: &Oid) -> io:
                 return Ok(true);
             }
             if seen.insert(p) {
-                let pts = commit_timestamp(&store.read_commit(&p)?);
+                let pts = commit_obj_timestamp(&store.read_commit(&p)?);
                 heap.push((pts, p));
             }
         }
@@ -1833,8 +2602,8 @@ pub fn merge_bases(store: &ObjectStore, a: &Oid, b: &Oid) -> io::Result<Vec<Oid>
     let mut active: HashSet<Oid> = HashSet::new();
     let mut candidates: Vec<(i64, Oid)> = Vec::new();
 
-    let ts_a = commit_timestamp(&store.read_commit(a)?);
-    let ts_b = commit_timestamp(&store.read_commit(b)?);
+    let ts_a = commit_obj_timestamp(&store.read_commit(a)?);
+    let ts_b = commit_obj_timestamp(&store.read_commit(b)?);
     flags.insert(*a, P1);
     flags.insert(*b, P2);
     timestamps.insert(*a, ts_a);
@@ -1877,7 +2646,7 @@ pub fn merge_bases(store: &ObjectStore, a: &Oid, b: &Oid) -> io::Result<Vec<Oid>
             let pts = match timestamps.get(&p).copied() {
                 Some(t) => t,
                 None => {
-                    let t = commit_timestamp(&store.read_commit(&p)?);
+                    let t = commit_obj_timestamp(&store.read_commit(&p)?);
                     timestamps.insert(p, t);
                     t
                 }
@@ -1927,7 +2696,14 @@ fn resolve_merge_base_tree_rec(store: &ObjectStore, a: &Oid, b: &Oid, depth: usi
     for &next_base in &bases[1..] {
         let inner_base_tree = resolve_merge_base_tree_rec(store, &acc_commit, &next_base, depth + 1)?;
         let next_tree = store.commit_tree(&next_base)?;
-        let merged = merge_trees_inner(store, inner_base_tree, Some(acc_tree), Some(next_tree), false)?;
+        let merged = merge_trees_inner(
+            store,
+            inner_base_tree,
+            Some(acc_tree),
+            Some(next_tree),
+            false,
+            MergeOptions::without_policies(),
+        )?;
         acc_tree = merged.tree_oid;
         acc_commit = next_base;
     }
@@ -1955,14 +2731,14 @@ pub fn rev_walk(
     let mut emitted: HashSet<Oid> = HashSet::new();
     let mut out: Vec<Oid> = Vec::new();
 
-    let tip_ts = commit_timestamp(&store.read_commit(tip)?);
+    let tip_ts = commit_obj_timestamp(&store.read_commit(tip)?);
     flags.insert(*tip, INTERESTING);
     timestamps.insert(*tip, tip_ts);
     heap.push((tip_ts, *tip));
     let mut interesting_queued = 1usize;
 
     if let Some(s) = stop {
-        let stop_ts = commit_timestamp(&store.read_commit(s)?);
+        let stop_ts = commit_obj_timestamp(&store.read_commit(s)?);
         flags.insert(*s, UNINTERESTING);
         timestamps.insert(*s, stop_ts);
         heap.push((stop_ts, *s));
@@ -1993,7 +2769,7 @@ pub fn rev_walk(
             let pts = match timestamps.get(&p).copied() {
                 Some(t) => t,
                 None => {
-                    let t = commit_timestamp(&store.read_commit(&p)?);
+                    let t = commit_obj_timestamp(&store.read_commit(&p)?);
                     timestamps.insert(p, t);
                     t
                 }
@@ -3063,6 +3839,346 @@ mod tests {
         // Virtual merge base construction must not run directory-rename redirection.
         assert_eq!(store.lookup_path(&vbase, b"z/new.txt").unwrap().unwrap().oid, fn1);
         assert!(store.lookup_path(&vbase, b"y/new.txt").unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn gitattributes_policy_parsing_glob_scoping_and_ours_only() {
+        let tmp = std::env::temp_dir().join(format!("giv-merge-policy-rules-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let store = ObjectStore::open(&tmp.join("objects"), None).unwrap();
+        let empty = store.empty_tree_oid().unwrap();
+
+        // Glob matching: *, ?, **, anchored vs basename.
+        assert!(attr_glob_match("*.idx", "manifest.idx"));
+        assert!(!attr_glob_match("*.idx", "a/manifest.idx"));
+        assert!(attr_glob_match("**/*.idx", "manifest.idx"));
+        assert!(attr_glob_match("**/*.idx", "a/b/manifest.idx"));
+        assert!(attr_glob_match("docs/**/*.json", "docs/index.json"));
+        assert!(attr_glob_match("docs/**/*.json", "docs/a/b/index.json"));
+        assert!(!attr_glob_match("docs/**/*.json", "src/index.json"));
+        assert!(attr_glob_match("v?.lock", "v1.lock"));
+        assert!(!attr_glob_match("v?.lock", "v10.lock"));
+
+        // Timestamp parsing helper.
+        assert_eq!(parse_git_timestamp("Agent <a@b> 1700000123 +0800"), Some(1700000123));
+        assert_eq!(parse_git_timestamp("Agent <a@b> 1700000456 -0500"), Some(1700000456));
+        assert_eq!(parse_git_timestamp("Agent <a@b> 1700000789"), Some(1700000789));
+        assert_eq!(parse_git_timestamp("invalid"), None);
+
+        // Nested `.gitattributes` overrides root and `-merge` resets to default conflict.
+        let root_attr = store
+            .write_blob(
+                b"# comment\n*.idx text merge=lww\n/root-only.txt merge=ours\nsub/override.idx merge=theirs\nsub/reset.idx -merge\n",
+            )
+            .unwrap();
+        let sub_attr = store
+            .write_blob(b"*.idx merge=union\nstrict.idx !merge\n")
+            .unwrap();
+        let b_file = store.write_blob(b"line1\n").unwrap();
+        let o_file = store.write_blob(b"ours\n").unwrap();
+        let t_file = store.write_blob(b"theirs\n").unwrap();
+
+        let base = store
+            .patch_tree(
+                empty,
+                &[
+                    TreePatch::Set { path: b".gitattributes".to_vec(), kind: EntryKind::File, oid: root_attr, size: 1 },
+                    TreePatch::Set { path: b"sub/.gitattributes".to_vec(), kind: EntryKind::File, oid: sub_attr, size: 1 },
+                    TreePatch::Set { path: b"top.idx".to_vec(), kind: EntryKind::File, oid: b_file, size: 6 },
+                    TreePatch::Set { path: b"sub/a.idx".to_vec(), kind: EntryKind::File, oid: b_file, size: 6 },
+                    TreePatch::Set { path: b"sub/strict.idx".to_vec(), kind: EntryKind::File, oid: b_file, size: 6 },
+                    TreePatch::Set { path: b"root-only.txt".to_vec(), kind: EntryKind::File, oid: b_file, size: 6 },
+                    TreePatch::Set { path: b"sub/root-only.txt".to_vec(), kind: EntryKind::File, oid: b_file, size: 6 },
+                ],
+            )
+            .unwrap();
+        let ours = store
+            .patch_tree(
+                base,
+                &[
+                    TreePatch::Set { path: b"top.idx".to_vec(), kind: EntryKind::File, oid: o_file, size: 5 },
+                    TreePatch::Set { path: b"sub/a.idx".to_vec(), kind: EntryKind::File, oid: o_file, size: 5 },
+                    TreePatch::Set { path: b"sub/strict.idx".to_vec(), kind: EntryKind::File, oid: o_file, size: 5 },
+                    TreePatch::Set { path: b"root-only.txt".to_vec(), kind: EntryKind::File, oid: o_file, size: 5 },
+                    TreePatch::Set { path: b"sub/root-only.txt".to_vec(), kind: EntryKind::File, oid: o_file, size: 5 },
+                ],
+            )
+            .unwrap();
+        let theirs = store
+            .patch_tree(
+                base,
+                &[
+                    TreePatch::Set { path: b"top.idx".to_vec(), kind: EntryKind::File, oid: t_file, size: 7 },
+                    TreePatch::Set { path: b"sub/a.idx".to_vec(), kind: EntryKind::File, oid: t_file, size: 7 },
+                    TreePatch::Set { path: b"sub/strict.idx".to_vec(), kind: EntryKind::File, oid: t_file, size: 7 },
+                    TreePatch::Set { path: b"root-only.txt".to_vec(), kind: EntryKind::File, oid: t_file, size: 7 },
+                    TreePatch::Set { path: b"sub/root-only.txt".to_vec(), kind: EntryKind::File, oid: t_file, size: 7 },
+                ],
+            )
+            .unwrap();
+
+        let res = merge_trees_with_options(
+            &store,
+            Some(base),
+            Some(ours),
+            Some(theirs),
+            MergeOptions::for_commit_replay(Some(100), Some(200)),
+        )
+        .unwrap();
+        // `sub/strict.idx` was reset with `!merge`, and `sub/root-only.txt` didn't match anchored `/root-only.txt`.
+        let mut cpaths: Vec<&str> = res.conflicts.iter().map(|c| c.path.as_str()).collect();
+        cpaths.sort_unstable();
+        assert_eq!(cpaths, vec!["sub/root-only.txt", "sub/strict.idx"]);
+        // `top.idx` resolved via merge=lww (theirs=200 > ours=100).
+        let top_oid = store.lookup_path(&res.tree_oid, b"top.idx").unwrap().unwrap().oid;
+        assert_eq!(store.blob(&top_oid).unwrap().as_ref(), b"theirs\n");
+        // `sub/a.idx` resolved via nested `sub/.gitattributes` merge=union.
+        let sub_a_oid = store.lookup_path(&res.tree_oid, b"sub/a.idx").unwrap().unwrap().oid;
+        assert_eq!(store.blob(&sub_a_oid).unwrap().as_ref(), b"ours\ntheirs\n");
+        // `/root-only.txt` resolved via merge=ours.
+        let root_only_oid = store.lookup_path(&res.tree_oid, b"root-only.txt").unwrap().unwrap().oid;
+        assert_eq!(store.blob(&root_only_oid).unwrap().as_ref(), b"ours\n");
+
+        // Security boundary: `.gitattributes` added only on `theirs` must NOT bypass conflicts.
+        let evil_attr = store.write_blob(b"* merge=theirs\n").unwrap();
+        let sec_base = store
+            .patch_tree(empty, &[TreePatch::Set { path: b"code.rs".to_vec(), kind: EntryKind::File, oid: b_file, size: 6 }])
+            .unwrap();
+        let sec_ours = store
+            .patch_tree(sec_base, &[TreePatch::Set { path: b"code.rs".to_vec(), kind: EntryKind::File, oid: o_file, size: 5 }])
+            .unwrap();
+        let sec_theirs = store
+            .patch_tree(
+                sec_base,
+                &[
+                    TreePatch::Set { path: b".gitattributes".to_vec(), kind: EntryKind::File, oid: evil_attr, size: 15 },
+                    TreePatch::Set { path: b"code.rs".to_vec(), kind: EntryKind::File, oid: t_file, size: 7 },
+                ],
+            )
+            .unwrap();
+        let sec_res = merge_trees_with_options(
+            &store,
+            Some(sec_base),
+            Some(sec_ours),
+            Some(sec_theirs),
+            MergeOptions::for_commit_replay(Some(100), Some(200)),
+        )
+        .unwrap();
+        assert_eq!(sec_res.conflicts.len(), 1);
+        assert_eq!(sec_res.conflicts[0].path, "code.rs");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn merge_policy_union_ours_theirs_lww_and_non_content_conflicts() {
+        let tmp = std::env::temp_dir().join(format!("giv-merge-policy-ops-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let store = ObjectStore::open(&tmp.join("objects"), None).unwrap();
+        let empty = store.empty_tree_oid().unwrap();
+
+        let attrs = store
+            .write_blob(
+                b"*.lww merge=lww\n*.union merge=union\n*.ours merge=ours\n*.theirs merge=theirs\n",
+            )
+            .unwrap();
+        let b_txt = store.write_blob(b"base\n").unwrap();
+        let o_txt = store.write_blob(b"ours\n").unwrap();
+        let t_txt = store.write_blob(b"theirs\n").unwrap();
+        let b_bin = store.write_blob(b"\x00base").unwrap();
+        let o_bin = store.write_blob(b"\x00ours").unwrap();
+        let t_bin = store.write_blob(b"\x00theirs").unwrap();
+        let o_link = store.write_blob(b"target-ours").unwrap();
+        let t_link = store.write_blob(b"target-theirs").unwrap();
+
+        let base = store
+            .patch_tree(
+                empty,
+                &[
+                    TreePatch::Set { path: b".gitattributes".to_vec(), kind: EntryKind::File, oid: attrs, size: 1 },
+                    TreePatch::Set { path: b"state.lww".to_vec(), kind: EntryKind::File, oid: b_txt, size: 5 },
+                    TreePatch::Set { path: b"md.lww".to_vec(), kind: EntryKind::File, oid: b_txt, size: 5 },
+                    TreePatch::Set { path: b"bin.union".to_vec(), kind: EntryKind::File, oid: b_bin, size: 5 },
+                    TreePatch::Set { path: b"link.theirs".to_vec(), kind: EntryKind::Link, oid: b_txt, size: 5 },
+                ],
+            )
+            .unwrap();
+        let ours = store
+            .patch_tree(
+                base,
+                &[
+                    TreePatch::Set { path: b"state.lww".to_vec(), kind: EntryKind::File, oid: o_txt, size: 5 },
+                    TreePatch::Set { path: b"md.lww".to_vec(), kind: EntryKind::File, oid: o_txt, size: 5 },
+                    TreePatch::Set { path: b"addadd.union".to_vec(), kind: EntryKind::File, oid: o_txt, size: 5 },
+                    TreePatch::Set { path: b"addadd.lww".to_vec(), kind: EntryKind::File, oid: o_txt, size: 5 },
+                    TreePatch::Set { path: b"bin.union".to_vec(), kind: EntryKind::File, oid: o_bin, size: 5 },
+                    TreePatch::Set { path: b"link.theirs".to_vec(), kind: EntryKind::Link, oid: o_link, size: 11 },
+                    TreePatch::Set { path: b"fd.lww".to_vec(), kind: EntryKind::File, oid: o_txt, size: 5 },
+                ],
+            )
+            .unwrap();
+        let theirs = store
+            .patch_tree(
+                base,
+                &[
+                    TreePatch::Set { path: b"state.lww".to_vec(), kind: EntryKind::File, oid: t_txt, size: 7 },
+                    TreePatch::Delete { path: b"md.lww".to_vec() },
+                    TreePatch::Set { path: b"addadd.union".to_vec(), kind: EntryKind::File, oid: t_txt, size: 7 },
+                    TreePatch::Set { path: b"addadd.lww".to_vec(), kind: EntryKind::File, oid: t_txt, size: 7 },
+                    TreePatch::Set { path: b"bin.union".to_vec(), kind: EntryKind::File, oid: t_bin, size: 7 },
+                    TreePatch::Set { path: b"link.theirs".to_vec(), kind: EntryKind::Link, oid: t_link, size: 13 },
+                    TreePatch::Set { path: b"fd.lww/nested".to_vec(), kind: EntryKind::File, oid: t_txt, size: 7 },
+                ],
+            )
+            .unwrap();
+
+        // Case 1: theirs newer (200 > 100) -> lww picks theirs (including deletion of `md.lww`).
+        let r1 = merge_trees_with_options(
+            &store,
+            Some(base),
+            Some(ours),
+            Some(theirs),
+            MergeOptions::for_branch_merge(Some(100), Some(200)),
+        )
+        .unwrap();
+        let mut c1: Vec<&str> = r1.conflicts.iter().map(|c| c.path.as_str()).collect();
+        c1.sort_unstable();
+        // Binary `merge=union` and file/dir `fd.lww` must still conflict.
+        assert_eq!(c1, vec!["bin.union", "fd.lww"]);
+        assert_eq!(
+            store.blob(&store.lookup_path(&r1.tree_oid, b"state.lww").unwrap().unwrap().oid).unwrap().as_ref(),
+            b"theirs\n"
+        );
+        assert!(store.lookup_path(&r1.tree_oid, b"md.lww").unwrap().is_none());
+        assert_eq!(
+            store.blob(&store.lookup_path(&r1.tree_oid, b"addadd.union").unwrap().unwrap().oid).unwrap().as_ref(),
+            b"ours\ntheirs\n"
+        );
+        assert_eq!(
+            store.blob(&store.lookup_path(&r1.tree_oid, b"addadd.lww").unwrap().unwrap().oid).unwrap().as_ref(),
+            b"theirs\n"
+        );
+        assert_eq!(
+            store.blob(&store.lookup_path(&r1.tree_oid, b"link.theirs").unwrap().unwrap().oid).unwrap().as_ref(),
+            b"target-theirs"
+        );
+        assert!(r1.notices.iter().any(|n| n.contains("state.lww") && n.contains("merge=lww (theirs)")));
+
+        // Case 2: ours newer (300 > 200) -> lww picks ours (keeps `md.lww`).
+        let r2 = merge_trees_with_options(
+            &store,
+            Some(base),
+            Some(ours),
+            Some(theirs),
+            MergeOptions::for_commit_replay(Some(300), Some(200)),
+        )
+        .unwrap();
+        assert_eq!(
+            store.blob(&store.lookup_path(&r2.tree_oid, b"state.lww").unwrap().unwrap().oid).unwrap().as_ref(),
+            b"ours\n"
+        );
+        assert!(store.lookup_path(&r2.tree_oid, b"md.lww").unwrap().is_some());
+
+        // Case 3: equal timestamps -> tie-breaker differs between commit replay (theirs) and branch merge (ours).
+        let r_tie_replay = merge_trees_with_options(
+            &store,
+            Some(base),
+            Some(ours),
+            Some(theirs),
+            MergeOptions::for_commit_replay(Some(500), Some(500)),
+        )
+        .unwrap();
+        assert_eq!(
+            store.blob(&store.lookup_path(&r_tie_replay.tree_oid, b"state.lww").unwrap().unwrap().oid).unwrap().as_ref(),
+            b"theirs\n"
+        );
+        let r_tie_merge = merge_trees_with_options(
+            &store,
+            Some(base),
+            Some(ours),
+            Some(theirs),
+            MergeOptions::for_branch_merge(Some(500), Some(500)),
+        )
+        .unwrap();
+        assert_eq!(
+            store.blob(&store.lookup_path(&r_tie_merge.tree_oid, b"state.lww").unwrap().unwrap().oid).unwrap().as_ref(),
+            b"ours\n"
+        );
+
+        // Case 4: `without_policies()` disables `.gitattributes` resolution (virtual merge-base safety).
+        let r_no_pol = merge_trees_with_options(
+            &store,
+            Some(base),
+            Some(ours),
+            Some(theirs),
+            MergeOptions::without_policies(),
+        )
+        .unwrap();
+        assert!(r_no_pol.conflicts.iter().any(|c| c.path == "state.lww"));
+        assert!(r_no_pol.notices.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn merge_policy_applies_on_rename_modify_conflict() {
+        let tmp = std::env::temp_dir().join(format!("giv-merge-policy-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let store = ObjectStore::open(&tmp.join("objects"), None).unwrap();
+        let empty = store.empty_tree_oid().unwrap();
+
+        let sub_attr = store.write_blob(b"*.idx merge=lww\n").unwrap();
+        let b_txt = store.write_blob(b"line1\nline2\nline3\nline4\nline5\n").unwrap();
+        let o_txt = store.write_blob(b"line1-ours\nline2\nline3\nline4\nline5\n").unwrap();
+        let t_txt = store.write_blob(b"line1-theirs\nline2\nline3\nline4\nline5\n").unwrap();
+
+        let base = store
+            .patch_tree(
+                empty,
+                &[
+                    TreePatch::Set { path: b"dest/.gitattributes".to_vec(), kind: EntryKind::File, oid: sub_attr, size: 16 },
+                    TreePatch::Set { path: b"old.idx".to_vec(), kind: EntryKind::File, oid: b_txt, size: 30 },
+                ],
+            )
+            .unwrap();
+        // Ours renames `old.idx` -> `dest/new.idx` and edits line1; theirs edits `old.idx` line1.
+        let ours = store
+            .patch_tree(
+                base,
+                &[
+                    TreePatch::Delete { path: b"old.idx".to_vec() },
+                    TreePatch::Set { path: b"dest/new.idx".to_vec(), kind: EntryKind::File, oid: o_txt, size: 35 },
+                ],
+            )
+            .unwrap();
+        let theirs = store
+            .patch_tree(
+                base,
+                &[TreePatch::Set { path: b"old.idx".to_vec(), kind: EntryKind::File, oid: t_txt, size: 37 }],
+            )
+            .unwrap();
+
+        let res = merge_trees_with_options(
+            &store,
+            Some(base),
+            Some(ours),
+            Some(theirs),
+            MergeOptions::for_commit_replay(Some(100), Some(200)),
+        )
+        .unwrap();
+        assert!(res.conflicts.is_empty(), "{:?}", res.conflicts);
+        assert!(store.lookup_path(&res.tree_oid, b"old.idx").unwrap().is_none());
+        let dst_oid = store.lookup_path(&res.tree_oid, b"dest/new.idx").unwrap().unwrap().oid;
+        assert_eq!(store.blob(&dst_oid).unwrap().as_ref(), b"line1-theirs\nline2\nline3\nline4\nline5\n");
+        assert!(res.notices.iter().any(|n| n.contains("dest/new.idx") && n.contains("merge=lww (theirs)")));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

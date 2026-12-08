@@ -108,6 +108,7 @@ giv push [--to-git <path> | --remote <url>]        # 生成单 Packfile 导出�
 **大仓适配**：
 - **稀疏视图**：`giv sparse set src/storage docs -x src/storage/legacy`（支持 `add`/`show`/`clear`，`-x` 排除优先；视图外目录提交时原样保留）。
 - **子模块与 LFS**：只读子模块自动透传（修改子模块内已追踪文件会阻止父仓提交，需忽略时加 `giv commit --ignore-submodules`）；根目录 `.gitattributes` 含 `filter=lfs` 时自动流式读写与 SHA-256 存储（当前仅解析根 `.gitattributes`）。
+- **路径级合并策略（`.gitattributes`）**：支持在根目录及子目录 `.gitattributes` 中为派生文件、索引或追加型清单配置 `merge=union`（保留双方修改、不插冲突标记，二进制仍报冲突）、`merge=ours`、`merge=theirs` 与 `merge=lww`（按提交时间戳 Last-Write-Wins；同时间戳时 `land`/`rebase`/`cherry-pick`/`stack sync` 优先 `theirs`，分支 `merge` 优先 `ours`），也可用 `-merge`/`!merge` 局部恢复默认冲突检测。规则仅从目标侧（`ours`）加载以防待合入分支绕过冲突检查，自动消解的条目会在输出 `notices` 中记录。
 - **准入检查**：`giv check-git <repo>` 预检是否含改写工作区字节的 `.gitattributes` 规则（`eol=crlf`、`ident`、`working-tree-encoding`、非 `lfs` 的 `filter=*`）；必要时可在导入时加 `--skip-admission`。
 
 ---

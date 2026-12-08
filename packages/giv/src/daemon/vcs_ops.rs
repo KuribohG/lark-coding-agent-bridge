@@ -96,11 +96,16 @@ pub(crate) fn op_change_diff(shared: &Shared, req: &Value) -> io::Result<Value> 
                 let r1_base_tree = shared.store.commit_tree(&r1.base_commit)?;
                 let r2_base_tree = shared.store.commit_tree(&r2.base_commit)?;
                 let _tx = shared.store.begin_write_tx();
-                let merged = merge::merge_trees(
+                let merge_opts = merge::MergeOptions::for_commit_replay(
+                    merge::commit_timestamp(&shared.store, &r2.base_commit),
+                    merge::commit_timestamp(&shared.store, &r1.commit_oid),
+                );
+                let merged = merge::merge_trees_with_options(
                     &shared.store,
                     Some(r1_base_tree),
                     Some(r2_base_tree),
                     Some(r1.tree_oid),
+                    merge_opts,
                 )?;
                 pin_ephemeral_root(shared, merged.tree_oid, false);
                 (merged.tree_oid, r1.rev, r1.base_commit, true, merged.conflicts)
@@ -332,11 +337,16 @@ pub(crate) fn op_stack_sync(shared: &Shared, req: &Value) -> io::Result<Value> {
                 } else {
                     let old_base_tree = shared.store.commit_tree(&latest.base_commit)?;
                     let new_base_tree = shared.store.commit_tree(&new_base)?;
-                    let merged = merge::merge_trees(
+                    let merge_opts = merge::MergeOptions::for_commit_replay(
+                        merge::commit_timestamp(&shared.store, &new_base),
+                        merge::commit_timestamp(&shared.store, &latest.commit_oid),
+                    );
+                    let merged = merge::merge_trees_with_options(
                         &shared.store,
                         Some(old_base_tree),
                         Some(new_base_tree),
                         Some(latest.tree_oid),
+                        merge_opts,
                     )?;
                     if !merged.conflicts.is_empty() {
                         blocked.insert(cid.clone());
@@ -403,14 +413,18 @@ pub(crate) fn op_stack_sync(shared: &Shared, req: &Value) -> io::Result<Value> {
                             }
                         }
 
-                        rebased.push(json!({
+                        let mut entry = json!({
                             "id": cid,
                             "rev": next_rev,
                             "old_commit": latest.commit_oid,
                             "new_commit": new_commit_oid,
                             "onto": new_base,
                             "synced_workspace": synced_ws,
-                        }));
+                        });
+                        if !merged.notices.is_empty() {
+                            entry["notices"] = json!(merged.notices);
+                        }
+                        rebased.push(entry);
                     }
                 }
             }
@@ -434,19 +448,28 @@ pub(crate) fn op_stack_sync(shared: &Shared, req: &Value) -> io::Result<Value> {
 pub(crate) fn op_merge_tree(shared: &Shared, req: &Value) -> io::Result<Value> {
     let started = Instant::now();
     let _tx = shared.store.begin_write_tx();
-    let resolve_tree = |key: &str| -> io::Result<Oid> {
+    let resolve_tree = |key: &str| -> io::Result<(Oid, Option<i64>)> {
         let spec = req_str(req, key)?;
         let oid = resolve_rev_spec(shared, None, spec)?;
         match shared.store.object_header(&oid)?.0 {
-            crate::oid::ObjKind::Tree => Ok(oid),
-            crate::oid::ObjKind::Commit => shared.store.commit_tree(&oid),
+            crate::oid::ObjKind::Tree => Ok((oid, None)),
+            crate::oid::ObjKind::Commit => {
+                let c = shared.store.read_commit(&oid)?;
+                Ok((c.tree, merge::parse_git_timestamp(&c.committer)))
+            }
             k => Err(bad(format!("{key} resolved to {k:?}, expected commit or tree"))),
         }
     };
-    let base = resolve_tree("base")?;
-    let ours = resolve_tree("ours")?;
-    let theirs = resolve_tree("theirs")?;
-    let res = merge::merge_trees(&shared.store, Some(base), Some(ours), Some(theirs))?;
+    let (base, _) = resolve_tree("base")?;
+    let (ours, ours_ts) = resolve_tree("ours")?;
+    let (theirs, theirs_ts) = resolve_tree("theirs")?;
+    let res = merge::merge_trees_with_options(
+        &shared.store,
+        Some(base),
+        Some(ours),
+        Some(theirs),
+        merge::MergeOptions::for_branch_merge(ours_ts, theirs_ts),
+    )?;
     shared.store.sync_slab()?;
     pin_ephemeral_root(shared, res.tree_oid, false);
     Ok(json!({
@@ -511,7 +534,17 @@ pub(crate) fn op_graft(shared: &Shared, req: &Value) -> io::Result<Value> {
     let mut notices: Vec<String> = Vec::new();
 
     for (_old_oid, c) in chain {
-        let merged = merge::merge_trees(&shared.store, Some(parent_tree), Some(tip_tree), Some(c.tree))?;
+        let merge_opts = merge::MergeOptions::for_commit_replay(
+            merge::commit_timestamp(&shared.store, &tip),
+            merge::parse_git_timestamp(&c.committer),
+        );
+        let merged = merge::merge_trees_with_options(
+            &shared.store,
+            Some(parent_tree),
+            Some(tip_tree),
+            Some(c.tree),
+            merge_opts,
+        )?;
         notices.extend(merged.notices);
         if !merged.conflicts.is_empty() {
             let detail = merged
@@ -710,7 +743,17 @@ pub(crate) fn op_land(shared: &Shared, req: &Value) -> io::Result<Value> {
             (oid, c.tree, bt)
         };
 
-        let merged = merge::merge_trees(&shared.store, Some(src_base_tree), Some(cur_tree), Some(src_tree))?;
+        let merge_opts = merge::MergeOptions::for_commit_replay(
+            merge::commit_timestamp(&shared.store, &cur_tip),
+            merge::commit_timestamp(&shared.store, &src_commit_oid),
+        );
+        let merged = merge::merge_trees_with_options(
+            &shared.store,
+            Some(src_base_tree),
+            Some(cur_tree),
+            Some(src_tree),
+            merge_opts,
+        )?;
         if !merged.conflicts.is_empty() {
             skipped_conflicts.push(json!({
                 "id": spec,
@@ -727,12 +770,16 @@ pub(crate) fn op_land(shared: &Shared, req: &Value) -> io::Result<Value> {
                     updated_changes.push(ch.clone());
                 }
             }
-            landed_entries.push(json!({
+            let mut entry = json!({
                 "id": spec,
                 "commit_oid": cur_tip,
                 "tree_oid": cur_tree,
                 "noop": true,
-            }));
+            });
+            if !merged.notices.is_empty() {
+                entry["notices"] = json!(merged.notices);
+            }
+            landed_entries.push(entry);
             continue;
         }
         let orig_c = shared.store.read_commit(&src_commit_oid)?;
@@ -846,9 +893,19 @@ pub(crate) fn op_revert(shared: &Shared, req: &Value) -> io::Result<Value> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("target ref `{target_ref}` not found")))?;
     let tip_tree = shared.store.commit_tree(&tip_oid)?;
 
-    let res = merge::merge_trees(&shared.store, Some(bad_c.tree), Some(tip_tree), Some(parent_tree))?;
+    let merge_opts = merge::MergeOptions::for_commit_replay(
+        merge::commit_timestamp(&shared.store, &tip_oid),
+        Some(now_unix() as i64),
+    );
+    let res = merge::merge_trees_with_options(
+        &shared.store,
+        Some(bad_c.tree),
+        Some(tip_tree),
+        Some(parent_tree),
+        merge_opts,
+    )?;
     if !res.conflicts.is_empty() {
-        return Ok(json!({ "reverted": false, "conflicts": res.conflicts }));
+        return Ok(json!({ "reverted": false, "conflicts": res.conflicts, "notices": res.notices }));
     }
     let ts = now_unix();
     let revert_c = CommitObj {
@@ -874,6 +931,7 @@ pub(crate) fn op_revert(shared: &Shared, req: &Value) -> io::Result<Value> {
         "reverted_oid": bad_oid,
         "commit_oid": new_oid,
         "main_rev": rev,
+        "notices": res.notices,
     }))
 }
 

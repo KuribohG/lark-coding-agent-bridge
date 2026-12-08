@@ -70,6 +70,7 @@ packages/giv/src/
 
 4. **In-Process 3-Way Merge, Interactive Conflict Markers, Blame & Describe (`src/merge.rs`)**:
    - Subtree-sharing O(changed) 3-way tree + Myers line-level blob merge purely in memory (zero worktrees, zero `git` subprocess forks).
+   - Path-level `.gitattributes` conflict resolution policies (`merge=union`, `merge=lww`, `merge=ours`, `merge=theirs`, plus `-merge`/`!merge` overrides), loaded strictly from the target (`ours`) tree with nested directory scoping and audit notices across `merge`, `rebase`, `cherry-pick`, `revert`, `land`, `graft`, `stack sync`, and `export-git`.
    - Agent `graft` / `land` keeps fast fail-on-conflict with zero extra overhead.
    - Human `giv merge` / `giv cherry-pick` / `giv sync --mode merge` / `giv stash pop` supports opt-in standard Git conflict markers (`<<<<<<<` / `=======` / `>>>>>>>`) written to `upper/` with persisted `conflicts.json` and guarded `giv resolve [--ours|--theirs]`.
    - In-process `giv blame` and `giv describe` (using batch-imported `refs/tags/*`) require zero real `.git` directory.

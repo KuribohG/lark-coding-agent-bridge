@@ -474,7 +474,17 @@ pub fn export_to_git(
                     None => None,
                 };
                 let cur_tree = store.commit_tree(&cur_parent)?;
-                let merged = merge::merge_trees(store, parent_tree, Some(cur_tree), Some(c.tree))?;
+                let merge_opts = merge::MergeOptions::for_commit_replay(
+                    merge::commit_timestamp(store, &cur_parent),
+                    merge::parse_git_timestamp(&c.committer),
+                );
+                let merged = merge::merge_trees_with_options(
+                    store,
+                    parent_tree,
+                    Some(cur_tree),
+                    Some(c.tree),
+                    merge_opts,
+                )?;
                 if !merged.conflicts.is_empty() {
                     let paths: Vec<String> = merged.conflicts.iter().map(|x| x.path.clone()).collect();
                     return Err(io::Error::new(
