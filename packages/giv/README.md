@@ -1,5 +1,7 @@
 # giv
 
+[中文用户手册](../../docs/user-guide/giv.md)
+
 Scalable, snapshot-first version control daemon, CitC-style FUSE thin workspaces, in-process 3-way merge/landing engine, 100% Git-compatible packfile bridge, and Tier-2 `git` CLI shim — designed for both high-concurrency multi-agent swarms and human daily coding on large C++/Rust/Python monorepos (including repos with Git submodules, tracked symlinks, and Git LFS such as `3fs-vnext`, `tlav`, and `hai-llm`).
 
 Developed as a standalone Rust module (`packages/giv`) with zero runtime dependency on Node or the bridge and zero external crate additions (`--offline --locked`).

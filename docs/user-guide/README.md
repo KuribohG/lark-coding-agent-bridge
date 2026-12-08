@@ -17,6 +17,7 @@ Bridge 把本机 Codex、Claude Code、Pi 接到浏览器或飞书。先完成�
 | 3. 配置 | 模型与 Agent 账号、飞书权限和用户授权 | [模型与账号](models-and-accounts.md) |
 | 4. 扩展 | 消息筛选、待办、草稿和结果话题 | [会话助理](assistant.md) |
 | 4. 扩展 | GitLab CI 等自动任务来源 | [盯盘与任务来源](monitoring.md) |
+| 4. 扩展 | 大仓瘦工作区、`git` 垫片、Stacked CL 与 TAP 增量测试 | [giv 用户手册](giv.md) |
 | 5. 维护 | 升级、备份、服务管理、常见问题 | [运行维护](operations.md) |
 
 ## 三个容易混淆的入口
