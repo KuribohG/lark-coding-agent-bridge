@@ -34,6 +34,24 @@ const COT_TOOL_ARGS_MAX_BYTES = 4000;
 const COT_MAX_BYTES_PER_BUBBLE = 16_000;
 const COT_MAX_EVENTS_PER_BUBBLE = 200;
 const COT_MAX_BUBBLES_PER_RUN = 20;
+// Framing events carry no user-visible text: they only open/close a message or
+// step, or signal the run's end. They still count toward the event budget
+// (the endpoint has a per-bubble event cap) but must not consume the byte
+// budget, which approximates what the bubble renders. Counting them made
+// tool-heavy runs roll over roughly every 32 tool calls even though the
+// rendered content was nowhere near the limit.
+const COT_STRUCTURAL_EVENTS = new Set([
+  'RUN_FINISHED',
+  'STEP_STARTED',
+  'STEP_FINISHED',
+  'REASONING_START',
+  'REASONING_END',
+  'REASONING_MESSAGE_START',
+  'REASONING_MESSAGE_END',
+  'TEXT_MESSAGE_START',
+  'TEXT_MESSAGE_END',
+  'TOOL_CALL_END',
+]);
 // Bounds every CoT HTTP call. Without it a hung message_cot endpoint pins
 // start() — which runs before any agent event is drained and before the
 // plain-reply fallback — to undici's ~300s default.
@@ -298,9 +316,9 @@ export class CotPublisher {
       contentBytes,
       coalescable: opts.coalescable,
     });
-    this.bubbleBytes += contentBytes;
-    this.bubbleEvents += 1;
     if (!opts.header) this.bubbleBodyEvents += 1;
+    this.bubbleEvents += 1;
+    if (!COT_STRUCTURAL_EVENTS.has(eventType)) this.bubbleBytes += contentBytes;
     this.scheduleFlush();
   }
 

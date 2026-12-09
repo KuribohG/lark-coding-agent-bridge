@@ -521,6 +521,29 @@ describe('COT event mapping', () => {
     expect(allText).toBe(longText);
   });
 
+  it('does not spend the byte budget on framing events', async () => {
+    const client = new FakeCotClient();
+    const publisher = new CotPublisher({
+      client,
+      chatId: 'oc_chat',
+      originMessageId: 'om_origin',
+      runId: 'run-structural-bytes',
+      scope: 'oc_chat',
+      inputPreview: 'framing',
+      maxBytesPerBubble: 600,
+    });
+    await publisher.start();
+    publisher.enqueue('TEXT_MESSAGE_CONTENT', { messageId: 'text-framing', delta: 'x'.repeat(300) });
+    // 60 framing events would blow a 600-byte budget if they were counted.
+    for (let i = 0; i < 20; i++) {
+      publisher.enqueue('TEXT_MESSAGE_START', { messageId: `frame-${i}`, role: 'assistant' });
+      publisher.enqueue('TEXT_MESSAGE_END', { messageId: `frame-${i}` });
+      publisher.enqueue('TOOL_CALL_END', { toolCallId: `tool-frame-${i}` });
+    }
+    expect(publisher.shouldRolloverFor(0, 0)).toBe(false);
+    await publisher.finish('done');
+  });
+
   it('rolls over on event count and re-anchors in-flight tool_result in the new bubble', async () => {
     const client = new FakeCotClient();
     const publisher = new CotPublisher({
