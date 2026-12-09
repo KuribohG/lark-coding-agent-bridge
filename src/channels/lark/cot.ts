@@ -29,29 +29,16 @@ const COT_DELTA_CHUNK_MAX_BYTES = 800;
 // to this ceiling so normal arguments stay readable without burning through
 // multiple CoT bubbles for a single tool call.
 const COT_TOOL_ARGS_MAX_BYTES = 4000;
-// Roll over to a new CoT bubble before a single bubble grows past Feishu's
-// client display or server-side capacity limits.
-const COT_MAX_BYTES_PER_BUBBLE = 16_000;
-const COT_MAX_EVENTS_PER_BUBBLE = 200;
+// Rollover is a safety valve, not a display budget. Feishu's CoT endpoint has
+// no documented per-bubble size; production accepted a single bubble holding
+// 1,122 tool calls (~3.4k events, ~0.5 MB of event content) over 97 minutes
+// with zero rejected updates, so the earlier 16 KB / 200-event ceilings split
+// ordinary tool-heavy runs for no reason. Keep the ceilings far above anything
+// observed; genuine truncation is detected when the server reports the bubble
+// exhausted/terminal (isBubbleExhaustedError) and rolls over then.
+const COT_MAX_BYTES_PER_BUBBLE = 4_000_000;
+const COT_MAX_EVENTS_PER_BUBBLE = 20_000;
 const COT_MAX_BUBBLES_PER_RUN = 20;
-// Framing events carry no user-visible text: they only open/close a message or
-// step, or signal the run's end. They still count toward the event budget
-// (the endpoint has a per-bubble event cap) but must not consume the byte
-// budget, which approximates what the bubble renders. Counting them made
-// tool-heavy runs roll over roughly every 32 tool calls even though the
-// rendered content was nowhere near the limit.
-const COT_STRUCTURAL_EVENTS = new Set([
-  'RUN_FINISHED',
-  'STEP_STARTED',
-  'STEP_FINISHED',
-  'REASONING_START',
-  'REASONING_END',
-  'REASONING_MESSAGE_START',
-  'REASONING_MESSAGE_END',
-  'TEXT_MESSAGE_START',
-  'TEXT_MESSAGE_END',
-  'TOOL_CALL_END',
-]);
 // Bounds every CoT HTTP call. Without it a hung message_cot endpoint pins
 // start() — which runs before any agent event is drained and before the
 // plain-reply fallback — to undici's ~300s default.
@@ -316,9 +303,9 @@ export class CotPublisher {
       contentBytes,
       coalescable: opts.coalescable,
     });
-    if (!opts.header) this.bubbleBodyEvents += 1;
+    this.bubbleBytes += contentBytes;
     this.bubbleEvents += 1;
-    if (!COT_STRUCTURAL_EVENTS.has(eventType)) this.bubbleBytes += contentBytes;
+    if (!opts.header) this.bubbleBodyEvents += 1;
     this.scheduleFlush();
   }
 

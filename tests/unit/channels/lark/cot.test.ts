@@ -521,27 +521,28 @@ describe('COT event mapping', () => {
     expect(allText).toBe(longText);
   });
 
-  it('does not spend the byte budget on framing events', async () => {
+  it('keeps a tool-heavy run in one bubble under the default safety ceilings', async () => {
     const client = new FakeCotClient();
     const publisher = new CotPublisher({
       client,
       chatId: 'oc_chat',
       originMessageId: 'om_origin',
-      runId: 'run-structural-bytes',
+      runId: 'run-many-tools',
       scope: 'oc_chat',
-      inputPreview: 'framing',
-      maxBytesPerBubble: 600,
+      inputPreview: 'many tools',
     });
     await publisher.start();
-    publisher.enqueue('TEXT_MESSAGE_CONTENT', { messageId: 'text-framing', delta: 'x'.repeat(300) });
-    // 60 framing events would blow a 600-byte budget if they were counted.
-    for (let i = 0; i < 20; i++) {
-      publisher.enqueue('TEXT_MESSAGE_START', { messageId: `frame-${i}`, role: 'assistant' });
-      publisher.enqueue('TEXT_MESSAGE_END', { messageId: `frame-${i}` });
-      publisher.enqueue('TOOL_CALL_END', { toolCallId: `tool-frame-${i}` });
+    const events: AgentEvent[] = [];
+    for (let i = 0; i < 60; i++) {
+      events.push({ type: 'tool_use', id: `tool-${i}`, name: 'Bash', input: { command: `echo ${'x'.repeat(70)} ${i}` } });
+      events.push({ type: 'tool_result', id: `tool-${i}`, output: 'ok', isError: false });
     }
-    expect(publisher.shouldRolloverFor(0, 0)).toBe(false);
-    await publisher.finish('done');
+    events.push({ type: 'done', terminationReason: 'normal' });
+    await consumeCotEvents(iterate(events), publisher, { detail: 'brief' });
+
+    // 60 tools is ~19 KB of event content: above the old 16 KB ceiling, and
+    // far below what a single Feishu bubble has accepted in production.
+    expect(client.createCalls).toHaveLength(1);
   });
 
   it('rolls over on event count and re-anchors in-flight tool_result in the new bubble', async () => {
