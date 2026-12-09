@@ -111,6 +111,59 @@ describe('/progress command', () => {
     expect(ctx.channel.sendCard).toHaveBeenCalledOnce();
   });
 
+  it('rotates refresh button callback payload on every in-place refresh so repeated clicks do not collide in SDK dedup', async () => {
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_700_007_300_000);
+    try {
+      const activeRuns = new ActiveRuns();
+      const run = makeRun('run-repeat-refresh');
+      const handle = activeRuns.register('oc_chat:omt_topic', run);
+      handle.progress = new RunProgressTracker({
+        runId: 'run-repeat-refresh',
+        scopeId: 'oc_chat:omt_topic',
+        agentId: 'agy',
+        agentName: 'Antigravity CLI',
+        startedAt: 1_700_007_200_000,
+      });
+
+      const extractRefreshValue = (card: object): Record<string, unknown> => {
+        const elements = (card as { body: { elements: Array<{ tag?: string; columns?: Array<{ elements: Array<{ name?: string; behaviors?: Array<{ value?: Record<string, unknown> }> }> }> }> } }).body.elements;
+        const columnSet = elements.find((el) => el.tag === 'column_set');
+        const button = columnSet?.columns?.flatMap((c) => c.elements).find((el) => el.name === 'refresh_progress');
+        return button?.behaviors?.[0]?.value ?? {};
+      };
+
+      const dedupKey = (messageId: string, value: Record<string, unknown>): string => {
+        const serialized = JSON.stringify(value).slice(0, 128);
+        return `card:${messageId}:ou_user:button|refresh_progress||${serialized}`;
+      };
+
+      const ctx = makeCtx({ activeRuns });
+      await expect(tryHandleCommand(ctx)).resolves.toBe(true);
+      const initialCard = vi.mocked(ctx.channel.sendCard).mock.calls[0]![1] as object;
+      const initialVal = extractRefreshValue(initialCard);
+
+      const refreshCtx = makeCtx({
+        activeRuns,
+        fromCardAction: true,
+        msg: { ...ctx.msg, messageId: 'om_card' },
+      });
+      await expect(runCommandHandler('progress', 'refresh', refreshCtx)).resolves.toBe(true);
+      await expect(runCommandHandler('progress', 'refresh', refreshCtx)).resolves.toBe(true);
+      await expect(runCommandHandler('progress', 'refresh', refreshCtx)).resolves.toBe(true);
+
+      const updatedValues = vi.mocked(refreshCtx.channel.updateCard).mock.calls.map(
+        ([, card]) => extractRefreshValue(card as object),
+      );
+      const allValues = [initialVal, ...updatedValues];
+      const keys = allValues.map((v) => dedupKey('om_card', v));
+
+      expect(allValues.every((v) => v.cmd === 'progress.refresh' && typeof v.v === 'string')).toBe(true);
+      expect(new Set(keys).size).toBe(4);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
   it('falls back to raw card and plain markdown when sendCard and raw card sends fail', async () => {
     const ctx = makeCtx();
     vi.mocked(ctx.channel.sendCard).mockRejectedValueOnce(new Error('cardkit failed'));

@@ -139,4 +139,50 @@ describe('progressCard', () => {
     expect(formatDuration(125_000)).toBe('2 分 5 秒');
     expect(formatDuration(7_500_000)).toBe('2 小时 5 分');
   });
+
+  it('embeds distinct per-render callback tokens on active and idle action buttons', () => {
+    const extractButtonValues = (card: object): Record<string, Record<string, unknown>> => {
+      const elements = (card as { body: { elements: Array<{ tag?: string; columns?: Array<{ elements: Array<{ tag?: string; name?: string; behaviors?: Array<{ value?: Record<string, unknown> }> }> }> }> } }).body.elements;
+      const columnSet = elements.find((el) => el.tag === 'column_set');
+      const values: Record<string, Record<string, unknown>> = {};
+      for (const column of columnSet?.columns ?? []) {
+        for (const el of column.elements) {
+          if (el.tag === 'button' && el.name && el.behaviors?.[0]?.value) {
+            values[el.name] = el.behaviors[0].value;
+          }
+        }
+      }
+      return values;
+    };
+
+    const first = extractButtonValues(progressCard({
+      active: makeSnapshot(),
+      scope: 'oc_chat:omt_1',
+      chatMode: 'topic',
+      now: 1_700_007_215_000,
+      refreshToken: '1700007215000-1',
+    }));
+    const second = extractButtonValues(progressCard({
+      active: makeSnapshot(),
+      scope: 'oc_chat:omt_1',
+      chatMode: 'topic',
+      now: 1_700_007_220_000,
+      refreshToken: '1700007220000-2',
+    }));
+    const idle = extractButtonValues(progressCard({
+      scope: 'oc_chat:omt_1',
+      chatMode: 'topic',
+      now: 1_700_007_225_000,
+    }));
+
+    expect(first.refresh_progress).toEqual({ cmd: 'progress.refresh', v: '1700007215000-1' });
+    expect(first.open_status).toEqual({ cmd: 'status', v: '1700007215000-1' });
+    expect(second.refresh_progress).toEqual({ cmd: 'progress.refresh', v: '1700007220000-2' });
+    expect(second.open_status).toEqual({ cmd: 'status', v: '1700007220000-2' });
+    expect(idle.refresh_progress).toEqual({ cmd: 'progress.refresh', v: '1700007225000' });
+    expect(idle.open_status).toEqual({ cmd: 'status', v: '1700007225000' });
+    // Stay well under @larksuite/channel's 128-char cardActionId truncation window.
+    expect(JSON.stringify(second.refresh_progress).length).toBeLessThan(128);
+    expect(JSON.stringify(second.open_status).length).toBeLessThan(128);
+  });
 });
