@@ -20,14 +20,21 @@ export interface ProgressCardInput {
   scope: string;
   chatMode: 'p2p' | 'group' | 'topic';
   now?: number;
+  /**
+   * Per-render token embedded in callback button payloads so repeated clicks
+   * after in-place card updates are not dropped by the Lark channel SDK's
+   * card-action dedup cache (which keys on messageId + operator + value).
+   */
+  refreshToken?: string;
 }
 
 export function progressCard(input: ProgressCardInput): object {
   const now = input.now ?? Date.now();
+  const refreshToken = input.refreshToken ?? String(now);
   const active = input.active;
 
   if (!active) {
-    return deepMaskEmails(buildIdleCard(input.recent, now));
+    return deepMaskEmails(buildIdleCard(input.recent, now, refreshToken));
   }
 
   const elapsedMs = Math.max(0, now - active.startedAt);
@@ -131,7 +138,7 @@ export function progressCard(input: ProgressCardInput): object {
     text_size: 'notation',
     content: `<font color='grey'>快照于 ${formatClockHms(now)} · 只读查看，不影响当前任务运行</font>`,
   });
-  elements.push(actionButtons());
+  elements.push(actionButtons(refreshToken));
 
   return deepMaskEmails({
     schema: '2.0',
@@ -167,7 +174,11 @@ export function progressFallbackText(input: ProgressCardInput): string {
   ].join('\n'));
 }
 
-function buildIdleCard(recent: RunProgressSnapshot | undefined, now: number): object {
+function buildIdleCard(
+  recent: RunProgressSnapshot | undefined,
+  now: number,
+  refreshToken: string,
+): object {
   const elements: object[] = [
     { tag: 'markdown', content: '当前会话没有正在运行的任务。' },
   ];
@@ -210,7 +221,7 @@ function buildIdleCard(recent: RunProgressSnapshot | undefined, now: number): ob
     text_size: 'notation',
     content: `<font color='grey'>检查于 ${formatClockHms(now)}</font>`,
   });
-  elements.push(actionButtons());
+  elements.push(actionButtons(refreshToken));
 
   return {
     schema: '2.0',
@@ -227,7 +238,7 @@ function buildIdleCard(recent: RunProgressSnapshot | undefined, now: number): ob
   };
 }
 
-function actionButtons(): object {
+function actionButtons(refreshToken: string): object {
   return {
     tag: 'column_set',
     flex_mode: 'flow',
@@ -242,7 +253,7 @@ function actionButtons(): object {
             name: 'refresh_progress',
             text: { tag: 'plain_text', content: '🔄 刷新' },
             type: 'primary',
-            behaviors: [{ type: 'callback', value: { cmd: 'progress.refresh' } }],
+            behaviors: [{ type: 'callback', value: { cmd: 'progress.refresh', v: refreshToken } }],
           },
         ],
       },
@@ -255,7 +266,7 @@ function actionButtons(): object {
             name: 'open_status',
             text: { tag: 'plain_text', content: '📊 状态' },
             type: 'default',
-            behaviors: [{ type: 'callback', value: { cmd: 'status' } }],
+            behaviors: [{ type: 'callback', value: { cmd: 'status', v: refreshToken } }],
           },
         ],
       },
