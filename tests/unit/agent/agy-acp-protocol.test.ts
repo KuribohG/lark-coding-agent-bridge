@@ -249,6 +249,86 @@ describe('AgyAcpProtocol', () => {
     expect(recEvents.at(-1)).toEqual({ type: 'done', sessionId: 'sess-ok', terminationReason: 'normal' });
   });
 
+  it('surfaces standalone gRPC status banners and classifies location/5xx/429/4xx accurately', async () => {
+    const cases: Array<[string, string]> = [
+      ['⚠ FAILED_PRECONDITION (code 400): User location is not supported for the API use.', 'transient'],
+      ['\n⚠ UNAVAILABLE (code 503): No capacity available for model gemini-4-neon-xhigh on the server\n', 'transient'],
+      ['⚠ INTERNAL (code 500): internal backend failure', 'transient'],
+      ['⚠ DEADLINE_EXCEEDED (code 504): request timed out', 'transient'],
+      ['⚠ PERMISSION_DENIED (code 403): LOCATION_NOT_ELIGIBLE', 'transient'],
+      ['⚠ RESOURCE_EXHAUSTED (code 429): Too many requests', 'rate_limit'],
+      ['⚠ RESOURCE_EXHAUSTED (code 8): Quota rate exceeded', 'rate_limit'],
+      ['⚠ PERMISSION_DENIED (code 403): The caller does not have permission', 'authentication'],
+      ['⚠ UNAUTHENTICATED (code 401): Invalid credentials', 'authentication'],
+      ['⚠ FAILED_PRECONDITION (code 400): Billing account is not active.', 'runtime'],
+      ['⚠ NOT_FOUND (code 404): Requested entity was not found.', 'runtime'],
+      ['⚠ INVALID_ARGUMENT (code 400): Thinking budget is not supported for this model.', 'runtime'],
+      ['⚠ agent executor error: generating and executing: Error 400, Message: upstream returned an error response: Thinking budget is not supported for this model., Status: INVALID_ARGUMENT', 'runtime'],
+    ];
+
+    for (const [banner, expectedKind] of cases) {
+      const h = harness();
+      h.protocol.emitSessionStarted('sess-banner');
+      h.protocol.handleLine(JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'sess-banner',
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: banner },
+          },
+        },
+      }));
+      h.state.finish(h.protocol.buildCompletionEvents('end_turn'));
+      const events = await h.drain();
+      expect(events.some(e => e.type === 'final_text')).toBe(false);
+      expect(events.at(-1)).toMatchObject({
+        type: 'error',
+        failureKind: expectedKind,
+        terminationReason: 'failed',
+      });
+    }
+
+    // Ordinary assistant text starting with ⚠ must stay normal output.
+    const ordinary = harness();
+    ordinary.protocol.emitSessionStarted('sess-note');
+    ordinary.protocol.handleLine(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'sess-note',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: '⚠ 注意：当前配置未开启自动重试。' },
+        },
+      },
+    }));
+    ordinary.state.finish(ordinary.protocol.buildCompletionEvents('end_turn'));
+    const ordinaryEvents = await ordinary.drain();
+    expect(ordinaryEvents).toContainEqual({ type: 'final_text', content: '⚠ 注意：当前配置未开启自动重试。' });
+    expect(ordinaryEvents.at(-1)).toEqual({ type: 'done', sessionId: 'sess-note', terminationReason: 'normal' });
+  });
+
+  it('extracts JSON-RPC error.data details for failure classification', async () => {
+    const h = harness();
+    const pending = h.rpc.request('session/prompt', { sessionId: 'sess-rpc', prompt: [] });
+    h.protocol.handleLine(JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      error: {
+        code: -32603,
+        message: 'Internal error',
+        data: { details: 'FAILED_PRECONDITION (code 400): User location is not supported for the API use.' },
+      },
+    }));
+    await expect(pending).rejects.toMatchObject({
+      name: 'AgyAcpRpcError',
+      failureKind: 'transient',
+      message: expect.stringContaining('User location is not supported'),
+    });
+  });
+
   it('clamps requested effort into advertised ACP thought_level options', () => {
     expect(selectThoughtLevel('high', ['low', 'medium', 'high'])).toBe('high');
     expect(selectThoughtLevel('max', ['low', 'medium', 'high'])).toBe('high');
