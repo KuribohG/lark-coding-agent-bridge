@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgyAdapter } from '../../src/agent/agy/adapter';
 import { newRunHostKey, probeRunHost, readRunHostInput } from '../../src/agent/run-host';
 import type { AgentEvent } from '../../src/agent/types';
+import { retryingRun } from '../../src/runtime/retrying-run';
 import { isolateRunHosts } from '../helpers/run-hosts';
 
 const dirs: string[] = [];
@@ -1034,4 +1035,218 @@ rl.on('close', () => {
     expect(await second.waitForExit(3000)).toBe(true);
     await until(() => !alive(pid!));
   }, 20_000);
+});
+
+describe('Antigravity ACP automatic retry on transient status banners', () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('retries FAILED_PRECONDITION location errors in a fresh ACP process and resumes the session', async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), 'agy-acp-retry-')));
+    dirs.push(dir);
+    const binary = join(dir, 'agy');
+    const recordPath = join(dir, 'attempts.json');
+    await writeFile(binary, `#!${process.execPath}
+import { readFileSync, writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+if (process.argv.slice(2).includes('--version')) { console.log('1.5.27'); process.exit(0); }
+const recordPath = ${JSON.stringify(recordPath)};
+let attempts = [];
+try { attempts = JSON.parse(readFileSync(recordPath, 'utf8')); } catch {}
+const attemptIndex = attempts.length;
+const current = { openMethod: null, sessionId: null, prompt: null };
+attempts.push(current);
+writeFileSync(recordPath, JSON.stringify(attempts));
+const send = msg => process.stdout.write(JSON.stringify(msg) + '\\n');
+const update = (sid, upd) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: upd } });
+let sessionId = 'acp-retry-session';
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', line => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } } });
+    return;
+  }
+  if (msg.method === 'session/new' || msg.method === 'session/resume') {
+    current.openMethod = msg.method;
+    sessionId = msg.params?.sessionId || sessionId;
+    current.sessionId = sessionId;
+    writeFileSync(recordPath, JSON.stringify(attempts));
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId, models: { currentModelId: 'gemini-4-neon', availableModels: [] }, configOptions: [] } });
+    return;
+  }
+  if (msg.method === 'session/prompt') {
+    current.prompt = msg.params?.prompt?.[0]?.text || '';
+    writeFileSync(recordPath, JSON.stringify(attempts));
+    if (attemptIndex === 0) {
+      update(sessionId, {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: '\\n⚠ FAILED_PRECONDITION (code 400): User location is not supported for the API use.\\n' },
+      });
+      send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+    } else {
+      update(sessionId, {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'Recovered on fresh connection' },
+      });
+      send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+    }
+  }
+});
+rl.on('close', () => process.exit(0));
+`);
+    await chmod(binary, 0o755);
+
+    vi.useFakeTimers();
+    const adapter = new AgyAdapter({ binary, authMode: 'oauth' });
+    const options = { runId: 'agy-location-retry', cwd: dir, prompt: 'run check' };
+    const run = retryingRun({
+      agent: adapter,
+      initialRun: (await adapter.prepareRun(options)).start(),
+      options,
+      exitGraceMs: 1000,
+      canRetry: () => true,
+    });
+    try {
+      const iterator = run.events[Symbol.asyncIterator]();
+      const events: AgentEvent[] = [];
+      for (;;) {
+        const next = await iterator.next();
+        if (next.done) throw new Error('expected transient retry event');
+        events.push(next.value);
+        if (next.value.type === 'retry') break;
+      }
+      expect(events.at(-1)).toMatchObject({
+        type: 'retry',
+        attempt: 1,
+        maxAttempts: 5,
+        delayMs: 30_000,
+        failureKind: 'transient',
+      });
+      const resumed = iterator.next();
+      await vi.advanceTimersByTimeAsync(30_000);
+      events.push((await resumed).value);
+      for (;;) {
+        const next = await iterator.next();
+        if (next.done) break;
+        events.push(next.value);
+      }
+      expect(events.filter(e => e.type === 'error')).toEqual([]);
+      expect(events.filter(e => e.type === 'final_text')).toEqual([
+        { type: 'final_text', content: 'Recovered on fresh connection' },
+      ]);
+      expect(events.filter(e => e.type === 'done')).toEqual([
+        { type: 'done', sessionId: 'acp-retry-session', terminationReason: 'normal' },
+      ]);
+      const attempts = JSON.parse(await readFile(recordPath, 'utf8'));
+      expect(attempts).toHaveLength(2);
+      expect(attempts[0]).toMatchObject({ openMethod: 'session/new', sessionId: 'acp-retry-session', prompt: 'run check' });
+      expect(attempts[1]).toMatchObject({ openMethod: 'session/resume', sessionId: 'acp-retry-session', prompt: 'run check' });
+      expect(await run.waitForExit(1000)).toBe(true);
+    } finally {
+      await run.stop();
+    }
+  }, 15_000);
+
+  it('resumes with a continuation prompt when a location error happens after mid-turn tool progress', async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), 'agy-acp-retry-progress-')));
+    dirs.push(dir);
+    const binary = join(dir, 'agy');
+    const recordPath = join(dir, 'attempts.json');
+    await writeFile(binary, `#!${process.execPath}
+import { readFileSync, writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+if (process.argv.slice(2).includes('--version')) { console.log('1.5.27'); process.exit(0); }
+const recordPath = ${JSON.stringify(recordPath)};
+let attempts = [];
+try { attempts = JSON.parse(readFileSync(recordPath, 'utf8')); } catch {}
+const attemptIndex = attempts.length;
+const current = { openMethod: null, sessionId: null, prompt: null };
+attempts.push(current);
+writeFileSync(recordPath, JSON.stringify(attempts));
+const send = msg => process.stdout.write(JSON.stringify(msg) + '\\n');
+const update = (sid, upd) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: upd } });
+let sessionId = 'acp-midturn-session';
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', line => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } } });
+    return;
+  }
+  if (msg.method === 'session/new' || msg.method === 'session/resume') {
+    current.openMethod = msg.method;
+    sessionId = msg.params?.sessionId || sessionId;
+    current.sessionId = sessionId;
+    writeFileSync(recordPath, JSON.stringify(attempts));
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId, models: { currentModelId: 'gemini-4-neon', availableModels: [] }, configOptions: [] } });
+    return;
+  }
+  if (msg.method === 'session/prompt') {
+    current.prompt = msg.params?.prompt?.[0]?.text || '';
+    writeFileSync(recordPath, JSON.stringify(attempts));
+    if (attemptIndex === 0) {
+      update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'tc-1', name: 'read_file', rawInput: { Path: '/repo/a.ts' }, status: 'in_progress' });
+      update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'tc-1', name: 'read_file', status: 'completed', rawOutput: { output: 'ok' } });
+      update(sessionId, {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: '⚠ FAILED_PRECONDITION (code 400): User location is not supported for the API use.' },
+      });
+      send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+    } else {
+      update(sessionId, {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'Continued cleanly after tool' },
+      });
+      send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+    }
+  }
+});
+rl.on('close', () => process.exit(0));
+`);
+    await chmod(binary, 0o755);
+
+    vi.useFakeTimers();
+    const adapter = new AgyAdapter({ binary, authMode: 'oauth' });
+    const options = { runId: 'agy-midturn-location-retry', cwd: dir, prompt: 'inspect and summarize' };
+    const run = retryingRun({
+      agent: adapter,
+      initialRun: (await adapter.prepareRun(options)).start(),
+      options,
+      exitGraceMs: 1000,
+      canRetry: () => true,
+    });
+    try {
+      const iterator = run.events[Symbol.asyncIterator]();
+      const events: AgentEvent[] = [];
+      for (;;) {
+        const next = await iterator.next();
+        if (next.done) throw new Error('expected transient retry event');
+        events.push(next.value);
+        if (next.value.type === 'retry') break;
+      }
+      const resumed = iterator.next();
+      await vi.advanceTimersByTimeAsync(30_000);
+      events.push((await resumed).value);
+      for (;;) {
+        const next = await iterator.next();
+        if (next.done) break;
+        events.push(next.value);
+      }
+      expect(events.filter(e => e.type === 'error')).toEqual([]);
+      expect(events).toContainEqual({ type: 'tool_use', id: 'tc-1', name: 'read_file', input: { Path: '/repo/a.ts' } });
+      expect(events.filter(e => e.type === 'final_text')).toEqual([
+        { type: 'final_text', content: 'Continued cleanly after tool' },
+      ]);
+      const attempts = JSON.parse(await readFile(recordPath, 'utf8'));
+      expect(attempts).toHaveLength(2);
+      expect(attempts[1].openMethod).toBe('session/resume');
+      expect(attempts[1].sessionId).toBe('acp-midturn-session');
+      expect(attempts[1].prompt).toContain('不要重复执行已完成的操作');
+      expect(await run.waitForExit(1000)).toBe(true);
+    } finally {
+      await run.stop();
+    }
+  }, 15_000);
 });

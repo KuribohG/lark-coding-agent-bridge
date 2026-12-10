@@ -1,6 +1,6 @@
 import type { AgentEvent } from '../types';
 import type { ProcessEventTranslator, ProcessStreamFinish } from '../process-run';
-import { classifyAgentFailure } from '../execution';
+import { classifyAgyFailure } from './errors';
 
 type ObjectValue = Record<string, unknown>;
 const object = (value: unknown): ObjectValue => value && typeof value === 'object' && !Array.isArray(value)
@@ -342,8 +342,11 @@ export class AgyStreamTranslator implements ProcessEventTranslator {
   }
 
   private error(message: string): AgentEvent {
-    return { type: 'error', message: message.slice(0, 4096), terminationReason: 'failed',
-      failureKind: /sign in|log ?in|not authenticated|authentication required/i.test(message)
-        ? 'authentication' : classifyAgentFailure(message) };
+    return {
+      type: 'error',
+      message: message.slice(0, 4096),
+      terminationReason: 'failed',
+      failureKind: classifyAgyFailure(message),
+    };
   }
 }

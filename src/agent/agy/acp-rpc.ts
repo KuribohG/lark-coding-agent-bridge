@@ -1,5 +1,5 @@
-import { classifyAgentFailure } from '../execution';
 import type { AgentFailureKind } from '../types';
+import { classifyAgyFailure } from './errors';
 
 export type ObjectValue = Record<string, unknown>;
 
@@ -32,10 +32,7 @@ export class AgyAcpRpcError extends Error {
     this.method = input.method;
     this.code = input.code;
     this.data = input.data;
-    this.failureKind = input.failureKind
-      ?? (input.code === -32000 || /sign in|log ?in|not authenticated|authentication required/i.test(message)
-        ? 'authentication'
-        : classifyAgentFailure(message));
+    this.failureKind = input.failureKind ?? classifyAgyFailure(message, input.code);
   }
 }
 
@@ -127,8 +124,13 @@ export class AgyAcpRpc {
     if (entry.timer) clearTimeout(entry.timer);
     if (message.error) {
       const rpcError = object(message.error);
+      const baseMessage = text(rpcError.message) || `agy acp rejected ${entry.method}`;
+      const detail = extractRpcErrorDetail(rpcError.data);
+      const fullMessage = detail && !baseMessage.includes(detail)
+        ? `${baseMessage}: ${detail}`
+        : baseMessage;
       entry.reject(new AgyAcpRpcError(
-        text(rpcError.message) || `agy acp rejected ${entry.method}`,
+        fullMessage,
         { method: entry.method, code: rpcError.code, data: rpcError.data },
       ));
       return;
@@ -154,6 +156,18 @@ export class AgyAcpRpc {
     }
     this.pending.clear();
   }
+}
+
+function extractRpcErrorDetail(data: unknown): string {
+  if (typeof data === 'string') return data.trim();
+  const record = object(data);
+  return (
+    text(record.details)
+    || text(record.detail)
+    || text(record.message)
+    || text(record.error)
+    || text(object(record.error).message)
+  ).trim();
 }
 
 export function errorMessage(error: unknown): string {
