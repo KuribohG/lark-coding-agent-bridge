@@ -5,7 +5,7 @@ import { openAsk } from './evolve';
 import { emit, recordsOf } from './kernel-store';
 import { BOARD_ANNOUNCE_TOPIC, BOARD_DEFAULT_TOPIC, BOARD_MAX_DELIVERIES, BOARD_MAX_TOPICS, BOARD_NOTICED_TOPIC, MAX_NAMED_MEMBERS } from './limits';
 import { boundedInteger, scriptText } from './script-contract';
-import { matchFields, SEARCH_ARCHIVE_ROWS, searchTerms, storedTerms } from './search';
+import { matchFields, SEARCH_ARCHIVE_ROWS, searchTerms } from './search';
 import type { AgentView, BoardAuthor, BoardPost, Immutable, MailboxMessage, PostResolution, TaskView, WorkflowView } from './types';
 
 /** Topic of the mailbox messages that deliver board posts; `receive(member,{topic})` can select or skip them. */
@@ -249,13 +249,16 @@ export function readBoard(state: WorkflowView, input: { after?: unknown; limit?:
  * Resolved posts are found too, after the open ones and with their resolution, whose note is searched like the text:
  * whoever is about to ask or report something learns that it came up before and how it ended.
  */
-export function searchBoard(state: WorkflowView, input: { query?: unknown; member?: unknown; topic?: unknown; limit?: unknown } = {}): unknown {
+export function searchBoard(state: WorkflowView, input: { query?: unknown; member?: unknown; topic?: unknown; limit?: unknown } = {}) {
   if (Object.keys(input).some(key => !['query', 'member', 'topic', 'limit'].includes(key))) throw new Error('Unsupported search_board option');
   const terms = searchTerms(input.query);
   const limit = boundedInteger(input.limit, 10, 1, 30);
   const only = input.member === undefined ? undefined : member(state, scriptText(input.member, 'member name', 100)).agentId;
   const topic = input.topic === undefined ? undefined : topicName(input.topic);
-  const archived = state.archivedRecords?.post ? recordsOf(state).search('post', storedTerms(terms), SEARCH_ARCHIVE_ROWS) as BoardPost[] : [];
+  return { terms, collect: (current: WorkflowView, archived: BoardPost[]) => boardHits(current, archived, terms, limit, only, topic) };
+}
+
+function boardHits(state: WorkflowView, archived: BoardPost[], terms: string[], limit: number, only?: string, topic?: string): unknown {
   const hits = [];
   for (const post of [...state.board?.posts ?? [], ...archived]) {
     if (only && post.from !== only && !post.to.includes(only) || topic && topicOf(post) !== topic) continue;

@@ -1,8 +1,14 @@
 import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ARCHIVE_AFTER_MS, KEEP_RECENT } from '../src/engine/archive';
 import { WorkflowKernel } from '../src/engine/kernel';
+import { emit } from '../src/engine/kernel-store';
 import type { WorkflowRoot, WorkflowWorkerRequest, WorkflowWorkerResult } from '../src/engine/types';
+import { storeOf } from './helpers/store';
 
 const cleanup: Array<() => Promise<unknown> | unknown> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
@@ -11,7 +17,7 @@ type Feed = { posts: Array<{ seq: number; text: string }>; lastSeq: number; hasM
 type Grant = { claimId: string; generation: number; item: { key: string } };
 
 /** Workers answer at once unless `manual`, in which case the test ends each turn itself. */
-function harness(manual = false) {
+function harness(manual = false, path = ':memory:') {
   const root: WorkflowRoot = { scopeId: 'archive-records', profile: 'default', agentKind: 'codex', cwdRealpath: '/workspace',
     policyFingerprint: 'policy', catalogBinding: 'root', modelSettings: {} };
   const clock = { now: 1_000_000 };
@@ -28,7 +34,7 @@ function harness(manual = false) {
         request.signal.addEventListener('abort', () => resolve({ status: 'stopped' }), { once: true });
       });
     } };
-  const kernel = new WorkflowKernel(':memory:', host, () => clock.now);
+  const kernel = new WorkflowKernel(path, host, () => clock.now);
   cleanup.push(async () => { for (const finish of finishers.values()) finish({ status: 'stopped' }); await kernel.close(); });
   const state = () => kernel.state(root.scopeId)!;
   const ids = () => [root.scopeId, state().workflowId, state().script!.runId] as const;
@@ -67,6 +73,85 @@ function withoutVerification() {
   process.env.WORKFLOW_ENGINE_VERIFY = '0';
   cleanup.push(() => { process.env.WORKFLOW_ENGINE_VERIFY = verify; });
 }
+
+describe('searching the archive beside the workflow controller', () => {
+  async function setup() {
+    const directory = await mkdtemp(join(tmpdir(), 'archive-search-'));
+    cleanup.push(() => rm(directory, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
+    const client = harness(true, join(directory, 'state.sqlite'));
+    await client.start();
+    const turn = await client.turn('alice', 'reader');
+    const store = storeOf(client.kernel);
+    const state = store.state(client.root.scopeId)!;
+    store.transact(() => {
+      for (const seq of [1, 2, 3]) emit(state, { type: 'board_posted', deliveries: [],
+        post: { seq, id: `post-${seq}`, author: 'main', to: [], text: `Finding ${seq}`, createdAt: seq } });
+      emit(state, { type: 'records_archived', kind: 'post', ids: ['1'] });
+    });
+    return { client, turn, store, state };
+  }
+
+  it('coalesces scans, retries across an archive move and a resolution, and merges the latest live posts once', async () => {
+    const { client, turn, store, state } = await setup();
+    const send = vi.spyOn(Worker.prototype, 'postMessage');
+    const prepare = vi.spyOn(store.db, 'prepare');
+    try {
+      const main = client.call('search_board', { query: 'finding' });
+      const worker = client.worker(turn, 'search_board', { query: 'FINDING', limit: 2 });
+      expect(send).toHaveBeenCalledTimes(1);
+      store.transact(() => {
+        emit(state, { type: 'records_archived', kind: 'post', ids: ['2'] });
+        emit(state, { type: 'board_post_resolved', seq: 1, postId: 'post-1', topic: 'general', resolved: { at: 9, note: 'Settled' } });
+      });
+      await expect(main).resolves.toMatchObject({ matches: 3, posts: [{ seq: 3 }, { seq: 2 }, { seq: 1, resolved: { note: 'Settled' } }] });
+      await expect(worker).resolves.toMatchObject({ matches: 3, hasMore: true, posts: [{ seq: 3 }, { seq: 2 }] });
+      expect(send).toHaveBeenCalledTimes(2);
+      const resolving = client.call('search_board', { query: 'settled' });
+      store.transact(() => emit(state, { type: 'board_post_resolved', seq: 1, postId: 'post-1', topic: 'general' }));
+      await expect(resolving).resolves.toMatchObject({ matches: 0, posts: [] });
+      expect(send).toHaveBeenCalledTimes(4);
+      expect(prepare.mock.calls.some(([sql]) => sql.includes('SELECT id, data FROM wf_archive'))).toBe(false);
+    } finally { send.mockRestore(); prepare.mockRestore(); }
+  });
+
+  it('lets the turn finish while the scan waits, then refuses the expired worker binding', async () => {
+    const { client, turn } = await setup();
+    const original = Worker.prototype.postMessage;
+    let release!: () => void;
+    const send = vi.spyOn(Worker.prototype, 'postMessage').mockImplementationOnce(function (this: Worker, request) {
+      release = () => original.call(this, request);
+    });
+    try {
+      const result = client.worker(turn, 'search_board', { query: 'finding' });
+      await client.finish(turn);
+      release();
+      await expect(result).rejects.toThrow('Worker binding is inactive');
+    } finally { send.mockRestore(); }
+  });
+
+  it('skips a superseded work scan waiting behind a board scan, without invalidating the board', async () => {
+    const { client, turn, store, state } = await setup();
+    store.transact(() => {
+      emit(state, { type: 'work_queue_opened', name: 'default' });
+      for (const key of ['first', 'second']) emit(state, { type: 'work_enqueued', item: { id: `id-${key}`, key, digest: 'd',
+        title: `Review ${key}`, input: null, resources: [], maxAttempts: 3, generation: 0, status: 'completed',
+        progress: { version: 0, state: null }, createdAt: 1, updatedAt: 1 } });
+      emit(state, { type: 'records_archived', kind: 'workItem', ids: ['id-first'] });
+    });
+    const send = vi.spyOn(Worker.prototype, 'postMessage');
+    try {
+      const board = client.call('search_board', { query: 'finding' });
+      const work = client.worker(turn, 'search_work', { query: 'review', status: 'completed' });
+      store.transact(() => emit(state, { type: 'records_archived', kind: 'workItem', ids: ['id-second'] }));
+      const filtered = client.call('search_work', { query: 'review', queue: 'other' });
+      expect(send).toHaveBeenCalledTimes(1);
+      await expect(board).resolves.toMatchObject({ matches: 3 });
+      await expect(work).resolves.toMatchObject({ matches: 2, items: expect.arrayContaining([{ key: 'first' }, { key: 'second' }].map(item => expect.objectContaining(item))) });
+      await expect(filtered).resolves.toMatchObject({ matches: 0 });
+      expect(send).toHaveBeenCalledTimes(2);
+    } finally { send.mockRestore(); }
+  });
+});
 
 describe('archiving the other lists of a workflow', () => {
   it('keeps the board feed, deliveries and receives readable after they leave the state', async () => {

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { archiveSearchTool } from './archive-search';
 import { CONTROL_ARGS } from './control-args';
 import { LANDING_HALTED, pushEvent, requireState } from '../kernel-state';
 import { MAIN_MEMBER, assigned, closeWorkQueue, completeSubmission, enqueueFromMember, enqueueWork, frontSubmission, heldWork, holdClaim, holdSubmission, keptSubmissions, mutateWork, returnSubmission, submitClaim, submittedCommits, trackMainSubmission, trackSubmission, retryWork, searchWork, settleWork, supersededView, updateWork, workItem, workOperation, workStatus, writeOverlaps, WORK_MUTATIONS } from '../work-queue';
@@ -583,11 +584,7 @@ export const workQueueTools: WorkflowToolPlugin = {
         read: (ctx, state, args) => workStatus(requireState(state), { itemId: args.itemId, offset: args.offset, limit: args.limit, ...(args.key !== undefined ? { key: args.key } : {}), ...(args.queue !== undefined ? { queue: args.queue } : {}) }, ctx.now()) },
       worker: { call: (ctx, state, _task, _caller, args) => workStatus(state, args, ctx.now()) },
     },
-    {
-      name: 'search_work',
-      main: { kind: 'read', doc: 'search_work(query,queue?,status?,limit?)', read: (_ctx, state, args) => searchWork(requireState(state), operationInput(args)) },
-      worker: { call: (_ctx, state, _task, _caller, args) => searchWork(state, args) },
-    },
+    archiveSearchTool('search_work', 'search_work(query,queue?,status?,limit?)', 'workItem', operationInput, searchWork),
     ...claimTools,
     submitWork,
     {

@@ -2,6 +2,7 @@ import { statSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Worker } from 'node:worker_threads';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { emit, putText, readText, readWorkflowStates, replaceWorkflowState, WorkflowStore, type WorkflowStoreOptions } from '../src/engine/kernel-store';
@@ -485,6 +486,45 @@ describe('archived records read by ID or key', () => {
     });
     return state;
   }
+
+  it('returns the same ordered work candidates as a transactional search, including empty prefilters and limits', async () => {
+    const store = open(await file()), state = queue(store, ['a', 'b', 'c']);
+    store.transact(() => emit(state, { type: 'records_archived', kind: 'workItem', ids: ['id-a', 'id-b', 'id-c'] }));
+    for (const terms of [[], ['item'], ['item', 'id-a'], ['missing']]) {
+      const expected = store.archive('queue').search('workItem', terms, 2);
+      await expect(store.searchArchive('queue', 'workItem', terms, 2, rows => rows)).resolves.toEqual(expected);
+    }
+  });
+
+  it('bounds outstanding scans and rejects queued and active requests on close', async () => {
+    const store = open(await file());
+    const scan = (term: string) => store.searchArchive('queue', 'workItem', [term], 2, rows => rows);
+    const pending = Array.from({ length: 32 }, (_, index) => scan(String(index)));
+    const duplicate = scan('0');
+    const overflow = scan('overflow');
+    store.close();
+    await expect(overflow).rejects.toThrow('queue is full');
+    for (const result of [...pending, duplicate]) await expect(result).rejects.toThrow('closed');
+    await expect(scan('late')).rejects.toThrow('closed');
+  });
+
+  it('replaces a timed-out reader without failing newer requests waiting behind it', async () => {
+    const store = open(await file()), state = queue(store, ['a']);
+    store.transact(() => emit(state, { type: 'records_archived', kind: 'workItem', ids: ['id-a'] }));
+    const scan = (term: string) => store.searchArchive('queue', 'workItem', [term], 2, rows => rows);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const send = vi.spyOn(Worker.prototype, 'postMessage').mockImplementationOnce(() => {});
+    try {
+      const expired = expect(scan('missing')).rejects.toThrow('timed out');
+      vi.advanceTimersByTime(10_000);
+      const next = scan('item');
+      vi.advanceTimersByTime(4_000);
+      await expired;
+      await expect(next).resolves.toMatchObject([{ id: 'id-a' }]);
+      await expect(scan('missing')).resolves.toEqual([]);
+      expect(send).toHaveBeenCalledTimes(3);
+    } finally { send.mockRestore(); vi.useRealTimers(); }
+  });
 
   it('reads a record once, and again only after the archive was written for it', async () => {
     const store = open(await file()), reads = counting(store), state = queue(store, ['a', 'b']);

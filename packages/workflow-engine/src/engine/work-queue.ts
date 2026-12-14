@@ -3,10 +3,10 @@ import { workflowDigest } from './digest';
 import { tellMember } from './durable-agents';
 import { byId } from './evolve';
 import { archivedRecord, pushEvent, workItemByKey, workOperationByKey } from './kernel-state';
-import { emit, recordsOf } from './kernel-store';
+import { emit } from './kernel-store';
 import { WORK_FLOW_SLOT_MS, WORK_FLOW_SLOTS, WORK_MAX_BYTES, WORK_MAX_CLAIMS, WORK_MAX_ITEMS, WORK_MAX_OPERATIONS } from './limits';
 import { boundedInteger, scriptText } from './script-contract';
-import { matchFields, SEARCH_ARCHIVE_ROWS, searchTerms, searchText, storedTerms } from './search';
+import { matchFields, SEARCH_ARCHIVE_ROWS, searchTerms, searchText } from './search';
 import { consumes, MEMBER_NAME, memberQueue, queueControl, queueName, queueNames } from './work-routing';
 import type { Immutable, TaskView, WorkClaim, WorkflowView, WorkflowWorkItem, WorkLandingReturn } from './types';
 import { MAIN_WORKSPACE } from './workspace-types';
@@ -762,16 +762,20 @@ const WORK_STATUSES = ['pending', 'claimed', 'completed', 'failed', 'cancelled']
  * state. Items whose key or title match come first, then the most recently changed. A hit carries the text around
  * the match; work_status({itemId}) returns the whole item.
  */
-export function searchWork(state: WorkflowView, args: Record<string, unknown> = {}): unknown {
+export function searchWork(_state: WorkflowView, args: Record<string, unknown> = {}) {
   options(args, ['query', 'queue', 'status', 'limit']);
   const terms = searchTerms(args.query);
   const name = args.queue === undefined ? undefined : queueName(args.queue);
   if (args.status !== undefined && !WORK_STATUSES.includes(args.status as string)) throw new Error('status must be one of ' + WORK_STATUSES.join(', '));
   const limit = boundedInteger(args.limit, 10, 1, 30);
-  const archived = state.archivedRecords?.workItem ? recordsOf(state).search('workItem', storedTerms(terms), SEARCH_ARCHIVE_ROWS) as WorkflowWorkItem[] : [];
+  const status = args.status as string | undefined;
+  return { terms, collect: (state: WorkflowView, archived: WorkflowWorkItem[]) => workHits(state, archived, terms, limit, name, status) };
+}
+
+function workHits(state: WorkflowView, archived: WorkflowWorkItem[], terms: string[], limit: number, name?: string, status?: string): unknown {
   const hits = [];
   for (const item of [...state.workQueue?.items ?? [], ...archived]) {
-    if (name !== undefined && (item.queue ?? 'default') !== name || args.status !== undefined && item.status !== args.status) continue;
+    if (name !== undefined && (item.queue ?? 'default') !== name || status !== undefined && item.status !== status) continue;
     const hit = matchFields(terms, [['key', item.key], ['title', item.title], ['input', searchText(item.input)], ['result', searchText(item.result)], ['error', item.error ?? '']], 2);
     if (hit) hits.push({ item, hit });
   }

@@ -1,4 +1,5 @@
 import { answer, ask, note, resolvePost } from '../asks';
+import { archiveSearchTool } from './archive-search';
 import { readBoard, searchBoard } from '../board';
 import { workflowDigest } from '../digest';
 import { inheritedWorkerExecution } from '../execution';
@@ -73,11 +74,7 @@ export const boardTools: WorkflowToolPlugin = {
       main: { kind: 'read', doc: 'read_board(after?,limit?,member?,topic?,resolved?)', read: (_ctx, state, args) => readBoard(requireState(state), args) },
       worker: { call: (_ctx, state, _task, _caller, args) => readBoard(state, args) },
     },
-    {
-      name: 'search_board',
-      main: { kind: 'read', doc: 'search_board(query,member?,topic?,limit?)', read: (_ctx, state, args) => searchBoard(requireState(state), staffing(args)) },
-      worker: { call: (_ctx, state, _task, _caller, args) => searchBoard(state, args) },
-    },
+    archiveSearchTool('search_board', 'search_board(query,member?,topic?,limit?)', 'post', staffing, searchBoard),
   ],
 };
 

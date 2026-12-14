@@ -2,6 +2,7 @@ import { chmodSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { createRequire } from 'node:module';
 import type Database from 'better-sqlite3';
+import { ArchiveSearchReader, archiveSearchSql } from './archive-search';
 import { workflowDigest } from './digest';
 import { durableEvent, eventEntity, eventTopics, type DomainEvent } from './events';
 import { evolve } from './evolve';
@@ -253,6 +254,7 @@ export class WorkflowStore {  readonly db: Database.Database;
   private readonly retainFinished: number;
   private readonly retentionMs: number;
   private stopCheckpoints?: () => void;
+  private searchReader?: ArchiveSearchReader;
 
   constructor(path: string, private readonly now: () => number, private readonly options: WorkflowStoreOptions = {}) {
     this.snapshotEvery = options.snapshotEvery ?? SNAPSHOT_EVERY;
@@ -553,7 +555,7 @@ export class WorkflowStore {  readonly db: Database.Database;
       search: (kind, contains, limit) => {
         const open = latest(kind);
         const pending = [...open.values()].filter(row => contains.every(term => row.data.toLowerCase().includes(term))).reverse();
-        const rows = (this.db.prepare(`SELECT id, data FROM wf_archive WHERE workflow_id = ? AND kind = ?${' AND instr(lower(data), ?) > 0'.repeat(contains.length)} ORDER BY rowid DESC LIMIT ?`)
+        const rows = (this.db.prepare(archiveSearchSql(contains.length))
           .all(workflowId, kind, ...contains, limit) as Array<{ id: string; data: string }>).filter(row => !open.has(row.id));
         return [...pending, ...rows].slice(0, limit).map(row => JSON.parse(row.data));
       },
@@ -588,11 +590,21 @@ export class WorkflowStore {  readonly db: Database.Database;
 
   /** Drops what was kept about archived records: one entry's, by its ID and its key, or everything's. */
   private forgetArchived(row?: { workflowId: string; kind: RecordKind; id: string; key?: string }): void {
+    this.searchReader?.invalidate(row);
     if (!row) { this.records.clear(); this.recordChars = 0; return; }
     for (const name of [archivedName(row.workflowId, row.kind, 'id', row.id), ...(row.key === undefined ? [] : [archivedName(row.workflowId, row.kind, 'key', row.key)])]) {
       const old = this.records.get(name);
       if (old !== undefined && this.records.delete(name)) this.recordChars -= name.length + (old?.length ?? 0);
     }
+  }
+
+  async searchArchive<Result>(workflowId: string, kind: RecordKind, terms: readonly string[], limit: number,
+    collect: (rows: unknown[]) => Result): Promise<Result> {
+    if (!this.db.open) throw new Error('Workflow store is closed');
+    if (this.tx) throw new Error('Archive search must run outside a transaction');
+    if (this.db.memory) return collect(this.archive(workflowId).search(kind, terms, limit));
+    this.searchReader ??= new ArchiveSearchReader(this.db.name, PAGE_CACHE_KIB);
+    return this.searchReader.search(workflowId, kind, terms, limit, collect);
   }
 
   /**
@@ -1140,6 +1152,7 @@ export class WorkflowStore {  readonly db: Database.Database;
   /** Writes a snapshot of every workflow changed since its last one, so the next start replays little. */
   close(): void {
     if (!this.db.open) return;
+    this.searchReader?.close();
     this.stopCheckpoints?.();
     if (!this.options.readonly) {
       // A snapshot is a cache: a shutdown that cannot write one still closes, and the journal stays enough.
