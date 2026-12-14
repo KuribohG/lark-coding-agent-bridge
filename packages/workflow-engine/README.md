@@ -36,6 +36,16 @@ The store keeps its tables (`wf_*`) in the same database file as earlier version
 
 With `WORKFLOW_ENGINE_VERIFY=1`, which the test configuration sets, every commit replays the workflow from its first event and fails if the result differs from the state in memory. `readWorkflowStates(path)` and `replaceWorkflowState(path, state)` in `kernel-store.ts` read and overwrite workflows in a store file that no kernel has open, for tests and repair.
 
+### Archive search
+
+`search_work` and `search_board` scan file-backed archives on a read-only worker. Equivalent prefilters share a request, even when callers choose different display limits or filters. The owning store caches raw candidates (including misses) for up to 60 seconds, capped at 256 entries and a 32 MiB byte budget. Archive changes invalidate the affected workflow and record kind. Each caller still uses its own binding, current live records, field matching and ranking. Read-only observers do not cache, and in-memory and transactional reads keep their synchronous path.
+
+For existing archives a separate worker starts at kernel startup, or on first search for a new archive. It creates the ordered `(workflow_id, kind)` index and backfills an optional contentless FTS5 trigram index in resumable batches of 128 rows. SQLite still takes a write lock for the ordinary index build and each batch. Triggers record changed row IDs using ordinary SQL only, so an older writer need not know about FTS. The next owner catches up after a downgrade. As before, run only one controller per journal.
+
+Trigrams only narrow the candidates. The reader merges up to 512 pending changes with indexed matches in one snapshot, checks the original substring predicates, then applies the original archive order and limit. During backfill, with a larger backlog, without a usable trigram, or when SQLite lacks the required FTS5 features, it uses the original scan. Set `WORKFLOW_ARCHIVE_FTS=0` before starting the controller to bypass FTS reads and maintenance without dropping existing data or indexes. No manual migration is required.
+
+The host receives `archive-search-index` readiness or failure events and cumulative `archive-search` counters after activity. `hitRate` and `mergeRate` are fractions of lookup attempts (including retries); `queueMs` and `sqlMs` are totals across scans. The counters contain no search text or result contents.
+
 ### Load tools
 
 `tests/load` drives fake agents through the store alone (`store-load.ts`, no admission limits) and through the whole runtime (`runtime-load.ts`, real scheduler, script VM and worker IPC). `tests/load.test.ts` runs both small on every test run. For measurements:

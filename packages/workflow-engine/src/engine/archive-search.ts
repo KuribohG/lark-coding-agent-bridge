@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module';
 import { Worker } from 'node:worker_threads';
+import { ARCHIVE_INDEX_USABLE, archiveMatch, archiveSearchSql, maintainArchiveIndex } from './archive-index';
 import type { RecordKind } from './records';
 import type { WorkflowLogger } from './types';
 
@@ -10,20 +11,28 @@ const CACHE_ENTRIES = 256;
 const CACHE_BYTES = 32 * 1024 * 1024;
 const CACHE_TTL_MS = 60_000;
 
-export function archiveSearchSql(terms: number): string {
-  return `SELECT id, data FROM wf_archive WHERE workflow_id = ? AND kind = ?${' AND instr(lower(data), ?) > 0'.repeat(terms)} ORDER BY rowid DESC LIMIT ?`;
-}
-
 const SOURCE = `
 const { parentPort, workerData } = require('node:worker_threads');
-const db = new (require(workerData.module))(workerData.path, { readonly: true, fileMustExist: true, timeout: 2000 });
+const Database = require(workerData.module);
+const db = new Database(workerData.path, { readonly: true, fileMustExist: true, timeout: 2000 });
 db.pragma('query_only = ON');
 db.pragma('cache_size = -' + workerData.cacheKiB);
-parentPort.on('message', ({ sql, params }) => {
+let ready;
+const indexedRead = db.transaction(({ indexedSql, match, params }) => {
+  ready ??= db.prepare(workerData.ready).pluck();
+  if (ready.get()) return db.prepare(indexedSql).all(match, ...params.slice(0, -1), ...params);
+});
+parentPort.on('message', request => {
   try {
     const start = performance.now();
-    const rows = db.prepare(sql).all(...params);
-    parentPort.postMessage({ data: rows.map(row => row.data), sqlMs: performance.now() - start });
+    let rows;
+    if (workerData.fts && request.match) {
+      try { rows = indexedRead(request); }
+      catch { ready = undefined; }
+    }
+    const indexed = !!rows;
+    rows ??= db.prepare(request.sql).all(...request.params);
+    parentPort.postMessage({ data: rows.map(row => row.data), sqlMs: performance.now() - start, indexed });
   } catch (error) {
     parentPort.postMessage({ error: String(error) });
   }
@@ -35,6 +44,8 @@ interface Scan {
   group: string;
   version: number;
   sql: string;
+  indexedSql?: string;
+  match?: string;
   params: Array<string | number>;
 }
 
@@ -54,6 +65,8 @@ interface Cached {
 }
 
 export class ArchiveSearchReader {
+  private readonly fts = process.env.WORKFLOW_ARCHIVE_FTS !== '0';
+  private readonly stopIndex?: () => void;
   private worker?: Worker;
   private terminating = false;
   private active?: string;
@@ -62,20 +75,24 @@ export class ArchiveSearchReader {
   private readonly versions = new Map<string, number>();
   private readonly cache = new Map<string, Cached>();
   private bytes = 0;
-  private readonly stats = { requests: 0, hits: 0, merged: 0, scans: 0, queueMs: 0, sqlMs: 0, failures: 0 };
-  private reportedAt = performance.now();
+  private readonly stats = { requests: 0, lookups: 0, hits: 0, merged: 0, scans: 0, indexed: 0, queueMs: 0, sqlMs: 0, failures: 0 };
+  private reportTimer?: NodeJS.Timeout;
   private serial = 0;
   private closed = false;
 
   constructor(private readonly path: string, private readonly cacheKiB: number,
-    private readonly options: { readonly?: boolean; log?: WorkflowLogger } = {}) {}
+    private readonly options: { readonly?: boolean; log?: WorkflowLogger } = {}) {
+    if (!options.readonly) this.stopIndex = maintainArchiveIndex(path, this.fts, options.log);
+  }
 
   metrics() {
-    return { ...this.stats, entries: this.cache.size, bytes: this.bytes, pending: this.pending.size };
+    const { hits, merged, lookups } = this.stats;
+    return { ...this.stats, hitRate: hits / (lookups || 1), mergeRate: merged / (lookups || 1),
+      entries: this.cache.size, bytes: this.bytes, pending: this.pending.size };
   }
 
   private report(): void {
-    this.reportedAt = performance.now();
+    this.reportTimer = undefined;
     try { this.options.log?.info('archive-search', this.metrics()); } catch {}
   }
 
@@ -117,10 +134,13 @@ export class ArchiveSearchReader {
     const normalized = [...new Set(terms)].sort();
     const params = [workflowId, kind, ...normalized, limit];
     const sql = archiveSearchSql(normalized.length);
+    const match = kind === 'post' || kind === 'workItem' ? archiveMatch(normalized) : undefined;
+    const indexedSql = match ? archiveSearchSql(normalized.length, true) : undefined;
+    if (this.closed) throw new Error('Archive search reader is closed');
     this.stats.requests++;
-    if (performance.now() - this.reportedAt >= 60_000) this.report();
+    if (this.options.log && !this.reportTimer) this.reportTimer = setTimeout(() => this.report(), 60_000).unref();
     for (;;) {
-      if (this.closed) throw new Error('Archive search reader is closed');
+      this.stats.lookups++;
       const version = this.versions.get(group) ?? ++this.serial;
       this.versions.set(group, version);
       const key = JSON.stringify([version, params]);
@@ -138,7 +158,7 @@ export class ArchiveSearchReader {
       }
       const existing = this.pending.get(key);
       if (existing) this.stats.merged++;
-      const data = await (existing?.promise ?? this.enqueue(key, { workflowId, group, version, sql, params }, remaining));
+      const data = await (existing?.promise ?? this.enqueue(key, { workflowId, group, version, sql, params, match, indexedSql }, remaining));
       if (this.closed) throw new Error('Archive search reader is closed');
       if (this.versions.get(group) === version) return collect(data.map(value => JSON.parse(value)));
     }
@@ -194,14 +214,15 @@ export class ArchiveSearchReader {
     try {
       const worker = this.worker ??= this.open();
       worker.ref();
-      worker.postMessage({ sql: job.sql, params: job.params });
+      worker.postMessage({ sql: job.sql, params: job.params, match: job.match, indexedSql: job.indexedSql });
     } catch (error) { this.stop(error as Error); }
   }
 
   private open(): Worker {
     const worker = new Worker(SOURCE, { eval: true, workerData: { path: this.path, cacheKiB: this.cacheKiB,
+      ready: ARCHIVE_INDEX_USABLE, fts: this.fts,
       module: createRequire(import.meta.url).resolve('better-sqlite3') } });
-    worker.on('message', (reply: { data: string[]; sqlMs: number } | { error: string }) => {
+    worker.on('message', (reply: { data: string[]; sqlMs: number; indexed: boolean } | { error: string }) => {
       if (worker !== this.worker || !this.active) return;
       const key = this.active, job = this.pending.get(key)!;
       this.active = undefined;
@@ -210,6 +231,7 @@ export class ArchiveSearchReader {
       if ('error' in reply) { this.stats.failures++; job.reject(new Error(reply.error)); }
       else {
         this.stats.sqlMs += reply.sqlMs;
+        if (reply.indexed) this.stats.indexed++;
         this.remember(key, job, reply.data);
         job.resolve(reply.data);
       }
@@ -232,9 +254,11 @@ export class ArchiveSearchReader {
   }
 
   close(): void {
+    if (this.closed) return;
     this.closed = true;
+    this.stopIndex?.();
     this.stop(new Error('Archive search reader is closed'));
+    if (this.reportTimer) { clearTimeout(this.reportTimer); this.report(); }
     this.invalidate();
-    this.report();
   }
 }

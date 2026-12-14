@@ -2,7 +2,8 @@ import { chmodSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { createRequire } from 'node:module';
 import type Database from 'better-sqlite3';
-import { ArchiveSearchReader, archiveSearchSql } from './archive-search';
+import { archiveSearchSql } from './archive-index';
+import { ArchiveSearchReader } from './archive-search';
 import { workflowDigest } from './digest';
 import { durableEvent, eventEntity, eventTopics, type DomainEvent } from './events';
 import { evolve } from './evolve';
@@ -323,6 +324,7 @@ export class WorkflowStore {  readonly db: Database.Database;
     }
     if (options.backgroundCheckpoint && !options.readonly && path !== ':memory:') {
       this.stopCheckpoints = checkpointInBackground(this.db, path, error => options.checkpointFailed?.(error));
+      if (this.db.prepare('SELECT 1 FROM wf_archive LIMIT 1').get()) this.archiveReader();
     }
     if (!this.hasTable('wf_catalog')) return;
     for (const row of this.db.prepare("SELECT id, scope, parent_id FROM wf_catalog WHERE status NOT IN ('completed', 'cancelled')")
@@ -599,13 +601,16 @@ export class WorkflowStore {  readonly db: Database.Database;
     }
   }
 
+  private archiveReader(): ArchiveSearchReader {
+    return this.searchReader ??= new ArchiveSearchReader(this.db.name, PAGE_CACHE_KIB, { readonly: this.options.readonly, log: this.options.searchLogger });
+  }
+
   async searchArchive<Result>(workflowId: string, kind: RecordKind, terms: readonly string[], limit: number,
     collect: (rows: unknown[]) => Result): Promise<Result> {
     if (!this.db.open) throw new Error('Workflow store is closed');
     if (this.tx) throw new Error('Archive search must run outside a transaction');
     if (this.db.memory) return collect(this.archive(workflowId).search(kind, terms, limit));
-    this.searchReader ??= new ArchiveSearchReader(this.db.name, PAGE_CACHE_KIB, { readonly: this.options.readonly, log: this.options.searchLogger });
-    return this.searchReader.search(workflowId, kind, terms, limit, collect);
+    return this.archiveReader().search(workflowId, kind, terms, limit, collect);
   }
 
   /**
