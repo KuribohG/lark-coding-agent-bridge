@@ -106,6 +106,10 @@ describe('searching the archive beside the workflow controller', () => {
       await expect(main).resolves.toMatchObject({ matches: 3, posts: [{ seq: 3 }, { seq: 2 }, { seq: 1, resolved: { note: 'Settled' } }] });
       await expect(worker).resolves.toMatchObject({ matches: 3, hasMore: true, posts: [{ seq: 3 }, { seq: 2 }] });
       expect(send).toHaveBeenCalledTimes(2);
+      store.transact(() => emit(state, { type: 'board_posted', deliveries: [],
+        post: { seq: 4, id: 'post-4', author: 'main', to: [], text: 'Finding 4', createdAt: 4 } }));
+      await expect(client.worker(turn, 'search_board', { query: 'finding', limit: 1 })).resolves.toMatchObject({ matches: 4, posts: [{ seq: 4 }] });
+      expect(send).toHaveBeenCalledTimes(2);
       const resolving = client.call('search_board', { query: 'settled' });
       store.transact(() => emit(state, { type: 'board_post_resolved', seq: 1, postId: 'post-1', topic: 'general' }));
       await expect(resolving).resolves.toMatchObject({ matches: 0, posts: [] });

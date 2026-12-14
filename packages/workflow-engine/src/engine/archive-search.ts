@@ -1,9 +1,14 @@
 import { createRequire } from 'node:module';
 import { Worker } from 'node:worker_threads';
 import type { RecordKind } from './records';
+import type { WorkflowLogger } from './types';
 
-const MAX_PENDING = 32;
+const MAX_PER_WORKFLOW = 32;
+const MAX_PENDING = 64;
 const SEARCH_TIMEOUT_MS = 14_000;
+const CACHE_ENTRIES = 256;
+const CACHE_BYTES = 32 * 1024 * 1024;
+const CACHE_TTL_MS = 60_000;
 
 export function archiveSearchSql(terms: number): string {
   return `SELECT id, data FROM wf_archive WHERE workflow_id = ? AND kind = ?${' AND instr(lower(data), ?) > 0'.repeat(terms)} ORDER BY rowid DESC LIMIT ?`;
@@ -16,8 +21,9 @@ db.pragma('query_only = ON');
 db.pragma('cache_size = -' + workerData.cacheKiB);
 parentPort.on('message', ({ sql, params }) => {
   try {
+    const start = performance.now();
     const rows = db.prepare(sql).all(...params);
-    parentPort.postMessage({ data: rows.map(row => row.data) });
+    parentPort.postMessage({ data: rows.map(row => row.data), sqlMs: performance.now() - start });
   } catch (error) {
     parentPort.postMessage({ error: String(error) });
   }
@@ -25,6 +31,7 @@ parentPort.on('message', ({ sql, params }) => {
 `;
 
 interface Scan {
+  workflowId: string;
   group: string;
   version: number;
   sql: string;
@@ -32,33 +39,86 @@ interface Scan {
 }
 
 interface Pending extends Scan {
+  queuedAt: number;
   promise: Promise<string[]>;
   resolve(data: string[]): void;
   reject(error: Error): void;
   timer: NodeJS.Timeout;
 }
 
+interface Cached {
+  version: number;
+  expires: number;
+  bytes: number;
+  data: string[];
+}
+
 export class ArchiveSearchReader {
   private worker?: Worker;
   private terminating = false;
+  private active?: string;
+  private readonly served = new Map<string, number>();
   private readonly pending = new Map<string, Pending>();
   private readonly versions = new Map<string, number>();
+  private readonly cache = new Map<string, Cached>();
+  private bytes = 0;
+  private readonly stats = { requests: 0, hits: 0, merged: 0, scans: 0, queueMs: 0, sqlMs: 0, failures: 0 };
+  private reportedAt = performance.now();
   private serial = 0;
   private closed = false;
 
-  constructor(private readonly path: string, private readonly cacheKiB: number) {}
+  constructor(private readonly path: string, private readonly cacheKiB: number,
+    private readonly options: { readonly?: boolean; log?: WorkflowLogger } = {}) {}
+
+  metrics() {
+    return { ...this.stats, entries: this.cache.size, bytes: this.bytes, pending: this.pending.size };
+  }
+
+  private report(): void {
+    this.reportedAt = performance.now();
+    try { this.options.log?.info('archive-search', this.metrics()); } catch {}
+  }
+
+  private drop(key: string, entry: Cached): void {
+    this.cache.delete(key);
+    this.bytes -= entry.bytes;
+  }
+
+  private remember(key: string, job: Pending, data: string[]): void {
+    if (this.options.readonly || this.versions.get(job.group) !== job.version) return;
+    const bytes = key.length * 2 + data.reduce((total, value) => total + 2 * value.length + 24, 0);
+    if (bytes > CACHE_BYTES) return;
+    for (const [old, entry] of this.cache) {
+      if (this.cache.size < CACHE_ENTRIES && this.bytes + bytes <= CACHE_BYTES) break;
+      this.drop(old, entry);
+    }
+    this.cache.set(key, { version: job.version, expires: performance.now() + CACHE_TTL_MS, bytes, data });
+    this.bytes += bytes;
+  }
 
   invalidate(row?: { workflowId: string; kind: RecordKind }): void {
-    if (row) this.versions.delete(JSON.stringify([row.workflowId, row.kind]));
-    else this.versions.clear();
+    if (!row) {
+      this.versions.clear();
+      this.cache.clear();
+      this.bytes = 0;
+      return;
+    }
+    const group = JSON.stringify([row.workflowId, row.kind]);
+    const version = this.versions.get(group);
+    if (version === undefined) return;
+    this.versions.delete(group);
+    for (const [key, entry] of this.cache) if (entry.version === version) this.drop(key, entry);
   }
 
   async search<Result>(workflowId: string, kind: RecordKind, terms: readonly string[], limit: number,
     collect: (rows: unknown[]) => Result): Promise<Result> {
     const group = JSON.stringify([workflowId, kind]);
     const deadline = performance.now() + SEARCH_TIMEOUT_MS;
-    const params = [workflowId, kind, ...terms, limit];
-    const sql = archiveSearchSql(terms.length);
+    const normalized = [...new Set(terms)].sort();
+    const params = [workflowId, kind, ...normalized, limit];
+    const sql = archiveSearchSql(normalized.length);
+    this.stats.requests++;
+    if (performance.now() - this.reportedAt >= 60_000) this.report();
     for (;;) {
       if (this.closed) throw new Error('Archive search reader is closed');
       const version = this.versions.get(group) ?? ++this.serial;
@@ -66,18 +126,32 @@ export class ArchiveSearchReader {
       const key = JSON.stringify([version, params]);
       const remaining = deadline - performance.now();
       if (remaining <= 0) throw new Error('Archive search timed out');
-      const data = await (this.pending.get(key)?.promise ?? this.enqueue(key, { group, version, sql, params }, remaining));
+      const cached = this.cache.get(key);
+      if (cached) {
+        if (cached.expires > performance.now()) {
+          this.stats.hits++;
+          this.cache.delete(key);
+          this.cache.set(key, cached);
+          return collect(cached.data.map(value => JSON.parse(value)));
+        }
+        this.drop(key, cached);
+      }
+      const existing = this.pending.get(key);
+      if (existing) this.stats.merged++;
+      const data = await (existing?.promise ?? this.enqueue(key, { workflowId, group, version, sql, params }, remaining));
       if (this.closed) throw new Error('Archive search reader is closed');
       if (this.versions.get(group) === version) return collect(data.map(value => JSON.parse(value)));
     }
   }
 
   private enqueue(key: string, scan: Scan, timeout: number): Promise<string[]> {
-    if (this.pending.size >= MAX_PENDING) throw new Error('Archive search queue is full');
+    if (this.pending.size >= MAX_PENDING || [...this.pending.values()].filter(job => job.workflowId === scan.workflowId).length >= MAX_PER_WORKFLOW) {
+      throw new Error('Archive search queue is full');
+    }
     let resolve!: Pending['resolve'], reject!: Pending['reject'];
     const promise = new Promise<string[]>((accept, fail) => { resolve = accept; reject = fail; });
     const timer = setTimeout(() => this.expire(key), timeout);
-    this.pending.set(key, { ...scan, promise, resolve, reject, timer });
+    this.pending.set(key, { ...scan, queuedAt: performance.now(), promise, resolve, reject, timer });
     if (this.pending.size === 1) this.dispatch();
     return promise;
   }
@@ -85,10 +159,11 @@ export class ArchiveSearchReader {
   private expire(key: string): void {
     const job = this.pending.get(key);
     if (!job) return;
-    const active = this.pending.keys().next().value === key;
     this.pending.delete(key);
+    this.stats.failures++;
     job.reject(new Error('Archive search timed out'));
-    if (!active || !this.worker) return;
+    if (this.active !== key || !this.worker) return;
+    this.active = undefined;
     const worker = this.worker;
     this.worker = undefined;
     this.terminating = true;
@@ -98,6 +173,8 @@ export class ArchiveSearchReader {
 
   private dispatch(): void {
     if (this.terminating) return;
+    let next: [string, Pending] | undefined;
+    const waiting = new Set<string>();
     for (const [key, job] of this.pending) {
       if (this.versions.get(job.group) !== job.version) {
         this.pending.delete(key);
@@ -105,26 +182,37 @@ export class ArchiveSearchReader {
         job.resolve([]);
         continue;
       }
-      try {
-        const worker = this.worker ??= this.open();
-        worker.ref();
-        worker.postMessage({ sql: job.sql, params: job.params });
-      } catch (error) { this.stop(error as Error); }
-      return;
+      waiting.add(job.workflowId);
+      if (!next || (this.served.get(job.workflowId) ?? 0) < (this.served.get(next[1].workflowId) ?? 0)) next = [key, job];
     }
-    this.worker?.unref();
+    for (const workflow of this.served.keys()) if (!waiting.has(workflow)) this.served.delete(workflow);
+    if (!next) { this.worker?.unref(); return; }
+    const [key, job] = next;
+    this.active = key;
+    this.served.set(job.workflowId, ++this.stats.scans);
+    this.stats.queueMs += performance.now() - job.queuedAt;
+    try {
+      const worker = this.worker ??= this.open();
+      worker.ref();
+      worker.postMessage({ sql: job.sql, params: job.params });
+    } catch (error) { this.stop(error as Error); }
   }
 
   private open(): Worker {
     const worker = new Worker(SOURCE, { eval: true, workerData: { path: this.path, cacheKiB: this.cacheKiB,
       module: createRequire(import.meta.url).resolve('better-sqlite3') } });
-    worker.on('message', (reply: { data: string[] } | { error: string }) => {
-      if (worker !== this.worker) return;
-      const [key, job] = this.pending.entries().next().value!;
+    worker.on('message', (reply: { data: string[]; sqlMs: number } | { error: string }) => {
+      if (worker !== this.worker || !this.active) return;
+      const key = this.active, job = this.pending.get(key)!;
+      this.active = undefined;
       this.pending.delete(key);
       clearTimeout(job.timer);
-      if ('error' in reply) job.reject(new Error(reply.error));
-      else job.resolve(reply.data);
+      if ('error' in reply) { this.stats.failures++; job.reject(new Error(reply.error)); }
+      else {
+        this.stats.sqlMs += reply.sqlMs;
+        this.remember(key, job, reply.data);
+        job.resolve(reply.data);
+      }
       this.dispatch();
     });
     worker.once('error', error => { if (worker === this.worker) this.stop(error); });
@@ -135,6 +223,9 @@ export class ArchiveSearchReader {
   private stop(error: Error): void {
     const worker = this.worker;
     this.worker = undefined;
+    this.active = undefined;
+    this.served.clear();
+    this.stats.failures += this.pending.size;
     if (worker) void worker.terminate();
     for (const job of this.pending.values()) { clearTimeout(job.timer); job.reject(error); }
     this.pending.clear();
@@ -143,5 +234,7 @@ export class ArchiveSearchReader {
   close(): void {
     this.closed = true;
     this.stop(new Error('Archive search reader is closed'));
+    this.invalidate();
+    this.report();
   }
 }

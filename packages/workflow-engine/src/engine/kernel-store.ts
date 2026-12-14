@@ -7,7 +7,7 @@ import { workflowDigest } from './digest';
 import { durableEvent, eventEntity, eventTopics, type DomainEvent } from './events';
 import { evolve } from './evolve';
 import { RECORDS, type RecordKind } from './records';
-import type { ArtifactView, BoardPost, StoredArtifact, StoredTask, TaskView, TextRef, WorkflowData, WorkflowState, WorkflowView, WorkspaceStateView } from './types';
+import type { ArtifactView, BoardPost, StoredArtifact, StoredTask, TaskView, TextRef, WorkflowData, WorkflowLogger, WorkflowState, WorkflowView, WorkspaceStateView } from './types';
 import { checkpointInBackground } from './wal-checkpointer';
 
 const TERMINAL = new Set<string>(['completed', 'cancelled']);
@@ -182,6 +182,7 @@ export interface WorkflowStoreOptions {
   listenerFailed?(error: unknown): void;
   /** Open without creating tables or writing snapshots. */
   readonly?: boolean;
+  searchLogger?: WorkflowLogger;
   /** Fewest events between two snapshots of a workflow (see snapshotDue). Default 2000. */
   snapshotEvery?: number;
   /** Finished workflows kept in memory for status and artifact reads. Default 64. */
@@ -603,7 +604,7 @@ export class WorkflowStore {  readonly db: Database.Database;
     if (!this.db.open) throw new Error('Workflow store is closed');
     if (this.tx) throw new Error('Archive search must run outside a transaction');
     if (this.db.memory) return collect(this.archive(workflowId).search(kind, terms, limit));
-    this.searchReader ??= new ArchiveSearchReader(this.db.name, PAGE_CACHE_KIB);
+    this.searchReader ??= new ArchiveSearchReader(this.db.name, PAGE_CACHE_KIB, { readonly: this.options.readonly, log: this.options.searchLogger });
     return this.searchReader.search(workflowId, kind, terms, limit, collect);
   }
 

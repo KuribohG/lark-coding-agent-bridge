@@ -35,6 +35,7 @@ class KernelParts implements KernelContext {
       // A host listener that throws must not make a committed operation look failed to its caller.
       listenerFailed: error => this.log.warn('change-listener-failed', { error: String(error) }),
       backgroundCheckpoint: true,
+      searchLogger: this.log,
       checkpointFailed: error => this.log.warn('background-checkpoint-unavailable', { error: String(error) }),
       snapshotFailed: error => this.log.warn('snapshot-write-failed', { error: String(error) }),
       loadFailed: (workflowId, error) => this.log.warn('workflow-unreadable', { workflowId, error: error.message }),
