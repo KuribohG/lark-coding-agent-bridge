@@ -29,11 +29,24 @@ const reply = (id,result) => send({id,result});
 rl.on('line', line => {
  const m=JSON.parse(line);fs.appendFileSync(${JSON.stringify(record)},line+'\\n');
  if(m.method==='initialize') reply(m.id,{});
- if(m.method==='thread/resume' && ['provider-mismatch','provider-missing'].includes(mode)) {
+ if(m.method==='thread/resume' && mode==='missing-rollout') {
+  send({id:m.id,error:{code:-32600,message:'no rollout found for thread id '+m.params.threadId}});return;
+ }
+ if(m.method==='thread/resume' && ['provider-mismatch','provider-missing','reject-fork-turn'].includes(mode)) {
   send({id:m.id,error:{code:-32600,message:'old provider',data:{type:mode==='provider-mismatch'?'modelProviderMismatch':'modelProviderNotConfigured',modelProvider:'legacy'}}});return;
  }
  if(['thread/start','thread/resume','thread/fork'].includes(m.method)) reply(m.id,{thread:{id:'thread-1'}});
  if(m.method==='turn/start') {
+  if(mode==='reject-start' || mode==='reject-fork-turn') {
+   send({id:m.id,error:{code:-32600,message:'provider mismatch'}});return;
+  }
+  if(mode==='fast-completion') {
+   const turn={id:'turn-1'};
+   process.stdout.write([
+    {id:m.id,result:{turn}},
+    {method:'turn/completed',params:{threadId:'thread-1',turn:{...turn,status:'completed'}}},
+   ].map(value=>JSON.stringify(value)+'\\n').join(''));return;
+  }
   reply(m.id,{turn:{id:'turn-1'}});
   notify('turn/started',{threadId:'thread-1',turn:{id:'turn-1'}});
   if(failure) {
@@ -101,6 +114,41 @@ rl.on('close',()=>process.exit(0));
 async function collect(events: AsyncIterable<AgentEvent>) { const all: AgentEvent[] = []; for await (const e of events) all.push(e); return all; }
 
 describe('Codex native in-flight input', () => {
+  it.each([
+    ['reject-start', undefined],
+    ['reject-fork-turn', 'old-thread'],
+  ] as const)('does not publish a thread for a rejected first turn (%s)', async (mode, threadId) => {
+    const server = await harness(mode);
+    const run = (await server.adapter.prepareRun({ runId: 'rejected', cwd: server.dir, prompt: 'start', threadId })).start();
+    const events = await collect(run.events);
+    expect(events.at(-1)).toMatchObject({ type: 'error', message: 'provider mismatch' });
+    expect(events.some(event => event.type === 'system')).toBe(false);
+    expect((await server.requests()).map(request => request.method)).toContain(threadId ? 'thread/fork' : 'thread/start');
+  });
+
+  it('publishes the accepted thread before a same-chunk completion without turn/started', async () => {
+    const server = await harness('fast-completion');
+    const run = (await server.adapter.prepareRun({ runId: 'fast', cwd: server.dir, prompt: 'start' })).start();
+    expect(await collect(run.events)).toEqual([
+      { type: 'system', threadId: 'thread-1' },
+      { type: 'done', threadId: 'thread-1', terminationReason: 'normal' },
+    ]);
+  });
+
+  it('offers an explicit reset for a missing rollout without replacing the session', async () => {
+    const server = await harness('missing-rollout');
+    const run = (await server.adapter.prepareRun({
+      runId: 'missing', cwd: server.dir, prompt: 'continue', threadId: 'old-thread',
+    })).start();
+    const events = await collect(run.events);
+    expect(events.at(-1)).toMatchObject({
+      type: 'error', message: expect.stringContaining('no rollout found for thread id old-thread'),
+    });
+    expect(events.at(-1)).toMatchObject({ message: expect.stringContaining('/new') });
+    expect(events.some(event => event.type === 'system')).toBe(false);
+    expect((await server.requests()).map(request => request.method)).toEqual(['initialize', 'initialized', 'thread/resume']);
+  });
+
   it.each(['provider-mismatch', 'provider-missing'])('preserves legacy history on %s and continues the request', async mode => {
     const h = await harness(mode);
     const run = (await h.adapter.prepareRun({ runId: 'migration', cwd: h.dir, prompt: 'continue', threadId: 'old-thread' })).start();

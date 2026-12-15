@@ -96,7 +96,7 @@ export function startAppServerRun(input: AppServerRunInput): NativeAgentRun {
 
   const run: RunContext = { input, rpc, state, isStopping: () => stopping };
   const ready = opts.host?.attach
-    ? Promise.resolve(restoreHostedRequests(opts.host.key, run, protocol))
+    ? Promise.resolve(restoreHostedRequests(opts.host.key, rpc, protocol))
     : startTurn(run);
   void ready.catch(error => {
     if (!stopping) log.warn('codex', 'app-server-request-failed', rpcErrorFields(error));
@@ -196,21 +196,18 @@ async function startTurn({ input, rpc, state, isStopping }: RunContext): Promise
   rpc.write({ method: 'initialized' });
   if (input.initialNotice) state.pushStatusOnce('provider-restart-required', input.initialNotice);
   if (isStopping()) return;
-  const thread = await openThread({ input, rpc, state, isStopping });
-  state.threadId = text(object(thread.thread).id);
+  await openThread({ input, rpc, state, isStopping });
   const threadId = state.threadId;
   if (!threadId) throw new Error('app-server did not return a thread id');
-  state.push(state.translator.translate({ type: 'thread.started', thread_id: threadId }));
   if (isStopping()) return;
-  const result = await rpc.request('turn/start', {
+  await rpc.request('turn/start', {
     threadId, input: [{ type: 'text', text: input.prompt, text_elements: [] },
       ...(opts.images ?? []).map(path => ({ type: 'localImage', path }))],
     ...(opts.reasoningEffort ? { effort: opts.reasoningEffort } : {}),
   });
-  if (!state.ended) state.turnId = text(object(result.turn).id) || state.turnId;
 }
 
-async function openThread({ input, rpc, state, isStopping }: RunContext): Promise<ObjectValue> {
+async function openThread({ input, rpc, state, isStopping }: RunContext): Promise<void> {
   const { opts } = input;
   const creatingThread = !opts.threadId;
   const threadParams = {
@@ -224,21 +221,20 @@ async function openThread({ input, rpc, state, isStopping }: RunContext): Promis
     cwd: opts.cwd, model: opts.model, sandbox: input.sandbox, approvalPolicy: 'never',
   };
   try {
-    return await rpc.request(creatingThread ? 'thread/start' : opts.forkSession ? 'thread/fork' : 'thread/resume', threadParams);
+    await rpc.request(creatingThread ? 'thread/start' : opts.forkSession ? 'thread/fork' : 'thread/resume', threadParams);
   } catch (error) {
     if (isStopping() || creatingThread || opts.forkSession || !(error instanceof RpcError)
       || error.code !== -32600
       || !['modelProviderMismatch', 'modelProviderNotConfigured'].includes(text(object(error.data).type))) throw error;
     // Provider identity is immutable on newer Codex threads. Fork preserves
     // history under the selected provider and leaves the source untouched.
-    const thread = await rpc.request('thread/fork', { ...threadParams, threadSource: THREAD_SOURCE });
+    await rpc.request('thread/fork', { ...threadParams, threadSource: THREAD_SOURCE });
     log.info('codex', 'provider-thread-forked', {
       sourceThreadId: opts.threadId,
-      threadId: text(object(thread.thread).id),
+      threadId: state.threadId,
       modelProvider: input.modelProviderId ?? object(error.data).currentModelProvider,
     });
     state.pushStatusOnce('provider-thread-forked', '已切换模型 Provider，历史已保留到新会话。');
-    return thread;
   }
 }
 
@@ -247,7 +243,7 @@ async function openThread({ input, rpc, state, isStopping }: RunContext): Promis
  * the previous bridge process sent restore the thread and turn, so nothing
  * is sent again.
  */
-function restoreHostedRequests(key: string, { rpc, state }: RunContext, protocol: AppServerProtocol): void {
+function restoreHostedRequests(key: string, rpc: AppServerRpc, protocol: AppServerProtocol): void {
   for (const line of readRunHostInput(key)) {
     let message: ObjectValue;
     try { message = object(JSON.parse(line)); } catch { continue; }
@@ -257,14 +253,7 @@ function restoreHostedRequests(key: string, { rpc, state }: RunContext, protocol
     }
     if (typeof message.id !== 'number') continue;
     const method = text(message.method);
-    rpc.restorePending(message.id, method, (result) => {
-      if (method === 'thread/start' || method === 'thread/resume' || method === 'thread/fork') {
-        state.threadId = text(object(result.thread).id) || state.threadId;
-        if (state.threadId) state.push(state.translator.translate({ type: 'thread.started', thread_id: state.threadId }));
-      } else if (method === 'turn/start' && !state.ended) {
-        state.turnId = text(object(result.turn).id) || state.turnId;
-      }
-    });
+    rpc.restorePending(message.id, method);
   }
 }
 

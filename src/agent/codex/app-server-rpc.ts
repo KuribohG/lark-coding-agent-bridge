@@ -59,7 +59,7 @@ export class AppServerRpc {
     });
   }
 
-  handleResponse(id: number, message: ObjectValue): void {
+  handleResponse(id: number, message: ObjectValue): { method: string; result: ObjectValue } | undefined {
     const p = this.pending.get(id);
     if (!p) return;
     this.pending.delete(id);
@@ -73,14 +73,17 @@ export class AppServerRpc {
         data,
         codexError: summarizeCodexErrorInfo(data),
       }));
+      return;
     }
-    else p.resolve(object(message.result));
+    const result = object(message.result);
+    p.resolve(result);
+    return { method: p.method, result };
   }
 
   /** Registers a request an earlier bridge process sent so its answer is still consumed. */
-  restorePending(id: number, method: string, resolve: (result: ObjectValue) => void): void {
+  restorePending(id: number, method: string): void {
     this.nextId = Math.max(this.nextId, id);
-    this.pending.set(id, { method, reject: () => {}, resolve });
+    this.pending.set(id, { method, reject: () => {}, resolve: () => {} });
   }
 
   failPending(error: Error): void {
@@ -103,5 +106,8 @@ export function rpcErrorFields(error: unknown): ObjectValue {
 }
 
 export function errorMessage(error: unknown): string {
+  if (error instanceof RpcError && error.method === 'thread/resume' && /^no rollout found for thread id\b/i.test(error.message)) {
+    return `Codex 找不到此会话的历史记录，未自动重置。若不需要旧上下文，请发送 /new 后重发消息。\n${error.message}`;
+  }
   return error instanceof Error ? error.message : String(error);
 }

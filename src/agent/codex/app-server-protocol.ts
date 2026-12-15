@@ -67,7 +67,8 @@ export class AppServerProtocol {
     let message: ObjectValue;
     try { message = object(JSON.parse(line)); } catch { return; }
     if (typeof message.id === 'number' && !message.method) {
-      this.rpc.handleResponse(message.id, message);
+      const response = this.rpc.handleResponse(message.id, message);
+      if (response && !this.state.ended) this.handleResult(response.method, response.result);
       return;
     }
     if (message.id !== undefined && message.method) {
@@ -77,6 +78,18 @@ export class AppServerProtocol {
       return;
     }
     this.handleNotification(text(message.method), object(message.params));
+  }
+
+  private handleResult(method: string, result: ObjectValue): void {
+    const { state } = this;
+    if (method === 'thread/start' || method === 'thread/resume' || method === 'thread/fork') {
+      state.threadId = text(object(result.thread).id);
+    } else if (method === 'turn/start') {
+      state.turnId = text(object(result.turn).id) || state.turnId;
+      if (state.threadId && state.turnId) {
+        state.push(state.translator.translate({ type: 'thread.started', thread_id: state.threadId }));
+      }
+    }
   }
 
   /** Notifications are filtered in tiers: run-wide, then by thread, then by turn. */
