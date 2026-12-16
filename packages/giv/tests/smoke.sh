@@ -30,7 +30,16 @@ cleanup() {
   fi
   fusermount3 -u -z "$TMP/mnt-ro" >/dev/null 2>&1 || true
   fusermount3 -u -z "$TMP/mnt" >/dev/null 2>&1 || true
-  rm -rf "$TMP"
+  # A failed assertion can bypass the later phases' normal daemon shutdown.
+  # Never let recursive cleanup traverse a still-mounted workspace.
+  local pid m
+  for pid in $(jobs -pr); do
+    kill -TERM "$pid" 2>/dev/null || true
+  done
+  for m in "$TMP"/*.mnt; do
+    [[ -d "$m" ]] && fusermount3 -u -z "$m" >/dev/null 2>&1 || true
+  done
+  rm -rf --one-file-system -- "$TMP"
 }
 trap cleanup EXIT
 
