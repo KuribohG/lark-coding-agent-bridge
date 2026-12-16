@@ -504,7 +504,38 @@ impl SizeCache {
     }
 }
 
+// A repack can atomically replace a multi-pack index with the same mtime.
+// Check for that only on read misses; the write-side dedup pool never refreshes.
+#[derive(PartialEq, Eq)]
+struct PackStamp {
+    dir_modified: Option<std::time::SystemTime>,
+    midx_size: Option<u64>,
+    #[cfg(unix)]
+    midx_inode: Option<u64>,
+}
+
+impl PackStamp {
+    fn read(objects: &Path) -> io::Result<Self> {
+        fn metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
+            match fs::metadata(path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                result => result.map(Some),
+            }
+        }
+
+        let pack = objects.join("pack");
+        let midx = metadata(&pack.join("multi-pack-index"))?;
+        Ok(Self {
+            dir_modified: metadata(&pack)?.map(|m| m.modified()).transpose()?,
+            midx_size: midx.as_ref().map(fs::Metadata::len),
+            #[cfg(unix)]
+            midx_inode: midx.as_ref().map(std::os::unix::fs::MetadataExt::ino),
+        })
+    }
+}
+
 struct BaseGitState {
+    packs: PackStamp,
     epoch: u64,
     min_slots: usize,
     repo: gix::ThreadSafeRepository,
@@ -577,6 +608,7 @@ impl BaseGit {
                 path: path.to_path_buf(),
                 epoch: AtomicU64::new(1),
                 state: RwLock::new(BaseGitState {
+                    packs: PackStamp::read(sync.objects_dir())?,
                     epoch: 1,
                     min_slots,
                     repo: sync,
@@ -627,13 +659,15 @@ impl BaseGit {
         }
     }
 
-    fn reopen(&self, failed_epoch: u64) -> io::Result<()> {
+    fn reopen(&self, failed_epoch: u64, grow: bool) -> io::Result<()> {
         let _guard = self.reopen_lock.lock().unwrap();
         if self.epoch.load(AtomOrd::Acquire) != failed_epoch {
             return Ok(());
         }
         let prev_slots = self.state.read().unwrap().min_slots;
-        let next_slots = if prev_slots >= DEFAULT_MIN_ODB_SLOTS {
+        let next_slots = if !grow {
+            prev_slots
+        } else if prev_slots >= DEFAULT_MIN_ODB_SLOTS {
             MAX_ODB_SLOTS
         } else {
             prev_slots
@@ -641,10 +675,12 @@ impl BaseGit {
                 .clamp(DEFAULT_MIN_ODB_SLOTS, MAX_ODB_SLOTS)
         };
         let new_repo = open_gix_repo(&self.path, slots_for_min(next_slots))?.into_sync();
+        let packs = PackStamp::read(new_repo.objects_dir())?;
         let new_epoch = failed_epoch + 1;
         {
             let mut st = self.state.write().unwrap();
             st.repo = new_repo;
+            st.packs = packs;
             st.min_slots = next_slots;
             st.epoch = new_epoch;
         }
@@ -659,36 +695,39 @@ impl BaseGit {
             dpool.1.clear();
             dpool.0 = new_epoch;
         }
-        log::warn!(
-            "reopened base_git ODB for {} after index slot exhaustion (epoch={}, min_slots={})",
+        log::log!(
+            if grow { log::Level::Warn } else { log::Level::Debug },
+            "reopened base_git ODB for {} (epoch={}, min_slots={}, grow={})",
             self.path.display(),
             new_epoch,
-            next_slots
+            next_slots,
+            grow
         );
         Ok(())
     }
 
-    fn with_repo_retry<T>(&self, mut f: impl FnMut(&gix::Repository) -> io::Result<T>) -> io::Result<T> {
+    fn with_repo_retry<T>(
+        &self,
+        mut f: impl FnMut(&gix::Repository) -> io::Result<Option<T>>,
+    ) -> io::Result<Option<T>> {
         let (ep, repo) = self.checkout(false);
         let res = f(&repo);
-        match res {
-            Ok(v) => {
-                self.checkin(ep, repo, false);
-                Ok(v)
-            }
-            Err(e) if is_odb_capacity_error(&e) => {
-                drop(repo);
-                self.reopen(ep)?;
-                let (ep2, repo2) = self.checkout(false);
-                let res2 = f(&repo2);
-                self.checkin(ep2, repo2, false);
-                res2
-            }
-            Err(e) => {
-                self.checkin(ep, repo, false);
-                Err(e)
-            }
+        let grow = matches!(&res, Err(e) if is_odb_capacity_error(e));
+        let stale = matches!(res, Ok(None)) && {
+            let packs = PackStamp::read(repo.objects.store_ref().path())?;
+            let state = self.state.read().unwrap();
+            state.epoch != ep || state.packs != packs
+        };
+        if !grow && !stale {
+            self.checkin(ep, repo, false);
+            return res;
         }
+        drop(repo);
+        self.reopen(ep, grow)?;
+        let (ep, repo) = self.checkout(false);
+        let res = f(&repo);
+        self.checkin(ep, repo, false);
+        res
     }
 
     fn with_dedup_repo<R>(&self, f: impl FnOnce(&gix::Repository) -> R) -> R {
@@ -1628,10 +1667,12 @@ impl ObjectStore {
 
     fn with_base_git_retry<T>(
         &self,
-        f: impl FnMut(&gix::Repository) -> io::Result<T>,
-    ) -> Option<io::Result<T>> {
-        let base = self.base_git.as_ref()?;
-        Some(base.with_repo_retry(f))
+        f: impl FnMut(&gix::Repository) -> io::Result<Option<T>>,
+    ) -> io::Result<Option<T>> {
+        match &self.base_git {
+            Some(base) => base.with_repo_retry(f),
+            None => Ok(None),
+        }
     }
 
     /// Fast read-only membership check against already-loaded `base_git` pack indices (no disk refresh).
@@ -1703,17 +1744,18 @@ impl ObjectStore {
         self.lookup_slab_loc(oid).is_some()
     }
 
+    fn base_header(&self, oid: &Oid) -> io::Result<Option<gix::odb::find::Header>> {
+        self.with_base_git_retry(|repo| {
+            repo.try_find_header(gix::ObjectId::from(*oid))
+                .map_err(io::Error::other)
+        })
+    }
+
     pub fn has_object(&self, oid: &Oid) -> io::Result<bool> {
         if self.has_in_slab(oid) {
             return Ok(true);
         }
-        self.with_base_git_retry(|repo| {
-            Ok(repo
-                .try_find_header(gix::ObjectId::from(*oid))
-                .map_err(io::Error::other)?
-                .is_some())
-        })
-        .unwrap_or(Ok(false))
+        Ok(self.base_header(oid)?.is_some())
     }
 
     /// Computes delta chain depth for an existing slab object (0 for full/base_git objects).
@@ -2424,20 +2466,19 @@ impl ObjectStore {
             return Ok((loc.kind, payload));
         }
 
-        if let Some(res) = self.with_base_git_retry(|repo| -> io::Result<(ObjKind, Vec<u8>)> {
-            let obj = repo
+        if let Some(obj) = self.with_base_git_retry(|repo| {
+            Ok(repo
                 .try_find_object(gix::ObjectId::from(*oid))
                 .map_err(io::Error::other)?
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("object {oid} not found")))?;
+                .map(|obj| obj.detach()))
+        })? {
             let kind = match obj.kind {
                 gix::object::Kind::Commit => ObjKind::Commit,
                 gix::object::Kind::Tree => ObjKind::Tree,
                 gix::object::Kind::Blob => ObjKind::Blob,
                 gix::object::Kind::Tag => ObjKind::Tag,
             };
-            Ok((kind, obj.detach().data))
-        }) {
-            return res;
+            return Ok((kind, obj.data));
         }
 
         Err(io::Error::new(io::ErrorKind::NotFound, format!("object {oid} not found")))
@@ -2447,20 +2488,14 @@ impl ObjectStore {
         if let Some(loc) = self.lookup_slab_loc(oid) {
             return Ok((loc.kind, u64::from(loc.raw_len)));
         }
-        if let Some(res) = self.with_base_git_retry(|repo| -> io::Result<(ObjKind, u64)> {
-            let hdr = repo
-                .try_find_header(gix::ObjectId::from(*oid))
-                .map_err(io::Error::other)?
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("object {oid} not found")))?;
+        if let Some(hdr) = self.base_header(oid)? {
             let kind = match hdr.kind() {
                 gix::object::Kind::Commit => ObjKind::Commit,
                 gix::object::Kind::Tree => ObjKind::Tree,
                 gix::object::Kind::Blob => ObjKind::Blob,
                 gix::object::Kind::Tag => ObjKind::Tag,
             };
-            Ok((kind, hdr.size()))
-        }) {
-            return res;
+            return Ok((kind, hdr.size()));
         }
         Err(io::Error::new(io::ErrorKind::NotFound, format!("object {oid} not found")))
     }
@@ -3104,7 +3139,7 @@ impl ObjectStore {
                 found = Some(oid);
             }
         }
-        if let Some(res) = self.with_base_git_retry(|repo| -> io::Result<Option<Oid>> {
+        if let Some(base) = self.with_base_git_retry(|repo| {
             let Ok(p) = gix::hash::Prefix::from_hex(&lower) else {
                 return Ok(None);
             };
@@ -3116,19 +3151,14 @@ impl ObjectStore {
                 )),
                 None => Ok(None),
             }
-        }) {
-            let base_found = res?;
-            match (found, base_found) {
-                (Some(s), Some(b)) if s != b => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("ambiguous object prefix {prefix}"),
-                    ));
-                }
-                (Some(s), _) => return Ok(Some(s)),
-                (None, Some(b)) => return Ok(Some(b)),
-                (None, None) => return Ok(None),
+        })? {
+            if found.is_some_and(|oid| oid != base) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("ambiguous object prefix {prefix}"),
+                ));
             }
+            found = Some(base);
         }
         Ok(found)
     }
@@ -3605,6 +3635,27 @@ mod tests {
         run_git(&git_dir, &["multi-pack-index", "write"]);
         assert!(store.has_object(&tip).unwrap());
         assert_eq!(store.commit_tree(&tip).unwrap(), tree);
+
+        // Simulate two replacements in one timestamp tick. gix can retain the
+        // old index on a miss even though the pack directory has changed.
+        let midx = pack_dir.join("multi-pack-index");
+        let before = fs::metadata(&midx).unwrap().modified().unwrap();
+        run_git(&git_dir, &["commit", "-q", "--allow-empty", "-m", "same MIDX mtime"]);
+        let second = Oid::from_hex(run_git(&git_dir, &["rev-parse", "HEAD"]).trim()).unwrap();
+        run_git(&git_dir, &["repack", "-q", "-a", "-d"]);
+        run_git(&git_dir, &["multi-pack-index", "write"]);
+        File::open(&midx).unwrap().set_modified(before).unwrap();
+        let base = store.base_git.as_ref().unwrap();
+        let epoch = base.epoch.load(AtomOrd::Acquire);
+        store.write_blob(b"write-side miss").unwrap();
+        assert_eq!(base.epoch.load(AtomOrd::Acquire), epoch);
+        assert!(store.has_object(&second).unwrap(), "stale MIDX for {second}");
+        assert_eq!(store.commit_tree(&second).unwrap(), tree);
+
+        assert!(!store.has_object(&Oid::ZERO).unwrap());
+        let epoch = base.epoch.load(AtomOrd::Acquire);
+        assert!(!store.has_object(&Oid::ZERO).unwrap());
+        assert_eq!(base.epoch.load(AtomOrd::Acquire), epoch);
 
         let _ = fs::remove_dir_all(&tmp);
     }
