@@ -118,6 +118,10 @@ Upgrade the shim and daemon together before using Git writes. The shim checks da
 
 In a human workspace, `git add --dry-run` and `git commit --dry-run` preview workspace status without staging or committing. Use `git stash push -u` to include untracked files and `git stash pop --index` to restore the staged versions recorded by this release. If a branch update reports that publication succeeded but installation failed, follow [the recovery steps](#concurrent-commits-and-recovery) before retrying.
 
+`git restore .` and `git checkout -- .` restore tracked files from the index and leave untracked files alone. `git restore --source=HEAD -- path` updates only the working copy. Add `--staged --worktree` to update both copies. The native `giv restore` command can also discard an explicitly named untracked file. Upgrade the shim and daemon together to use the new Git restore operation.
+
+If `git clean` or a multi-file restore reports an I/O error, some earlier paths may already have changed. Check `git status`, `git diff` and `git diff --cached` before retrying. A failed cleanup keeps the files it could not remove visible.
+
 Environment overrides for human daemon paths:
 - `GIV_HOME` (default `$XDG_DATA_HOME/giv` or `~/.local/share/giv`): persistent slab repos, upper state, and `registry.json`.
 - `GIV_MOUNT_ROOT` (default `/tmp/giv-mnt-$UID`): FUSE3 mount root (local tmpfs/ext4/hf3fs; avoids Weka non-root FUSE restriction).
@@ -186,6 +190,8 @@ FUSE can read a requested window directly from raw records and these aligned del
 Keep `--state` private to givd. If a live workspace loses its `upper/` directory, run `giv status` inside that workspace. The running daemon can recreate the directory tree when its in-memory index shows that no files were lost. Creating a file or copying a tracked file up for editing also triggers this check. This preserves the workspace identity, base and deletion records. Recreated directories use default permissions.
 
 If givd reports lost upper files, stop writing and recover the affected workspace from a matched backup. Cached reads can still return old bytes. Moving or replacing `upper/` does not count as a deletion. After a restart the live index is gone, so a missing persistent `upper/` still stops startup.
+
+Writable workspace clones are built in scratch storage and published after copying the selected files and metadata. An unreadable or missing source file aborts the clone. The daemon applies directory permissions after copying their contents, so a read-only directory can contain edits. An interrupted copy in scratch storage is discarded on restart.
 
 ### Upgrading persistent workspaces
 

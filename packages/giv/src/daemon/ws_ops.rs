@@ -901,10 +901,16 @@ pub(crate) fn op_ws_clone(shared: &Arc<Shared>, req: &Value) -> io::Result<Value
 
             let (src_real, _src_parent) = src_ws.upper_path(rel_path)?;
             let md = fs::symlink_metadata(&src_real).map_err(|e| {
-                io::Error::new(e.kind(), format!("cannot clone upper path {:?}: {e}", String::from_utf8_lossy(rel_path)))
+                io::Error::new(
+                    e.kind(),
+                    format!("cannot clone upper path {:?}: {e}", String::from_utf8_lossy(rel_path)),
+                )
             })?;
             if md.is_dir() != *is_dir {
-                return Err(bad(format!("upper path changed type: {:?}", String::from_utf8_lossy(rel_path))));
+                return Err(bad(format!(
+                    "upper path changed type: {:?}",
+                    String::from_utf8_lossy(rel_path)
+                )));
             }
             let (dst_real, _dst_parent) = dst_ws.upper_path(rel_path)?;
             if *is_dir {
@@ -918,7 +924,10 @@ pub(crate) fn op_ws_clone(shared: &Arc<Shared>, req: &Value) -> io::Result<Value
                         reflinked_files += 1;
                     }
                 } else {
-                    return Err(bad(format!("cannot clone special file {:?}", String::from_utf8_lossy(rel_path))));
+                    return Err(bad(format!(
+                        "cannot clone special file {:?}",
+                        String::from_utf8_lossy(rel_path)
+                    )));
                 }
                 copied_files += 1;
             }
@@ -1899,200 +1908,201 @@ pub(crate) fn op_ws_unstage(shared: &Shared, req: &Value) -> io::Result<Value> {
     Ok(json!({ "staged": remaining }))
 }
 
+type RestoreTree = BTreeMap<String, (EntryKind, Oid)>;
+
+// Resolve literal paths directly. Only broad pathspecs need a whole-tree walk.
+fn restore_tree(
+    shared: &Shared,
+    view: &crate::workspace::View,
+    root: Oid,
+    paths: &[String],
+) -> io::Result<RestoreTree> {
+    let mut files = Vec::new();
+    if paths
+        .iter()
+        .any(|p| p.is_empty() || p == "." || p.starts_with(':') || p.contains(['*', '?', '[', '\\']))
+    {
+        shared.store.list_files(&root, b"", &mut files)?;
+    } else {
+        for path in paths {
+            let rel = path.trim_end_matches('/').as_bytes();
+            if let Some(entry) = shared.store.lookup_path(&root, rel)? {
+                if entry.kind.is_dir() {
+                    shared.store.list_files(&entry.oid, rel, &mut files)?;
+                } else {
+                    files.push((rel.to_vec(), entry));
+                }
+            }
+        }
+    }
+    let mut tree = BTreeMap::new();
+    for (path, entry) in files {
+        if entry.kind != EntryKind::Module && view.sparse_allows(&path, false) {
+            let name = String::from_utf8(path).map_err(|_| bad("non-UTF-8 path in restore tree"))?;
+            tree.insert(name, (entry.kind, entry.oid));
+        }
+    }
+    Ok(tree)
+}
+
 pub(crate) fn op_ws_restore(shared: &Shared, req: &Value) -> io::Result<Value> {
     let name = req_str(req, "name")?;
-    let staged_flag = flag(req, "staged");
-    let worktree_flag = req
-        .get("worktree")
-        .and_then(Value::as_bool)
-        .unwrap_or(!staged_flag);
+    let git = opt_str(req, "op") == Some("git_restore");
+    let staged = flag(req, "staged");
+    let worktree = req.get("worktree").and_then(Value::as_bool).unwrap_or(!staged);
     let source = opt_str(req, "source");
-    let paths = str_list(req, "paths").unwrap_or_default();
-    if paths.is_empty() {
-        return Err(bad("restore requires one or more paths"));
+    let from_index = source.is_none() && !staged;
+    let mut paths = str_list(req, "paths").unwrap_or_default();
+    if paths.is_empty() || !(staged || worktree) {
+        return Err(bad("restore requires one or more paths and a destination"));
     }
+    if !git {
+        for p in &mut paths {
+            *p = p.trim_matches('/').to_owned();
+            if p == "." {
+                p.clear();
+            }
+        }
+    }
+    let filter = crate::pathspec::Paths::query(&paths, git)?;
     let ws = find_ws(shared, name)?;
+    let _commit = ws.commit_lock.lock().unwrap();
     ws.check_recovery()?;
     if ws.readonly {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
     }
-
-    if staged_flag {
-        if let Some(spec) = source.filter(|s| *s != "HEAD" && *s != "@") {
-            let oid = resolve_rev_spec(shared, Some(name), spec)?;
-            let stree = shared.store.commit_tree(&oid)?;
-            let mut staged = ws.staged.write().unwrap();
-            for raw_p in &paths {
-                let clean = raw_p.trim_matches('/');
-                if clean.is_empty() || clean == "." {
-                    continue;
-                }
-                match shared.store.lookup_path(&stree, clean.as_bytes())? {
-                    Some(e) if e.kind != EntryKind::Dir && e.kind != EntryKind::Module => {
-                        let size = shared.store.blob(&e.oid).map(|b| b.len() as u64).unwrap_or(0);
-                        staged.insert(
-                            clean.to_string(),
-                            StagedEntry::Set {
-                                oid: e.oid,
-                                size,
-                                executable: e.kind == EntryKind::Exec,
-                                symlink: e.kind == EntryKind::Link,
-                            },
-                        );
-                    }
-                    _ => {
-                        staged.insert(clean.to_string(), StagedEntry::Delete);
-                    }
-                }
-            }
-            drop(staged);
-            ws.save_staged()?;
-        } else {
-            let _ = op_ws_unstage(shared, req)?;
+    let source_tree = match source {
+        None | Some("HEAD" | "@") => None,
+        Some(spec) => Some(shared.store.commit_tree(&resolve_rev_spec(shared, Some(name), spec)?)?),
+    };
+    let view = ws.view.read().unwrap();
+    let head = restore_tree(shared, &view, view.root, &paths)?;
+    let original = ws.staged.read().unwrap().clone();
+    let mut index = head.clone();
+    for (path, entry) in &original {
+        if !view.sparse_allows(path.as_bytes(), false) {
+            continue;
         }
-        if !worktree_flag {
-            let remaining: Vec<String> = ws.staged.read().unwrap().keys().cloned().collect();
-            return Ok(json!({ "staged": remaining, "restored": paths }));
+        match entry {
+            StagedEntry::Delete => {
+                index.remove(path);
+            }
+            StagedEntry::Set { oid, .. } => {
+                index.insert(path.clone(), (entry.kind().unwrap(), *oid));
+            }
+            StagedEntry::Intent { .. } => {
+                index.insert(path.clone(), (entry.kind().unwrap(), Oid::ZERO));
+            }
         }
     }
-    let _ = take_auto_snapshot(shared, &ws, "auto:pre-restore", false);
-
-    let head_root = ws.view.read().unwrap().root;
-    let src_tree = match source {
-        Some(spec) if spec != "HEAD" && spec != "@" => {
-            let oid = resolve_rev_spec(shared, Some(name), spec)?;
-            Some(shared.store.commit_tree(&oid)?)
-        }
-        _ => None,
+    let other;
+    let target = if from_index {
+        &index
+    } else if let Some(tree) = source_tree {
+        other = restore_tree(shared, &view, tree, &paths)?;
+        &other
+    } else {
+        &head
     };
 
-    let ctx = shared.read_ctx();
+    // Checkout overlays the named tree. Restore also removes index paths
+    // absent from the source. A working-tree-only name is never a Git target.
+    let mut candidates: BTreeSet<&str> = target.keys().map(String::as_str).collect();
+    if !from_index && !flag(req, "overlay") {
+        candidates.extend(index.keys().map(String::as_str));
+    }
+    if (git && !flag(req, "reset_paths")) || (!git && source.is_some()) {
+        if let Some(missing) = filter.unmatched_names(candidates.iter().copied()) {
+            return Err(bad(format!("pathspec '{missing}' did not match any files")));
+        }
+    }
+    let mut selected: BTreeSet<String> = candidates
+        .into_iter()
+        .filter(|p| filter.matches(p))
+        .map(str::to_owned)
+        .collect();
+    if !git && from_index {
+        // Native giv restore also accepts explicitly named untracked files.
+        for p in &paths {
+            if view.has_upper(p.as_bytes()) && !view.has_dir(p.as_bytes()) {
+                selected.insert(p.clone());
+            }
+        }
+    }
+    let mut next = original.clone();
     let mut ops = Vec::new();
-    let mut restored = Vec::new();
-
-    if let Some(stree) = src_tree {
-        for raw_p in &paths {
-            let clean = raw_p.trim_matches('/');
-            if clean.is_empty() || clean == "." {
-                let mut all_files = Vec::new();
-                shared.store.list_files(&stree, b"", &mut all_files)?;
-                for (fp, e) in all_files {
-                    if e.kind == EntryKind::Module {
-                        continue;
-                    }
-                    let data = shared.store.blob(&e.oid)?.to_vec();
-                    restored.push(String::from_utf8_lossy(&fp).into_owned());
-                    ops.push(OverlayOp::Write {
-                        path: fp,
-                        kind: e.kind,
-                        data,
-                    });
-                }
-                continue;
-            }
-            match shared.store.lookup_path(&stree, clean.as_bytes())? {
-                Some(e) if e.kind == EntryKind::Dir => {
-                    let mut sub = Vec::new();
-                    shared.store.list_files(&e.oid, clean.as_bytes(), &mut sub)?;
-                    for (fp, fe) in sub {
-                        if fe.kind == EntryKind::Module {
-                            continue;
-                        }
-                        let data = shared.store.blob(&fe.oid)?.to_vec();
-                        restored.push(String::from_utf8_lossy(&fp).into_owned());
-                        ops.push(OverlayOp::Write {
-                            path: fp,
-                            kind: fe.kind,
-                            data,
-                        });
-                    }
-                }
-                Some(e) if e.kind != EntryKind::Module => {
-                    let data = shared.store.blob(&e.oid)?.to_vec();
-                    restored.push(clean.to_string());
-                    ops.push(OverlayOp::Write {
-                        path: clean.as_bytes().to_vec(),
-                        kind: e.kind,
-                        data,
-                    });
-                }
-                _ => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("path `{clean}` not found in `{}`", source.unwrap_or("HEAD")),
-                    ));
-                }
+    let conflicts = ws.conflicts.read().unwrap();
+    for path in &selected {
+        if from_index && conflicts.contains_key(path) {
+            return Err(bad(format!("path '{path}' is unmerged")));
+        }
+        let pb = path.as_bytes();
+        let base = head.get(path);
+        let wanted = target.get(path);
+        let hidden_parent = view.has_whited_ancestor(pb);
+        if staged {
+            next.remove(path);
+            if wanted != base {
+                let entry = match wanted {
+                    None => StagedEntry::Delete,
+                    Some(&(kind, oid)) => StagedEntry::Set {
+                        oid,
+                        size: shared.store.blob(&oid)?.len() as u64,
+                        executable: kind == EntryKind::Exec,
+                        symlink: kind == EntryKind::Link,
+                    },
+                };
+                next.insert(path.clone(), entry);
             }
         }
-    } else {
-        // Restore working tree files back to workspace HEAD (lower tree).
-        let entries = ws.status(&ctx, false)?;
-        let mut target_set: BTreeSet<String> = BTreeSet::new();
-        for raw_p in &paths {
-            let clean = raw_p.trim_matches('/');
-            let mut matched_any = false;
-            for e in &entries {
-                if clean.is_empty()
-                    || clean == "."
-                    || e.path == clean
-                    || e.path.starts_with(&format!("{clean}/"))
-                {
-                    target_set.insert(e.path.clone());
-                    matched_any = true;
-                }
-            }
-            // Also allow explicitly restoring a path that exists in upper/white even if clean/ignored.
-            if !matched_any && !clean.is_empty() && clean != "." {
-                if shared.store.lookup_path(&head_root, clean.as_bytes())?.is_some()
-                    || ws.real(clean.as_bytes()).exists()
-                {
-                    target_set.insert(clean.to_string());
-                }
-            }
+        if !worktree {
+            continue;
         }
-        let staged_snap = ws.staged.read().unwrap().clone();
-        for p in target_set {
-            restored.push(p.clone());
-            // Match real Git: `git restore <file>` (without `--source`) restores from staged index if staged, else HEAD.
-            if source.is_none() {
-                if let Some(se) = staged_snap.get(&p) {
-                    match se {
-                        StagedEntry::Intent { .. } => return Err(bad(format!("no staged content for {p}"))),
-                        StagedEntry::Delete => {
-                            ops.push(OverlayOp::Delete { path: p.into_bytes() });
-                        }
-                        StagedEntry::Set { oid, .. } => {
-                            let data = shared.store.blob(oid)?.to_vec();
-                            ops.push(OverlayOp::Write {
-                                path: p.into_bytes(),
-                                kind: se.kind().unwrap_or(EntryKind::File),
-                                data,
-                            });
-                        }
-                    }
-                    continue;
-                }
+        if wanted == base && !hidden_parent {
+            if view.has_upper(pb) || view.has_white(pb) {
+                ops.push(OverlayOp::RevertToLower { path: pb.to_vec() });
             }
-            ops.push(OverlayOp::RevertToLower { path: p.into_bytes() });
+        } else if let Some(&(kind, oid)) = wanted {
+            if oid == Oid::ZERO {
+                return Err(bad(format!("no staged content for {path}")));
+            }
+            ops.push(OverlayOp::Write {
+                path: pb.to_vec(),
+                kind,
+                data: shared.store.blob(&oid)?.to_vec(),
+            });
+        } else {
+            ops.push(OverlayOp::Delete { path: pb.to_vec() });
         }
     }
+    let resolve = staged && selected.iter().any(|p| conflicts.contains_key(p));
+    drop(conflicts);
+    drop(view);
 
-    setbase::apply_overlay_ops(shared, &ws, &ops)?;
-    {
-        let mut conflicts = ws.conflicts.write().unwrap();
-        for p in &restored {
-            conflicts.remove(p);
-        }
-        if source.is_some() {
-            let mut staged = ws.staged.write().unwrap();
-            for p in &restored {
-                staged.remove(p);
-            }
-        }
+    if !ops.is_empty() {
+        take_auto_snapshot(shared, &ws, "auto:pre-restore", false)?;
     }
-    ws.save_conflicts()?;
-    ws.save_staged()?;
-    Ok(json!({ "restored": restored }))
+    if next != original {
+        ws.persist_index(&next)?;
+    }
+    if let Err(e) = setbase::apply_overlay_ops(shared, &ws, &ops) {
+        if next != original {
+            ws.persist_index(&original)?;
+        }
+        return Err(e);
+    }
+    if next != original {
+        *ws.staged.write().unwrap() = next;
+    }
+    if resolve {
+        ws.conflicts.write().unwrap().retain(|p, _| !selected.contains(p));
+        ws.save_conflicts()?;
+    }
+    // The shim only needs success or failure, even for a repository-wide restore.
+    if git {
+        return Ok(json!({ "count": selected.len() }));
+    }
+    Ok(json!({ "restored": selected, "staged": ws.staged.read().unwrap().keys().cloned().collect::<Vec<_>>() }))
 }
 
 pub(crate) fn op_ws_merge(shared: &Shared, req: &Value) -> io::Result<Value> {

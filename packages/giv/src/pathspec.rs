@@ -1,4 +1,4 @@
-//! Git pathspecs for read-only queries. Keep exclusion and glob semantics all
+//! Git pathspecs for queries and workspace updates. Keep exclusion and glob semantics all
 //! the way to the daemon, including the empty positive set ("everything").
 use gix::glob::{wildmatch, wildmatch::Mode};
 use std::io;
@@ -150,9 +150,13 @@ impl<'a> Paths<'a> {
     }
 
     pub fn unmatched<'b>(&'b self, files: &[serde_json::Value]) -> Option<&'b str> {
+        self.unmatched_names(files.iter().filter_map(serde_json::Value::as_str))
+    }
+
+    pub fn unmatched_names<'b>(&self, files: impl Iterator<Item = &'b str> + Clone) -> Option<&str> {
         self.0
             .iter()
-            .find(|p| !p.exclude && !files.iter().any(|f| f.as_str().is_some_and(|s| p.matches(s))))
+            .find(|p| !p.exclude && !files.clone().any(|s| p.matches(s)))
             .map(|p| p.text)
     }
 }

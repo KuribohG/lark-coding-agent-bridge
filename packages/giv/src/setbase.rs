@@ -848,7 +848,10 @@ pub fn clean_untracked(shared: &Shared, ws: &Workspace) -> io::Result<usize> {
         return Ok(0);
     }
     // Sync cleans untracked files recursively, preserving pre-existing empty directories.
-    let opts = CleanOpts { dirs: true, ..CleanOpts::default() };
+    let opts = CleanOpts {
+        dirs: true,
+        ..CleanOpts::default()
+    };
     Ok(clean_workspace_inner(shared, ws, &opts, false)?.len())
 }
 
@@ -996,7 +999,10 @@ fn clean_workspace_inner(
         let upper = ws.upper_fd();
         for path in &removed_files {
             crate::longpath::unlink(&ws.upper_dir, upper.raw(), path).map_err(|e| {
-                io::Error::new(e.kind(), format!("cannot clean {:?}: {e}", String::from_utf8_lossy(path)))
+                io::Error::new(
+                    e.kind(),
+                    format!("cannot clean {:?}: {e}", String::from_utf8_lossy(path)),
+                )
             })?;
             view.remove_upper(path);
             let mut nodes = ws.nodes.lock().unwrap();
@@ -1025,7 +1031,8 @@ fn clean_workspace_inner(
                 }
                 if view.has_dir(&dir) && view.upper_is_empty(&dir) {
                     let lower = lookup_hit(&shared.store, &view.root, &dir)?;
-                    ws.remove_dir(&dir).map_err(|e| io::Error::new(e.kind(), format!("cannot clean {rel:?}: {e}")))?;
+                    ws.remove_dir(&dir)
+                        .map_err(|e| io::Error::new(e.kind(), format!("cannot clean {rel:?}: {e}")))?;
                     view.remove_upper(&dir);
                     let above = split(&dir).0;
                     if !above.is_empty() {
@@ -1067,100 +1074,90 @@ pub fn apply_overlay_ops(shared: &Shared, ws: &Workspace, ops: &[OverlayOp]) -> 
     let gate = ws.gate.write().unwrap();
     ws.check_recovery()?;
     let mut view = ws.view.write().unwrap();
+    ws.check_upper_dir(&view, b"")?;
     let root = view.root;
     let mut changes = InvalChanges::default();
     let mut extra_inodes = Vec::new();
-    let mut applied = 0usize;
 
-    fn remove_if_present(path: &std::path::Path) -> io::Result<()> {
-        match fs::remove_file(path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            result => result,
-        }
+    // Reject broken metadata before removing the only working copy. Deletes
+    // append their own records, so only a reveal needs a full log replacement.
+    match ws.dir.join("white.log").symlink_metadata() {
+        Ok(md) if !md.is_file() => return Err(io::Error::other("invalid white.log")),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
     }
-
-    for op in ops {
-        match op {
-            OverlayOp::Write { path, kind, data } => {
-                let parent = split(path).0;
-                ws.ensure_dirs_locked(&mut view, parent)?;
-                let real = ws.real(path);
-                if *kind == EntryKind::Link {
-                    let tmp = real.with_file_name(format!(".giv-tmp-o-{}", std::process::id()));
-                    let _ = fs::remove_file(&tmp);
-                    std::os::unix::fs::symlink(OsStr::from_bytes(data), &tmp)?;
-                    fs::rename(&tmp, &real)?;
-                } else {
-                    use std::os::unix::fs::PermissionsExt;
-                    write_whole(&real, data)?;
-                    let mode = if *kind == EntryKind::Exec { 0o755 } else { 0o644 };
-                    let _ = fs::set_permissions(&real, fs::Permissions::from_mode(mode));
+    let mut reveals = HashSet::new();
+    let result = (|| -> io::Result<()> {
+        for op in ops {
+            let (path, replace_inode) = match op {
+                OverlayOp::Write { path, kind, data } => {
+                    ws.ensure_dirs_locked(&mut view, split(path).0)?;
+                    let (real, _parent) = ws.upper_path(path)?;
+                    if *kind == EntryKind::Link {
+                        let tmp = real.with_file_name(format!(".giv-tmp-o-{}", std::process::id()));
+                        let _ = fs::remove_file(&tmp);
+                        std::os::unix::fs::symlink(OsStr::from_bytes(data), &tmp)?;
+                        if let Err(e) = fs::rename(&tmp, &real) {
+                            let _ = fs::remove_file(tmp);
+                            return Err(e);
+                        }
+                    } else {
+                        let mode = if *kind == EntryKind::Exec { 0o755 } else { 0o644 };
+                        crate::workspace::write_whole_mode(&real, data, Some(mode))?;
+                    }
+                    view.add_upper(path, false);
+                    if view.remove_white(path) {
+                        reveals.insert(path);
+                    }
+                    (path, *kind == EntryKind::Link)
                 }
-                view.remove_white(path);
-                view.add_upper(path, false);
-                let maybe_id = if shared.writeback {
-                    ws.nodes.lock().unwrap().orphan(path, Orphan::Gone)
-                } else {
-                    ws.nodes.lock().unwrap().peek(path)
-                };
-                if let Some(id) = maybe_id {
-                    shared.files.close(id);
-                    extra_inodes.push(id);
+                OverlayOp::Delete { path } | OverlayOp::RevertToLower { path } => {
+                    let delete = matches!(op, OverlayOp::Delete { .. });
+                    let covered = lookup_hit(&shared.store, &root, path)? != Hit::None;
+                    let white = ws.prepare_whiteouts((delete && covered).then_some(path.as_slice()), None)?;
+                    if view.has_upper(path) {
+                        crate::longpath::unlink(&ws.upper_dir, ws.upper_fd().raw(), path)?;
+                        view.remove_upper(path);
+                    }
+                    if delete {
+                        white.commit(&mut view);
+                        reveals.remove(path);
+                    } else if view.remove_white(path) {
+                        reveals.insert(path);
+                    }
+                    (path, delete || !covered)
                 }
-                if *kind == EntryKind::Link {
-                    changes.retype(path, false);
-                } else {
-                    changes.name(path, false);
-                }
-                applied += 1;
-            }
-            OverlayOp::Delete { path } => {
-                let real = ws.real(path);
-                let covered = lookup_hit(&shared.store, &root, path)? != Hit::None;
-                let white = ws.prepare_whiteouts(covered.then_some(path.as_slice()), None)?;
-                remove_if_present(&real)?;
-                view.remove_upper(path);
-                white.commit(&mut view);
-                if let Some(id) = ws.nodes.lock().unwrap().orphan(path, Orphan::Gone) {
-                    shared.files.close(id);
-                    extra_inodes.push(id);
-                }
-                changes.name(path, false);
-                applied += 1;
-            }
-            OverlayOp::RevertToLower { path } => {
-                let real = ws.real(path);
-                let in_lower = lookup_hit(&shared.store, &root, path)? != Hit::None;
-                remove_if_present(&real)?;
-                view.remove_upper(path);
-                view.remove_white(path);
-                let maybe_id = if in_lower && !shared.writeback {
-                    ws.nodes.lock().unwrap().peek(path)
-                } else {
-                    ws.nodes.lock().unwrap().orphan(path, Orphan::Gone)
-                };
-                if let Some(id) = maybe_id {
-                    shared.files.close(id);
-                    extra_inodes.push(id);
-                }
-                changes.name(path, false);
-                applied += 1;
-            }
-        }
-    }
-
-    ws.rewrite_whites(&view)?;
-    if !changes.retyped.is_empty() {
-        let mut nodes = ws.nodes.lock().unwrap();
-        for p in &changes.retyped {
-            if let Some(id) = nodes.orphan(p, Orphan::Gone) {
-                shared.files.close(id);
+            };
+            changes.name(path, false);
+            let mut nodes = ws.nodes.lock().unwrap();
+            if let Some(id) = nodes.peek(path) {
                 extra_inodes.push(id);
+                if !nodes.unlink_alias(path) {
+                    if replace_inode || shared.writeback {
+                        nodes.orphan(path, Orphan::Gone);
+                    }
+                    shared.files.close(id);
+                }
             }
         }
-    }
+        Ok(())
+    })();
+
+    // Never leave old FUSE dentries cached for a successful prefix of a
+    // failed batch. If the replacement fails, keep the in-memory log in sync.
+    let persist = if reveals.is_empty() {
+        Ok(())
+    } else {
+        ws.rewrite_whites(&view).inspect_err(|_| {
+            for path in reveals {
+                view.add_white(path);
+            }
+        })
+    };
     drop(view);
     drop(gate);
-    let _ = tell_kernel(shared, ws, &changes, &extra_inodes);
-    Ok(applied)
+    tell_kernel(shared, ws, &changes, &extra_inodes);
+    persist?;
+    result?;
+    Ok(ops.len())
 }

@@ -95,17 +95,29 @@ pub fn make_dir(path: &Path, all: bool) -> io::Result<()> {
 }
 
 pub fn write_whole(path: &Path, data: &[u8]) -> io::Result<()> {
+    write_whole_mode(path, data, None)
+}
+
+pub(crate) fn write_whole_mode(path: &Path, data: &[u8], mode: Option<u32>) -> io::Result<()> {
     let tmp = path.with_file_name(format!(
         ".giv-tmp-w-{}-{}",
         std::process::id(),
         TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    {
-        let mut f = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp)?;
+    let mut f = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp)?;
+    let install = || -> io::Result<()> {
         f.write_all(data)?;
+        if let Some(mode) = mode {
+            crate::sys::set_permissions_mode(&tmp, mode)?;
+        }
         f.sync_data()?;
+        drop(f);
+        crate::sys::atomic_replace(&tmp, path)
+    };
+    if let Err(e) = install() {
+        let _ = fs::remove_file(tmp);
+        return Err(e);
     }
-    crate::sys::atomic_replace(&tmp, path)?;
     if let Some(parent) = path.parent() {
         sync_dir(parent);
     }
@@ -608,6 +620,16 @@ impl View {
         }
     }
 
+    pub fn has_upper(&self, path: &[u8]) -> bool {
+        let (parent, name) = split(path);
+        self.upper.get(parent).is_some_and(|names| names.contains_key(name))
+    }
+
+    pub fn has_white(&self, path: &[u8]) -> bool {
+        let (parent, name) = split(path);
+        self.white.get(parent).is_some_and(|names| names.contains(name))
+    }
+
     pub fn remove_upper(&mut self, path: &[u8]) {
         let (parent, name) = split(path);
         if let Some(names) = self.upper.get_mut(parent) {
@@ -621,14 +643,16 @@ impl View {
         self.white.entry(parent.into()).or_default().insert(name.into())
     }
 
-    pub fn remove_white(&mut self, path: &[u8]) {
+    pub fn remove_white(&mut self, path: &[u8]) -> bool {
         let (parent, name) = split(path);
-        if let Some(names) = self.white.get_mut(parent) {
-            names.remove(name);
-            if names.is_empty() {
-                self.white.remove(parent);
-            }
+        let Some(names) = self.white.get_mut(parent) else {
+            return false;
+        };
+        let removed = names.remove(name);
+        if names.is_empty() {
+            self.white.remove(parent);
         }
+        removed
     }
 
     pub fn clear_whites(&mut self) {
@@ -729,11 +753,10 @@ impl View {
     pub fn has_whited_ancestor(&self, path: &[u8]) -> bool {
         let mut cur = split(path).0;
         while !cur.is_empty() {
-            let (parent, name) = split(cur);
-            if self.white.get(parent).is_some_and(|s| s.contains(name)) {
+            if self.has_white(cur) {
                 return true;
             }
-            cur = parent;
+            cur = split(cur).0;
         }
         false
     }
@@ -2340,7 +2363,12 @@ impl Workspace {
                 let mk = fs::create_dir(crate::sys::verbatim_path(&self.real(&cur)));
                 match mk {
                     Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        let (real, _parent) = self.upper_path(&cur)?;
+                        if !real.symlink_metadata()?.is_dir() {
+                            return Err(io::ErrorKind::NotADirectory.into());
+                        }
+                    }
                     Err(e) => return Err(e),
                 }
                 view.add_upper(&cur, true);

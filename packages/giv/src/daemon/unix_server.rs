@@ -1189,6 +1189,7 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
                 | "ws_stage"
                 | "ws_unstage"
                 | "ws_restore"
+                | "git_restore"
                 | "ws_reset"
                 | "ws_merge"
                 | "ws_cherry_pick"
@@ -1237,7 +1238,7 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
         "share_push" | "share_pull" => super::share::exchange(shared, req, op == "share_push"),
         "ws_stage" => ws_ops::op_ws_stage(shared, req),
         "ws_unstage" => ws_ops::op_ws_unstage(shared, req),
-        "ws_restore" => ws_ops::op_ws_restore(shared, req),
+        "ws_restore" | "git_restore" => ws_ops::op_ws_restore(shared, req),
         "ws_reset" => ws_ops::op_ws_reset(shared, req),
         "ws_merge" => ws_ops::op_ws_merge(shared, req),
         "ws_cherry_pick" => ws_ops::op_ws_cherry_pick(shared, req),

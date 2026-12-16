@@ -550,16 +550,26 @@ pub(super) fn handle_checkout(marker: &WorkspaceMarker, rel_prefix: &str, args: 
         {
             return invalid_option(arg);
         }
-        let paths: Vec<String> = args[dd + 1..]
-            .iter()
-            .map(|p| qualify_path(rel_prefix, p))
-            .collect();
-        let source = before.iter().find(|a| !a.starts_with('-')).map(String::as_str);
+        let mut revs = before.iter().filter(|a| !a.starts_with('-'));
+        let source = revs.next();
+        if revs.next().is_some() || dd + 1 == args.len() {
+            return invalid_option("expected at most one revision and at least one path");
+        }
+        let mut paths = Vec::new();
+        for path in &args[dd + 1..] {
+            if path.is_empty() || path.starts_with('/') {
+                return invalid_option("empty or absolute path");
+            }
+            paths.push(qualify(rel_prefix, path));
+        }
         return match call(
             marker,
             json!({
-                "op": "ws_restore",
+                "op": "git_restore",
                 "name": marker.workspace,
+                "staged": source.is_some(),
+                "worktree": true,
+                "overlay": true,
                 "source": source,
                 "paths": paths,
             }),
@@ -594,8 +604,11 @@ pub(super) fn handle_restore(marker: &WorkspaceMarker, rel_prefix: &str, args: &
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
+        if a.is_empty() || a.starts_with('/') {
+            return invalid_option("empty or absolute path");
+        }
         if after_dd {
-            paths.push(qualify_path(rel_prefix, a));
+            paths.push(qualify(rel_prefix, a));
             i += 1;
             continue;
         }
@@ -617,7 +630,7 @@ pub(super) fn handle_restore(marker: &WorkspaceMarker, rel_prefix: &str, args: &
             _ if a.starts_with("--source=") => source = Some(a["--source=".len()..].to_string()),
             "-q" | "--quiet" => {}
             _ if a.starts_with('-') => return invalid_option(a),
-            p => paths.push(qualify_path(rel_prefix, p)),
+            p => paths.push(qualify(rel_prefix, p)),
         }
         i += 1;
     }
@@ -630,7 +643,7 @@ pub(super) fn handle_restore(marker: &WorkspaceMarker, rel_prefix: &str, args: &
     match call(
         marker,
         json!({
-            "op": "ws_restore",
+            "op": "git_restore",
             "name": marker.workspace,
             "staged": staged,
             "worktree": do_worktree,
@@ -656,7 +669,10 @@ pub(super) fn handle_reset(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
 
     for a in args {
         if after_dd {
-            paths.push(qualify_path(rel_prefix, a));
+            if a.is_empty() || a.starts_with('/') {
+                return invalid_option("empty or absolute path");
+            }
+            paths.push(qualify(rel_prefix, a));
             continue;
         }
         match a.as_str() {
@@ -676,7 +692,10 @@ pub(super) fn handle_reset(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
     if !paths.is_empty() {
         return match call(
             marker,
-            json!({ "op": "ws_unstage", "name": marker.workspace, "paths": paths }),
+            json!({
+                "op": "git_restore", "name": marker.workspace, "source": pos.first(),
+                "staged": true, "worktree": false, "reset_paths": true, "paths": paths,
+            }),
         ) {
             Ok(_) => 0,
             Err(e) => {

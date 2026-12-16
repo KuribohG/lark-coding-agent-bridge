@@ -185,6 +185,62 @@ def share_history(root, seed, shim, local, clash):
                 run(root, "fusermount3", "-uz", mount)
 
 
+def restore_parity(root, seed, shim, ws):
+    # Compare file bytes, index modes and blob IDs independently. Status alone
+    # cannot distinguish a lost staged edit from a successful worktree restore.
+    def outcome(w, exe, args):
+        def git(*cmd):
+            run(w, exe, *cmd)
+
+        (w / "ordinary").write_text("second")
+        (w / "more").write_text("more")
+        (w / "old").unlink()
+        git("add", "-A")
+        git("commit", "-m", "second")
+        (w / "ordinary").write_text("staged")
+        (w / "new").write_text("added")
+        (w / "drop/a").unlink()
+        git("add", "-A")
+        (w / "ordinary").write_text("edited")
+        (w / "private").write_text("only copy")
+        (w / "new").write_text("after")
+        (w / "src/main.c").write_text("changed")
+        (w / "drop/a").write_text("replacement")
+        code = run(w, exe, *args, check=False).returncode
+        paths = ("ordinary", "new", "private", "more", "old", "drop/a", "src/main.c")
+        contents = [(w / p).read_bytes() if (w / p).exists() else None for p in paths]
+        index = run(w, exe, "ls-files", "-s").stdout.splitlines()
+        return bool(code), contents, sorted(index)
+
+    for i, args in enumerate((
+        ("restore", "."),
+        ("checkout", "--", "."),
+        ("restore", "private"),
+        ("restore", "ordinary", "absent"),
+        ("restore", "--source=HEAD", "ordinary"),
+        ("restore", "--staged", "ordinary"),
+        ("restore", "-SW", "."),
+        ("restore", "--staged", "--source=HEAD", "."),
+        ("restore", "--source=HEAD", "new"),
+        ("restore", "--source=HEAD", "."),
+        ("restore", "--source=HEAD^", "."),
+        ("restore", "--source=HEAD^", "--staged", "."),
+        ("checkout", "HEAD^", "--", "ordinary"),
+        ("checkout", "HEAD^", "--", "."),
+        ("restore", "--source=HEAD^", "-SW", "."),
+        ("restore", "--", "*", "missing"),
+        ("restore", "--", "*.c"),
+        ("restore", "--", "ordinary", ":!ordinary"),
+        ("reset", "HEAD^", "--", "ordinary"),
+    )):
+        name = f"restore-{i}"
+        repo = root / name
+        run(root, GIT, "clone", "-q", seed, repo)
+        expected = outcome(repo, GIT, args)
+        actual = outcome(ws(name, "human=true", f"branch={name}"), shim, args)
+        assert actual == expected, (args, actual, expected)
+
+
 def exercise(root, mount, control, shim, seed):
     def ws(name, *opts):
         run(
@@ -467,6 +523,66 @@ def exercise(root, mount, control, shim, seed):
             blocked.chmod(0o755)
         git(w, "clean", "-fd")
         assert not blocked.exists()
+
+    restore_parity(root, seed, shim, ws)
+    w = ws("restore-io", "human=true")
+    (w / "ordinary").write_text("staged")
+    git(w, "add", "ordinary")
+    (w / "ordinary").write_text("last edit")
+    (w / "private").write_text("keep")
+    rejected(w, shim, "restore", "--", "")
+    rejected(w, shim, "checkout", "--", "private")
+    assert (w / "private").read_text() == "keep"
+    log = root / "state/ws/restore-io/white.log"
+    log.mkdir()
+    try:
+        rejected(w, shim, "restore", "-SW", "ordinary")
+        assert (w / "ordinary").read_text() == "last edit"
+        assert (log.parent / "upper/ordinary").read_text() == "last edit"
+        assert b"+staged" in git(w, "diff", "--cached")
+    finally:
+        log.rmdir()
+    index = log.parent / "staged.json"
+    saved = index.with_suffix(".saved")
+    index.rename(saved)
+    index.mkdir()
+    try:
+        rejected(w, shim, "restore", "-SW", "ordinary")
+        assert (w / "ordinary").read_text() == "last edit"
+        assert b"+staged" in git(w, "diff", "--cached")
+    finally:
+        index.rmdir()
+        saved.rename(index)
+    git(w, "restore", "ordinary")
+    assert (w / "ordinary").read_text() == "staged"
+
+    if os.geteuid() != 0:
+        # The first file is already restored when the second unlink fails.
+        # Invalidate its cached bytes and keep the original index on failure.
+        w = ws("partial-restore", "human=true")
+        (w / "old").write_text("staged")
+        git(w, "add", "old")
+        (w / "old").write_text("later")
+        (w / "src/main.c").write_text("blocked")
+        assert (w / "old").read_text() == "later"
+        (w / "src").chmod(0o555)
+        try:
+            rejected(w, shim, "restore", "-SW", "old", "src/main.c")
+            assert (w / "old").read_bytes() == b"a\nb\nc\n"
+            assert (w / "src/main.c").read_text() == "blocked"
+            assert b"+staged" in git(w, "diff", "--cached")
+        finally:
+            (w / "src").chmod(0o755)
+
+    w = ws("restore-links", "human=true")
+    (w / "ordinary").write_text("original edit")
+    os.link(w / "ordinary", w / "other")
+    with (w / "other").open("r+b", buffering=0) as survivor:
+        git(w, "restore", "ordinary")
+        assert os.pwrite(survivor.fileno(), b"modified", 0) == 8
+        os.fsync(survivor.fileno())
+    assert (w / "ordinary").read_text() == "contents\n"
+    assert (w / "other").read_text() == "modified edit"
 
     # A failed index replacement must be observable and cannot silently remove
     # the only working copy. Do this on an otherwise clean workspace.
