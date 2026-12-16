@@ -24,10 +24,20 @@ pub(crate) struct PendingBase {
     pub root: Oid,
     pub mode: SyncMode,
     pub branch: Option<String>,
+    // A local checkout changes the workspace's attachment without publishing
+    // a ref. Keep this separate from the publication receipt above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<Checkout>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install: Option<IndexPlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<u64>,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Checkout {
+    Attach(String),
+    Detach,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -310,7 +320,33 @@ pub fn set_base(
         root: new_root,
         mode,
         branch: None,
+        checkout: None,
         install: None,
+        generation: None,
+    };
+    set_base_inner(shared, ws, intent, redo, None, false)
+}
+
+pub(crate) fn sync_base(
+    shared: &Shared,
+    ws: &Workspace,
+    base: Oid,
+    root: Oid,
+    mode: SyncMode,
+    redo: bool,
+    checkout: Option<Checkout>,
+) -> io::Result<SyncOutcome> {
+    let intent = PendingBase {
+        base,
+        root,
+        mode,
+        branch: None,
+        checkout,
+        install: (mode == SyncMode::Reset).then(|| IndexPlan {
+            commit: None,
+            index: BTreeMap::new(),
+            preserve: Vec::new(),
+        }),
         generation: None,
     };
     set_base_inner(shared, ws, intent, redo, None, false)
@@ -392,6 +428,7 @@ pub(crate) fn publish_move(
         root: new_root,
         mode: reset.as_ref().map_or(SyncMode::Keep, |r| r.0),
         branch: publication.as_ref().map(|p| p.branch.to_owned()),
+        checkout: None,
         install: reset.map(|r| r.1),
         generation: None,
     };
@@ -644,7 +681,11 @@ fn set_base_inner(
     let prepared = ws.dir.join("prepared.json");
     let needs_receipt = publication.is_some() && intent.branch.is_some();
     let journal_path = if needs_receipt { &prepared } else { &pending };
-    let journal = needs_overlay_mutation || publication.is_some() || intent.install.is_some();
+    let journal = needs_overlay_mutation
+        || publication.is_some()
+        || intent.install.is_some()
+        || intent.checkout.is_some()
+        || (ws.persist && (view.base != to_commit || old_root != new_root));
     if !recovering && pending.try_exists()? {
         return Err(io::Error::other(
             "workspace has a pending base change; restart givd before retrying",
@@ -787,10 +828,21 @@ fn set_base_inner(
     time_updates.extend(unchanged_times);
     ws.retime(&time_updates)?;
 
-    view.base = to_commit;
-    view.root = new_root;
-    view.generation += 1;
-    ws.save(&view)?;
+    // One meta.json replacement publishes the base and its branch together.
+    // Keep the previous HEAD visible if the installation needs replay.
+    {
+        let mut branch = ws.target_ref.write().unwrap();
+        let next = match intent.checkout {
+            Some(Checkout::Attach(name)) => Some(name),
+            Some(Checkout::Detach) => None,
+            None => branch.clone(),
+        };
+        ws.save_head(to_commit, new_root, view.generation + 1, next.clone())?;
+        *branch = next;
+        view.base = to_commit;
+        view.root = new_root;
+        view.generation += 1;
+    }
     if journal || recovering {
         fs::remove_file(&pending)?;
         ws.recovery_required.store(false, Ordering::Release);

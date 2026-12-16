@@ -70,6 +70,33 @@ def exercise(root, shim, run, ws, ctl):
     meta = json.loads((directory / "meta.json").read_bytes())
     assert pending["generation"] == meta["generation"]
 
+    for name, record in (
+        ("switch-attach", "meta.json"),
+        ("switch-detach", "meta.json"),
+        ("reset-index", "staged.json"),
+        ("reset-markers", "conflicts.json"),
+    ):
+        w = ws(name, "human=true", "branch=" + name)
+        directory = state / name
+        old_head = git(w, "rev-parse", "HEAD")
+        if name.startswith("reset-"):
+            (w / "ordinary").write_text("staged")
+            git(w, "add", "ordinary")
+            (w / "ordinary").write_text("later")
+            command = (*ctl, "ws_sync", "name=" + name, "target=right", "target_ref=right", "mode=reset")
+        elif name == "switch-detach":
+            command = (shim, "switch", "--detach", "right")
+        else:
+            command = (shim, "switch", "right")
+        with block_file(directory / record):
+            reject(w, *command)
+            assert (directory / "pending.json").is_file()
+            assert git(w, "rev-parse", "HEAD") == old_head
+            reject(w, shim, "add", "ordinary")
+            if name == "reset-index":
+                assert (w / "ordinary").read_text() == "later"
+                assert b"+staged" in git(w, "diff", "--cached")
+
 
 def check_recovered(root, mount, shim, run):
     w = mount / "sparse-journal"
@@ -77,3 +104,14 @@ def check_recovered(root, mount, shim, run):
     assert not (w / "old").exists()
     assert (w / "ordinary").read_text() == "published"
     assert run(w, shim, "show", "HEAD:ordinary").stdout == b"published"
+    for name in ("switch-attach", "switch-detach", "reset-index", "reset-markers"):
+        w = mount / name
+        directory = root / "state/ws" / name
+        assert not (directory / "pending.json").exists()
+        meta = json.loads((directory / "meta.json").read_bytes())
+        expected = None if name == "switch-detach" else "refs/heads/right"
+        assert meta.get("target_ref") == expected, name
+        assert run(w, shim, "rev-parse", "HEAD").stdout == run(w, shim, "rev-parse", "right").stdout
+        assert (w / "right").read_text() == "right"
+        assert (w / "ordinary").read_text() == "contents\n"
+        assert not run(w, shim, "status", "--porcelain").stdout

@@ -1943,20 +1943,24 @@ impl Workspace {
     }
 
     pub fn save(&self, view: &View) -> io::Result<()> {
+        self.save_head(view.base, view.root, view.generation, self.target_ref.read().unwrap().clone())
+    }
+
+    pub(crate) fn save_head(&self, base: Oid, root: Oid, generation: u64, target_ref: Option<String>) -> io::Result<()> {
         if !self.persist {
             return Ok(());
         }
         make_dir(&self.dir, true)?;
         let meta = WorkspaceMeta {
             name: self.name.clone(),
-            base: view.base,
-            root: view.root,
-            generation: view.generation,
+            base,
+            root,
+            generation,
             readonly: self.readonly,
             human: self.human,
             change_id: self.change_id.read().unwrap().clone(),
             snapshot_id: self.snapshot_id.read().unwrap().clone(),
-            target_ref: self.target_ref.read().unwrap().clone(),
+            target_ref,
             token: Some(self.token.clone()),
         };
         let bytes = serde_json::to_vec(&meta).map_err(io::Error::other)?;

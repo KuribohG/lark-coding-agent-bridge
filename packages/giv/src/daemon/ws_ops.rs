@@ -1165,10 +1165,16 @@ pub(crate) fn op_ws_sync(shared: &Shared, req: &Value) -> io::Result<Value> {
 
     // CitC-style safety snapshot before mutating base/overlay if workspace is dirty.
     take_auto_snapshot(shared, &ws, &format!("auto:pre-sync-{mode_str}"), false)?;
+    let checkout = if detach {
+        Some(setbase::Checkout::Detach)
+    } else {
+        new_target_ref.map(setbase::Checkout::Attach)
+    };
+    let sync = |mode, redo| setbase::sync_base(shared, &ws, to_commit, new_root, mode, redo, checkout.clone());
 
     let mut merge_conflicts: Vec<ConflictEntry> = Vec::new();
     let rep = if mode_str == "merge" {
-        match setbase::set_base(shared, &ws, to_commit, new_root, SyncMode::Keep, false)? {
+        match sync(SyncMode::Keep, false)? {
             SyncOutcome::Done(r) => r,
             SyncOutcome::Conflicts(paths) => {
                 let _tx = shared.store.begin_write_tx();
@@ -1203,7 +1209,7 @@ pub(crate) fn op_ws_sync(shared: &Shared, req: &Value) -> io::Result<Value> {
                     drop(cmap);
                     ws.save_conflicts()?;
                 }
-                match setbase::set_base(shared, &ws, to_commit, new_root, SyncMode::Keep, true)? {
+                match sync(SyncMode::Keep, true)? {
                     SyncOutcome::Done(r) => r,
                     SyncOutcome::Conflicts(left) => {
                         return Ok(json!({ "synced": false, "conflicts": left, "ms": ms(started) }));
@@ -1214,32 +1220,13 @@ pub(crate) fn op_ws_sync(shared: &Shared, req: &Value) -> io::Result<Value> {
     } else {
         let mode = SyncMode::parse(mode_str)
             .ok_or_else(|| bad(format!("invalid mode `{mode_str}` (expected reset, keep, or merge)")))?;
-        match setbase::set_base(shared, &ws, to_commit, new_root, mode, false)? {
-            SyncOutcome::Done(r) => {
-                if mode == SyncMode::Reset {
-                    ws.conflicts.write().unwrap().clear();
-                    ws.staged.write().unwrap().clear();
-                    ws.save_conflicts()?;
-                    ws.save_staged()?;
-                    clear_merge_head(&ws);
-                    clear_cherry_pick_head(&ws);
-                    clear_rebase_state(&ws);
-                }
-                r
-            }
+        match sync(mode, false)? {
+            SyncOutcome::Done(r) => r,
             SyncOutcome::Conflicts(conflicts) => {
                 return Ok(json!({ "synced": false, "conflicts": conflicts, "ms": ms(started) }));
             }
         }
     };
-
-    if detach {
-        *ws.target_ref.write().unwrap() = None;
-        ws.save(&ws.view.read().unwrap())?;
-    } else if let Some(ref tr) = new_target_ref {
-        *ws.target_ref.write().unwrap() = Some(tr.clone());
-        ws.save(&ws.view.read().unwrap())?;
-    }
 
     let cleaned = if clean_untracked {
         setbase::clean_untracked(shared, &ws)?
@@ -1769,6 +1756,7 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
         root: tree_oid,
         mode: SyncMode::Keep,
         branch: target_ref.clone(),
+        checkout: None,
         generation: None,
         install: Some(setbase::IndexPlan {
             commit: Some(setbase::CommitRecord {
