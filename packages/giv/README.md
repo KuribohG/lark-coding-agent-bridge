@@ -29,11 +29,13 @@ packages/giv/src/
 ├── sandbox.rs         # Zero-sudo execution sandbox (`env` whitelist + Linux Landlock v1..v4 FS + Seccomp-BPF IP deny)
 ├── tap.rs             # Universal TAP (`run`/`list`/`affected`/`suspects`/`bisect`/`watch`, build gating, trace-drift verify)
 ├── tap_index.rs       # String-interned `meta/tap-index.json`, inverted `path -> targets/builds` index, build-dir stamps & trace pruning
+├── gc.rs              # Live and offline workspace roots for object GC and snapshot retention
 ├── daemon/
 │   ├── mod.rs         # Cross-platform daemon facade (`rpc_call`, `MaintenanceConfig`, Unix/Windows dispatch)
 │   ├── unix_server.rs # Unix `givd` FUSE3 server lifecycle, dual admin/worker socket auth, RPC dispatch, background GC
 │   ├── ws_ops.rs      # Workspace, snapshot, commit, stage, restore, stash, merge, cherry-pick, resolve
 │   ├── share.rs       # Exchange committed history through an offline GIV store
+│   ├── rename.rs      # Branch rename recovery for attached workspaces
 │   ├── vcs_ops.rs     # Repo-wide ChangeId, graft, land, revert, ref, import/export/sync, compact
 │   └── query_ops.rs   # Read-only diff, log, blame, describe, ls-files, ls-tree, cat-file, obs, stat
 ├── git_shim/
@@ -201,9 +203,17 @@ If givd reports lost upper files, stop writing and recover the affected workspac
 
 Writable workspace clones are built in scratch storage and published after copying the selected files and metadata. An unreadable or missing source file aborts the clone. The daemon applies directory permissions after copying their contents, so a read-only directory can contain edits. An interrupted copy in scratch storage is discarded on restart.
 
+### Garbage collection and snapshot retention
+
+Prefer `giv compact --control "$CONTROL" --gc --keep-snapshots 256` on the writable daemon. Offline, stop the daemon and use `giv compact --repo "$REPO" --state "$STATE" --gc --keep-snapshots 256`. Supply the same state directory as the writable daemon. The repository alone cannot locate a separate index or identify every state directory. Keep one persistent writable state directory per repository. Only use `--no-workspaces` for a store without persistent workspaces, such as an offline exchange store. A plain `--compact-meta` checkpoint without GC or snapshot pruning still works with just `--repo`.
+
+Workspace bases, staged blobs, conflicts, pending installations and in-progress merge, cherry-pick and rebase records contribute GC roots. A mounted snapshot and entries in the workspace safety history survive pruning, including `--keep-snapshots 0`. An unreadable recovery record stops object GC. If an older run already removed a staged blob, restore the index and objects from a matched backup or explicitly stage the intended version again. Re-staging replaces the old selection with current file contents.
+
 ### Repository journal recovery
 
 The repository writer takes the object-store lock before changing configuration or repairing journals. A second writable process should exit with a lock error. Direct commands to the running daemon with `--control` where supported.
+
+`giv init` refuses to replace an initialized repository. Use `giv import-git` for later imports. Renaming the default branch also moves the repository default. If a branch rename is interrupted after its ref update, restart the upgraded writer with the same repository and state. It uses `ref_rename.json` to finish updating attached workspaces before mounting. Preserve this file until recovery completes. Upgrade peers together so they can follow changes to the default branch.
 
 New multi-event writes to `meta/events.jsonl` include a position and a count on each line. Recovery and read-only refresh wait for the entire batch before applying a branch rename or a combined snapshot, change and ref update. Older unmarked events remain readable as individual records. Upgrade readers and writers together to get batch recovery. Previously interrupted unmarked batches cannot be reconstructed automatically.
 
@@ -247,6 +257,7 @@ for copy in 0 1; do
   done
 done
 for wb in 0 1; do
+  GIV="$CARGO_TARGET_DIR/release/giv" GIV_WRITEBACK="$wb" python3 tests/maintenance.py || exit 1
   GIV="$CARGO_TARGET_DIR/release/giv" GIV_WRITEBACK="$wb" python3 tests/durability.py --rounds 25 --writers 8 || exit 1
 done
 GIV="$CARGO_TARGET_DIR/release/giv" bash tests/bench.sh /path/to/git-repo HEAD

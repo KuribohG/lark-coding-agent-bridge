@@ -111,9 +111,9 @@ fn append_with_rollback(
 ) -> io::Result<()> {
     if let Err(error) = write(file) {
         if let Err(rollback) = file.set_len(offset).and_then(|_| file.sync_data()) {
-            return Err(io::Error::other(format!(
+            return Err(io::Error::other(super::UncertainPublication(format!(
                 "metadata write failed: {error}; rollback failed: {rollback}. Publication uncertain, inspect history before retrying"
-            )));
+            ))));
         }
         return Err(error);
     }

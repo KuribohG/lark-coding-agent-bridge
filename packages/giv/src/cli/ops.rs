@@ -249,14 +249,33 @@ pub(crate) fn cmd_compact(args: &[String]) {
     if get_opt(args, "--control").is_none() {
         if let Some(repo) = get_opt(args, "--repo") {
             let repo_dir = PathBuf::from(repo);
+            let state = get_opt(args, "--state");
+            let bare = has_flag(args, "--no-workspaces");
+            if state.is_some() && bare {
+                die("--state and --no-workspaces are mutually exclusive");
+            }
+            let destructive = gc || prune_age.is_some() || keep_snaps.is_some();
+            let (_state_lock, roots) = match state {
+                Some(dir) => {
+                    let (lock, roots) = crate::gc::Roots::offline(Path::new(dir)).unwrap_or_else(|e| die(e));
+                    (Some(lock), roots)
+                }
+                None if destructive && !bare => die(
+                    "offline GC and pruning require --state <givd-state-dir>; use --control for a running daemon or --no-workspaces for a repository without workspaces",
+                ),
+                None => (None, Default::default()),
+            };
             let (store, meta) = MetaStore::open_writer(&repo_dir).unwrap_or_else(|e| die(e));
             let meta_rep = if do_meta {
-                Some(meta.compact_meta(prune_age, keep_snaps).unwrap_or_else(|e| die(e)))
+                Some(
+                    meta.compact_meta(prune_age, keep_snaps, &roots.snapshots)
+                        .unwrap_or_else(|e| die(e)),
+                )
             } else {
                 None
             };
             let rep = if gc {
-                let keep = meta.reachable_slab_oids(&store).unwrap_or_else(|e| die(e));
+                let keep = meta.gc_roots(roots).reachable(&store).unwrap_or_else(|e| die(e));
                 store.compact(Some(&keep), grace_secs).unwrap_or_else(|e| die(e))
             } else {
                 store.compact(None, grace_secs).unwrap_or_else(|e| die(e))

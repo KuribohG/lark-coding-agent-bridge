@@ -248,9 +248,15 @@ await configureLanding({ key: 'land', tap: { stage: 'presubmit', precheck: true 
 
 ```bash
 giv stat                                    # 查看守护进程、对象段、缓存与工作区状态
-giv compact --repo <giv-repo> --gc --grace-secs 3600 \
+giv compact --control "$CONTROL" --gc --grace-secs 3600 \
   --compact-meta --prune-snapshots-older-than 86400 --keep-snapshots 256
 ```
+
+优先通过可写守护进程的管理套接字 `$CONTROL` 做在线维护。离线回收前先停掉守护进程，备份仓库和状态目录，再使用 `giv compact --repo "$REPO" --state "$STATE" --gc`。新版离线回收和快照剪枝都要求指定可写守护进程实际使用的状态目录。仓库无法自动识别所有外部状态目录，同一仓库应只配一个持久化可写状态目录。只有确认仓库没有持久工作区时才可使用 `--no-workspaces`。旧版本请先升级再回收。
+
+新版会保留工作区自动快照和仍在挂载的快照。旧版回收已删除的暂存内容需从配套备份恢复。确认要提交当前文件内容后，也可以重新执行 `git add`，这会替换之前暂存的版本。重复执行 `giv init` 会报错，再次导入请用 `giv import-git`。
+
+默认分支改名后，仓库默认引用会跟随更新。若提示改名已发布但工作区更新失败，保留 `$STATE/ref_rename.json`，用同一对仓库和状态目录重启新版守护进程，再核对分支和各工作区的 HEAD。
 
 `--grace-secs` 为多节点只读 peer 保留切代宽限期；手动运行 `giv daemon` 可配 `--gc-interval-secs`、`--max-rss-mb` 等后台自动维护。离线导入导出/物化命令（`init`、`import-git`、`export-git`、`sync-remote`、`materialize`、`index-history`）均可通过 `giv help <命令>` 查看用法。
 

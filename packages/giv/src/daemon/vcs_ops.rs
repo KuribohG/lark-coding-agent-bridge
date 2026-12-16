@@ -1,8 +1,8 @@
 //! Repository-wide VCS, landing, merge-tree, graft, Git bridge, and compaction RPC handlers.
 
 use super::{
-    bad, flag, ms, opt_str, pin_ephemeral_root, reachable_with_workspaces, req_str, resolve_rev_spec,
-    str_list, strip_invalid_rewritten_headers,
+    bad, flag, live_roots, ms, opt_str, pin_ephemeral_root, req_str, resolve_rev_spec, str_list,
+    strip_invalid_rewritten_headers,
 };
 use crate::fs::Shared;
 use crate::git_bridge;
@@ -637,24 +637,7 @@ pub(crate) fn op_ref_rename(shared: &Shared, req: &Value) -> io::Result<Value> {
     let new_name = req_str(req, "new")?;
     let force = flag(req, "force");
     let actor = opt_str(req, "actor").unwrap_or("admin");
-    let oid = shared.meta.rename_ref(old_name, new_name, force, actor)?;
-    // Update any workspace whose `target_ref` pointed to `old_name`.
-    let workspaces: Vec<std::sync::Arc<crate::workspace::Workspace>> = shared
-        .table
-        .read()
-        .unwrap()
-        .by_slot
-        .values()
-        .cloned()
-        .collect();
-    for ws in workspaces {
-        let mut tr = ws.target_ref.write().unwrap();
-        if tr.as_deref() == Some(old_name) {
-            *tr = Some(new_name.to_string());
-            drop(tr);
-            let _ = ws.save(&ws.view.read().unwrap());
-        }
-    }
+    let oid = super::rename::rename(shared, old_name, new_name, force, actor)?;
     Ok(json!({ "old": old_name, "new": new_name, "oid": oid }))
 }
 
@@ -1025,15 +1008,21 @@ pub(crate) fn op_compact(shared: &Shared, req: &Value) -> io::Result<Value> {
     let keep_snaps = req.get("keep_snapshots").and_then(Value::as_u64).map(|n| n as usize);
     let do_meta = flag(req, "compact_meta") || prune_age.is_some() || keep_snaps.is_some();
 
-    let meta_rep = if do_meta {
-        Some(shared.meta.compact_meta(prune_age, keep_snaps)?)
-    } else {
-        None
+    let guard = gc.then(|| shared.store.begin_gc_scan());
+    let (roots, meta_rep) = {
+        let _publication = (gc || do_meta).then(|| shared.publication.write().unwrap());
+        let mut roots = if gc { live_roots(shared)? } else { Default::default() };
+        if do_meta && !gc {
+            roots.snapshots = crate::gc::Roots::snapshot_pins(shared);
+        }
+        let report = do_meta
+            .then(|| shared.meta.compact_meta(prune_age, keep_snaps, &roots.snapshots))
+            .transpose()?;
+        let roots = if gc { shared.meta.gc_roots(roots) } else { roots };
+        (roots, report)
     };
-
-    let rep = if gc {
-        let gc_guard = shared.store.begin_gc_scan();
-        let reachable = reachable_with_workspaces(shared)?;
+    let rep = if let Some(gc_guard) = guard {
+        let reachable = roots.reachable(&shared.store)?;
         shared.store.compact_guarded(reachable, gc_guard, grace_secs)?
     } else {
         shared.store.compact(None, grace_secs)?

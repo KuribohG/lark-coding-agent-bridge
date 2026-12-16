@@ -64,12 +64,17 @@ fn failed_checkpoint_keeps_snapshot_and_sequence_for_retry() {
     let backup = repo.log("events.saved");
     fs::rename(&events, &backup).unwrap();
     fs::create_dir(&events).unwrap();
-    assert!(meta.compact_meta(Some(0), None).is_err());
+    assert!(meta.compact_meta(Some(0), None, &Default::default()).is_err());
     fs::remove_dir(&events).unwrap();
     fs::rename(&backup, &events).unwrap();
     assert!(meta.get_snapshot(&snap.id).is_some());
     assert_eq!(fs::read_dir(repo.0.join("meta")).unwrap().count(), 1);
-    assert_eq!(meta.compact_meta(Some(0), None).unwrap().pruned_snapshots, 1);
+    assert_eq!(
+        meta.compact_meta(Some(0), None, &Default::default())
+            .unwrap()
+            .pruned_snapshots,
+        1
+    );
     assert!(!meta.state.read().unwrap().snapshot_seq.contains_key(&snap.id));
     assert!(MetaStore::open_readonly(&repo.0)
         .unwrap()
@@ -143,11 +148,38 @@ fn missing_or_changed_journal_blocks_new_publications() {
     let good = fs::read(&path).unwrap();
     fs::write(&path, b"torn").unwrap();
     assert!(primary.set_last_exported(Oid([3; 20])).is_err());
-    assert!(primary.compact_meta(None, None).is_err());
+    assert!(primary.compact_meta(None, None, &Default::default()).is_err());
     assert_eq!(fs::read(&path).unwrap(), b"torn");
     fs::write(&path, good).unwrap();
     primary
         .create_ref(NEW, Oid([2; 20]), "a", serde_json::json!({}))
         .unwrap();
     assert_eq!(primary.refresh().unwrap(), 0);
+}
+
+#[test]
+fn default_branch_rename_survives_peer_refresh_and_checkpoint_with_stale_config() {
+    let (repo, primary) = Repo::create();
+    let id = Oid([3; 20]);
+    let old = primary.default_ref();
+    primary.create_ref(&old, id, "a", serde_json::json!({})).unwrap();
+    let config = repo.0.join("config.json");
+    let previous = fs::read(&config).unwrap();
+    let peer = MetaStore::open_readonly(&repo.0).unwrap();
+    primary.rename_ref(&old, NEW, false, "a").unwrap();
+    assert_eq!(MetaStore::read_config(&repo.0).unwrap().default_ref, NEW);
+    fs::write(&config, previous).unwrap();
+    for checkpoint in [false, true] {
+        if checkpoint {
+            primary.compact_meta(None, None, &Default::default()).unwrap();
+        }
+        peer.refresh().unwrap();
+        let reopened = MetaStore::open_readonly(&repo.0).unwrap();
+        for store in [&primary, &peer, &reopened] {
+            assert_eq!(store.default_ref(), NEW);
+            assert_eq!(store.main_oid(), Some(id));
+            assert_eq!(store.main_rev(), 1);
+            assert_eq!(store.get_ref(&old), None);
+        }
+    }
 }

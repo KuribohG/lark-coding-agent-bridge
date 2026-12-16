@@ -313,6 +313,11 @@ impl Files {
 
 pub use crate::daemon::MaintenanceConfig;
 
+#[derive(Default)]
+pub struct Publication {
+    pub rename_pending: bool,
+}
+
 pub struct Shared {
     pub repo_dir: PathBuf,
     pub store: ObjectStore,
@@ -328,6 +333,9 @@ pub struct Shared {
     pub gid: u32,
     pub threads: usize,
     pub table: RwLock<Table>,
+    // RPC publishers share this gate. A checkpoint needs a consistent view
+    // from snapshot publication through registration in a workspace or stash.
+    pub publication: RwLock<Publication>,
     // Serialize cooperating publishers after capture. The ref CAS still
     // protects against other writers (e.g. reset, land or branch deletion).
     pub publish_locks: [Mutex<()>; 64],
@@ -747,7 +755,7 @@ impl Shared {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for entry in ws.list_auto_snaps().into_iter().rev() {
-            if seen.insert(entry.snapshot_id.clone()) {
+            if self.meta.has_snapshot(&entry.snapshot_id) && seen.insert(entry.snapshot_id.clone()) {
                 out.push(entry.snapshot_id);
             }
         }

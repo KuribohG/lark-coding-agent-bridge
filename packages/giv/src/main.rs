@@ -11,6 +11,7 @@ mod delta;
 mod exec;
 #[cfg(unix)]
 mod fs;
+mod gc;
 mod git_bridge;
 mod git_shim;
 mod ignore;

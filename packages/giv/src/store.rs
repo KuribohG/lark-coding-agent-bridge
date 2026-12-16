@@ -1243,6 +1243,41 @@ impl ObjectStore {
         } else {
             None
         };
+        Self::open_locked(objects_dir, base_git_dir, writer_lock, base_slots, base_min_slots)
+    }
+
+    // Check initialization preconditions under the very same lock used for
+    // recovery. A rejected init must not even open or repair existing packs.
+    pub(crate) fn open_new(repo_dir: &Path, base_git_dir: Option<&Path>) -> io::Result<Self> {
+        let objects = repo_dir.join("objects");
+        fs::create_dir_all(&objects)?;
+        let lock = acquire_writer_lock(&objects)?;
+        if repo_dir.join("config.json").try_exists()? || repo_dir.join("meta/events.jsonl").try_exists()? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "repository {} already initialized; use import-git to update refs",
+                    repo_dir.display()
+                ),
+            ));
+        }
+        Self::open_locked(
+            &objects,
+            base_git_dir,
+            Some(lock),
+            slots_for_min(DEFAULT_MIN_ODB_SLOTS),
+            DEFAULT_MIN_ODB_SLOTS,
+        )
+    }
+
+    fn open_locked(
+        objects_dir: &Path,
+        base_git_dir: Option<&Path>,
+        writer_lock: Option<File>,
+        base_slots: gix::odb::store::init::Slots,
+        base_min_slots: usize,
+    ) -> io::Result<ObjectStore> {
+        let readonly = writer_lock.is_none();
         let (base_git, base_git_exclude) = match base_git_dir {
             Some(p) => {
                 let (bg, excl) = BaseGit::open(p, base_slots, base_min_slots)?;

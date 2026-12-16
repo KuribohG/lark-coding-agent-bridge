@@ -72,7 +72,8 @@ usage:
     giv tap suspects --targets <t1,t2,...> (--heads <h0,h1,...> | --good <rev> --bad <rev>) [--repo <giv-repo>] [--config <path>] [--json]
     giv tap bisect --good <rev> --bad <rev> --target <name> [--repo <giv-repo>] [--config <path>] [--no-prune] [--json]
     giv tap watch [--ref <ref>] [--interval-secs <N>] [--once] [--auto-bisect|--no-auto-bisect] [--auto-revert] [--json]
-    giv compact --repo <giv-repo> [--gc] [--grace-secs <secs>] [--compact-meta] ...
+    giv compact --control <socket> [--gc] [--grace-secs <secs>] [--compact-meta] [--keep-snapshots <n>] [--prune-snapshots-older-than <secs>]
+    giv compact --repo <giv-repo> [--state <givd-state-dir> | --no-workspaces] [--gc] [--grace-secs <secs>] [--compact-meta] [--keep-snapshots <n>] [--prune-snapshots-older-than <secs>]
     giv daemon --repo <giv-repo> --state <dir> --control <socket> [--worker-control <socket>] [--threads <n>] [--readonly] ... <mountpoint>
     giv ctl --control <socket> <op> [key=value ...]
     giv git-shim [git args...]";
@@ -304,6 +305,10 @@ fn subcommand_help(cmd: &str) -> Option<String> {
     out.push_str("  --control <socket>   daemon admin/worker Unix socket (default: auto-discover via .giv-ws or $GIV_CONTROL)\n");
     out.push_str("  --ws|--workspace <n> target workspace name (default: auto-discover via .giv-ws or $GIV_WORKSPACE)\n");
     out.push_str("  --token <tok>        workspace capability token (or $GIV_TOKEN)\n");
+    if canonical == "compact" {
+        out.push_str("\nOffline GC and snapshot pruning require the writable daemon's --state directory.\n");
+        out.push_str("Use --no-workspaces only for a repository without persistent workspaces.\n");
+    }
     if canonical == "ctl" {
         out.push_str("\ncommon ctl ops:\n");
         out.push_str("  stat, ws_list, ws_create name=<n> [base=<rev>] [human=true|false], ws_remove name=<n>\n");

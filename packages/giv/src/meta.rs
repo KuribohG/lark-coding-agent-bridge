@@ -19,6 +19,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 mod journal;
 
+// Distinguish an aborted append from an uncertain one so callers retain any
+// recovery journal needed to reconcile the result after restart.
+#[derive(Debug)]
+pub(crate) struct UncertainPublication(String);
+
+impl std::fmt::Display for UncertainPublication {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UncertainPublication {}
+
 const MAX_INMEM_OPS: usize = 4_096;
 const OPS_COMPACT_BYTES: u64 = 4 << 20;
 const MAX_CLOSED_CHANGES: usize = 2_000;
@@ -393,7 +406,13 @@ pub fn compute_trace_digest(
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum MetaEvent {
-    SetRef { name: String, oid: Oid, main_rev: Option<u64> },
+    SetRef {
+        name: String,
+        oid: Oid,
+        main_rev: Option<u64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        make_default: bool,
+    },
     DeleteRef { name: String },
     PutSnapshot { snapshot: Snapshot },
     SetSnapshotTree { id: String, tree_oid: Oid },
@@ -500,7 +519,7 @@ impl MetaStore {
     }
 
     pub fn init_writer(repo_dir: &Path, config: RepoConfig) -> io::Result<(ObjectStore, Self)> {
-        let store = ObjectStore::open(&repo_dir.join("objects"), config.base_git_dir.as_deref().map(Path::new))?;
+        let store = ObjectStore::open_new(repo_dir, config.base_git_dir.as_deref().map(Path::new))?;
         Ok((store, Self::init(repo_dir, config)?))
     }
 
@@ -553,127 +572,34 @@ impl MetaStore {
         journal::load(&self.meta_dir, &mut self.state.write().unwrap(), false)
     }
 
-    /// Collects all root commit/tree/blob OIDs referenced by refs, open changes, snapshots, and optional
-    /// extra live roots (for compaction GC). Propagates read errors so GC aborts rather than dropping live subtrees.
-    pub fn reachable_slab_oids(
-        &self,
-        store: &crate::store::ObjectStore,
-    ) -> io::Result<HashSet<Oid>> {
-        self.reachable_slab_oids_with_extras(store, &[], &[])
-    }
-
-    pub fn reachable_slab_oids_with_extras(
-        &self,
-        store: &crate::store::ObjectStore,
-        extra_commits: &[Oid],
-        extra_trees: &[Oid],
-    ) -> io::Result<HashSet<Oid>> {
-        let mut keep = HashSet::new();
-        let mut obj_q = VecDeque::new();
-        let mut tree_q = VecDeque::new();
-        for &cid in extra_commits {
-            if store.has_in_slab(&cid) {
-                obj_q.push_back(cid);
-            }
-        }
-        for &tid in extra_trees {
-            if store.has_in_slab(&tid) {
-                tree_q.push_back(tid);
-            }
-        }
-        {
-            let st = self.state.read().unwrap();
-            for &oid in st.refs.values().chain(st.rev_to_oid.values()) {
-                if store.has_in_slab(&oid) {
-                    obj_q.push_back(oid);
-                }
-            }
-            for ch in st.changes.values() {
-                if let Some(oid) = ch.landed_oid {
-                    if store.has_in_slab(&oid) {
-                        obj_q.push_back(oid);
-                    }
-                }
-                // Only Open changes pin their draft revisions; Landed/Abandoned revisions are GC-eligible
-                // (landed commits remain reachable via `landed_oid` / refs / `rev_to_oid`).
-                if ch.status == ChangeStatus::Open {
-                    for r in &ch.revisions {
-                        if store.has_in_slab(&r.commit_oid) {
-                            obj_q.push_back(r.commit_oid);
-                        }
-                        if store.has_in_slab(&r.tree_oid) {
-                            tree_q.push_back(r.tree_oid);
-                        }
-                    }
-                }
-            }
-            for s in st.snapshots.values() {
-                if store.has_in_slab(&s.base_commit) {
-                    obj_q.push_back(s.base_commit);
-                }
-                if store.has_in_slab(&s.base_tree) {
-                    tree_q.push_back(s.base_tree);
-                }
-                if let Some(t) = s.tree_oid {
-                    if store.has_in_slab(&t) {
-                        tree_q.push_back(t);
-                    }
-                }
-                for d in &s.changes {
-                    if let SnapshotDelta::Set { oid, .. } = d {
-                        if store.has_in_slab(oid) {
-                            keep.insert(*oid);
-                        }
-                    }
+    /// Capture refs and workspaces under the same publication gate. An object
+    /// may move from a branch to a detached workspace during online GC.
+    pub(crate) fn gc_roots(&self, mut roots: crate::gc::Roots) -> crate::gc::Roots {
+        let st = self.state.read().unwrap();
+        roots
+            .commits
+            .extend(st.refs.values().chain(st.rev_to_oid.values()).copied());
+        for change in st.changes.values() {
+            roots.commits.extend(change.landed_oid);
+            // Closed draft revisions are eligible for collection.
+            if change.status == ChangeStatus::Open {
+                for rev in &change.revisions {
+                    roots.commits.push(rev.commit_oid);
+                    roots.trees.push(rev.tree_oid);
                 }
             }
         }
-        while let Some(oid) = obj_q.pop_front() {
-            if !keep.insert(oid) {
-                continue;
-            }
-            let (kind, _) = store.object_header(&oid)?;
-            match kind {
-                ObjKind::Commit => {
-                    let c = store.read_commit(&oid)?;
-                    if store.has_in_slab(&c.tree) {
-                        tree_q.push_back(c.tree);
-                    }
-                    for p in c.parents {
-                        if store.has_in_slab(&p) && !keep.contains(&p) {
-                            obj_q.push_back(p);
-                        }
-                    }
-                }
-                ObjKind::Tag => {
-                    if let Some(target) = store.read_tag_target(&oid)? {
-                        if store.has_in_slab(&target) && !keep.contains(&target) {
-                            obj_q.push_back(target);
-                        }
-                    }
-                }
-                ObjKind::Tree => {
-                    keep.remove(&oid);
-                    tree_q.push_back(oid);
-                }
-                ObjKind::Blob => {}
-            }
-        }
-        while let Some(tid) = tree_q.pop_front() {
-            if !keep.insert(tid) {
-                continue;
-            }
-            for (kind, child_oid) in store.read_raw_tree_entries(&tid)? {
-                if kind == crate::store::EntryKind::Dir {
-                    if store.has_in_slab(&child_oid) && !keep.contains(&child_oid) {
-                        tree_q.push_back(child_oid);
-                    }
-                } else if store.has_in_slab(&child_oid) {
-                    keep.insert(child_oid);
+        for snap in st.snapshots.values() {
+            roots.commits.push(snap.base_commit);
+            roots.trees.push(snap.base_tree);
+            roots.trees.extend(snap.tree_oid);
+            for delta in &snap.changes {
+                if let SnapshotDelta::Set { oid, .. } = delta {
+                    roots.blobs.insert(*oid);
                 }
             }
         }
-        Ok(keep)
+        roots
     }
 
     pub fn config(&self) -> RepoConfig {
@@ -784,6 +710,7 @@ impl MetaStore {
             name: name.to_string(),
             oid: new_oid,
             main_rev: if is_default { Some(next_rev) } else { None },
+            make_default: false,
         };
         // The ref must never become visible before its change and snapshot.
         events.push(ev);
@@ -815,6 +742,7 @@ impl MetaStore {
             ));
         }
         // Validate both names and publish the destination before removing the source under one lock.
+        let make_default = old == st.config.default_ref;
         let main_rev = (new == st.config.default_ref).then(|| st.main_rev + 1);
         self.append_events_batch_locked(
             &mut st,
@@ -823,10 +751,18 @@ impl MetaStore {
                     name: new.to_owned(),
                     oid,
                     main_rev,
+                    make_default,
                 },
                 MetaEvent::DeleteRef { name: old.to_owned() },
             ],
         )?;
+        // The complete event batch is authoritative even if the config copy
+        // cannot be replaced or a peer already has the previous config open.
+        if make_default {
+            if let Err(e) = write_atomic_json(&self.repo_dir.join("config.json"), &st.config) {
+                log::warn!("default branch rename committed but failed to update config.json: {e}");
+            }
+        }
         self.log_ref_update(
             &mut st,
             new,
@@ -890,6 +826,7 @@ impl MetaStore {
                     name: name.clone(),
                     oid: *oid,
                     main_rev: None,
+                    make_default: false,
                 });
             }
         }
@@ -1031,6 +968,11 @@ impl MetaStore {
         };
         self.append_events_batch_locked(&mut st, vec![ev])?;
         Ok(())
+    }
+
+    #[cfg(unix)]
+    pub fn has_snapshot(&self, id: &str) -> bool {
+        self.state.read().unwrap().snapshots.contains_key(id)
     }
 
     pub fn get_snapshot(&self, id: &str) -> Option<Snapshot> {
@@ -1555,12 +1497,13 @@ impl MetaStore {
         &self,
         max_snapshot_age_secs: Option<u64>,
         keep_recent_snapshots: Option<usize>,
+        workspace_pins: &HashSet<String>,
     ) -> usize {
         if max_snapshot_age_secs.is_none() && keep_recent_snapshots.is_none() {
             return 0;
         }
         let st = self.state.read().unwrap();
-        select_pruneable_snapshots(&st, max_snapshot_age_secs, keep_recent_snapshots).len()
+        select_pruneable_snapshots(&st, max_snapshot_age_secs, keep_recent_snapshots, workspace_pins).len()
     }
 
     /// Prunes expired snapshots (while pinning snapshots referenced by open changes and the newest
@@ -1570,6 +1513,7 @@ impl MetaStore {
         &self,
         max_snapshot_age_secs: Option<u64>,
         keep_recent_snapshots: Option<usize>,
+        workspace_pins: &HashSet<String>,
     ) -> io::Result<MetaCompactReport> {
         if self.readonly {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "meta store is read-only"));
@@ -1586,6 +1530,7 @@ impl MetaStore {
                 &st,
                 max_snapshot_age_secs,
                 keep_recent_snapshots,
+                workspace_pins,
             ));
         }
         let mut prune_changes = HashSet::new();
@@ -1628,6 +1573,7 @@ impl MetaStore {
                 name: default_ref.clone(),
                 oid,
                 main_rev: Some(rev),
+                make_default: last_default_oid.is_none(),
             })?;
             last_default_oid = Some(oid);
         }
@@ -1645,6 +1591,7 @@ impl MetaStore {
                 name: name.clone(),
                 oid,
                 main_rev: None,
+                make_default: name == &default_ref && last_default_oid.is_none(),
             })?;
         }
         for ch in st.changes.values().filter(|ch| !prune_changes.contains(&ch.id)) {
@@ -1768,6 +1715,7 @@ fn select_pruneable_snapshots(
     st: &State,
     max_snapshot_age_secs: Option<u64>,
     keep_recent_snapshots: Option<usize>,
+    workspace_pins: &HashSet<String>,
 ) -> Vec<String> {
     let mut pinned: HashSet<String> = HashSet::new();
     for ch in st.changes.values() {
@@ -1797,7 +1745,7 @@ fn select_pruneable_snapshots(
     ranked
         .into_iter()
         .filter_map(|(sid, created_at)| {
-            if pinned.contains(&sid) {
+            if pinned.contains(&sid) || workspace_pins.contains(&sid) {
                 return None;
             }
             match max_snapshot_age_secs {
@@ -1816,7 +1764,15 @@ fn select_pruneable_snapshots(
 
 fn apply_event(st: &mut State, ev: MetaEvent) {
     match ev {
-        MetaEvent::SetRef { name, oid, main_rev } => {
+        MetaEvent::SetRef {
+            name,
+            oid,
+            main_rev,
+            make_default,
+        } => {
+            if make_default {
+                st.config.default_ref = name.clone();
+            }
             st.refs.insert(name, oid);
             if let Some(rev) = main_rev {
                 st.main_rev = st.main_rev.max(rev);
@@ -2029,7 +1985,7 @@ mod tests {
         assert_eq!(ro.list_snapshots().len(), 3);
 
         // Compact meta: prune snapshots older than 3600s, keeping at least 1 newest + pinned.
-        let rep = primary.compact_meta(Some(3600), Some(1)).unwrap();
+        let rep = primary.compact_meta(Some(3600), Some(1), &Default::default()).unwrap();
         assert_eq!(rep.before_snapshots, 3);
         assert_eq!(rep.pruned_snapshots, 1);
         assert_eq!(rep.after_snapshots, 2);
@@ -2121,14 +2077,14 @@ mod tests {
             }],
         })
         .unwrap();
-        let reach = meta.reachable_slab_oids_with_extras(&store, &[], &[]).unwrap();
+        let reach = meta.gc_roots(Default::default()).reachable(&store).unwrap();
         assert!(reach.contains(&c2) && reach.contains(&b2));
         assert!(!reach.contains(&c1) && !reach.contains(&b1), "Landed change draft revisions must not pin unreachable blobs");
 
         // Delete default_ref, compact meta, append torn invalid UTF-8 tail, and reopen:
         // torn tail must be truncated and deleted default_ref must NOT resurrect!
         assert!(meta.delete_ref("refs/heads/main", "t").unwrap());
-        meta.compact_meta(None, None).unwrap();
+        meta.compact_meta(None, None, &Default::default()).unwrap();
         drop(meta);
         {
             let mut f = OpenOptions::new().append(true).open(meta_dir.join("events.jsonl")).unwrap();
@@ -2244,9 +2200,9 @@ mod tests {
             .unwrap();
 
         // Meta compaction with 1s TTL must keep the snapshot because stash pins it!
-        meta.compact_meta(Some(1), Some(0)).unwrap();
+        meta.compact_meta(Some(1), Some(0), &Default::default()).unwrap();
         assert!(meta.get_snapshot(&snap.id).is_some(), "stash must pin its snapshot during meta compact");
-        let reach = meta.reachable_slab_oids_with_extras(&store, &[], &[]).unwrap();
+        let reach = meta.gc_roots(Default::default()).reachable(&store).unwrap();
         assert!(reach.contains(&b_stash), "stash must pin its slab blobs during GC");
 
         // Reopen and verify stash survives checkpoint and drops cleanly.
@@ -2468,7 +2424,7 @@ mod tests {
         let ids: Vec<String> = meta.list_snapshots().into_iter().map(|s| s.id).collect();
         assert_eq!(ids, vec!["snap_mmm", "snap_aaa", "snap_zzz"]);
         // Order must survive checkpoint compaction and fresh reopen.
-        meta.compact_meta(None, Some(10)).unwrap();
+        meta.compact_meta(None, Some(10), &Default::default()).unwrap();
         let reopened = MetaStore::open_readonly(&dir).unwrap();
         let ids2: Vec<String> = reopened.list_snapshots().into_iter().map(|s| s.id).collect();
         assert_eq!(ids2, vec!["snap_mmm", "snap_aaa", "snap_zzz"]);

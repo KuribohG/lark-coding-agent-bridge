@@ -34,11 +34,12 @@ fn kind_from_mode(mode: Option<u32>) -> EntryKind {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct MergeHead {
+    oid: Oid,
+}
+
 fn read_merge_head(ws: &Workspace) -> io::Result<Option<Oid>> {
-    #[derive(serde::Deserialize)]
-    struct MergeHead {
-        oid: Oid,
-    }
     Ok(crate::workspace::read_optional_json::<MergeHead>(&ws.dir, "merge_head.json")?.map(|head| head.oid))
 }
 
@@ -89,9 +90,24 @@ fn read_rebase_state(ws: &Workspace) -> io::Result<Option<RebaseState>> {
 }
 
 pub(super) fn validate_operation_state(ws: &Workspace) -> io::Result<()> {
-    read_merge_head(ws)?;
-    read_cherry_pick_head(ws)?;
-    read_rebase_state(ws)?;
+    operation_roots(&ws.dir, &mut Default::default())
+}
+
+pub(crate) fn operation_roots(dir: &std::path::Path, roots: &mut crate::gc::Roots) -> io::Result<()> {
+    use crate::workspace::read_optional_json;
+    if let Some(head) = read_optional_json::<MergeHead>(dir, "merge_head.json")? {
+        roots.commits.push(head.oid);
+    }
+    if let Some(head) = read_optional_json::<CherryPickState>(dir, "cherry_pick_head.json")? {
+        roots.commits.push(head.oid);
+    }
+    if let Some(state) = read_optional_json::<RebaseState>(dir, "rebase_state.json")? {
+        roots.commits.extend([state.orig_head, state.onto, state.current_base]);
+        roots.commits.extend(state.current_commit);
+        roots.commits.extend(state.todo);
+        roots.commits.extend(state.replayed);
+        roots.trees.push(state.current_tree);
+    }
     Ok(())
 }
 
@@ -3974,7 +3990,7 @@ pub(crate) fn take_auto_snapshot(
     let cur_base = snap.base_commit;
     let cur_tree = snap.tree_oid;
     if let Some(last) = ws.list_auto_snaps().last() {
-        if last.base_commit == cur_base && last.tree_oid == cur_tree {
+        if last.base_commit == cur_base && last.tree_oid == cur_tree && shared.meta.has_snapshot(&last.snapshot_id) {
             ws.last_snapped_epoch
                 .store(epoch, std::sync::atomic::Ordering::Relaxed);
             return Ok(Some(last.clone()));
@@ -4002,7 +4018,7 @@ pub(crate) fn op_ws_history(shared: &Shared, req: &Value) -> io::Result<Value> {
     let mut history: Vec<Value> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for e in ws.list_auto_snaps().into_iter().rev() {
-        if seen.insert(e.snapshot_id.clone()) {
+        if shared.meta.has_snapshot(&e.snapshot_id) && seen.insert(e.snapshot_id.clone()) {
             history.push(json!({
                 "seq": e.seq,
                 "snapshot_id": e.snapshot_id,
@@ -4048,7 +4064,7 @@ pub(crate) fn workspace_snapshot_ids(shared: &Shared, ws: &Workspace) -> Vec<Str
         }
     }
     for e in ws.list_auto_snaps() {
-        if seen.insert(e.snapshot_id.clone()) {
+        if shared.meta.has_snapshot(&e.snapshot_id) && seen.insert(e.snapshot_id.clone()) {
             ids.push(e.snapshot_id);
         }
     }

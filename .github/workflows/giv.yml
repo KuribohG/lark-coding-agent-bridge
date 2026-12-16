@@ -59,13 +59,14 @@ jobs:
             writers=8
           fi
           for wb in 0 1; do
+            GIV_WRITEBACK="$wb" timeout 180s python3 tests/maintenance.py 2>&1 | tee "$RUNNER_TEMP/giv-maintenance.log"
             echo "GIV_WRITEBACK=$wb rounds=$rounds writers=$writers"
             GIV_WRITEBACK="$wb" timeout 360s python3 tests/durability.py --rounds "$rounds" --writers "$writers" 2>&1 | tee "$RUNNER_TEMP/giv-durability.log"
           done
       - name: Summarize failures
         if: failure()
         run: |
-          for log in "$RUNNER_TEMP"/giv-{tests,build,mounts,durability}.log; do
+          for log in "$RUNNER_TEMP"/giv-{tests,build,mounts,maintenance,durability}.log; do
             [[ -s "$log" ]] || continue
             {
               echo "### $(basename "$log")"

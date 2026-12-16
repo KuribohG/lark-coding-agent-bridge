@@ -5,6 +5,8 @@
 #[cfg(unix)]
 pub mod query_ops;
 #[cfg(unix)]
+mod rename;
+#[cfg(unix)]
 mod share;
 #[cfg(unix)]
 pub mod vcs_ops;

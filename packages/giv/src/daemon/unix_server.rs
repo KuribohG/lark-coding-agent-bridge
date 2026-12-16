@@ -13,7 +13,7 @@ use crate::path_index::PathIndex;
 use crate::setbase;
 use crate::store::{EntryKind, ObjectStore, TreePatch};
 use crate::submodule::SubmoduleRegistry;
-use crate::workspace::{make_dir, read_optional_json, Paths, Workspace};
+use crate::workspace::{make_dir, Paths, Workspace};
 use fuser::{Config, MountOption, Session};
 use serde_json::{json, Value};
 use std::fs;
@@ -376,7 +376,7 @@ fn lock_start(control: &Path) -> io::Result<fs::File> {
 
 // The control socket and repository locks do not cover another socket,
 // another repository or a read-only daemon using the same overlay storage.
-fn lock_state(state: &Path) -> io::Result<fs::File> {
+pub(crate) fn lock_state(state: &Path) -> io::Result<fs::File> {
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -540,6 +540,7 @@ pub fn run_daemon(
         gid: unsafe { libc::getegid() },
         threads: threads.clamp(4, 128),
         table: RwLock::new(Default::default()),
+        publication: RwLock::default(),
         publish_locks: std::array::from_fn(|_| Mutex::new(())),
         notifier: OnceLock::new(),
         files: Default::default(),
@@ -566,6 +567,7 @@ pub fn run_daemon(
     // workspace roots missing from its reachability set.
     if !shared.daemon_readonly {
         open_all_workspaces(&shared)?;
+        super::rename::recover(&shared)?;
     }
 
     let _ = fs::remove_file(&control);
@@ -1176,52 +1178,61 @@ pub(crate) fn ensure_snapshot_tree(shared: &Shared, snap: &crate::meta::Snapshot
 }
 
 fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io::Result<Value> {
-    if shared.daemon_readonly
-        && matches!(
-            op,
-            "ws_snap"
-                | "ws_commit"
-                | "ws_commit_captured"
-                | "share_push"
-                | "share_pull"
-                | "ws_stage"
-                | "git_stage"
-                | "ws_unstage"
-                | "ws_restore"
-                | "git_restore"
-                | "ws_reset"
-                | "ws_merge"
-                | "ws_cherry_pick"
-                | "ws_rebase"
-                | "ws_revert"
-                | "ws_clean"
-                | "git_clean"
-                | "ws_resolve"
-                | "ws_stash_push"
-                | "ws_stash_apply"
-                | "ws_stash_drop"
-                | "ws_rewind"
-                | "merge_tree"
-                | "graft"
-                | "land"
-                | "revert"
-                | "ref_set"
-                | "ref_create"
-                | "ref_del"
-                | "ref_rename"
-                | "import_git"
-                | "export_git"
-                | "sync_remote"
-                | "compact"
-                | "undo"
-                | "change_close"
-                | "change_reparent"
-                | "stack_sync"
-        )
-    {
+    let writes_repo = matches!(
+        op,
+        "ws_snap"
+            | "ws_commit"
+            | "ws_commit_captured"
+            | "share_push"
+            | "share_pull"
+            | "ws_stage"
+            | "git_stage"
+            | "ws_unstage"
+            | "ws_restore"
+            | "git_restore"
+            | "ws_reset"
+            | "ws_merge"
+            | "ws_cherry_pick"
+            | "ws_rebase"
+            | "ws_revert"
+            | "ws_clean"
+            | "git_clean"
+            | "ws_resolve"
+            | "ws_stash_push"
+            | "ws_stash_apply"
+            | "ws_stash_drop"
+            | "ws_rewind"
+            | "merge_tree"
+            | "graft"
+            | "land"
+            | "revert"
+            | "ref_set"
+            | "ref_create"
+            | "ref_del"
+            | "ref_rename"
+            | "import_git"
+            | "export_git"
+            | "sync_remote"
+            | "compact"
+            | "undo"
+            | "change_close"
+            | "change_reparent"
+            | "stack_sync"
+    );
+    if shared.daemon_readonly && writes_repo {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("op `{op}` is disabled on a --readonly givd instance"),
+        ));
+    }
+    // A publisher can make an object visible in several steps, e.g. snapshot
+    // then stash, or ref then workspace. Take this before any per-workspace locks.
+    let publishes = writes_repo || matches!(op, "ws_create" | "ws_clone" | "ws_remove" | "ws_sync" | "snap_mount");
+    let publication =
+        (publishes && !matches!(op, "compact" | "ref_rename")).then(|| shared.publication.read().unwrap());
+    if publication.as_ref().is_some_and(|guard| guard.rename_pending) {
+        return Err(io::Error::other(
+            "branch rename incomplete; restart givd before writing",
         ));
     }
     match op {
@@ -1354,97 +1365,21 @@ pub(crate) fn pin_ephemeral_root(shared: &Shared, oid: Oid, is_commit: bool) {
     roots.push_back((now, oid, is_commit));
 }
 
-pub(crate) fn reachable_with_workspaces(shared: &Shared) -> io::Result<std::collections::HashSet<Oid>> {
-    let mut ws_commits = Vec::new();
-    let mut ws_trees = Vec::new();
-    let mut staged_blobs = Vec::new();
-    {
-        let tbl = shared.table.read().unwrap();
-        for ws in tbl.by_slot.values() {
-            let v = ws.view.read().unwrap();
-            ws_commits.push(v.base);
-            ws_trees.push(v.root);
-            // Installation holds the view write lock. After a failure the
-            // journal may be the last owner of a detached target or index.
-            let pending = if ws.recovery_required.load(Ordering::Acquire) {
-                let intent: setbase::PendingBase = match read_optional_json(&ws.dir, "pending.json")? {
-                    Some(intent) => intent,
-                    None => read_optional_json(&ws.dir, "prepared.json")?
-                        .ok_or_else(|| io::Error::other(format!("missing recovery record for {}", ws.name)))?,
-                };
-                ws_commits.push(intent.base);
-                ws_trees.push(intent.root);
-                intent.install
-            } else {
-                None
-            };
-            let staged = ws.staged.read().unwrap();
-            for se in staged
-                .values()
-                .chain(pending.iter().flat_map(|plan| plan.index.values()))
-            {
-                if let crate::workspace::StagedEntry::Set { oid, .. } = se {
-                    staged_blobs.push(*oid);
-                }
-            }
-            let conflicts = ws.conflicts.read().unwrap();
-            for ce in conflicts.values() {
-                if let Some(o) = ce.base {
-                    staged_blobs.push(o);
-                }
-                if let Some(o) = ce.ours {
-                    staged_blobs.push(o);
-                }
-                if let Some(o) = ce.theirs {
-                    staged_blobs.push(o);
-                }
-            }
-            for entry in ws.list_auto_snaps() {
-                ws_commits.push(entry.base_commit);
-                if let Some(t) = entry.tree_oid {
-                    ws_trees.push(t);
-                }
-            }
-            if let Ok(raw) = fs::read_to_string(ws.dir.join("rebase_state.json")) {
-                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                    for key in ["orig_head", "onto", "current_base", "current_commit"] {
-                        if let Some(oid) = v.get(key).and_then(Value::as_str).and_then(|s| Oid::from_hex(s).ok()) {
-                            ws_commits.push(oid);
-                        }
-                    }
-                    if let Some(t) = v.get("current_tree").and_then(Value::as_str).and_then(|s| Oid::from_hex(s).ok()) {
-                        ws_trees.push(t);
-                    }
-                    for key in ["todo", "replayed"] {
-                        if let Some(arr) = v.get(key).and_then(Value::as_array) {
-                            for item in arr {
-                                if let Some(oid) = item.as_str().and_then(|s| Oid::from_hex(s).ok()) {
-                                    ws_commits.push(oid);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+pub(crate) fn live_roots(shared: &Shared) -> io::Result<crate::gc::Roots> {
+    let mut roots = crate::gc::Roots::live(shared)?;
     {
         let cutoff = now_unix().saturating_sub(EPHEMERAL_ROOT_TTL_SECS);
         let mut eph = shared.ephemeral_roots.lock().unwrap();
         eph.retain(|&(ts, _, _)| ts >= cutoff);
         for &(_, oid, is_commit) in eph.iter() {
             if is_commit {
-                ws_commits.push(oid);
+                roots.commits.push(oid);
             } else {
-                ws_trees.push(oid);
+                roots.trees.push(oid);
             }
         }
     }
-    let mut keep = shared
-        .meta
-        .reachable_slab_oids_with_extras(&shared.store, &ws_commits, &ws_trees)?;
-    keep.extend(staged_blobs);
-    Ok(keep)
+    Ok(roots)
 }
 
 fn run_maintenance_loop(shared: Arc<Shared>, stop: Arc<(Mutex<bool>, Condvar)>, auto_snap_secs: u64) {
@@ -1490,6 +1425,7 @@ fn run_maintenance_loop(shared: Arc<Shared>, stop: Arc<(Mutex<bool>, Condvar)>, 
                 let snapped = ws.last_snapped_epoch.load(Ordering::Relaxed);
                 let last_w = ws.last_write_ts.load(Ordering::Relaxed);
                 if ep != snapped && last_w > 0 && now_s.saturating_sub(last_w) >= 2 {
+                    let _publication = shared.publication.read().unwrap();
                     let _ = ws_ops::take_auto_snapshot(&shared, &ws, "auto:periodic", false);
                 }
             }
@@ -1518,12 +1454,15 @@ fn run_maintenance_loop(shared: Arc<Shared>, stop: Arc<(Mutex<bool>, Condvar)>, 
             let age = (maint.snapshot_ttl_secs > 0).then_some(maint.snapshot_ttl_secs);
             let keep = (maint.keep_snapshots > 0).then_some(maint.keep_snapshots);
             let ev_bytes = shared.meta.events_file_bytes();
-            let pruneable = shared.meta.pruneable_snapshot_count(age, keep);
+            let pins = crate::gc::Roots::snapshot_pins(&shared);
+            let pruneable = shared.meta.pruneable_snapshot_count(age, keep, &pins);
             let size_grown = maint.auto_compact_events_bytes > 0
                 && ev_bytes >= maint.auto_compact_events_bytes
                 && ev_bytes >= last_meta_bytes.saturating_add(maint.auto_compact_events_bytes / 2);
             if pruneable > 0 || size_grown {
-                match shared.meta.compact_meta(age, keep) {
+                let _publication = shared.publication.write().unwrap();
+                let pins = crate::gc::Roots::snapshot_pins(&shared);
+                match shared.meta.compact_meta(age, keep, &pins) {
                     Ok(rep) => {
                         last_meta_bytes = rep.after_bytes;
                         if rep.pruned_snapshots > 0 {
@@ -1547,7 +1486,12 @@ fn run_maintenance_loop(shared: Arc<Shared>, stop: Arc<(Mutex<bool>, Condvar)>, 
                 seg_count > 2 || shared.store.active_segment_bytes() > 0 || just_pruned_meta;
             if maint.auto_compact_segments > 0 && seg_count >= maint.auto_compact_segments && has_uncompacted_work {
                 let gc_guard = shared.store.begin_gc_scan();
-                match reachable_with_workspaces(&shared)
+                let roots = {
+                    let _publication = shared.publication.write().unwrap();
+                    live_roots(&shared).map(|roots| shared.meta.gc_roots(roots))
+                };
+                match roots
+                    .and_then(|r| r.reachable(&shared.store))
                     .and_then(|keep| shared.store.compact_guarded(keep, gc_guard, maint.compact_grace_secs))
                 {
                     Ok(rep) => {

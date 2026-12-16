@@ -3483,6 +3483,16 @@ impl Workspace {
                     executable,
                     symlink,
                 } => {
+                    // A stale index must never publish a tree with a dangling blob.
+                    let header = store.object_header(oid).map_err(|e| {
+                        io::Error::new(e.kind(), format!("cannot read staged blob {oid} for {rel}: {e}"))
+                    })?;
+                    if header != (crate::oid::ObjKind::Blob, *size) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid staged blob {oid} for {rel}: expected {size} bytes, got {header:?}"),
+                        ));
+                    }
                     let kind = se.kind().unwrap_or(EntryKind::File);
                     if base_e.as_ref().is_some_and(|b| b.kind == kind && b.oid == *oid) {
                         continue;
