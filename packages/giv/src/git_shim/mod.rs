@@ -14,6 +14,7 @@
 //!    `branch`, `tag`, `stash`, `cherry-pick`, `merge`, `push`, `pull`, `fetch`, `mv`, `rm`) into
 //!    `givd` RPC calls automatically.
 
+mod objects;
 mod read;
 mod write;
 
@@ -294,18 +295,32 @@ pub fn run_git_shim(args: &[String]) -> ! {
         // Read-only commands (always enabled for both agents and humans)
         "rev-parse" => read::handle_rev_parse(&ws_root, &rel_prefix, &marker, rest),
         "status" => read::handle_status(&marker, &rel_prefix, rest),
+        "diff-files" | "diff-index" => {
+            let opts = rest.split(|s| s == "--").next().unwrap_or_default();
+            let revs = opts.iter().filter(|s| !s.starts_with('-')).count();
+            if !opts.iter().any(|a| a == "--quiet")
+                || revs != usize::from(sub == "diff-index")
+                || opts
+                    .iter()
+                    .any(|a| a.starts_with('-') && a != "--quiet" && !(sub == "diff-index" && a == "--cached"))
+            {
+                eprintln!("giv-git-shim: only quiet {sub} checks are supported");
+                exit(2);
+            }
+            read::handle_diff(&marker, &rel_prefix, rest)
+        }
         "diff" => read::handle_diff(&marker, &rel_prefix, rest),
         "ls-files" => read::handle_ls_files(&marker, &rel_prefix, rest),
         "log" => read::handle_log(&marker, &rel_prefix, rest),
         "show" => read::handle_show(&marker, rest),
         "cat-file" => read::handle_cat_file(&marker, rest),
-        "ls-tree" => read::handle_ls_tree(&marker, rest),
+        "ls-tree" => read::handle_ls_tree(&marker, &rel_prefix, rest),
         "merge-base" => read::handle_merge_base(&marker, rest),
         "rev-list" => read::handle_rev_list(&marker, rest),
         "check-ignore" => read::handle_check_ignore(&marker, &rel_prefix, rest),
         "symbolic-ref" => read::handle_symbolic_ref(&marker, rest),
         "branch" => read::handle_branch(&marker, rest, allow_writes),
-        "show-ref" => read::handle_show_ref(&marker),
+        "show-ref" => read::handle_show_ref(&marker, rest),
         "for-each-ref" => read::handle_for_each_ref(&marker, rest),
         "tag" => read::handle_tag(&marker, rest, allow_writes),
         "describe" => read::handle_describe(&marker, rest),
@@ -347,16 +362,12 @@ pub fn run_git_shim(args: &[String]) -> ! {
             "commit",
             "use `giv commit -m \"...\"` (or harness submit_work) so changes get a stable ChangeId and 0 loose objects",
         ),
-        "checkout" | "switch" => block_write(
-            sub,
-            "use `giv sync <target>` or create a separate workspace/snapshot via `giv`",
-        ),
-        "restore" => block_write("restore", "use `giv restore` in a human workspace or `giv sync --mode reset`"),
-        "reset" => block_write("reset", "use `giv sync --mode reset <target>`"),
-        "rebase" | "cherry-pick" | "merge" | "revert" => block_write(
-            sub,
-            "use `giv sync` / `giv land` (in-process 3-way merge in givd)",
-        ),
+        "checkout" | "switch" => block_write(sub, "workspace synchronization is managed by the workflow"),
+        "restore" => block_write("restore", "use `giv restore` in a human workspace"),
+        "reset" => block_write("reset", "ask the workflow to reset this workspace"),
+        "rebase" | "cherry-pick" | "merge" | "revert" => {
+            block_write(sub, "submit via the workflow for rebase and landing")
+        }
         "push" | "pull" | "fetch" => block_write(
             sub,
             "Git sync is managed by givd (`giv import-git` / `giv export-git`); workers do not push directly",
@@ -394,7 +405,11 @@ pub(super) fn call(marker: &WorkspaceMarker, mut req: Value) -> Result<Value, St
             obj.insert("token".into(), Value::String(tok.clone()));
         }
     }
-    rpc_call(Path::new(&marker.socket), &req).map_err(|e| e.to_string())
+    let answer = rpc_call(Path::new(&marker.socket), &req).map_err(|e| e.to_string())?;
+    if req["git_paths"] == true && answer["git_paths"] != true {
+        return Err("givd lacks Git query support. Upgrade the daemon together with the shim".into());
+    }
+    Ok(answer)
 }
 
 pub(super) fn strip_pathspec_magic(p: &str) -> &str {

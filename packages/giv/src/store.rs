@@ -155,6 +155,7 @@ pub struct Tree {
     pub entries: Vec<TreeEntry>,
     /// Indices into `entries`, sorted by raw name for O(log N) lookup.
     by_name: Vec<u32>,
+    pub subdirs: u32,
 }
 
 impl Tree {
@@ -162,7 +163,12 @@ impl Tree {
         entries.sort_by(|a, b| git_tree_cmp(&a.name, a.kind == EntryKind::Dir, &b.name, b.kind == EntryKind::Dir));
         let mut by_name: Vec<u32> = (0..entries.len() as u32).collect();
         by_name.sort_by(|&a, &b| entries[a as usize].name.cmp(&entries[b as usize].name));
-        Tree { entries, by_name }
+        let subdirs = entries.iter().filter(|e| e.kind.is_dir()).count() as u32;
+        Tree {
+            entries,
+            by_name,
+            subdirs,
+        }
     }
 
     pub fn get(&self, name: &[u8]) -> Option<&TreeEntry> {

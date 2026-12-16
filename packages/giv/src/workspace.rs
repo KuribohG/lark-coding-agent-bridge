@@ -1277,6 +1277,9 @@ pub struct ConflictEntry {
     pub base: Option<Oid>,
     pub ours: Option<Oid>,
     pub theirs: Option<Oid>,
+    /// Git modes for base, ours and theirs. Older conflict records lack these.
+    #[serde(default)]
+    pub modes: [Option<u32>; 3],
 }
 
 impl ConflictEntry {

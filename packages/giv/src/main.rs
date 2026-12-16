@@ -21,6 +21,7 @@ mod merge;
 mod meta;
 mod oid;
 mod path_index;
+mod pathspec;
 mod sandbox;
 #[cfg(unix)]
 mod setbase;

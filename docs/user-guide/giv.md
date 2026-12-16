@@ -228,6 +228,14 @@ await configureLanding({ key: 'land', tap: { stage: 'presubmit', precheck: true 
 
 ---
 
+### 成员提交与构建
+
+成员用 `mv` 移动文件，检查 `giv status` 和 `giv diff` 后直接执行 `giv commit -m "说明"`。提交会自动暂存。成员套接字禁止单独的 `giv add` 和 `giv sync`，同步由工作流处理。连接超时或中断时，重连后先检查 HEAD、最近一条提交和工作区状态，确认上一次未成功再重试。
+
+成员的 HEAD 独立推进，`main` 仍指向导入基线。新版工作流向成员提供 `GIV_WORKSPACE_BASE`，配置落地后还提供 `GIV_LANDING_REF`。预检和列车命令可用 `git merge-base HEAD "$GIV_LANDING_BASE"` 取得本次检查的比较起点。首次落地前结果引用可能尚未创建，基线解析失败时应停止检查并报错。升级时请配套更新 shim 和守护进程。
+
+同一挂载的所有成员共享内核写回队列。每个成员在独占的 `TMPDIR` 下用 `cmake -S . -B "$TMPDIR/build" -G Ninja` 构建。共享临时目录时要再按工作区分目录。大量并发首建可选用[编译缓存启动器](../../packages/giv/README.md#many-builds-on-one-mount)。查看 `giv ctl --control SOCKET stat` 中的 `fuse_io` 可以区分工作区锁等待、打开文件和后端写入或同步的耗时。内核在请求到达守护进程之前的等待需要另行观测。
+
 ## 九、存储维护与常见问题
 
 ```bash

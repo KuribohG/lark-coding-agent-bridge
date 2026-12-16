@@ -196,7 +196,7 @@ async function waitForDaemon(child: ChildProcess, control: string, logPath: stri
   throw new Error(`giv could not serve ${mount} (${why}): ${said || 'it logged nothing'}. It needs fusermount3 (package fuse3) on PATH.`);
 }
 
-const daemonEnv = (): NodeJS.ProcessEnv => ({ ...Object.fromEntries(['PATH', 'HOME', 'USER', 'LOGNAME', 'TMPDIR', 'LANG', 'LC_ALL', 'XDG_CONFIG_HOME', 'GIV_REAL_GIT', 'GIV_LATE_TIMES']
+const daemonEnv = (): NodeJS.ProcessEnv => ({ ...Object.fromEntries(['PATH', 'HOME', 'USER', 'LOGNAME', 'TMPDIR', 'LANG', 'LC_ALL', 'XDG_CONFIG_HOME', 'GIV_REAL_GIT', 'GIV_LATE_TIMES', 'GIV_WRITEBACK', 'GIV_MAX_BACKGROUND']
   .flatMap(name => process.env[name] === undefined ? [] : [[name, process.env[name]]])), RUST_BACKTRACE: '1' });
 
 const INTERNAL_TAP_WS_PREFIXES = ['tap-build-', 'exec-', 'tapaux-'];
@@ -518,12 +518,14 @@ export class GivMounts {
   }
 
   /** Takes an instant snapshot of `ws` and builds the check environment (`GIV_REPO`, `GIV_SNAPSHOT_ID`, `GIV_TREE_OID`, `GIV_COMMIT_OID` + git shim PATH). */
-  async checkEnvFor(ws: GivOwner, signal: AbortSignal, label: string): Promise<{ env: Record<string, string>; snapshotId: string; repoPath: string; baseCommit: string; treeOid: string }> {
+  async checkEnvFor(ws: GivOwner, signal: AbortSignal, label: string, landing?: { ref: string; base: string }): Promise<{ env: Record<string, string>; snapshotId: string; repoPath: string; baseCommit: string; treeOid: string }> {
     const snap = await this.snapshot(ws, signal, label);
     return {
       ...snap,
       env: {
         ...this.workerEnv(),
+        // The private ref may not exist yet during the first precheck.
+        ...(landing ? { GIV_LANDING_REF: landing.ref, GIV_LANDING_BASE: landing.base } : {}),
         GIV_REPO: snap.repoPath,
         GIV_SNAPSHOT_ID: snap.snapshotId,
         GIV_TREE_OID: snap.treeOid,

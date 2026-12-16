@@ -154,19 +154,29 @@ pub(crate) fn op_ls_files(shared: &Shared, req: &Value) -> io::Result<Value> {
         .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
 
-    let matches_prefix = |p: &str| {
-        prefixes.is_empty()
-            || prefixes.iter().any(|pref| {
-                let stripped = if let Some(rest) = pref.strip_prefix(":(") {
-                    rest.split_once(')').map(|(_, t)| t).unwrap_or(pref.as_str())
-                } else {
-                    pref.strip_prefix(":/").unwrap_or(pref.as_str())
-                };
-                let clean = stripped.trim_end_matches('/');
-                clean.is_empty() || clean == "." || p == clean || p.starts_with(&format!("{clean}/"))
-            })
-    };
-
+    let filters = crate::pathspec::Paths::query(&prefixes, flag(req, "git_paths"))?;
+    let matches_prefix = |p: &str| filters.matches(p);
+    let stage = flag(req, "stage");
+    let mut stages = BTreeMap::new();
+    if flag(req, "unmerged") || stage {
+        let mut files = Vec::new();
+        let mut rows = Vec::new();
+        for c in ws.list_conflicts().into_iter().filter(|c| matches_prefix(&c.path)) {
+            for (i, oid) in [c.base, c.ours, c.theirs].into_iter().enumerate() {
+                if let Some(oid) = oid {
+                    files.push(c.path.clone());
+                    let mode = c.modes[i].ok_or_else(|| bad("unavailable file mode in saved conflict"))?;
+                    rows.push(format!("{mode:06o} {oid} {}", i + 1));
+                }
+            }
+        }
+        if flag(req, "unmerged") {
+            return Ok(json!({"files":files,"conflict_stages":rows}));
+        }
+        if !files.is_empty() {
+            return Err(bad("use ls-files -u to inspect unresolved stages"));
+        }
+    }
     let mut out_set: BTreeSet<String> = BTreeSet::new();
     if cached {
         let (root, sparse) = {
@@ -181,7 +191,7 @@ pub(crate) fn op_ls_files(shared: &Shared, req: &Value) -> io::Result<Value> {
         };
         let mut raw_files = Vec::new();
         shared.store.list_files(&root, b"", &mut raw_files)?;
-        for (p, _) in raw_files {
+        for (p, entry) in raw_files {
             if sparse.as_ref().is_some_and(|sp| !sp.allows_path(&p, false)) {
                 continue;
             }
@@ -192,6 +202,9 @@ pub(crate) fn op_ls_files(shared: &Shared, req: &Value) -> io::Result<Value> {
                 }
             }
             if matches_prefix(&s) {
+                if stage {
+                    stages.insert(s.clone(), format!("{:06o} {} 0", entry.kind.git_mode(), entry.oid));
+                }
                 out_set.insert(s);
             }
         }
@@ -201,13 +214,16 @@ pub(crate) fn op_ls_files(shared: &Shared, req: &Value) -> io::Result<Value> {
                 crate::workspace::StagedEntry::Delete => {
                     out_set.remove(p);
                 }
-                crate::workspace::StagedEntry::Set { .. } => {
+                crate::workspace::StagedEntry::Set { oid, .. } => {
                     if let Some(ref rules) = ig {
                         if !rules.is_ignored(p, false) {
                             continue;
                         }
                     }
                     if matches_prefix(p) {
+                        if stage {
+                            stages.insert(p.clone(), format!("{:06o} {oid} 0", se.kind().unwrap().git_mode()));
+                        }
                         out_set.insert(p.clone());
                     }
                 }
@@ -233,7 +249,7 @@ pub(crate) fn op_ls_files(shared: &Shared, req: &Value) -> io::Result<Value> {
         }
     }
     let files: Vec<String> = out_set.into_iter().collect();
-    Ok(json!({ "files": files }))
+    Ok(json!({ "files": files, "stages": stages }))
 }
 
 /// Resolves a diff endpoint spec to a tree OID and whether it came from a workspace snapshot:
@@ -294,14 +310,13 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
         .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
 
-    let matches_path = |p: &str| {
-        paths_filter.is_empty()
-            || paths_filter.iter().any(|pref| {
-                let c = pref.trim_end_matches('/');
-                c.is_empty() || c == "." || p == c || p.starts_with(&format!("{c}/"))
-            })
-    };
-
+    let filters = crate::pathspec::Paths::query(&paths_filter, flag(req, "git_paths"))?;
+    let matches_path = |p: &str| filters.matches(p);
+    let filter = opt_str(req, "diff_filter").unwrap_or("");
+    if filter.chars().any(|c| !"ACDMRTUXBacdmrtuxb".contains(c)) {
+        return Err(bad("invalid --diff-filter"));
+    }
+    let context = req["context"].as_u64().unwrap_or(3).min(1_000_000) as usize;
     // Case 1: tree-to-tree diff (`rev_a` vs `rev_b`, supporting commits, refs, snapshots, `@~N`, and raw trees).
     if let (Some(a), Some(b)) = (rev_a, rev_b) {
         let (tree_a, _) = resolve_tree_spec(shared, ws_name, a, allow_at_snap)?;
@@ -310,7 +325,15 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
             .into_iter()
             .filter(|e| matches_path(&e.path))
             .collect();
-        return format_diff_response(&shared.store, &entries, None, mode);
+        return git_diff_response(
+            &shared.store,
+            entries,
+            None,
+            mode,
+            filter,
+            flag(req, "renames"),
+            context,
+        );
     }
 
     // Case 2: working tree vs index / `rev_a`, or staged index vs `rev_a` (default HEAD).
@@ -497,7 +520,28 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
         override_new.insert(path, new_bytes);
     }
 
-    format_diff_response(&shared.store, &diff_entries, Some(&override_new), mode)
+    if filter.contains('U') {
+        for conflict in ws.list_conflicts().into_iter().filter(|c| matches_path(&c.path)) {
+            diff_entries.retain(|e| e.path != conflict.path);
+            diff_entries.push(merge::TreeDiffEntry {
+                path: conflict.path,
+                status: "U".into(),
+                old_mode: None,
+                new_mode: None,
+                old_oid: None,
+                new_oid: None,
+            });
+        }
+    }
+    git_diff_response(
+        &shared.store,
+        diff_entries,
+        Some(&override_new),
+        mode,
+        filter,
+        flag(req, "renames"),
+        context,
+    )
 }
 
 fn format_diff_summary_line(n: usize, tot_ins: usize, tot_del: usize) -> String {
@@ -578,19 +622,84 @@ pub(crate) fn format_diff_response(
     override_new: Option<&HashMap<String, Option<Vec<u8>>>>,
     mode: &str,
 ) -> io::Result<Value> {
+    render_diff(store, entries, override_new, mode, 3, &HashMap::new())
+}
+
+fn status_matches(filter: &str, status: &str) -> bool {
+    let kind = status.as_bytes()[0] as char;
+    (!filter.chars().any(|c| c.is_ascii_uppercase()) || filter.contains(kind))
+        && !filter.contains(kind.to_ascii_lowercase())
+}
+
+fn git_diff_response(
+    store: &ObjectStore,
+    mut entries: Vec<merge::TreeDiffEntry>,
+    overrides: Option<&HashMap<String, Option<Vec<u8>>>>,
+    mode: &str,
+    filter: &str,
+    renames: bool,
+    context: usize,
+) -> io::Result<Value> {
+    let mut moves = HashMap::new();
+    if renames && matches!(mode, "summary" | "name_only" | "name_status") {
+        let mut removed = HashSet::new();
+        for r in merge::detect_renames(store, &entries, 50)? {
+            removed.insert(r.old_path.clone());
+            moves.insert(r.new_path.clone(), r);
+        }
+        entries.retain(|e| !removed.contains(&e.path));
+        for e in &mut entries {
+            if let Some(r) = moves.get(&e.path) {
+                e.status = format!("R{:03}", r.score);
+            }
+        }
+    }
+    if !filter.is_empty() {
+        entries.retain(|e| status_matches(filter, &e.status));
+    }
+    render_diff(store, &entries, overrides, mode, context, &moves)
+}
+
+fn render_diff(
+    store: &ObjectStore,
+    entries: &[merge::TreeDiffEntry],
+    override_new: Option<&HashMap<String, Option<Vec<u8>>>>,
+    mode: &str,
+    context: usize,
+    moves: &HashMap<String, merge::DetectedRename>,
+) -> io::Result<Value> {
     let mut text = String::new();
     let mut items = Vec::with_capacity(entries.len());
     let mut stat_rows: Vec<(String, usize, usize)> = Vec::new();
 
     for e in entries {
-        items.push(json!({ "status": e.status, "path": e.path }));
+        let rename = moves.get(&e.path);
+        items.push(json!({ "status": e.status, "path": e.path,"old_path":rename.map(|r|&r.old_path) }));
         match mode {
             "name_only" => {
                 text.push_str(&e.path);
                 text.push('\n');
             }
             "name_status" => {
-                text.push_str(&format!("{}\t{}\n", e.status, e.path));
+                if let Some(r) = rename {
+                    text.push_str(&format!("{}\t{}\t{}\n", e.status, r.old_path, e.path));
+                } else {
+                    text.push_str(&format!("{}\t{}\n", e.status, e.path));
+                }
+            }
+            "summary" => {
+                if let Some(r) = rename {
+                    text.push_str(&format!(" rename {} => {} ({}%)\n", r.old_path, e.path, r.score));
+                } else {
+                    match (e.old_mode, e.new_mode) {
+                        (None, Some(m)) => text.push_str(&format!(" create mode {m:06o} {}\n", e.path)),
+                        (Some(m), None) => text.push_str(&format!(" delete mode {m:06o} {}\n", e.path)),
+                        (Some(a), Some(b)) if a != b => {
+                            text.push_str(&format!(" mode change {a:06o} => {b:06o} {}\n", e.path))
+                        }
+                        _ => (),
+                    }
+                }
             }
             "stat" | "shortstat" | "numstat" => {
                 let old_b = match e.old_oid {
@@ -631,13 +740,22 @@ pub(crate) fn format_diff_response(
                         None => None,
                     }
                 };
+                if mode == "check" {
+                    merge::check_added_lines(
+                        &mut text,
+                        &e.path,
+                        old_b.as_deref().unwrap_or_default(),
+                        new_b.as_deref().unwrap_or_default(),
+                    );
+                    continue;
+                }
                 text.push_str(&merge::unified_diff_with_modes(
                     &e.path,
                     old_b.as_deref(),
                     new_b.as_deref(),
                     e.old_mode,
                     e.new_mode,
-                    3,
+                    context,
                 ));
             }
         }
@@ -757,8 +875,13 @@ pub(crate) fn op_log(shared: &Shared, req: &Value) -> io::Result<Value> {
         None => None,
     };
 
+    let filters = crate::pathspec::Paths::query(&path_filters, flag(req, "git_paths"))?;
+    let indexable = path_filters
+        .iter()
+        .all(|p| !p.is_empty() && !p.contains([':', '*', '?', '[']));
     // Fast path via persistent path-inverted history index when filtering by paths (with optional --follow).
-    if !path_filters.is_empty()
+    if indexable
+        && !path_filters.is_empty()
         && diff_filter.is_none()
         && symmetric_other.is_none()
         && !reverse
@@ -769,7 +892,7 @@ pub(crate) fn op_log(shared: &Shared, req: &Value) -> io::Result<Value> {
         } else {
             limit.saturating_add(skip)
         };
-        let max_walk = (fetch_cap * 50).max(20_000);
+        let max_walk = fetch_cap.saturating_mul(50).max(20_000);
         let hits = shared.path_index.query_commits_for_paths(
             &shared.store,
             &tip,
@@ -880,7 +1003,10 @@ pub(crate) fn op_log(shared: &Shared, req: &Value) -> io::Result<Value> {
     let mut skipped = 0usize;
     for oid in oids {
         // Skip untouched commits via path index even when `diff_filter` is also active.
-        if !path_filters.is_empty() && shared.path_index.commit_matches_paths(&oid, &path_filters) == Some(false) {
+        if indexable
+            && !path_filters.is_empty()
+            && shared.path_index.commit_matches_paths(&oid, &path_filters) == Some(false)
+        {
             continue;
         }
         let c = shared.store.read_commit(&oid)?;
@@ -897,12 +1023,8 @@ pub(crate) fn op_log(shared: &Shared, req: &Value) -> io::Result<Value> {
             let matched: Vec<_> = diff
                 .into_iter()
                 .filter(|d| {
-                    let df_ok = diff_filter.is_none_or(|f| f.contains(&d.status));
-                    let p_ok = path_filters.is_empty()
-                        || path_filters.iter().any(|pf| {
-                            let clean = pf.trim_end_matches('/');
-                            d.path == clean || d.path.starts_with(&format!("{clean}/"))
-                        });
+                    let df_ok = diff_filter.is_none_or(|f| status_matches(f, &d.status));
+                    let p_ok = filters.matches(&d.path);
                     df_ok && p_ok
                 })
                 .collect();
@@ -1018,12 +1140,20 @@ pub(crate) fn op_cat_file(shared: &Shared, req: &Value) -> io::Result<Value> {
     let include_data = flag(req, "data");
     let oid = if let Some((rev, path)) = spec.split_once(':') {
         let base = resolve_rev_spec(shared, ws_name, if rev.is_empty() { "HEAD" } else { rev })?;
-        let tree = shared.store.commit_tree(&base)?;
-        shared
-            .store
-            .lookup_path(&tree, path.trim_start_matches('/').as_bytes())?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("path not found: {spec}")))?
-            .oid
+        let tree = if shared.store.object_header(&base)?.0 == ObjKind::Tree {
+            base
+        } else {
+            shared.store.commit_tree(&base)?
+        };
+        if path.is_empty() {
+            tree
+        } else {
+            shared
+                .store
+                .lookup_path(&tree, path.trim_start_matches('/').as_bytes())?
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("path not found: {spec}")))?
+                .oid
+        }
     } else {
         resolve_rev_spec(shared, ws_name, spec)?
     };
@@ -1141,7 +1271,28 @@ pub(crate) fn op_rev_list(shared: &Shared, req: &Value) -> io::Result<Value> {
         Some(s) => Some(resolve_rev_spec(shared, ws_name, s)?),
         None => None,
     };
-    let list = merge::rev_walk(&shared.store, &tip, stop_oid.as_ref(), limit)?;
+    let merges = flag(req, "merges");
+    let no_merges = flag(req, "no_merges");
+    let mut list = merge::rev_walk(
+        &shared.store,
+        &tip,
+        stop_oid.as_ref(),
+        if merges || no_merges { usize::MAX } else { limit },
+    )?;
+    if merges || no_merges {
+        let mut selected = Vec::new();
+        for oid in list {
+            let merge = shared.store.read_commit(&oid)?.parents.len() > 1;
+            if (!merges || merge) && (!no_merges || !merge) {
+                selected.push(oid);
+            }
+            if selected.len() >= limit {
+                break;
+            }
+        }
+        selected.truncate(limit);
+        list = selected;
+    }
     if flag(req, "count_only") {
         Ok(json!({ "count": list.len() }))
     } else {
@@ -1209,6 +1360,7 @@ pub(crate) fn op_stat(shared: &Shared, is_worker: bool) -> io::Result<Value> {
             "last_gc_at": shared.last_gc_at.load(Ordering::Relaxed),
             "rss_trims": shared.rss_trims.load(Ordering::Relaxed),
         },
+        "fuse_io": { "write": shared.write_times.snapshot(), "fsync": shared.fsync_times.snapshot() },
         "fuse_requests": {
             "lookup": shared.requests[0].load(Ordering::Relaxed),
             "attr": shared.requests[1].load(Ordering::Relaxed),

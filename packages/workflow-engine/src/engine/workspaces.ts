@@ -485,7 +485,10 @@ export class WorkflowWorkspaces {
 
   /** Environment overlay for worker processes running inside `ws` (e.g. giv's read-only `git` shim on PATH). */
   workerEnv(ws: WorkspaceBinding): Record<string, string> | undefined {
-    return ws.isolation === 'giv' ? this.givMounts.workerEnv() : undefined;
+    if (ws.isolation !== 'giv') return undefined;
+    const landing = this.landing(ws.workflowId);
+    return { ...this.givMounts.workerEnv(), GIV_WORKSPACE_BASE: ws.baseCommit,
+      ...(landing ? { GIV_LANDING_REF: landing.targetRef } : {}) };
   }
 
   /** The checkout a worktree was made from and how it is kept apart from it, as the options that make another like it. */
@@ -1141,7 +1144,11 @@ export class WorkflowWorkspaces {
   /** Keeps `targetRef` mirrored inside `givd` whenever the workflow has a giv mount for `ws`'s repository. */
   private async syncGivTargetRef(ws: Pick<WorkspaceBinding, 'workflowId' | 'commonDir'>, targetRef: string, head: string, signal: AbortSignal): Promise<void> {
     if (this.closed || !await this.givMounts.used(ws)) return;
-    await this.givMounts.setRef(this.trainOwner(ws), targetRef, head, signal).catch(() => undefined);
+    // The source ref may already have advanced. A failed mirror must be
+    // visible without reporting the successful landing as a failed write.
+    await this.givMounts.setRef(this.trainOwner(ws), targetRef, head, signal).catch(() => {
+      if (!signal.aborted) process.emitWarning(`giv could not mirror ${targetRef} at ${head}. Use the pinned landing base for checks.`);
+    });
   }
 
   /** Removes a workspace that is not a plain worktree, with everything in it. */
@@ -1507,7 +1514,7 @@ export class WorkflowWorkspaces {
     const runTapPrecheck = Boolean(landing.tap && landing.tap.precheck !== false);
     if (landing.precheck?.length || runTapPrecheck) {
       if (at !== head) { await this.reset(ws, head, signal); at = head; }
-      const givSnap = ws.isolation === 'giv' ? await this.givMounts.checkEnvFor(ws, signal, 'precheck') : undefined;
+      const givSnap = ws.isolation === 'giv' ? await this.givMounts.checkEnvFor(ws, signal, 'precheck', { ref: targetRef, base: targetCommit }) : undefined;
       const precheckBegan = Date.now();
       const rawResults: WorkspaceChecks['commands'] = [];
       let expectedCommands = 0;
@@ -2153,7 +2160,7 @@ export class WorkflowWorkspaces {
     const commands = [...landing.precheck ?? [], ...landing.commands];
     const trainIsGiv = this.trainGiv(ws);
     if (landing.tap) this.requireGivForTap(ws, 'Landing tap checks');
-    const givSnap = trainIsGiv ? await this.givMounts.checkEnvFor(this.trainOwner(ws), signal, 'vet') : undefined;
+    const givSnap = trainIsGiv ? await this.givMounts.checkEnvFor(this.trainOwner(ws), signal, 'vet', { ref: targetRef, base: known.head }) : undefined;
     const results: WorkspaceChecks['commands'] = [];
     let expectedCommands = 0;
     if (landing.tap && givSnap) {
@@ -2281,7 +2288,7 @@ export class WorkflowWorkspaces {
         // Commits no worktree prechecked pass the precheck here.
         const checks = landing.precheck && stack.slice(0, count).some(candidate => candidate.unchecked) ? [...landing.precheck, ...landing.commands] : landing.commands;
         if (landing.tap) this.requireGivForTap(ws, 'Landing tap checks');
-        const givSnap = trainIsGiv ? await this.givTrainCall(() => this.givMounts.checkEnvFor(this.trainOwner(ws), signal, 'train')) : undefined;
+        const givSnap = trainIsGiv ? await this.givTrainCall(() => this.givMounts.checkEnvFor(this.trainOwner(ws), signal, 'train', { ref: targetRef, base: start })) : undefined;
         const runSignal = AbortSignal.any([signal, run.stop.signal]);
         const rawResults: WorkspaceChecks['commands'] = [];
         let expectedCommands = 0;
@@ -2817,7 +2824,7 @@ export class WorkflowWorkspaces {
     const path = await this.trainWorktree(ws, signal);
     await this.park(ws, path, head, signal);
     const trainIsGiv = this.trainGiv(ws);
-    const givSnap = trainIsGiv ? await this.givMounts.checkEnvFor(this.trainOwner(ws), signal, 'try') : undefined;
+    const givSnap = trainIsGiv ? await this.givMounts.checkEnvFor(this.trainOwner(ws), signal, 'try', { ref: targetRef, base: head }) : undefined;
     const rawResults: WorkspaceChecks['commands'] = [];
     let expectedCommands = 0;
     if (tap && givSnap) {

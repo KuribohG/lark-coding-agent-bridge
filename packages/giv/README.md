@@ -124,6 +124,30 @@ Environment overrides for human daemon paths:
 - Enabled in workflow scripts via `createWorkspace({ key, isolation: "giv", ... })`, `snapshotWorkspace({ key, workspace, label? })` + `createWorkspace({ key, snapshot })`, or `staff_swarm({ workspace: { isolation: "giv" }, ... })`.
 - `packages/workflow-engine/src/engine/workspace-giv.ts` (`GivMounts`) manages per-repository `giv` FUSE mounts, separated `--control` / `--worker-control` sockets, automatic background GC/TTL maintenance, Landlock `worker_sandbox` allowlisting of only `worker.sock`, independent `workflow.giv_repo_directory`, crash auto-restart, worker `PATH` shim injection, fully in-process `givd` landing trains (0 loose objects in source `.git`), and automatic `GIV_REPO`/`GIV_SNAPSHOT_ID`/`GIV_TREE_OID` injection + lock-free observation recording.
 
+### Agent commits and history checks
+
+Run `giv status`, review `giv diff`, then run `giv commit -m "message"`. This stages edits automatically. Worker sockets deny separate staging and synchronization. After a timeout or reconnect, inspect `git rev-parse HEAD`, `git log -1` and `giv status` before retrying a commit. A denied operation requires a different command.
+
+A worker's detached HEAD advances independently of `main`. The workflow supplies `GIV_WORKSPACE_BASE` to workers and `GIV_LANDING_REF` when landing is configured. Precheck and train commands get a pinned `GIV_LANDING_BASE` even before the first result ref exists. Use the merge base with that commit for change checks. Treat an unresolved baseline as an error. The shim and daemon should be upgraded together. The shim rejects responses from older daemons for queries that require Git path filtering.
+
+Object queries include `ls-tree -rlz`, `cat-file blob`, `--batch`, `--batch-check` (objectname, objecttype, objectsize), and `rev-parse REV:path`. Batch consumers should verify each header, payload length, delimiter, record count and exit status. Missing objects have an explicit `missing` record. The shim implements a subset of Git. In particular, `rev-parse --git-path` returns workspace-local virtual paths for HEAD and operation-marker probes.
+
+### Many builds on one mount
+
+Each workspace needs a private build directory on a writable filesystem outside the mount. With a worker-specific TMPDIR, use `cmake -S . -B "$TMPDIR/build" -G Ninja`. On incremental builds let Ninja check its CMake inputs and configured globs. Avoid recursive timestamp scans over the whole mount.
+
+For Linux builds that can use relative source paths, the optional [ccache launcher](contrib/giv-ccache.sh) coalesces simultaneous cold compiles. Set a shared, trusted `CCACHE_DIR` on a filesystem supporting flock. Configure the launcher once, with no other compiler wrapper:
+
+```bash
+cmake -S . -B "$TMPDIR/build" -G Ninja \
+  "-DCMAKE_CXX_COMPILER_LAUNCHER=/path/to/giv-ccache.sh;$PWD;ccache"
+cmake --build "$TMPDIR/build" -j 4
+```
+
+It uses a local `.giv-src` symlink, which affects source spellings in diagnostics, depfiles and `__FILE__`. Identical basenames share a lock. Each invocation still checks its own inputs through ccache. Build outputs stay private. Run `bash tests/ccache.sh` to verify reuse and header invalidation.
+
+`giv ctl --control SOCKET stat` exposes cumulative `fuse_io.write` and `fuse_io.fsync` for operations reaching the upper file. Compare successive samples of calls, successful write bytes, workspace entry/gate wait, file resolution and backend time (nanoseconds). `max_ns` is the maximum total callback time and `ge_100ms` counts slow operations. Kernel dirty throttling, queueing before callback dispatch and the writeback drain before FSYNC are outside these timers. One shared connection serves all workspaces. For controlled comparisons, set `GIV_WRITEBACK=0` or `GIV_MAX_BACKGROUND` (2–1024, default 16, congestion at three quarters) before starting a separate daemon. Keep fsync enabled.
+
 ## Build & Verify
 
 ```bash

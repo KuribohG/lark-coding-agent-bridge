@@ -2000,6 +2000,57 @@ fn myers_matches(a: &[&[u8]], b: &[&[u8]]) -> Vec<(usize, usize)> {
     matches
 }
 
+/// Check only introduced lines, using the same alignment as the patch renderer.
+pub fn check_added_lines(out: &mut String, path: &str, old: &[u8], new: &[u8]) {
+    if is_binary(old) || is_binary(new) {
+        return;
+    }
+    let a = split_lines(old);
+    let b = split_lines(new);
+    let mut next = 0;
+    for (_, idx) in diff_matches(&a, &b)
+        .into_iter()
+        .chain(std::iter::once((a.len(), b.len())))
+    {
+        for i in next..idx {
+            let line = b[i].strip_suffix(b"\n").unwrap_or(b[i]);
+            let indent = line.iter().take_while(|x| matches!(x, b' ' | b'\t')).count();
+            let mut problems = Vec::new();
+            if [b"<<<<<<<", b"=======", b">>>>>>>", b"|||||||"]
+                .iter()
+                .any(|m| line.starts_with(*m))
+            {
+                problems.push("leftover conflict marker");
+            }
+            if line.last().is_some_and(u8::is_ascii_whitespace) {
+                problems.push("trailing whitespace");
+            }
+            if line[..indent].windows(2).any(|pair| pair == b" \t") {
+                problems.push("space before tab in indent");
+            }
+            if !problems.is_empty() {
+                out.push_str(&format!(
+                    "{path}:{}: {}.\n+{}\n",
+                    i + 1,
+                    problems.join(", "),
+                    String::from_utf8_lossy(line)
+                ));
+            }
+        }
+        next = idx + 1;
+    }
+    let blank = |lines: &[&[u8]]| {
+        lines
+            .iter()
+            .rev()
+            .take_while(|l| l.iter().all(u8::is_ascii_whitespace))
+            .count()
+    };
+    if blank(&b) > blank(&a) {
+        out.push_str(&format!("{path}:{}: new blank line at EOF.\n", b.len() - blank(&b) + 1));
+    }
+}
+
 fn diff_hunks<'a>(base: &[&'a [u8]], other: &[&'a [u8]]) -> Vec<EditHunk<'a>> {
     let matches = diff_matches(base, other);
     let mut hunks = Vec::new();

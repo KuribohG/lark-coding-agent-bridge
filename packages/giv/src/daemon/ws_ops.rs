@@ -193,6 +193,7 @@ fn materialize_merge_conflict(
     theirs_label: &str,
 ) -> io::Result<(Option<OverlayOp>, ConflictEntry)> {
     let pb = c.path.as_bytes();
+    let modes = [c.base_kind, c.ours_kind, c.theirs_kind].map(|k| k.map(EntryKind::git_mode));
     let ours_is_dir = ours_tree
         .and_then(|t| shared.store.lookup_path(t, pb).ok().flatten())
         .is_some_and(|e| e.kind.is_dir());
@@ -200,6 +201,7 @@ fn materialize_merge_conflict(
         return Ok((
             None,
             ConflictEntry {
+                modes,
                 path: c.path.clone(),
                 reason: c.reason.clone(),
                 base: c.base,
@@ -228,6 +230,7 @@ fn materialize_merge_conflict(
             entry
         }
         None => ConflictEntry {
+            modes,
             path: c.path.clone(),
             reason: c.reason.clone(),
             base: c.base,
@@ -263,6 +266,11 @@ fn resolve_3way_path_to_overlay(
     theirs_label: &str,
 ) -> io::Result<(OverlayOp, Option<ConflictEntry>)> {
     let path_bytes = path.as_bytes().to_vec();
+    let modes = [
+        base.as_ref().map(|e| e.0.git_mode()),
+        ours.as_ref().map(|e| e.0.git_mode()),
+        theirs.as_ref().map(|e| e.0.git_mode()),
+    ];
     match (base, ours, theirs) {
         // Both sides deleted -> delete.
         (_, None, None) => Ok((OverlayOp::Delete { path: path_bytes }, None)),
@@ -270,6 +278,7 @@ fn resolve_3way_path_to_overlay(
         // Ours deleted, theirs modified -> modify/delete conflict (keep theirs bytes with conflict record).
         (Some((_, b_oid, _)), None, Some((t_kind, t_oid, t_bytes))) => {
             let ce = ConflictEntry {
+                modes,
                 path: path.to_string(),
                 reason: "modify/delete (deleted locally, modified remotely)".into(),
                 base: Some(b_oid),
@@ -293,6 +302,7 @@ fn resolve_3way_path_to_overlay(
                 None => Some(shared.store.write_blob(&o_bytes)?),
             };
             let ce = ConflictEntry {
+                modes,
                 path: path.to_string(),
                 reason: "modify/delete (modified locally, deleted remotely)".into(),
                 base: Some(b_oid),
@@ -349,6 +359,7 @@ fn resolve_3way_path_to_overlay(
                     None => Some(shared.store.write_blob(&o_bytes)?),
                 };
                 let ce = ConflictEntry {
+                    modes,
                     path: path.to_string(),
                     reason: "symlink conflict".into(),
                     base: b_oid,
@@ -377,6 +388,7 @@ fn resolve_3way_path_to_overlay(
                     None => Some(shared.store.write_blob(&o_bytes)?),
                 };
                 Some(ConflictEntry {
+                    modes,
                     path: path.to_string(),
                     reason: if b_oid.is_some() {
                         "content conflict".into()

@@ -173,6 +173,60 @@ assert_eq "$(git -C "$WS1" rev-list --count HEAD)" "1" "git rev-list --count"
 git -C "$WS1" check-ignore -q build/out.o || fail "git check-ignore"
 ok "git shim read-only commands match Git semantics"
 
+# Compare the wire formats byte-for-byte, including embedded NULs, binary
+# payloads and the missing-object record in the middle of a batch.
+"$GIV" ctl --control "$TMP/givd.sock" ws_create name=wire base=main >/dev/null
+WIRE="$TMP/mnt/wire"
+(
+  cd "$WIRE"
+  if "$GIV" add -A 2>"$TMP/add.err"; then fail "worker staging allowed"; fi
+  grep -q 'giv commit' "$TMP/add.err" || fail "missing self-staging hint"
+  printf 'raw\0bytes\n' > binary.dat
+  printf 'trailing \n' > added.txt
+  "$GIV" commit -m 'wire formats' >/dev/null
+  assert_eq "$(git rev-parse main)" "$SEED_HEAD" "agent commits leave main unchanged"
+  assert_eq "$(cat "$(git rev-parse --git-path HEAD)")" "$(git rev-parse HEAD)" "private virtual HEAD"
+  [[ ! -e "$(git rev-parse --git-path MERGE_HEAD)" ]] || fail "unexpected merge marker"
+  git show-ref --verify --quiet refs/heads/main || fail "main ref missing"
+  if git show-ref --verify --quiet refs/heads/no-such; then fail "nonexistent ref reported"; fi
+  assert_eq "$(git for-each-ref --format='%(refname)' 'refs/heads/m*')" "refs/heads/main" "ref glob"
+  assert_eq "$(git rev-list --count --merges HEAD)" "0" "no merges"
+  assert_eq "$(git rev-parse HEAD:binary.dat)" "$("$REAL_GIT" hash-object binary.dat)" "blob oid"
+  git cat-file blob HEAD:binary.dat | cmp - binary.dat
+  if git cat-file blob HEAD:missing > /dev/null 2>"$TMP/missing.err"; then fail "missing blob accepted"; fi
+  [[ -s "$TMP/missing.err" ]] || fail "missing blob not diagnosed"
+  printf 'HEAD:binary.dat\nHEAD:missing\nHEAD:README.md\n' > "$TMP/queries"
+  for path in binary.dat README.md; do
+    printf '%s blob %s\n' "$(git rev-parse "HEAD:$path")" "$(wc -c < "$path")"
+    cat "$path"
+    printf '\n'
+    if [[ "$path" == binary.dat ]]; then printf 'HEAD:missing missing\n'; fi
+  done > "$TMP/batch"
+  git cat-file --batch < "$TMP/queries" | cmp - "$TMP/batch"
+  git cat-file '--batch-check=%(objecttype) %(objectsize)' < "$TMP/queries" > "$TMP/check"
+  printf 'blob 10\nHEAD:missing missing\nblob 12\n' | cmp - "$TMP/check"
+  for args in 'ls-tree -rlz main -- src README.md' 'log -1 --format=%H%x00%ci%x00%cI%x00%aI main' 'cat-file -p main:src'; do
+    "$REAL_GIT" -C "$TMP/seed" $args > "$TMP/native"
+    git $args | cmp - "$TMP/native"
+  done
+  assert_eq "$(git diff --summary main HEAD -- added.txt)" " create mode 100644 added.txt" "added file summary"
+  assert_eq "$(git diff --name-only --diff-filter=A main HEAD -- '*.txt')" added.txt "filter by type and glob"
+  if git diff --check main HEAD > "$TMP/check"; then fail "trailing whitespace accepted"; else assert_eq "$?" 2 "diff --check"; fi
+  grep -q '^added.txt:1:' "$TMP/check" || fail "incorrect whitespace report"
+  printf 'edited\n' > README.md
+  assert_eq "$(git grep -o hello HEAD -- README.md)" "HEAD:README.md:hello" "grep historical tree"
+  if git grep -q edited HEAD -- README.md; then fail "historical grep read dirty files"; fi
+  if git diff --quiet -- '*.md'; then fail "glob missed edit"; fi
+  git diff --quiet -- . ':(exclude)README.md' || fail "excluded edit still visible"
+  if git ls-files --error-unmatch -- missing >/dev/null 2>&1; then fail "missing file accepted"; fi
+  if git log -1 --format=%Q >/dev/null 2>&1; then fail "unknown log format accepted"; fi
+  if git diff --unknown >/dev/null 2>&1; then fail "unknown option accepted"; fi
+  if git diff missing-ref -- README.md >/dev/null 2>&1; then fail "unknown revision accepted"; fi
+  python3 -S -c 'import os; f=open("io.tmp","wb"); f.write(b"test"); f.flush(); os.fsync(f.fileno()); f.close()'
+  "$GIV" ctl --control "$TMP/givd.sock" stat | python3 -S -c 'import sys,json; io=json.load(sys.stdin)["fuse_io"]; assert io["write"]["bytes"]>=4 and io["fsync"]["calls"]>=1, io'
+)
+ok "worker wire formats, history, path filters, diff checks and FUSE I/O stats"
+
 # Newly added dcz-critical read-only git shim commands: archive, count-objects, grep
 TAR_LIST="$(git -C "$WS1" archive --format=tar --prefix=pkg/ HEAD | tar -tf - | sort)"
 grep -qx 'pkg/README.md' <<<"$TAR_LIST" || fail "git archive missing pkg/README.md: $TAR_LIST"
@@ -727,6 +781,8 @@ set +e
 MERGE_RC=$?
 set -e
 [[ "$MERGE_RC" -ne 0 ]] || fail "conflicting merge must exit non-zero"
+(cd "$H_WS" && PATH="$H_SHIM:$PATH" GIV_REAL_GIT="$REAL_GIT" git ls-files -u -- shared.txt) >"$TMP/unmerged"
+assert_eq "$(grep -Ec '^100644 [[:xdigit:]]{40} [123][[:space:]]shared.txt$' "$TMP/unmerged")" 3 "conflict index stages"
 grep -q '^<<<<<<< HEAD$' "$H_WS/shared.txt" || fail "missing <<<<<<< conflict marker"
 grep -q '^>>>>>>> feat-x$' "$H_WS/shared.txt" || fail "missing >>>>>>> conflict marker"
 if (cd "$H_WS" && "$GIV" commit -m "should fail" >/dev/null 2>&1); then

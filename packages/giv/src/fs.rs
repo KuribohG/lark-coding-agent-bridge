@@ -31,7 +31,7 @@ use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const KEEP: Duration = Duration::from_secs(365 * 24 * 3600);
 const BRIEF: Duration = Duration::from_secs(1);
@@ -75,8 +75,75 @@ impl Table {
 type OpenMap = HashMap<u64, (Arc<File>, bool, u64)>;
 
 #[derive(Default)]
+struct OpenCache {
+    files: OpenMap,
+    // Avoid scanning the whole cache under the shared lock on every eviction.
+    by_age: BTreeMap<u64, u64>,
+    tick: u64,
+}
+
+impl OpenCache {
+    fn hit(&mut self, id: u64, write: bool) -> Option<Arc<File>> {
+        let (file, writable, used) = self.files.get_mut(&id)?;
+        if write && !*writable {
+            return None;
+        }
+        self.by_age.remove(used);
+        self.tick += 1;
+        *used = self.tick;
+        self.by_age.insert(*used, id);
+        Some(file.clone())
+    }
+
+    fn remove(&mut self, id: u64) -> Option<(Arc<File>, bool, u64)> {
+        let entry = self.files.remove(&id)?;
+        self.by_age.remove(&entry.2);
+        Some(entry)
+    }
+}
+
+#[derive(Default)]
+pub struct IoTimes {
+    calls: AtomicU64,
+    bytes: AtomicU64,
+    gate_ns: AtomicU64,
+    resolve_ns: AtomicU64,
+    backend_ns: AtomicU64,
+    max_ns: AtomicU64,
+    slow: AtomicU64,
+}
+
+impl IoTimes {
+    fn record(&self, start: Instant, entered: Instant, resolved: Instant, bytes: usize) {
+        let now = Instant::now();
+        let total = (now - start).as_nanos() as u64;
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.gate_ns
+            .fetch_add((entered - start).as_nanos() as u64, Ordering::Relaxed);
+        self.resolve_ns
+            .fetch_add((resolved - entered).as_nanos() as u64, Ordering::Relaxed);
+        self.backend_ns
+            .fetch_add((now - resolved).as_nanos() as u64, Ordering::Relaxed);
+        self.max_ns.fetch_max(total, Ordering::Relaxed);
+        if total >= 100_000_000 {
+            self.slow.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn snapshot(&self) -> serde_json::Value {
+        serde_json::json!({
+            "calls": self.calls.load(Ordering::Relaxed), "bytes": self.bytes.load(Ordering::Relaxed),
+            "gate_ns": self.gate_ns.load(Ordering::Relaxed), "resolve_ns": self.resolve_ns.load(Ordering::Relaxed),
+            "backend_ns": self.backend_ns.load(Ordering::Relaxed), "max_ns": self.max_ns.load(Ordering::Relaxed),
+            "ge_100ms": self.slow.load(Ordering::Relaxed)
+        })
+    }
+}
+
+#[derive(Default)]
 pub struct Files {
-    open: Mutex<(OpenMap, u64)>,
+    open: Mutex<OpenCache>,
     /// Serializes the rare read-only-file chmod/open/restore fallback so concurrent opens never race.
     chmod_lock: Mutex<()>,
 }
@@ -90,16 +157,8 @@ impl Files {
         dirty_mtime: &Mutex<HashSet<u64>>,
         path: impl FnOnce() -> PathBuf,
     ) -> io::Result<Arc<File>> {
-        {
-            let mut open = self.open.lock().unwrap();
-            open.1 += 1;
-            let tick = open.1;
-            if let Some((file, writable, used)) = open.0.get_mut(&id) {
-                if *writable || !write {
-                    *used = tick;
-                    return Ok(file.clone());
-                }
-            }
+        if let Some(file) = self.open.lock().unwrap().hit(id, write) {
+            return Ok(file);
         }
         let path = path();
         let (file, writable) = match OpenOptions::new()
@@ -145,16 +204,8 @@ impl Files {
         if !longpath::needs_dirfd(&ws.upper_dir, rel) {
             return self.get(id, write, late_times, dirty_mtime, || ws.real(rel));
         }
-        {
-            let mut open = self.open.lock().unwrap();
-            open.1 += 1;
-            let tick = open.1;
-            if let Some((file, writable, used)) = open.0.get_mut(&id) {
-                if *writable || !write {
-                    *used = tick;
-                    return Ok(file.clone());
-                }
-            }
+        if let Some(file) = self.open.lock().unwrap().hit(id, write) {
+            return Ok(file);
         }
         let ufd = ws.upper_raw_fd();
         let (file, writable) = match longpath::open_file(
@@ -206,19 +257,17 @@ impl Files {
         let file = Arc::new(file);
         let (replaced, evicted) = {
             let mut open = self.open.lock().unwrap();
-            open.1 += 1;
-            let tick = open.1;
-            let replaced = open.0.insert(id, (file.clone(), writable, tick));
-            let oldest = if open.0.len() > OPEN_FILES {
-                open.0
-                    .iter()
-                    .filter(|(&k, _)| k != id)
-                    .min_by_key(|(_, (_, _, u))| *u)
-                    .map(|(&k, _)| k)
+            let replaced = open.remove(id);
+            open.tick += 1;
+            let tick = open.tick;
+            open.files.insert(id, (file.clone(), writable, tick));
+            open.by_age.insert(tick, id);
+            let evicted = if open.files.len() > OPEN_FILES {
+                let oldest = *open.by_age.first_key_value().unwrap().1;
+                open.remove(oldest).map(|v| (oldest, v))
             } else {
                 None
             };
-            let evicted = oldest.and_then(|k| open.0.remove(&k).map(|v| (k, v)));
             (replaced, evicted)
         };
         if late_times {
@@ -233,11 +282,11 @@ impl Files {
     }
 
     pub fn close(&self, id: u64) {
-        let _closed = self.open.lock().unwrap().0.remove(&id);
+        let _closed = self.open.lock().unwrap().remove(id);
     }
 
     pub fn sync_if_open(&self, id: u64) {
-        let file = self.open.lock().unwrap().0.get(&id).map(|(f, _, _)| f.clone());
+        let file = self.open.lock().unwrap().files.get(&id).map(|(f, _, _)| f.clone());
         if let Some(f) = file {
             let _ = f.sync_all();
         }
@@ -246,13 +295,18 @@ impl Files {
     pub fn close_slot(&self, slot: u64) {
         let _closed: Vec<_> = {
             let mut open = self.open.lock().unwrap();
-            let ids: Vec<u64> = open.0.keys().copied().filter(|id| id >> HASH_BITS == slot).collect();
-            ids.into_iter().filter_map(|id| open.0.remove(&id)).collect()
+            let ids: Vec<u64> = open
+                .files
+                .keys()
+                .copied()
+                .filter(|id| id >> HASH_BITS == slot)
+                .collect();
+            ids.into_iter().filter_map(|id| open.remove(id)).collect()
         };
     }
 
     pub fn len(&self) -> usize {
-        self.open.lock().unwrap().0.len()
+        self.open.lock().unwrap().files.len()
     }
 }
 
@@ -279,6 +333,8 @@ pub struct Shared {
     pub paths: Arc<Paths>,
     pub listed: AtomicU64,
     pub requests: [AtomicU64; 6],
+    pub write_times: IoTimes,
+    pub fsync_times: IoTimes,
     /// Whether the state filesystem exhibits delayed mtime settling (e.g. hf3fs); when true,
     /// written upper files are synced before reporting attributes so incremental builds (ninja) never see mtime jumps.
     pub late_times: bool,
@@ -499,6 +555,13 @@ impl Shared {
         let Ok(Some(listing)) = view.list(&ctx, path, found) else {
             return 2;
         };
+        if let crate::workspace::Listing::Tree(_, tree, hidden) = &listing {
+            let removed = hidden
+                .iter()
+                .filter(|n| tree.get(n).is_some_and(|e| e.kind.is_dir()))
+                .count();
+            return 2u32.saturating_add(tree.subdirs.saturating_sub(removed as u32));
+        }
         let mut subdirs: u32 = 0;
         for i in 0..listing.len() {
             if let Some((_, f)) = listing.get(i) {
@@ -711,6 +774,9 @@ impl Shared {
         if path == crate::workspace::VIRTUAL_DIR || path == b".giv/snapshots" {
             return Ok(self.directory(id, FILE_TIME, 0o555));
         }
+        if path == b".giv/HEAD" {
+            return Ok(make_file(41, 0o444));
+        }
         if path == b".giv/base" {
             return Ok(make_file(self.virtual_base_bytes(ws).len() as u64, 0o444));
         }
@@ -738,6 +804,9 @@ impl Shared {
     }
 
     fn read_virtual_bytes(&self, ws: &Workspace, path: &[u8]) -> Res<Vec<u8>> {
+        if path == b".giv/HEAD" {
+            return Ok(format!("{}\n", ws.view.read().unwrap().base).into_bytes());
+        }
         if path == b".giv/base" {
             return Ok(self.virtual_base_bytes(ws));
         }
@@ -764,7 +833,13 @@ impl Shared {
     fn list_virtual_dir(&self, ws: &Workspace, path: &[u8]) -> Res<Vec<(Vec<u8>, FileAttr)>> {
         let mut out = Vec::new();
         if path == crate::workspace::VIRTUAL_DIR {
-            for name in [&b"base"[..], &b"modified"[..], &b"status"[..], &b"snapshots"[..]] {
+            for name in [
+                &b"HEAD"[..],
+                &b"base"[..],
+                &b"modified"[..],
+                &b"status"[..],
+                &b"snapshots"[..],
+            ] {
                 let child = join(path, name);
                 let node = ws.nodes.lock().unwrap().peek(&child).unwrap_or(ws.root_id() | natural(&child));
                 if let Ok(attr) = self.virtual_attr(ws, &child, node) {
@@ -1835,6 +1910,20 @@ impl Filesystem for Mount {
         for flag in flags {
             let _ = config.add_capabilities(flag);
         }
+        // All workspaces share one kernel background queue. Once congested, Linux
+        // skips asynchronous writepages for the entire connection.
+        let background = std::env::var("GIV_MAX_BACKGROUND")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .filter(|v| (2..=1024).contains(v))
+            .unwrap_or(16);
+        let threshold = background * 3 / 4;
+        let _ = config.set_max_background(background);
+        let _ = config.set_congestion_threshold(threshold);
+        log::info!(
+            "FUSE writeback={} max_background={background} congestion_threshold={threshold}",
+            self.0.writeback
+        );
         let _ = config.set_max_readahead(1 << 20);
         let _ = config.set_max_write(1 << 20);
         Ok(())
@@ -2100,20 +2189,29 @@ impl Filesystem for Mount {
         _owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
+        let start = Instant::now();
         self.0.count(Count::Write);
         let ws = enter!(self.0, id.0, reply);
         let _gate = ws.gate.read().unwrap();
+        let entered = Instant::now();
         match self.0.file(&ws, id.0, true) {
-            Ok(Data::File(file)) => match file.write_all_at(data, offset) {
-                Ok(()) => {
-                    if self.0.late_times {
-                        self.0.dirty_mtime.lock().unwrap().insert(id.0);
+            Ok(Data::File(file)) => {
+                let resolved = Instant::now();
+                let result = file.write_all_at(data, offset);
+                self.0
+                    .write_times
+                    .record(start, entered, resolved, if result.is_ok() { data.len() } else { 0 });
+                match result {
+                    Ok(()) => {
+                        if self.0.late_times {
+                            self.0.dirty_mtime.lock().unwrap().insert(id.0);
+                        }
+                        ws.mark_dirty();
+                        reply.written(data.len() as u32)
                     }
-                    ws.mark_dirty();
-                    reply.written(data.len() as u32)
+                    Err(e) => reply.error(e.into()),
                 }
-                Err(e) => reply.error(e.into()),
-            },
+            }
             Ok(Data::Blob(_)) => reply.error(Errno::EIO),
             Err(e) => reply.error(e),
         }
@@ -2141,11 +2239,15 @@ impl Filesystem for Mount {
     }
 
     fn fsync(&self, _req: &Request, id: INodeNo, _fh: FileHandle, data_only: bool, reply: ReplyEmpty) {
+        let start = Instant::now();
         let ws = enter!(self.0, id.0, reply);
         let _gate = ws.gate.read().unwrap();
+        let entered = Instant::now();
         match self.0.file(&ws, id.0, false) {
             Ok(Data::File(file)) => {
+                let resolved = Instant::now();
                 let r = if data_only { file.sync_data() } else { file.sync_all() };
+                self.0.fsync_times.record(start, entered, resolved, 0);
                 answer!(r.map_err(Errno::from), reply, |()| reply.ok())
             }
             Ok(Data::Blob(_)) => reply.ok(),

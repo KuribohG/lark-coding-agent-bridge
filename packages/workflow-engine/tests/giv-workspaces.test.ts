@@ -145,6 +145,9 @@ describe.skipIf(!mounts)('giv workspaces', () => {
     const first = await a.commit('a.txt', 'a\n');
     expect(await a.land()).toMatchObject({ status: 'landed', commits: 1, headCommit: first });
     expect(await git(h.repo, 'rev-parse', landing.targetRef)).toBe(first);
+    expect(await a.shimGit('for-each-ref', '--format=%(refname)', 'refs/heads/bridge-workflow/*/result')).toBe(landing.targetRef);
+    expect(await a.shimGit('rev-parse', landing.targetRef)).toBe(first);
+    expect(await a.shimGit('rev-parse', 'main')).toBe(h.base);
     expect(await git(h.repo, 'log', '-1', '--format=%B', first)).toContain('Giv-Change-Id:');
     await git(h.repo, 'fsck', '--full', '--strict');
 
@@ -285,7 +288,7 @@ describe.skipIf(!mounts)('giv workspaces', () => {
   it('captures immutable CitC snap_id on dirty workspace, mounts readonly review, runs giv exec, and records precheck/train obs', async () => {
     const h = await fixture();
     const envLog = join(h.dir, 'snap-env.jsonl');
-    const logEnvScript = `const fs=require('fs');fs.appendFileSync(${JSON.stringify(envLog)},JSON.stringify({phase:process.argv[1],repo:process.env.GIV_REPO,snap:process.env.GIV_SNAPSHOT_ID,tree:process.env.GIV_TREE_OID,commit:process.env.GIV_COMMIT_OID})+'\\n')`;
+    const logEnvScript = `const fs=require('fs');fs.appendFileSync(${JSON.stringify(envLog)},JSON.stringify({phase:process.argv[1],repo:process.env.GIV_REPO,snap:process.env.GIV_SNAPSHOT_ID,tree:process.env.GIV_TREE_OID,commit:process.env.GIV_COMMIT_OID,base:process.env.GIV_LANDING_BASE,ref:process.env.GIV_LANDING_REF})+'\\n')`;
     await h.op<WorkspaceLanding>('landing', 'landing-' + randomUUID(), {
       precheck: [{ argv: [process.execPath, '-e', logEnvScript, 'precheck'] }],
       checks: [{ argv: [process.execPath, '-e', logEnvScript, 'train'] }],
@@ -332,6 +335,9 @@ describe.skipIf(!mounts)('giv workspaces', () => {
     const records = (await readFile(envLog, 'utf8')).trim().split('\n').map(l => JSON.parse(l) as { phase: string; repo: string; snap: string; tree: string; commit: string });
     const pre = records.find(r => r.phase === 'precheck');
     const trn = records.find(r => r.phase === 'train');
+    for (const row of [pre, trn]) {
+      expect(row).toMatchObject({ base: h.base, ref: `refs/heads/bridge-workflow/${h.state.workflowId}/result` });
+    }
     expect(pre?.repo).toBe(snap.repoPath);
     expect(pre?.snap).toMatch(/^snap_/);
     expect(trn?.repo).toBe(snap.repoPath);
