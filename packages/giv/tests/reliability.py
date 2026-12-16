@@ -325,6 +325,9 @@ def main():
             "old": "a\nb\nc\n",
             "drop/a": "persist\n",
             "ordinary": "contents\n",
+            # Both blobs have a SHA-1 prefix of 8324.
+            "prefix/a": "142",
+            "prefix/b": "784",
             ".gitignore": "build/\n*.tmp\n",
         }.items():
             path = seed / name
@@ -336,6 +339,13 @@ def main():
         control = root / "ctl"
         mode = ["--copy"] if os.getenv("GIV_TEST_COPY") == "1" else []
         run(root, GIV, "init", "--from-git", seed, "--ref", "main", *mode, repo)
+        for cmd, args in [
+            (["materialize"], [root / "ambiguous"]),
+            (["exec"], ["--", "/bin/true"]),
+            (["tap", "run"], ["--json"]),
+        ]:
+            result = run(root, GIV, *cmd, "--repo", repo, "--rev", "8324", *args, check=False)
+            assert result.returncode and b"ambiguous object prefix 8324" in result.stderr, result
         for restart in (False, True):
             with subprocess.Popen(
                 [

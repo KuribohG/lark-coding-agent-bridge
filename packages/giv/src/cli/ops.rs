@@ -235,8 +235,8 @@ pub(crate) fn cmd_materialize(args: &[String]) {
             .unwrap_or_else(|| die(format!("snapshot `{sid}` has no materialized tree_oid")))
     } else if let Some(r) = rev {
         let oid = meta
-            .resolve_named(r)
-            .or_else(|| store.resolve_oid_prefix(r).ok().flatten())
+            .resolve_named_or_oid(&store, r)
+            .unwrap_or_else(|e| die(e))
             .unwrap_or_else(|| die(format!("unknown revision `{r}`")));
         store.commit_tree(&oid).unwrap_or_else(|e| die(e))
     } else {
@@ -1372,8 +1372,8 @@ pub(crate) fn cmd_obs(args: &[String]) {
             } else {
                 let rev = get_opt(rest, "--rev").unwrap_or("main");
                 let cid = meta
-                    .resolve_named(rev)
-                    .or_else(|| store.resolve_oid_prefix(rev).ok().flatten())
+                    .resolve_named_or_oid(&store, rev)
+                    .unwrap_or_else(|e| die(e))
                     .unwrap_or_else(|| die(format!("revision `{rev}` not found")));
                 store.commit_tree(&cid).unwrap_or_else(|e| die(e))
             }

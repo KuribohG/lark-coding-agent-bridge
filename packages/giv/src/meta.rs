@@ -890,6 +890,15 @@ impl MetaStore {
         None
     }
 
+    /// Named revisions take precedence over hex IDs. Preserve lookup errors,
+    /// including ambiguous abbreviations, for the caller's diagnostic.
+    pub fn resolve_named_or_oid(&self, store: &crate::store::ObjectStore, spec: &str) -> io::Result<Option<Oid>> {
+        match self.resolve_named(spec) {
+            Some(oid) => Ok(Some(oid)),
+            None => store.resolve_oid_prefix(spec),
+        }
+    }
+
     pub fn set_ref_cas(
         &self,
         name: &str,

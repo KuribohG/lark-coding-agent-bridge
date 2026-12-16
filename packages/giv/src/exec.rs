@@ -337,8 +337,7 @@ pub fn run_exec_result(opts: ExecOptions) -> io::Result<ExecResult> {
     } else {
         let rev_spec = opts.rev.as_deref().unwrap_or("main");
         let cid = meta
-            .resolve_named(rev_spec)
-            .or_else(|| store.resolve_oid_prefix(rev_spec).ok().flatten())
+            .resolve_named_or_oid(&store, rev_spec)?
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,

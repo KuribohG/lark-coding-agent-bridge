@@ -2227,8 +2227,7 @@ fn resolve_target_tree(
     } else {
         let spec = rev.unwrap_or("main");
         let cid = meta
-            .resolve_named(spec)
-            .or_else(|| store.resolve_oid_prefix(spec).ok().flatten())
+            .resolve_named_or_oid(&store, spec)?
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
@@ -3570,8 +3569,7 @@ pub fn run_tap_suspects(opts: TapSuspectsOptions) -> io::Result<SuspectAnalysis>
     let store = ObjectStore::open_readonly(&repo_dir.join("objects"), base_git.as_deref())?;
 
     let resolve = |spec: &str| -> io::Result<Oid> {
-        meta.resolve_named(spec)
-            .or_else(|| store.resolve_oid_prefix(spec).ok().flatten())
+        meta.resolve_named_or_oid(&store, spec)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("unknown revision `{spec}`")))
     };
 
@@ -3665,8 +3663,7 @@ pub fn run_tap_affected(opts: TapAffectedOptions) -> io::Result<TapAffectedRepor
     let store = ObjectStore::open_readonly(&repo_dir.join("objects"), base_git.as_deref())?;
 
     let resolve = |spec: &str| -> io::Result<Oid> {
-        meta.resolve_named(spec)
-            .or_else(|| store.resolve_oid_prefix(spec).ok().flatten())
+        meta.resolve_named_or_oid(&store, spec)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("unknown revision `{spec}`")))
     };
 
@@ -3844,8 +3841,7 @@ fn run_bisect_with_daemon(opts: &TapBisectOptions, daemon: &TapDaemon) -> io::Re
     let store = ObjectStore::open_readonly(&repo_dir.join("objects"), base_git.as_deref())?;
 
     let resolve = |spec: &str| -> io::Result<Oid> {
-        meta.resolve_named(spec)
-            .or_else(|| store.resolve_oid_prefix(spec).ok().flatten())
+        meta.resolve_named_or_oid(&store, spec)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("unknown revision `{spec}`")))
     };
     let good_oid = resolve(&opts.good_rev)?;
