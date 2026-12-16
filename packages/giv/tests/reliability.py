@@ -61,6 +61,63 @@ def exercise(root, mount, control, shim, seed):
         result = run(w, *cmd, check=False)
         assert result.returncode, (cmd, result)
 
+    ctl = (GIV, "ctl", "--control", control)
+    w = ws("reuse")
+    (w / "ordinary").write_text("keep until removed")
+    scratch = root / "state/.giv-scratch-v1"
+    saved_scratch = scratch.with_suffix(".saved")
+    scratch.rename(saved_scratch)
+    try:
+        rejected(root, *ctl, "ws_remove", "name=reuse")
+        rejected(root, *ctl, "ws_create", "name=reuse", "base=main", "branch=unused")
+        assert (w / "ordinary").read_text() == "keep until removed"
+        rejected(w, shim, "rev-parse", "--verify", "unused")
+    finally:
+        saved_scratch.rename(scratch)
+    run(root, *ctl, "ws_remove", "name=reuse")
+    assert (ws("reuse") / "ordinary").read_text() == "contents\n"
+
+    # A failed whiteout append must leave both names and both payloads intact.
+    for modified in (False, True):
+        w = ws(f"white-{int(modified)}")
+        src, dst = w / "ordinary", w / "destination"
+        if modified:
+            src.write_text("local")
+        dst.write_text("destination")
+        log = root / "state/ws" / w.name / "white.log"
+        log.mkdir()
+        try:
+            for op in (
+                src.unlink,
+                lambda: src.rename(dst),
+                lambda: (w / "src").rename(w / "moved"),
+            ):
+                try:
+                    op()
+                    raise AssertionError(
+                        "operation succeeded with an unwritable white.log"
+                    )
+                except OSError as e:
+                    assert e.errno == errno.EISDIR, e
+                assert src.read_text() == ("local" if modified else "contents\n")
+                assert dst.read_text() == "destination"
+                assert (w / "src/nested/unit.c").read_text() == "nested\n"
+                assert not (w / "moved").exists()
+        finally:
+            log.rmdir()
+        (w / "src/new").write_text("private")
+        (w / "src").rename(w / "moved")
+        assert (w / "moved/new").read_text() == "private"
+        assert (w / "moved/nested/unit.c").read_text() == "nested\n"
+        assert not (w / "src").exists()
+
+    w = ws("newlines")
+    (w / "old\nordinary").write_text("one name")
+    commit(w)
+    (w / "old\nordinary").unlink()
+    w = ws("torn")
+    (w / "old").unlink()
+
     # Previews and unrecognised options must never run the mutating code.
     w = ws("previews", "human=true", "branch=previews")
     original = git(w, "rev-parse", "HEAD")
@@ -179,6 +236,14 @@ def exercise(root, mount, control, shim, seed):
         metadata.rmdir()
         backup.rename(metadata)
 
+    # Another workspace can legally advance the branch before recovery.
+    run(root, *ctl, "ws_create", "name=follow", "human=true", "branch=interrupted")
+    follow = mount / "follow"
+    (follow / "later").write_text("later")
+    git(follow, "add", "later")
+    git(follow, "commit", "-m", "later")
+    assert git(follow, "rev-parse", "HEAD") != git(right, "rev-parse", "HEAD")
+
     pair = [ws(f"fast{i}", "human=true", "branch=fast") for i in range(2)]
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
         results = list(
@@ -249,9 +314,27 @@ def exercise(root, mount, control, shim, seed):
     journal = root / "repo/meta/events.jsonl"
     saved = journal.with_suffix(".saved")
     fast = ws("journal", "human=true", "branch=journal")
+    reset_cases = []
+    for mode in ("hard", "mixed", "soft"):
+        name = "reset-" + mode
+        case = ws(name, "human=true", "branch=" + name)
+        (case / "ordinary").write_text("index")
+        git(case, "add", "ordinary")
+        (case / "ordinary").write_text("unsaved")
+        reset_cases.append((case, mode, git(case, "diff", "--cached")))
     journal.rename(saved)
     journal.mkdir()
     try:
+        for case, mode, cached in reset_cases:
+            rejected(case, shim, "reset", "--" + mode, "right")
+            assert (
+                git(case, "rev-parse", "HEAD")
+                == git(case, "rev-parse", case.name)
+                == base
+            )
+            assert git(case, "diff", "--cached") == cached
+            assert (case / "ordinary").read_text() == "unsaved"
+            assert not (case / "right").exists()
         rejected(fast, shim, "merge", "--ff-only", "right")
         assert (
             git(fast, "rev-parse", "HEAD") == git(fast, "rev-parse", "journal") == base
@@ -267,6 +350,33 @@ def exercise(root, mount, control, shim, seed):
         saved.rename(journal)
     commit(w)
     assert git(w, "show", "publish:ordinary") == b"first"
+
+    # Publish each reset, then fail the index installation. The durable plan
+    # must also restore the worktree and the correct index on the next mount.
+    for case, mode, _ in reset_cases:
+        index = root / "state/ws" / case.name / "staged.json"
+        backup = index.with_suffix(".bak")
+        index.rename(backup)
+        index.mkdir()
+        try:
+            error = run(case, shim, "reset", "--" + mode, "right", check=False)
+            assert error.returncode and b"published" in error.stderr, error
+            assert git(case, "rev-parse", case.name) == git(right, "rev-parse", "HEAD")
+            assert (case / "ordinary").read_text() == "unsaved"
+            rejected(case, shim, "add", "ordinary")
+            rejected(root, *ctl, "ws_remove", f"name={case.name}")
+            workspaces = json.loads(run(root, *ctl, "ws_list").stdout)["workspaces"]
+            assert next(x for x in workspaces if x["name"] == case.name)[
+                "recovery_required"
+            ]
+            try:
+                (case / "ordinary").unlink()
+                raise AssertionError("write allowed before reset recovery")
+            except OSError as e:
+                assert e.errno == errno.EROFS, e
+        finally:
+            index.rmdir()
+            backup.rename(index)
 
     # Creating or moving a name must not implicitly force an update.
     run(w, GIV, "branch", "prior", "main")
@@ -305,6 +415,25 @@ def exercise(root, mount, control, shim, seed):
         assert (w / "ordinary").read_bytes() == b"later"
     finally:
         index.rmdir()
+
+    # A detached worker has no branch to confirm publication. Its recorded
+    # change revision must be sufficient for recovery.
+    w = ws("detached")
+    (w / "ordinary").write_text("worker")
+    metadata = root / "state/ws/detached/meta.json"
+    backup = metadata.with_suffix(".saved")
+    metadata.rename(backup)
+    metadata.mkdir()
+    try:
+        result = run(w, GIV, "commit", "-m", "worker", check=False)
+        assert (
+            result.returncode
+            and b"published commit" in result.stderr
+            and b"(change " in result.stderr
+        ), result
+    finally:
+        metadata.rmdir()
+        backup.rename(metadata)
 
     w = ws("paths")
     for byte in (b"\xff", b"\xfe"):
@@ -461,6 +590,135 @@ def exercise(root, mount, control, shim, seed):
         assert run(w, shim, *args, data=b"bad input\n", check=False).returncode
 
 
+def startup_checks(root, repo, mount):
+    # No socket or mount should be published for a partially readable state.
+    state = root / "state"
+    folder = state / "ws/white-1"
+    metadata = folder / "meta.json"
+    meta = json.loads(metadata.read_bytes())
+    for filename, payload in (
+        ("meta.json", None),
+        (
+            "pending.json",
+            json.dumps({"base": meta["base"], "root": meta["root"], "mode": "typo"}),
+        ),
+        ("conflicts.json", "{"),
+        ("merge_head.json", "{}"),
+        ("rebase_state.json", "{"),
+        ("cherry_pick_head.json", "{"),
+        ("sparse.json", "{"),
+        ("staged.json", "{"),
+        ("auto_snaps.json", "{"),
+    ):
+        path = folder / filename
+        saved = path.read_bytes() if path.exists() else None
+        try:
+            if payload is None:
+                path.unlink()
+            else:
+                path.write_text(payload)
+            error = run(
+                root,
+                GIV,
+                "daemon",
+                "--repo",
+                repo,
+                "--state",
+                state,
+                "--control",
+                root / "bad-ctl",
+                mount,
+                check=False,
+            )
+            assert error.returncode and filename.encode() in error.stderr, error
+            assert not mount.is_mount()
+            assert (folder / "upper/ordinary").read_text() == "local"
+        finally:
+            if saved is not None:
+                path.write_bytes(saved)
+            else:
+                path.unlink()
+    with (state / "ws/torn/white.log").open("ab") as f:
+        f.write(b"unterminated")
+    # Crashes on either side of installation must not replay a hard reset
+    # on an unconfirmed branch update or on edits from a later generation.
+    for name, confirmed in (("white-0", True), ("white-1", False)):
+        directory = state / "ws" / name
+        record = json.loads((directory / "meta.json").read_bytes())
+        intent = dict(
+            base=record["base"],
+            root=record["root"],
+            branch="refs/heads/main",
+            mode="reset",
+            generation=record["generation"] - int(confirmed),
+        )
+        (directory / ("pending.json" if confirmed else "prepared.json")).write_text(
+            json.dumps(intent)
+        )
+    detached = json.loads((state / "ws/detached/pending.json").read_bytes())
+    detached["install"]["commit"]["revision"] += 1
+    (state / "ws/reuse/pending.json").write_text(json.dumps(detached))
+
+
+def check_recovered(root, mount, shim):
+    assert (mount / "reuse/ordinary").read_text() == "contents\n"
+    assert not (root / "state/ws/reuse/pending.json").exists()
+    assert not (root / "state/ws/white-0/pending.json").exists()
+    assert not (root / "state/ws/white-1/prepared.json").exists()
+    w = mount / "interrupted"
+    assert (
+        run(w, shim, "rev-parse", "HEAD").stdout
+        == run(w, shim, "rev-parse", "right").stdout
+    )
+    assert (
+        run(w, shim, "rev-parse", "interrupted").stdout
+        == run(mount / "follow", shim, "rev-parse", "HEAD").stdout
+    )
+    assert (
+        not (w / "later").exists() and (mount / "follow/later").read_text() == "later"
+    )
+    w = mount / "install"
+    assert (
+        run(w, shim, "rev-parse", "HEAD").stdout
+        == run(w, shim, "rev-parse", "install").stdout
+    )
+    assert run(w, shim, "show", "HEAD:ordinary").stdout == b"accepted"
+    assert (w / "ordinary").read_text() == "later"
+    assert not run(w, shim, "diff", "--cached").stdout
+    assert run(mount / "detached", shim, "show", "HEAD:ordinary").stdout == b"worker"
+    for name in ("install", "detached"):
+        assert not (root / "state/ws" / name / "pending.json").exists()
+    for i in (0, 1):
+        w = mount / f"white-{i}"
+        assert (w / "ordinary").read_text() == ("local" if i else "contents\n")
+        assert (w / "destination").read_text() == "destination"
+        assert not (w / "src").exists()
+        assert (w / "moved/nested/unit.c").read_text() == "nested\n"
+        assert (w / "moved/new").read_text() == "private"
+    w = mount / "newlines"
+    assert not (w / "old\nordinary").exists()
+    assert (w / "old").is_file() and (w / "ordinary").is_file()
+    w = mount / "torn"
+    assert not (w / "old").exists()
+    (w / "ordinary").unlink()
+    assert (root / "state/ws/torn/white.log").read_bytes() == b"old\nordinary\n"
+    for mode in ("hard", "soft", "mixed"):
+        w = mount / ("reset-" + mode)
+        assert (
+            run(w, shim, "rev-parse", "HEAD").stdout
+            == run(w, shim, "rev-parse", "right").stdout
+        )
+        assert not (root / "state/ws" / w.name / "pending.json").exists()
+        assert (w / "ordinary").read_text() == (
+            "contents\n" if mode == "hard" else "unsaved"
+        )
+        assert (w / "right").exists() == (mode == "hard")
+        cached = run(w, shim, "diff", "--cached", "--name-only").stdout.splitlines()
+        assert sorted(cached) == ([b"ordinary", b"right"] if mode == "soft" else []), (
+            cached
+        )
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="giv-qa-") as scratch:
         root = Path(scratch)
@@ -498,11 +756,14 @@ def main():
         ]:
             result = run(root, GIV, *cmd, "--repo", repo, "--rev", "8324", *args, check=False)
             assert result.returncode and b"ambiguous object prefix 8324" in result.stderr, result
-        for restart in (False, True):
+        for phase in ("initial", "readonly", "restart"):
+            if phase == "readonly":
+                startup_checks(root, repo, mount)
             with subprocess.Popen(
                 [
                     GIV,
                     "daemon",
+                    *(["--readonly"] if phase == "readonly" else []),
                     "--repo",
                     repo,
                     "--control",
@@ -521,7 +782,26 @@ def main():
                     while not (mount.is_mount() and control.is_socket()):
                         assert daemon.poll() is None and time.monotonic() < deadline
                         time.sleep(0.02)
-                    if restart:
+                    if phase == "readonly":
+                        # A readonly daemon may reuse a stopped writer's state.
+                        # Even an identically named scratch workspace is separate.
+                        run(
+                            root,
+                            GIV,
+                            "ctl",
+                            "--control",
+                            control,
+                            "ws_create",
+                            "name=white-1",
+                            "scratch=true",
+                            "base=main",
+                        )
+                        (mount / "white-1/ordinary").write_text("scratch")
+                        assert (
+                            root / "state/ws/white-1/upper/ordinary"
+                        ).read_text() == "local"
+                    elif phase == "restart":
+                        check_recovered(root, mount, shim)
                         for name in (
                             "journal",
                             "collision0",
@@ -545,6 +825,25 @@ def main():
                             run(w, shim, "show", "publish:ordinary").stdout == b"first"
                         )
                     else:
+                        other = root / "other"
+                        other.mkdir()
+                        busy = run(
+                            root,
+                            GIV,
+                            "daemon",
+                            "--readonly",
+                            "--repo",
+                            repo,
+                            "--state",
+                            root / "state",
+                            "--control",
+                            root / "other-ctl",
+                            other,
+                            check=False,
+                        )
+                        assert busy.returncode and b"already in use" in busy.stderr, (
+                            busy
+                        )
                         exercise(root, mount, control, shim, seed)
                         daemon.kill()
                         daemon.wait(timeout=10)

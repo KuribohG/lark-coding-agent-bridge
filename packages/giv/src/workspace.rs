@@ -1400,6 +1400,7 @@ pub struct Workspace {
     // Preserve the first failed kernel write-out even if close consumes the error.
     writeback_error: Mutex<Option<String>>,
     pub gone: AtomicBool,
+    pub recovery_required: AtomicBool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1440,7 +1441,90 @@ fn checked_path(path: &[u8]) -> io::Result<String> {
     })
 }
 
+// POSIX path bytes cannot contain NUL. Keep legacy records byte-for-byte
+// for ordinary names and escape only the record delimiter.
+fn encode_whiteout(buf: &mut Vec<u8>, path: &[u8]) {
+    buf.extend(path.iter().map(|&b| if b == b'\n' { 0 } else { b }));
+    buf.push(b'\n');
+}
+
+fn load_whiteouts(path: &Path, view: &mut View) -> io::Result<()> {
+    let mut raw = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let end = raw.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    if end != raw.len() {
+        // Otherwise the next append turns a torn record into a different path.
+        OpenOptions::new().write(true).open(path)?.set_len(end as u64)?;
+    }
+    for line in raw[..end].split_mut(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+        for b in line.iter_mut() {
+            if *b == 0 {
+                *b = b'\n';
+            }
+        }
+        view.add_white(line);
+    }
+    Ok(())
+}
+
+// The caller serializes changes with Workspace::copy or the exclusive gate.
+// Append before removing the only upper copy. Roll back the append if the
+// corresponding filesystem operation fails (including a short log write).
+pub(crate) struct Whiteouts<'a> {
+    paths: [Option<&'a [u8]>; 2],
+    rollback: Option<(File, u64)>,
+}
+
+impl Whiteouts<'_> {
+    pub fn commit(mut self, view: &mut View) {
+        for path in self.paths.into_iter().flatten() {
+            view.add_white(path);
+        }
+        self.rollback = None;
+    }
+}
+
+impl Drop for Whiteouts<'_> {
+    fn drop(&mut self) {
+        if let Some((file, len)) = &self.rollback {
+            if let Err(e) = file.set_len(*len) {
+                log::error!("failed to roll back white.log to {len} bytes: {e}");
+            }
+        }
+    }
+}
+
+pub(crate) fn read_optional_json<T: serde::de::DeserializeOwned>(dir: &Path, name: &str) -> io::Result<Option<T>> {
+    let path = dir.join(name);
+    match fs::read(&path) {
+        Ok(data) => serde_json::from_slice(&data)
+            .map(Some)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid {name}: {e}"))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io::Error::new(e.kind(), format!("cannot read {name}: {e}"))),
+    }
+}
+
 impl Workspace {
+    pub fn write_blocked(&self) -> bool {
+        self.readonly || self.gone.load(Ordering::Relaxed) || self.recovery_required.load(Ordering::Acquire)
+    }
+
+    pub fn check_recovery(&self) -> io::Result<()> {
+        if self.recovery_required.load(Ordering::Acquire) {
+            return Err(io::Error::other(
+                "workspace installation incomplete; restart givd before writing",
+            ));
+        }
+        if self.gone.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn create(
         name: String,
@@ -1460,13 +1544,14 @@ impl Workspace {
     ) -> io::Result<Workspace> {
         let upper_dir = dir.join("upper");
         if persist || !readonly {
-            if dir.exists() {
-                let _ = fs::remove_dir_all(&dir);
-            }
-            make_dir(&dir, true)?;
+            // An unregistered directory may be the only copy of local edits.
+            fs::create_dir(&dir)?;
         }
         if !readonly {
-            make_dir(&upper_dir, true)?;
+            if let Err(e) = fs::create_dir(&upper_dir) {
+                let _ = fs::remove_dir(&dir);
+                return Err(e);
+            }
         }
         #[cfg(unix)]
         let upper_fd = if !readonly {
@@ -1506,9 +1591,13 @@ impl Workspace {
             commit_lock: Mutex::new(()),
             writeback_error: Mutex::new(None),
             gone: AtomicBool::new(false),
+            recovery_required: AtomicBool::new(false),
         };
         if persist {
-            ws.save(&ws.view.read().unwrap())?;
+            if let Err(e) = ws.save(&ws.view.read().unwrap()) {
+                let _ = fs::remove_dir_all(&ws.dir);
+                return Err(e);
+            }
         }
         Ok(ws)
     }
@@ -1519,12 +1608,28 @@ impl Workspace {
         marker_fn: impl Fn(&str, bool, bool, &str) -> Vec<u8>,
         paths: Arc<Paths>,
     ) -> io::Result<(Workspace, Option<serde_json::Value>)> {
-        let meta: WorkspaceMeta = serde_json::from_slice(&fs::read(dir.join("meta.json"))?).map_err(io::Error::other)?;
+        let meta: WorkspaceMeta = read_optional_json(&dir, "meta.json")?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing meta.json"))?;
+        if dir.file_name().and_then(|n| n.to_str()) != Some(meta.name.as_str()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "workspace name in meta.json differs from directory",
+            ));
+        }
         let upper_dir = dir.join("upper");
         let mut view = View::new(meta.base, meta.root, meta.generation);
 
         if !meta.readonly {
-            make_dir(&upper_dir, true)?;
+            if !upper_dir
+                .symlink_metadata()
+                .map_err(|e| io::Error::new(e.kind(), format!("cannot open upper directory: {e}")))?
+                .is_dir()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "missing or invalid upper directory",
+                ));
+            }
             // Scan upper tree on disk to rebuild in-memory upper index (cleanup leftover temp files).
             fn scan_upper(base: &Path, rel: &[u8], view: &mut View) -> io::Result<()> {
                 let mut cur = crate::sys::join_git_rel(base, rel);
@@ -1559,20 +1664,7 @@ impl Workspace {
             }
             scan_upper(&upper_dir, b"", &mut view)?;
 
-            // Load whiteout log, ignoring any unterminated torn tail line.
-            let white_path = dir.join("white.log");
-            if white_path.exists() {
-                let raw = fs::read(&white_path)?;
-                let valid = match raw.iter().rposition(|&b| b == b'\n') {
-                    Some(end) => &raw[..end],
-                    None => b"",
-                };
-                for line in valid.split(|&b| b == b'\n') {
-                    if !line.is_empty() {
-                        view.add_white(line);
-                    }
-                }
-            }
+            load_whiteouts(&dir.join("white.log"), &mut view)?;
         }
 
         // Load times log.
@@ -1592,31 +1684,14 @@ impl Workspace {
             }
         }
 
-        let pending = (!meta.readonly && dir.join("pending.json").exists())
-            .then(|| fs::read(dir.join("pending.json")).ok())
-            .flatten()
-            .and_then(|b| serde_json::from_slice(&b).ok());
-
-        let staged: BTreeMap<String, StagedEntry> = match fs::read(dir.join("staged.json")) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid staged.json: {e}")))?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
-            Err(e) => return Err(e),
-        };
-        let conflicts: BTreeMap<String, ConflictEntry> = fs::read(dir.join("conflicts.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
-        let auto_snaps: Vec<AutoSnapEntry> = fs::read(dir.join("auto_snaps.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
-        if let Ok(sp_bytes) = fs::read(dir.join("sparse.json")) {
-            if let Ok(sp) = serde_json::from_slice::<SparseSpec>(&sp_bytes) {
-                let norm = sp.normalized();
-                if norm.is_active() {
-                    view.sparse = Some(norm);
-                }
+        let pending = read_optional_json(&dir, "pending.json")?;
+        let staged = read_optional_json(&dir, "staged.json")?.unwrap_or_default();
+        let conflicts = read_optional_json(&dir, "conflicts.json")?.unwrap_or_default();
+        let auto_snaps = read_optional_json(&dir, "auto_snaps.json")?.unwrap_or_default();
+        if let Some(sp) = read_optional_json::<SparseSpec>(&dir, "sparse.json")? {
+            let norm = sp.normalized();
+            if norm.is_active() {
+                view.sparse = Some(norm);
             }
         }
 
@@ -1667,6 +1742,7 @@ impl Workspace {
             commit_lock: Mutex::new(()),
             writeback_error: Mutex::new(None),
             gone: AtomicBool::new(false),
+            recovery_required: AtomicBool::new(false),
         };
         if generated_token {
             let _ = ws.save(&ws.view.read().unwrap());
@@ -1825,10 +1901,10 @@ impl Workspace {
                 let raw = serde_json::to_vec_pretty(sp).map_err(io::Error::other)?;
                 write_whole(&path, &raw)
             }
-            _ => {
-                let _ = fs::remove_file(&path);
-                Ok(())
-            }
+            _ => match fs::remove_file(&path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            },
         }
     }
 
@@ -2091,8 +2167,10 @@ impl Workspace {
         let path = self.dir.join("conflicts.json");
         let conflicts = self.conflicts.read().unwrap();
         if conflicts.is_empty() {
-            let _ = fs::remove_file(&path);
-            return Ok(());
+            return match fs::remove_file(&path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            };
         }
         let bytes = serde_json::to_vec(&*conflicts).map_err(io::Error::other)?;
         write_whole(&path, &bytes)
@@ -2110,8 +2188,14 @@ impl Workspace {
         if dir.is_empty() {
             return Ok(());
         }
+        self.ensure_dirs_locked(&mut self.view.write().unwrap(), dir)
+    }
+
+    pub(crate) fn ensure_dirs_locked(&self, view: &mut View, dir: &[u8]) -> io::Result<()> {
+        if dir.is_empty() {
+            return Ok(());
+        }
         let mut cur = Vec::new();
-        let mut view = self.view.write().unwrap();
         #[cfg(unix)]
         let ufd = self.upper_raw_fd();
         for part in dir.split(|&b| b == b'/') {
@@ -2135,18 +2219,27 @@ impl Workspace {
         Ok(())
     }
 
-    pub fn delete(&self, view: &mut View, path: &[u8]) -> io::Result<()> {
-        if view.add_white(path) && !self.readonly {
-            let mut line = Vec::with_capacity(path.len() + 1);
-            line.extend_from_slice(path);
-            line.push(b'\n');
-            let mut f = OpenOptions::new()
+    pub(crate) fn prepare_whiteouts<'a>(
+        &self,
+        first: Option<&'a [u8]>,
+        second: Option<&'a [u8]>,
+    ) -> io::Result<Whiteouts<'a>> {
+        let paths = [first, second];
+        let mut pending = Whiteouts { paths, rollback: None };
+        if !self.readonly && paths.iter().any(Option::is_some) {
+            let mut bytes = Vec::new();
+            for path in paths.into_iter().flatten() {
+                encode_whiteout(&mut bytes, path);
+            }
+            let file = OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(self.dir.join("white.log"))?;
-            f.write_all(&line)?;
+            let len = file.metadata()?.len();
+            let (file, _) = pending.rollback.insert((file, len));
+            file.write_all(&bytes)?;
         }
-        Ok(())
+        Ok(pending)
     }
 
     pub fn rewrite_whites(&self, view: &View) -> io::Result<()> {
@@ -2155,8 +2248,7 @@ impl Workspace {
         }
         let mut buf = Vec::new();
         for p in view.whites() {
-            buf.extend_from_slice(&p);
-            buf.push(b'\n');
+            encode_whiteout(&mut buf, &p);
         }
         write_whole(&self.dir.join("white.log"), &buf)
     }

@@ -327,7 +327,6 @@ pub struct Shared {
     pub gid: u32,
     pub threads: usize,
     pub table: RwLock<Table>,
-    pub loaded: (Mutex<bool>, Condvar),
     pub notifier: OnceLock<Notifier>,
     pub files: Files,
     pub paths: Arc<Paths>,
@@ -371,20 +370,6 @@ impl Shared {
             submodules: &self.submodules,
             lfs: &self.lfs,
         }
-    }
-
-    pub fn wait_loaded(&self) {
-        let (lock, cv) = &self.loaded;
-        let mut g = lock.lock().unwrap();
-        while !*g {
-            g = cv.wait(g).unwrap();
-        }
-    }
-
-    pub fn mark_loaded(&self) {
-        let (lock, cv) = &self.loaded;
-        *lock.lock().unwrap() = true;
-        cv.notify_all();
     }
 
     pub fn marker_json(&self, ws_name: &str, readonly: bool, human: bool, token: &str) -> Vec<u8> {
@@ -898,7 +883,7 @@ impl Shared {
     }
 
     fn file(&self, ws: &Workspace, id: u64, write: bool) -> Res<Data> {
-        if write && ws.readonly {
+        if write && ws.write_blocked() {
             return Err(Errno::EROFS);
         }
         for _ in 0..4 {
@@ -1102,10 +1087,10 @@ impl Mount {
     ) -> Res<FileAttr> {
         let shared = &self.0;
         let ws = shared.workspace(id)?;
-        if ws.readonly {
+        let _gate = ws.gate.read().unwrap();
+        if ws.write_blocked() {
             return Err(Errno::EROFS);
         }
-        let _gate = ws.gate.read().unwrap();
         let (path, orphan) = ws.nodes.lock().unwrap().at(id).ok_or_else(stale)?;
         let is_orphan = orphan.is_some();
         enum Target {
@@ -1223,10 +1208,10 @@ impl Mount {
             return Err(Errno::EPERM);
         }
         let ws = shared.workspace(parent)?;
-        if ws.readonly {
+        let _gate = ws.gate.read().unwrap();
+        if ws.write_blocked() {
             return Err(Errno::EROFS);
         }
-        let _gate = ws.gate.read().unwrap();
         let _one = ws.copy.lock().unwrap();
         let path = shared.vacant(&ws, parent, name)?;
         ws.ensure_dirs(split(&path).0)?;
@@ -1252,10 +1237,10 @@ impl Mount {
             return Err(Errno::EPERM);
         }
         let ws = shared.workspace(parent)?;
-        if ws.readonly {
+        let _gate = ws.gate.read().unwrap();
+        if ws.write_blocked() {
             return Err(Errno::EROFS);
         }
-        let _gate = ws.gate.read().unwrap();
         let path = join(&shared.path(&ws, parent)?, name);
         let _one = ws.copy.lock().unwrap();
         let found = shared.find(&ws, &path)?.0.ok_or(Errno::ENOENT)?;
@@ -1274,7 +1259,8 @@ impl Mount {
         match found {
             Found::GivMarker | Found::GivVirtual { .. } => Err(Errno::EROFS),
             Found::Lower(low) => {
-                ws.delete(&mut ws.view.write().unwrap(), &path)?;
+                let white = ws.prepare_whiteouts(Some(&path), None)?;
+                white.commit(&mut ws.view.write().unwrap());
                 ws.nodes
                     .lock()
                     .unwrap()
@@ -1284,6 +1270,7 @@ impl Mount {
                 Ok(())
             }
             Found::Upper { under, .. } => {
+                let white = ws.prepare_whiteouts(under.is_some().then_some(path.as_slice()), None)?;
                 let ufd = ws.upper_raw_fd();
                 let disk_multi_link = !dir
                     && longpath::lstat(&ws.upper_dir, ufd, &path)
@@ -1293,9 +1280,7 @@ impl Mount {
                     longpath::unlink(&ws.upper_dir, ufd, &path)?;
                     let mut view = ws.view.write().unwrap();
                     view.remove_upper(&path);
-                    if under.is_some() {
-                        ws.delete(&mut view, &path)?;
-                    }
+                    white.commit(&mut view);
                     ws.record_removed_path(&path);
                     ws.mark_dirty();
                     return Ok(());
@@ -1314,9 +1299,7 @@ impl Mount {
                 }
                 let mut view = ws.view.write().unwrap();
                 view.remove_upper(&path);
-                if under.is_some() {
-                    ws.delete(&mut view, &path)?;
-                }
+                white.commit(&mut view);
                 ws.nodes
                     .lock()
                     .unwrap()
@@ -1372,6 +1355,9 @@ impl Mount {
         };
         let from = join(&shared.path(&ws, parent)?, name);
         let to = join(&shared.path(&ws, new_parent)?, new_name);
+        if ws.write_blocked() {
+            return Err(Errno::EROFS);
+        }
         if new_name.starts_with(HIDDEN) || new_name == crate::workspace::MARKER_NAME {
             return Err(Errno::EINVAL);
         }
@@ -1390,6 +1376,73 @@ impl Mount {
         let ufd = ws.upper_raw_fd();
         let covered = |f: &Found| matches!(f, Found::Lower(_) | Found::Upper { under: Some(_), .. });
 
+        // Copy up at the source before recording a deletion. A failed copy
+        // leaves the original tree visible, and moving a directory takes one
+        // rename rather than a sequence of destructive child moves.
+        let ctx = shared.read_ctx();
+        let materialize_side = |side_path: &[u8], side_found: &Found| -> Res<()> {
+            match side_found {
+                Found::Lower(low) if !low.kind.is_dir() => {
+                    ws.ensure_dirs(split(side_path).0)?;
+                    ws.materialize_rel(&ctx, low, side_path, true, ws.modified(side_path))?;
+                    ws.view.write().unwrap().add_upper(side_path, false);
+                }
+                Found::Lower(_)
+                | Found::Upper {
+                    dir: true,
+                    under: Some(_),
+                } => {
+                    let mut to_mat: Vec<(Vec<u8>, Option<Low>, bool)> = Vec::new();
+                    {
+                        let view = ws.view.read().unwrap();
+                        fn collect_lower(
+                            view: &crate::workspace::View,
+                            ctx: &ReadCtx<'_>,
+                            cur: &[u8],
+                            found: &Found,
+                            out: &mut Vec<(Vec<u8>, Option<Low>, bool)>,
+                        ) -> io::Result<()> {
+                            let Some(listing) = view.list(ctx, cur, found)? else {
+                                return Ok(());
+                            };
+                            for i in 0..listing.len() {
+                                let Some((nm, cf)) = listing.get(i) else { continue };
+                                let cp = join(cur, nm);
+                                match cf {
+                                    Found::GivMarker | Found::GivVirtual { .. } => {}
+                                    Found::Lower(low) if low.kind.is_dir() => {
+                                        out.push((cp.clone(), Some(low), true));
+                                        collect_lower(view, ctx, &cp, &cf, out)?;
+                                    }
+                                    Found::Lower(low) => out.push((cp, Some(low), false)),
+                                    Found::Upper { dir: true, .. } => {
+                                        if let Some(rf) = view.find(ctx, &cp)? {
+                                            collect_lower(view, ctx, &cp, &rf, out)?;
+                                        }
+                                    }
+                                    Found::Upper { dir: false, .. } => {}
+                                }
+                            }
+                            Ok(())
+                        }
+                        collect_lower(&view, &ctx, side_path, side_found, &mut to_mat)?;
+                    }
+                    ws.ensure_dirs(side_path)?;
+                    for (p, low_opt, is_dir) in to_mat {
+                        if is_dir {
+                            ws.ensure_dirs(&p)?;
+                        } else if let Some(low) = low_opt {
+                            ws.ensure_dirs(split(&p).0)?;
+                            ws.materialize_rel(&ctx, &low, &p, true, ws.modified(&p))?;
+                            ws.view.write().unwrap().add_upper(&p, false);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        };
+
         // Handle renameat2(..., RENAME_EXCHANGE): atomically swap two existing entries (files or dirs).
         if is_exchange {
             let target = target.ok_or(Errno::ENOENT)?;
@@ -1399,68 +1452,12 @@ impl Mount {
             if (source.is_dir() || target.is_dir()) != moves_dir {
                 return Err(Errno::EAGAIN);
             }
-            // Materialize any lower-backed entries on either side into upper before swapping on disk.
-            let ctx = shared.read_ctx();
-            let materialize_side = |side_path: &[u8], side_found: &Found| -> Res<()> {
-                match side_found {
-                    Found::Lower(low) if !low.kind.is_dir() => {
-                        ws.ensure_dirs(split(side_path).0)?;
-                        ws.materialize_rel(&ctx, low, side_path, true, ws.modified(side_path))?;
-                        ws.view.write().unwrap().add_upper(side_path, false);
-                    }
-                    Found::Lower(_) | Found::Upper { dir: true, under: Some(_) } => {
-                        let mut to_mat: Vec<(Vec<u8>, Option<Low>, bool)> = Vec::new();
-                        {
-                            let view = ws.view.read().unwrap();
-                            fn collect_lower(
-                                view: &crate::workspace::View,
-                                ctx: &ReadCtx<'_>,
-                                cur: &[u8],
-                                found: &Found,
-                                out: &mut Vec<(Vec<u8>, Option<Low>, bool)>,
-                            ) -> io::Result<()> {
-                                let Some(listing) = view.list(ctx, cur, found)? else {
-                                    return Ok(());
-                                };
-                                for i in 0..listing.len() {
-                                    let Some((nm, cf)) = listing.get(i) else { continue };
-                                    let cp = join(cur, nm);
-                                    match cf {
-                                        Found::GivMarker | Found::GivVirtual { .. } => {}
-                                        Found::Lower(low) if low.kind.is_dir() => {
-                                            out.push((cp.clone(), Some(low), true));
-                                            collect_lower(view, ctx, &cp, &cf, out)?;
-                                        }
-                                        Found::Lower(low) => out.push((cp, Some(low), false)),
-                                        Found::Upper { dir: true, .. } => {
-                                            if let Some(rf) = view.find(ctx, &cp)? {
-                                                collect_lower(view, ctx, &cp, &rf, out)?;
-                                            }
-                                        }
-                                        Found::Upper { dir: false, .. } => {}
-                                    }
-                                }
-                                Ok(())
-                            }
-                            collect_lower(&view, &ctx, side_path, side_found, &mut to_mat)?;
-                        }
-                        ws.ensure_dirs(side_path)?;
-                        for (p, low_opt, is_dir) in to_mat {
-                            if is_dir {
-                                ws.ensure_dirs(&p)?;
-                            } else if let Some(low) = low_opt {
-                                ws.ensure_dirs(split(&p).0)?;
-                                ws.materialize_rel(&ctx, &low, &p, true, ws.modified(&p))?;
-                                ws.view.write().unwrap().add_upper(&p, false);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                Ok(())
-            };
             materialize_side(&from, &source)?;
             materialize_side(&to, &target)?;
+            let whites = ws.prepare_whiteouts(
+                covered(&source).then_some(from.as_slice()),
+                covered(&target).then_some(to.as_slice()),
+            )?;
 
             if let Err(e) = longpath::rename_rel(&ws.upper_dir, ufd, &from, &to, libc::RENAME_EXCHANGE) {
                 if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::EOPNOTSUPP)) {
@@ -1481,12 +1478,7 @@ impl Mount {
             }
             let mut view = ws.view.write().unwrap();
             view.exchange_upper(&from, source.is_dir(), &to, target.is_dir());
-            if covered(&source) {
-                ws.delete(&mut view, &from)?;
-            }
-            if covered(&target) {
-                ws.delete(&mut view, &to)?;
-            }
+            whites.commit(&mut view);
             ws.nodes
                 .lock()
                 .unwrap()
@@ -1515,127 +1507,17 @@ impl Mount {
                     return Err(Errno::ENOTEMPTY);
                 }
             }
-            if matches!(source, Found::Upper { dir: true, under: None }) {
-                ws.ensure_dirs(split(&to).0)?;
-                longpath::rename_rel(&ws.upper_dir, ufd, &from, &to, 0)?;
-                let mut view = ws.view.write().unwrap();
-                view.remove_upper(&to);
-                view.rename_tree(&from, &to);
-                if target.as_ref().is_some_and(covered) {
-                    ws.delete(&mut view, &to)?;
-                }
-                let mut nodes = ws.nodes.lock().unwrap();
-                nodes.orphan(&to, Orphan::Gone);
-                nodes.rename_tree(&from, &to);
-                ws.mark_dirty();
-                return Ok(());
-            }
-            // Lower-backed directory rename: materialize lower subtree into `upper/<to>`, move any
-            // existing upper entries from `<from>` into `<to>`, and whiteout `<from>` cleanly (no EXDEV!).
-            let mut entries_to_move: Vec<(Vec<u8>, Option<Low>, bool)> = Vec::new();
-            {
-                let view = ws.view.read().unwrap();
-                let ctx = shared.read_ctx();
-                fn collect_dir(
-                    view: &crate::workspace::View,
-                    ctx: &ReadCtx<'_>,
-                    cur: &[u8],
-                    found: &Found,
-                    out: &mut Vec<(Vec<u8>, Option<Low>, bool)>,
-                ) -> io::Result<()> {
-                    let Some(listing) = view.list(ctx, cur, found)? else {
-                        return Ok(());
-                    };
-                    for i in 0..listing.len() {
-                        let Some((name, child_found)) = listing.get(i) else {
-                            continue;
-                        };
-                        let child_path = join(cur, name);
-                        match child_found {
-                            Found::GivMarker | Found::GivVirtual { .. } => {}
-                            Found::Lower(low) if low.kind.is_dir() => {
-                                out.push((child_path.clone(), Some(low), true));
-                                collect_dir(view, ctx, &child_path, &child_found, out)?;
-                            }
-                            Found::Lower(low) => {
-                                out.push((child_path, Some(low), false));
-                            }
-                            Found::Upper { dir: true, .. } => {
-                                out.push((child_path.clone(), None, true));
-                                // Look up the full merged Found (preserving `under: Some(low)` for
-                                // lower+upper subdirectories so lower children are never dropped!).
-                                if let Some(real_found) = view.find(ctx, &child_path)? {
-                                    collect_dir(view, ctx, &child_path, &real_found, out)?;
-                                }
-                            }
-                            Found::Upper { dir: false, .. } => {
-                                out.push((child_path, None, false));
-                            }
-                        }
-                    }
-                    Ok(())
-                }
-                collect_dir(&view, &ctx, &from, &source, &mut entries_to_move)?;
-            }
             ws.ensure_dirs(split(&to).0)?;
-            if target.is_some() {
-                let _ = longpath::rmdir(&ws.upper_dir, ufd, &to);
-            }
-            match longpath::mkdir(&ws.upper_dir, ufd, &to, 0o755) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e.into()),
-            }
-            let ctx = shared.read_ctx();
-            let mut added_upper: Vec<(Vec<u8>, bool)> = vec![(to.clone(), true)];
-            for (src_p, low_opt, is_dir) in &entries_to_move {
-                let suffix = &src_p[from.len()..];
-                let mut dst_p = Vec::with_capacity(to.len() + suffix.len());
-                dst_p.extend_from_slice(&to);
-                dst_p.extend_from_slice(suffix);
-                if *is_dir {
-                    ws.ensure_dirs(split(&dst_p).0)?;
-                    match longpath::mkdir(&ws.upper_dir, ufd, &dst_p, 0o755) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                        Err(e) => return Err(e.into()),
-                    }
-                    added_upper.push((dst_p, true));
-                } else {
-                    ws.ensure_dirs(split(&dst_p).0)?;
-                    if let Some(low) = low_opt {
-                        ws.materialize_rel(&ctx, low, &dst_p, false, ws.modified(src_p))?;
-                    } else if longpath::lstat(&ws.upper_dir, ufd, src_p).is_ok() {
-                        longpath::rename_rel(&ws.upper_dir, ufd, src_p, &dst_p, 0)?;
-                    }
-                    added_upper.push((dst_p, false));
-                }
-            }
-            // Remove leftover upper directory tree at `from` if any existed.
-            let from_real = ws.real(&from);
-            if from_real.exists() {
-                let _ = fs::remove_dir_all(&from_real);
-            }
+            materialize_side(&from, &source)?;
+            let whites = ws.prepare_whiteouts(
+                covered(&source).then_some(from.as_slice()),
+                target.as_ref().is_some_and(covered).then_some(to.as_slice()),
+            )?;
+            longpath::rename_rel(&ws.upper_dir, ufd, &from, &to, 0)?;
             let mut view = ws.view.write().unwrap();
             view.remove_upper(&to);
-            // Strip any old upper/white entries under `from`.
-            let old_uppers: Vec<Vec<u8>> = view
-                .uppers()
-                .into_iter()
-                .filter(|(p, _)| crate::workspace::within(p, &from))
-                .map(|(p, _)| p)
-                .collect();
-            for p in old_uppers {
-                view.remove_upper(&p);
-            }
-            view.remove_upper(&from);
-            for (p, is_dir) in added_upper {
-                view.add_upper(&p, is_dir);
-            }
-            ws.delete(&mut view, &from)?;
-            if target.as_ref().is_some_and(covered) {
-                ws.delete(&mut view, &to)?;
-            }
+            view.rename_tree(&from, &to);
+            whites.commit(&mut view);
             let mut nodes = ws.nodes.lock().unwrap();
             nodes.orphan(&to, Orphan::Gone);
             nodes.rename_tree(&from, &to);
@@ -1665,6 +1547,8 @@ impl Mount {
             }
         }
         ws.ensure_dirs(split(&to).0)?;
+        materialize_side(&from, &source)?;
+        let white = ws.prepare_whiteouts(covered(&source).then_some(from.as_slice()), None)?;
         let mut target_had_alias = false;
         let mut replaced_orph_rel: Option<Vec<u8>> = None;
         let replaced = match &target {
@@ -1680,7 +1564,9 @@ impl Mount {
                 } else if let Some(id) = ws.nodes.lock().unwrap().peek(&to) {
                     let orph_rel = ws.orphan_rel(id);
                     let kept = Arc::new(ws.orphan_path(id));
-                    longpath::rename_rel(&ws.upper_dir, ufd, &to, &orph_rel, 0)?;
+                    // Pin the old inode without removing the destination before
+                    // the atomic rename. A failed move must leave both names.
+                    longpath::hard_link(&ws.upper_dir, ufd, &to, &orph_rel)?;
                     replaced_orph_rel = Some(orph_rel);
                     Some(Orphan::File(kept))
                 } else {
@@ -1690,25 +1576,17 @@ impl Mount {
             Some(Found::Lower(low)) => Some(Orphan::Blob(*low)),
             _ => None,
         };
-        let move_res = match &source {
-            Found::Lower(low) => {
-                let ctx = shared.read_ctx();
-                ws.materialize_rel(&ctx, low, &to, false, ws.modified(&from))
-            }
-            _ => longpath::rename_rel(&ws.upper_dir, ufd, &from, &to, 0),
-        };
+        let move_res = longpath::rename_rel(&ws.upper_dir, ufd, &from, &to, 0);
         if let Err(e) = move_res {
             if let Some(ref orph_rel) = replaced_orph_rel {
-                let _ = longpath::rename_rel(&ws.upper_dir, ufd, orph_rel, &to, 0);
+                let _ = longpath::unlink(&ws.upper_dir, ufd, orph_rel);
             }
             return Err(e.into());
         }
         let mut view = ws.view.write().unwrap();
         view.remove_upper(&from);
         view.add_upper(&to, false);
-        if covered(&source) {
-            ws.delete(&mut view, &from)?;
-        }
+        white.commit(&mut view);
         let mut nodes = ws.nodes.lock().unwrap();
         if let Some(r) = replaced {
             nodes.orphan(&to, r);
@@ -1733,10 +1611,10 @@ impl Mount {
             return Err(Errno::EXDEV);
         }
         let ws = shared.workspace(ino)?;
-        if ws.readonly {
+        let _gate = ws.gate.read().unwrap();
+        if ws.write_blocked() {
             return Err(Errno::EROFS);
         }
-        let _gate = ws.gate.read().unwrap();
         let _one = ws.copy.lock().unwrap();
         let src_path = shared.path(&ws, ino)?;
         let dst_path = shared.vacant(&ws, new_parent, new_name)?;
@@ -2118,8 +1996,15 @@ impl Filesystem for Mount {
         })
     }
 
-    fn open(&self, _req: &Request, id: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+    fn open(&self, _req: &Request, id: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
         if let Ok(ws) = self.0.workspace(id.0) {
+            if flags.0 & libc::O_ACCMODE != libc::O_RDONLY {
+                let _gate = ws.gate.read().unwrap();
+                if ws.write_blocked() {
+                    reply.error(Errno::EROFS);
+                    return;
+                }
+            }
             if ws.trace_enabled.load(Ordering::Relaxed) {
                 if let Some((path, None)) = ws.nodes.lock().unwrap().at(id.0) {
                     ws.record_read_file(&path);

@@ -115,7 +115,7 @@ git push origin HEAD:refs/heads/feat-ec
 
 Upgrade the shim and daemon together before using Git writes. The shim checks daemon support before operations that depend on the new write semantics. Older daemons cannot interpret an index containing intent-to-add entries.
 
-In a human workspace, `git add --dry-run` and `git commit --dry-run` preview workspace status without staging or committing. Use `git stash push -u` to include untracked files and `git stash pop --index` to restore the staged versions recorded by this release. If a branch update reports that publication succeeded but installation failed, inspect the branch and workspace HEAD before retrying. Restarting the daemon can complete a pending installation while the branch still points at that commit.
+In a human workspace, `git add --dry-run` and `git commit --dry-run` preview workspace status without staging or committing. Use `git stash push -u` to include untracked files and `git stash pop --index` to restore the staged versions recorded by this release. If a branch update reports that publication succeeded but installation failed, follow [the recovery steps](#concurrent-commits-and-recovery) before retrying.
 
 Environment overrides for human daemon paths:
 - `GIV_HOME` (default `$XDG_DATA_HOME/giv` or `~/.local/share/giv`): persistent slab repos, upper state, and `registry.json`.
@@ -140,11 +140,19 @@ Object queries include `ls-tree -rlz`, `cat-file blob`, `--batch`, `--batch-chec
 
 For an attached workspace, a commit advances the branch only if its tip still matches the workspace base. A competing commit or branch deletion causes a nonzero exit. Review `git diff --cached` and `git diff` before retrying. If the branch still exists, run `giv sync --mode keep` to bring in non-overlapping changes. With no explicit target, sync uses the attached branch or the configured default ref for a detached workspace. Check the exit status and resolve conflicts before committing. Creating an existing branch or lightweight tag requires an explicit force option.
 
-A publication error and a workspace installation error require different recovery steps. If the error identifies a published commit, inspect that OID and the branch before making any changes. The workspace may still have its previous HEAD. Preserve local edits and reconcile the workspace with the accepted commit. Do not blindly repeat the commit.
+If the error identifies a published commit, record its OID and any change ID. Check `giv ctl --control SOCKET ws_list`. A workspace with `recovery_required` rejects writes while its installation is incomplete. Stop writers, preserve local edits, fix the storage error and restart the same daemon version with the same repo and state directory. Check `git rev-parse HEAD`, the branch tip, `git diff --cached` and `git diff` before resuming. Repeating a commit or hard reset can duplicate work or discard edits.
+
+On restart, a confirmed installation can finish even if another workspace has advanced the branch again. Recovery only updates the local workspace. Detached commits require a matching change revision. A crash between updating a branch and recording confirmation can leave the branch ahead of an untouched workspace. If givd logs `unconfirmed publication`, compare both histories and reconcile local edits before retrying.
 
 On Linux, new names must be valid UTF-8. Inaccessible upper files abort status and snapshot capture. If a kernel writeback error is reported, verify the affected bytes against a known good copy and rewrite any lost changes. The daemon retains the first such error in memory until a commit attempt reports it. Finish writing and check fsync results before committing. The daemon does not provide a barrier against concurrent writers or a power-loss guarantee.
 
 Upgrade the daemon and CLI together. Git path queries require protocol version 2. The shim supports recursive `diff-tree` with a revision pair or one full commit ID per line on `--stdin`. Unsupported forms can return a nonzero exit. A long-lived `cat-file --batch-check` resolves symbolic names for each request.
+
+### Upgrading persistent workspaces
+
+1. Stop writers and cleanly shut down givd. Back up the repo and its `--state` directory together. Keep the pair for rollback. Older binaries cannot safely replay the new installation records or interpret deletion records for filenames containing newlines. Previously misrecorded deletions require comparison with a known good copy.
+2. Assign each running daemon a separate `--state` directory, including `--readonly` instances. New scratch workspaces live under `.giv-scratch-v1` and are disposable on restart. Keep persistent workspaces under `ws/`.
+3. Start the upgraded daemon and verify the workspace list, branch tips, staged changes and local files before enabling writers. If any persistent workspace has missing or invalid required metadata, writable startup stops for the entire state directory. Inspect the reported path offline. Older versions also put scratch directories under `ws/`. Move an entry aside only after backing it up and verifying that it is disposable. Restore damaged persistent state from the matched backup. Never clear `ws/` or manually delete recovery records to force startup.
 
 ### Many builds on one mount
 

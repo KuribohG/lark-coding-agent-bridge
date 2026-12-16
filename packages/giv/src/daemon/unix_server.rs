@@ -10,7 +10,7 @@ use crate::lfs::LfsStore;
 use crate::meta::{now_unix, MetaStore, SnapshotDelta};
 use crate::oid::Oid;
 use crate::path_index::PathIndex;
-use crate::setbase::{self, SyncMode};
+use crate::setbase;
 use crate::store::{EntryKind, ObjectStore, TreePatch};
 use crate::submodule::SubmoduleRegistry;
 use crate::workspace::{make_dir, Paths, Workspace};
@@ -374,6 +374,49 @@ fn lock_start(control: &Path) -> io::Result<fs::File> {
     ))
 }
 
+// The control socket and repository locks do not cover another socket,
+// another repository or a read-only daemon using the same overlay storage.
+fn lock_state(state: &Path) -> io::Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(state.join(".giv-state.lock"))?;
+    if !crate::sys::try_lock_exclusive(&file)? {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!("state directory {} is already in use by another givd", state.display()),
+        ));
+    }
+    Ok(file)
+}
+
+pub(crate) const SCRATCH_ROOT: &str = ".giv-scratch-v1";
+
+fn prepare_scratch(state: &Path) -> io::Result<()> {
+    // Old versions mixed scratch and persistent workspaces in state/ws.
+    // Only reclaim the private scratch namespace created by this version.
+    let scratch = state.join(SCRATCH_ROOT);
+    let marker = scratch.join(".giv-scratch");
+    match fs::create_dir(&scratch) {
+        Ok(()) => fs::write(&marker, b"v1\n")?,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if !scratch.symlink_metadata()?.is_dir() || fs::read(&marker)? != b"v1\n" {
+                return Err(bad(format!("unrecognized scratch directory {}", scratch.display())));
+            }
+            for item in fs::read_dir(&scratch)? {
+                let item = item?;
+                if item.file_type()?.is_dir() {
+                    fs::remove_dir_all(item.path())?;
+                }
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_ws_name(name: &str) -> io::Result<()> {
     if name.is_empty()
         || name.starts_with('.')
@@ -418,6 +461,7 @@ pub fn run_daemon(
     let repo_dir = fs::canonicalize(&repo_dir)?;
     make_dir(&state_dir, true)?;
     let state_dir = fs::canonicalize(&state_dir)?;
+    let _state_lock = lock_state(&state_dir)?;
     let mountpoint = canonicalize_mountpoint(&mountpoint)?;
     let _ = fs::create_dir(&mountpoint);
 
@@ -432,14 +476,6 @@ pub fn run_daemon(
         detach_mount(&mountpoint);
     }
     let mountpoint = fs::canonicalize(&mountpoint)?;
-
-    // On --readonly daemons, scrub any orphaned ephemeral scratch overlays left from a prior crash.
-    if daemon_readonly {
-        let ws_root = state_dir.join("ws");
-        if ws_root.exists() {
-            let _ = fs::remove_dir_all(&ws_root);
-        }
-    }
 
     let meta = if daemon_readonly {
         MetaStore::open_readonly(&repo_dir)?
@@ -482,7 +518,6 @@ pub fn run_daemon(
         gid: unsafe { libc::getegid() },
         threads: threads.clamp(4, 128),
         table: RwLock::new(Default::default()),
-        loaded: (Mutex::new(false), Condvar::new()),
         notifier: OnceLock::new(),
         files: Default::default(),
         paths: Arc::new(Paths::default()),
@@ -503,7 +538,13 @@ pub fn run_daemon(
         active_rpcs: (Mutex::new(0), Condvar::new()),
     });
 
-    // Bind socket(s) BEFORE opening workspaces so callers immediately see the daemon and block on `wait_loaded`.
+    prepare_scratch(&shared.state)?;
+    // A failed recovery must not expose a partial mount or start GC with
+    // workspace roots missing from its reachability set.
+    if !shared.daemon_readonly {
+        open_all_workspaces(&shared)?;
+    }
+
     let _ = fs::remove_file(&control);
     let listener = UnixListener::bind(&control)?;
     unsafe {
@@ -653,10 +694,6 @@ pub fn run_daemon(
         });
     }
 
-    if !shared.daemon_readonly {
-        open_all_workspaces(&shared)?;
-    }
-    shared.mark_loaded();
 
     let auto_snap_secs: u64 = std::env::var("GIV_AUTO_SNAP_SECS")
         .ok()
@@ -783,9 +820,9 @@ fn open_all_workspaces(shared: &Arc<Shared>) -> io::Result<()> {
     make_dir(&ws_root, true)?;
     let mut dirs = Vec::new();
     for e in fs::read_dir(&ws_root)? {
-        let p = e?.path();
-        if p.join("meta.json").exists() {
-            dirs.push(p);
+        let e = e?;
+        if e.file_type()?.is_dir() {
+            dirs.push(e.path());
         }
     }
     let started = Instant::now();
@@ -793,56 +830,51 @@ fn open_all_workspaces(shared: &Arc<Shared>) -> io::Result<()> {
     let queue = Mutex::new(dirs);
     let pending = Mutex::new(Vec::new());
     let workers = shared.threads.min(count.max(1)).max(1);
-    std::thread::scope(|scope| {
+    std::thread::scope(|scope| -> io::Result<()> {
+        let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
-            scope.spawn(|| loop {
-                let Some(dir) = queue.lock().unwrap().pop() else { break };
-                let slot = {
+            handles.push(scope.spawn(|| -> io::Result<()> {
+                loop {
+                    let Some(dir) = queue.lock().unwrap().pop() else { return Ok(()) };
+                    let slot = shared.table.write().unwrap().alloc_slot()?;
+                    let (ws, pend) = Workspace::open(
+                        dir.clone(),
+                        slot,
+                        |n, ro, human, tok| shared.marker_json(n, ro, human, tok),
+                        shared.paths.clone(),
+                    )
+                    .map_err(|e| io::Error::new(e.kind(), format!("cannot reopen {}: {e}", dir.display())))?;
+                    ws_ops::validate_operation_state(&ws)
+                        .map_err(|e| io::Error::new(e.kind(), format!("cannot reopen {}: {e}", dir.display())))?;
+                    let prepared = dir.join("prepared.json");
+                    if prepared.try_exists()? {
+                        // No part of the workspace installation has started.
+                        // The ref may have advanced in the interval before the rename.
+                        log::warn!("unconfirmed publication for {}: keeping local state; compare HEAD and the branch before retrying", ws.name);
+                        fs::remove_file(prepared)?;
+                    }
+                    let ws = Arc::new(ws);
+                    if let Some(value) = pend {
+                        let intent: setbase::PendingBase = serde_json::from_value(value)
+                            .map_err(|e| bad(format!("invalid {}/pending.json: {e}", dir.display())))?;
+                        pending.lock().unwrap().push((ws.clone(), intent));
+                    }
                     let mut tbl = shared.table.write().unwrap();
-                    match tbl.alloc_slot() {
-                        Ok(s) => s,
-                        Err(e) => {
-                            log::error!("failed to allocate slot for {}: {e}", dir.display());
-                            continue;
-                        }
-                    }
-                };
-                match Workspace::open(
-                    dir.clone(),
-                    slot,
-                    |n, ro, human, tok| shared.marker_json(n, ro, human, tok),
-                    shared.paths.clone(),
-                ) {
-                    Ok((ws, pend)) => {
-                        let ws = Arc::new(ws);
-                        let mut tbl = shared.table.write().unwrap();
-                        tbl.by_name.insert(ws.name.clone(), slot);
-                        tbl.by_token.insert(ws.token.clone(), slot);
-                        tbl.by_slot.insert(slot, ws.clone());
-                        if let Some(p) = pend {
-                            pending.lock().unwrap().push((ws, p));
-                        }
-                    }
-                    Err(e) => log::error!("failed to reopen {}: {e}", dir.display()),
+                    tbl.by_name.insert(ws.name.clone(), slot);
+                    tbl.by_token.insert(ws.token.clone(), slot);
+                    tbl.by_slot.insert(slot, ws);
                 }
-            });
+            }));
         }
-    });
-    for (ws, req) in pending.into_inner().unwrap() {
-        let mode = opt_str(&req, "mode").and_then(SyncMode::parse).unwrap_or(SyncMode::Reset);
-        if let (Some(base_s), Some(root_s)) = (opt_str(&req, "base"), opt_str(&req, "root")) {
-            if let (Ok(base), Ok(root)) = (Oid::from_hex(base_s), Oid::from_hex(root_s)) {
-                if let Some(branch) = opt_str(&req, "branch") {
-                    if shared.meta.get_ref(branch) != Some(base) {
-                        // The CAS never committed, or the branch has moved again.
-                        // Never install an unconfirmed target on restart.
-                        fs::remove_file(ws.dir.join("pending.json"))?;
-                        continue;
-                    }
-                }
-                setbase::set_base(shared, &ws, base, root, mode, true)?;
-            }
+        for handle in handles {
+            handle
+                .join()
+                .map_err(|_| io::Error::other("workspace recovery thread panicked"))??;
         }
+        Ok(())
+    })?;
+    for (ws, intent) in pending.into_inner().unwrap() {
+        setbase::recover_base(shared, &ws, intent)?;
     }
     log::info!("reopened {count} workspaces in {:.1} ms", ms(started));
     Ok(())
@@ -958,26 +990,23 @@ fn serve_conn(
                         trigger_shutdown_fd(wake_write_fd);
                         return Ok(());
                     }
+                } else if shared.shutting_down.load(Ordering::Acquire) {
+                    json!({ "ok": false, "error": "givd is shutting down" })
                 } else {
-                    shared.wait_loaded();
-                    if shared.shutting_down.load(Ordering::Acquire) {
-                        json!({ "ok": false, "error": "givd is shutting down" })
+                    let _active = ActiveRpcGuard::enter(shared);
+                    let auth = if is_worker {
+                        authorize_worker(shared, op, &req)
                     } else {
-                        let _active = ActiveRpcGuard::enter(shared);
-                        let auth = if is_worker {
-                            authorize_worker(shared, op, &req)
-                        } else {
-                            Ok(())
-                        };
-                        match auth.and_then(|()| handle_op(shared, op, &req, is_worker)) {
-                            Ok(mut v) => {
-                                if let Some(obj) = v.as_object_mut() {
-                                    obj.insert("ok".into(), Value::Bool(true));
-                                }
-                                v
+                        Ok(())
+                    };
+                    match auth.and_then(|()| handle_op(shared, op, &req, is_worker)) {
+                        Ok(mut v) => {
+                            if let Some(obj) = v.as_object_mut() {
+                                obj.insert("ok".into(), Value::Bool(true));
                             }
-                            Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                            v
                         }
+                        Err(e) => json!({ "ok": false, "error": e.to_string() }),
                     }
                 }
             }
