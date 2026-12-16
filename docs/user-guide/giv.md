@@ -260,6 +260,10 @@ giv compact --control "$CONTROL" --gc --grace-secs 3600 \
 
 新版把工作区操作的回执和对应的仓库变更写入同一批日志。即使另一个工作区随后推进了同一分支，重启也只会补完原工作区的更新，不会回退分支。看到 `recovery_required` 时先停止写入，修复存储故障，用原仓库和配套的状态目录重启，再检查 HEAD、分支头、暂存区和本地修改。若提示 `unconfirmed legacy publication`，旧版没有留下足够的发布证据，需人工核对两边历史。不要手动删除恢复文件。守护进程、只读端和离线维护工具应一起升级。
 
+遇到 merge、cherry-pick、revert 冲突或使用 `--no-commit` 时，工作文件、暂存区和相关操作状态会按同一份记录恢复。rebase 因冲突暂停、同步合并冲突、stash 保存与应用、完整和部分 rewind 也采用这一机制。安装中断后，受影响的工作区会拒绝写入。修复存储故障后，用同一版本重启。旧版无法安全重放这些记录。
+
+`stash pop` 发生冲突会保留原条目。无冲突时，工作区改动写完后才按 ID 删除该条目。若操作中断，重启后先检查 `git stash list`、暂存区和工作文件。直接重试可能会弹出下一条。
+
 `giv land` 会将目标分支和本次成功落地的 Change 一起发布，冲突项见返回结果。`giv stack sync` 逐个发布 Change，后续某一步失败时，前面的成功结果仍然有效。若工作区有未提交的改动，同步会保留工作区原状，并在结果中标记 `synced_workspace: false`。重试前先检查各 Change 的版本和对应分支。
 
 `--grace-secs` 为多节点只读 peer 保留切代宽限期；手动运行 `giv daemon` 可配 `--gc-interval-secs`、`--max-rss-mb` 等后台自动维护。离线导入导出/物化命令（`init`、`import-git`、`export-git`、`sync-remote`、`materialize`、`index-history`）均可通过 `giv help <命令>` 查看用法。

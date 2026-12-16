@@ -11,7 +11,7 @@ use crate::meta::{
     now_unix, Change, ChangeEdit, ChangeRevision, ChangeStatus, RefUpdate, RevisionKind, SnapshotDelta, StashEntry,
 };
 use crate::oid::Oid;
-use crate::setbase::{self, OverlayOp, RebaseState, SyncMode, SyncOutcome};
+use crate::setbase::{self, CherryPickState, Operation, OverlayOp, OverlayPlan, RebaseState, SyncMode, SyncOutcome};
 use crate::store::{CommitObj, EntryKind};
 use crate::workspace::{ConflictEntry, StagedEntry, StatusKind, Workspace};
 use fuser::INodeNo;
@@ -45,34 +45,8 @@ fn read_merge_head(ws: &Workspace) -> io::Result<Option<Oid>> {
     Ok(crate::workspace::read_optional_json::<MergeHead>(&ws.dir, "merge_head.json")?.map(|head| head.oid))
 }
 
-fn write_merge_head(ws: &Workspace, oid: Oid, label: &str) -> io::Result<()> {
-    let bytes = json!({ "oid": oid, "label": label }).to_string();
-    crate::workspace::write_whole(&ws.dir.join("merge_head.json"), bytes.as_bytes())
-}
-
-fn clear_merge_head(ws: &Workspace) {
-    let _ = fs::remove_file(ws.dir.join("merge_head.json"));
-}
-
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-struct CherryPickState {
-    oid: Oid,
-    label: String,
-    author: String,
-    message: String,
-}
-
 fn read_cherry_pick_head(ws: &Workspace) -> io::Result<Option<CherryPickState>> {
     crate::workspace::read_optional_json(&ws.dir, "cherry_pick_head.json")
-}
-
-fn write_cherry_pick_head(ws: &Workspace, st: &CherryPickState) -> io::Result<()> {
-    let bytes = serde_json::to_vec_pretty(st).map_err(io::Error::other)?;
-    crate::workspace::write_whole(&ws.dir.join("cherry_pick_head.json"), &bytes)
-}
-
-fn clear_cherry_pick_head(ws: &Workspace) {
-    let _ = fs::remove_file(ws.dir.join("cherry_pick_head.json"));
 }
 
 fn read_rebase_state(ws: &Workspace) -> io::Result<Option<RebaseState>> {
@@ -92,18 +66,11 @@ pub(crate) fn operation_roots(dir: &std::path::Path, roots: &mut crate::gc::Root
         roots.commits.push(head.oid);
     }
     if let Some(state) = read_optional_json::<RebaseState>(dir, "rebase_state.json")? {
-        roots.commits.extend([state.orig_head, state.onto, state.current_base]);
-        roots.commits.extend(state.current_commit);
-        roots.commits.extend(state.todo);
-        roots.commits.extend(state.replayed);
-        roots.trees.push(state.current_tree);
+        state.add_roots(roots);
     }
     Ok(())
 }
 
-fn clear_rebase_state(ws: &Workspace) {
-    let _ = fs::remove_file(ws.dir.join("rebase_state.json"));
-}
 
 fn read_live_ws_bytes(shared: &Shared, ws: &Workspace, root_tree: &Oid, path: &[u8]) -> io::Result<Option<(EntryKind, Vec<u8>)>> {
     let view = ws.view.read().unwrap();
@@ -1158,15 +1125,16 @@ pub(crate) fn op_ws_sync(shared: &Shared, req: &Value) -> io::Result<Value> {
     } else {
         new_target_ref.map(setbase::Checkout::Attach)
     };
-    let sync = |mode, redo| setbase::sync_base(shared, &ws, to_commit, new_root, mode, redo, checkout.clone());
+    let sync = |mode, plan| setbase::sync_base(shared, &ws, to_commit, new_root, mode, plan, checkout.clone());
 
     let mut merge_conflicts: Vec<ConflictEntry> = Vec::new();
     let rep = if mode_str == "merge" {
-        match sync(SyncMode::Keep, false)? {
+        let mut plan = OverlayPlan::start(&ws);
+        match sync(SyncMode::Keep, None)? {
             SyncOutcome::Done(r) => r,
             SyncOutcome::Conflicts(paths) => {
                 let _tx = shared.store.begin_write_tx();
-                let mut ops = Vec::with_capacity(paths.len());
+                plan.files.reserve(paths.len());
                 for p in &paths {
                     let pb = p.as_bytes();
                     let base = read_tree_blob(shared, Some(&old_root), pb)?;
@@ -1182,22 +1150,20 @@ pub(crate) fn op_ws_sync(shared: &Shared, req: &Value) -> io::Result<Value> {
                         "local changes",
                         &target_spec,
                     )?;
-                    ops.push(op);
+                    plan.add(&shared.store, op)?;
                     if let Some(c) = ce {
                         merge_conflicts.push(c);
                     }
                 }
                 shared.store.sync_slab()?;
-                setbase::apply_overlay_ops(shared, &ws, &ops)?;
                 if !merge_conflicts.is_empty() {
-                    let mut cmap = ws.conflicts.write().unwrap();
+                    let mut cmap = ws.conflicts.read().unwrap().clone();
                     for c in &merge_conflicts {
                         cmap.insert(c.path.clone(), c.clone());
                     }
-                    drop(cmap);
-                    ws.save_conflicts()?;
+                    plan.conflicts = Some(cmap);
                 }
-                match sync(SyncMode::Keep, true)? {
+                match sync(SyncMode::Keep, Some(plan))? {
                     SyncOutcome::Done(r) => r,
                     SyncOutcome::Conflicts(left) => {
                         return Ok(json!({ "synced": false, "conflicts": left, "ms": ms(started) }));
@@ -1208,7 +1174,7 @@ pub(crate) fn op_ws_sync(shared: &Shared, req: &Value) -> io::Result<Value> {
     } else {
         let mode = SyncMode::parse(mode_str)
             .ok_or_else(|| bad(format!("invalid mode `{mode_str}` (expected reset, keep, or merge)")))?;
-        match sync(mode, false)? {
+        match sync(mode, None)? {
             SyncOutcome::Done(r) => r,
             SyncOutcome::Conflicts(conflicts) => {
                 return Ok(json!({ "synced": false, "conflicts": conflicts, "ms": ms(started) }));
@@ -1742,6 +1708,7 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
         branch: target_ref.clone(),
         checkout: None,
         generation: None,
+        overlay: None,
         install: Some(setbase::IndexPlan {
             commit: Some(setbase::CommitRecord {
                 change_id: change_id.clone(),
@@ -2098,6 +2065,94 @@ pub(crate) fn op_ws_restore(shared: &Shared, req: &Value) -> io::Result<Value> {
     Ok(json!({ "restored": selected, "staged": ws.staged.read().unwrap().keys().cloned().collect::<Vec<_>>() }))
 }
 
+// The same staged tree and conflict sides must survive whether an interactive
+// merge stops at a conflict or the caller explicitly requested --no-commit.
+struct MergeInputs<'a> {
+    base: Option<Oid>,
+    ours: Oid,
+    theirs: Oid,
+    label: &'a str,
+}
+
+fn install_merge(
+    shared: &Shared,
+    ws: &Workspace,
+    mut plan: OverlayPlan,
+    merge: &merge::TreeMergeResult,
+    inputs: MergeInputs<'_>,
+    operation: Operation,
+) -> io::Result<Vec<ConflictEntry>> {
+    let target = match &operation {
+        Operation::Rebase(state) => Some((state.current_base, state.current_tree)),
+        _ => None,
+    };
+    let mut staged = if target.is_some() {
+        BTreeMap::new()
+    } else {
+        ws.staged.read().unwrap().clone()
+    };
+    let conflicted: HashSet<&str> = merge.conflicts.iter().map(|c| c.path.as_str()).collect();
+    for diff in merge::diff_trees(&shared.store, Some(&inputs.ours), Some(&merge.tree_oid))? {
+        if conflicted.contains(diff.path.as_str()) {
+            continue;
+        }
+        let path = diff.path;
+        let (entry, edit) = match diff.new_oid {
+            Some(oid) => {
+                let kind = kind_from_mode(diff.new_mode);
+                if kind == EntryKind::Module {
+                    continue;
+                }
+                let (_, size) = shared.store.object_header(&oid)?;
+                let entry = StagedEntry::Set {
+                    oid,
+                    size,
+                    executable: kind == EntryKind::Exec,
+                    symlink: kind == EntryKind::Link,
+                };
+                (
+                    entry,
+                    OverlayOp::Write {
+                        path: path.as_bytes().to_vec(),
+                        kind,
+                        data: oid,
+                    },
+                )
+            }
+            None => (
+                StagedEntry::Delete,
+                OverlayOp::Delete {
+                    path: path.as_bytes().to_vec(),
+                },
+            ),
+        };
+        staged.insert(path, entry);
+        plan.files.push(edit);
+    }
+    let mut entries = Vec::with_capacity(merge.conflicts.len());
+    for conflict in &merge.conflicts {
+        let (op, entry) = materialize_merge_conflict(
+            shared,
+            conflict,
+            inputs.base.as_ref(),
+            Some(&inputs.ours),
+            Some(&inputs.theirs),
+            "HEAD",
+            inputs.label,
+        )?;
+        if let Some(op) = op {
+            plan.add(&shared.store, op)?;
+        }
+        entries.push(entry);
+    }
+    plan.protect_untracked = true;
+    plan.index = Some(staged);
+    plan.conflicts = Some(entries.iter().map(|e| (e.path.clone(), e.clone())).collect());
+    plan.operation = operation;
+    plan.publish(shared, ws, target, None)?;
+    Ok(entries)
+}
+
 pub(crate) fn op_ws_merge(shared: &Shared, req: &Value) -> io::Result<Value> {
     let started = Instant::now();
     let name = req_str(req, "name")?;
@@ -2159,6 +2214,7 @@ pub(crate) fn op_ws_merge(shared: &Shared, req: &Value) -> io::Result<Value> {
     let no_commit = flag(req, "no_commit");
     let ff_only = flag(req, "ff_only");
     let _commit_guard = ws.commit_lock.lock().unwrap();
+    let plan = OverlayPlan::start(&ws);
     ws.check_recovery()?;
     if ws.has_conflicts() {
         return Err(bad("workspace already has unresolved conflicts; run `giv resolve` first"));
@@ -2244,44 +2300,22 @@ pub(crate) fn op_ws_merge(shared: &Shared, req: &Value) -> io::Result<Value> {
 
     if res.conflicts.is_empty() {
         if no_commit {
-            let diffs = merge::diff_trees(&shared.store, Some(&head_tree), Some(&res.tree_oid))?;
-            let mut ops = Vec::with_capacity(diffs.len());
-            let mut staged = ws.staged.write().unwrap();
-            for d in diffs {
-                match d.new_oid {
-                    Some(oid) => {
-                        let kind = kind_from_mode(d.new_mode);
-                        if kind == EntryKind::Module {
-                            continue;
-                        }
-                        let data = shared.store.blob(&oid)?.to_vec();
-                        staged.insert(
-                            d.path.clone(),
-                            StagedEntry::Set {
-                                oid,
-                                size: data.len() as u64,
-                                executable: kind == EntryKind::Exec,
-                                symlink: kind == EntryKind::Link,
-                            },
-                        );
-                        ops.push(OverlayOp::Write {
-                            path: d.path.into_bytes(),
-                            kind,
-                            data,
-                        });
-                    }
-                    None => {
-                        staged.insert(d.path.clone(), StagedEntry::Delete);
-                        ops.push(OverlayOp::Delete {
-                            path: d.path.into_bytes(),
-                        });
-                    }
-                }
-            }
-            drop(staged);
-            ws.save_staged()?;
-            setbase::apply_overlay_ops(shared, &ws, &ops)?;
-            write_merge_head(&ws, theirs_oid, rev)?;
+            install_merge(
+                shared,
+                &ws,
+                plan,
+                &res,
+                MergeInputs {
+                    base: base_tree,
+                    ours: head_tree,
+                    theirs: theirs_tree,
+                    label: rev,
+                },
+                Operation::Merge {
+                    oid: theirs_oid,
+                    label: rev.to_owned(),
+                },
+            )?;
             return Ok(json!({
                 "merged": true,
                 "status": "no_commit",
@@ -2335,75 +2369,22 @@ pub(crate) fn op_ws_merge(shared: &Shared, req: &Value) -> io::Result<Value> {
         }));
     }
 
-    // Interactive conflict flow: write & stage all clean merged files + write `<<<<<<<` conflict markers into upper/.
-    let conflict_set: BTreeSet<String> = res.conflicts.iter().map(|c| c.path.clone()).collect();
-    let clean_diffs = merge::diff_trees(&shared.store, Some(&head_tree), Some(&res.tree_oid))?;
-    let mut ops = Vec::new();
-    {
-        let mut staged = ws.staged.write().unwrap();
-        for d in clean_diffs {
-            if conflict_set.contains(&d.path) {
-                continue;
-            }
-            match d.new_oid {
-                Some(oid) => {
-                    let kind = kind_from_mode(d.new_mode);
-                    if kind == EntryKind::Module {
-                        continue;
-                    }
-                    let data = shared.store.blob(&oid)?.to_vec();
-                    staged.insert(
-                        d.path.clone(),
-                        StagedEntry::Set {
-                            oid,
-                            size: data.len() as u64,
-                            executable: kind == EntryKind::Exec,
-                            symlink: kind == EntryKind::Link,
-                        },
-                    );
-                    ops.push(OverlayOp::Write {
-                        path: d.path.into_bytes(),
-                        kind,
-                        data,
-                    });
-                }
-                None => {
-                    staged.insert(d.path.clone(), StagedEntry::Delete);
-                    ops.push(OverlayOp::Delete {
-                        path: d.path.into_bytes(),
-                    });
-                }
-            }
-        }
-    }
-    ws.save_staged()?;
-
-    let mut conflict_entries = Vec::new();
-    for c in &res.conflicts {
-        let (op, entry) = materialize_merge_conflict(
-            shared,
-            c,
-            base_tree.as_ref(),
-            Some(&head_tree),
-            Some(&theirs_tree),
-            "HEAD",
-            rev,
-        )?;
-        if let Some(op) = op {
-            ops.push(op);
-        }
-        conflict_entries.push(entry);
-    }
-    shared.store.sync_slab()?;
-    setbase::apply_overlay_ops(shared, &ws, &ops)?;
-    {
-        let mut cmap = ws.conflicts.write().unwrap();
-        for ce in &conflict_entries {
-            cmap.insert(ce.path.clone(), ce.clone());
-        }
-    }
-    ws.save_conflicts()?;
-    write_merge_head(&ws, theirs_oid, rev)?;
+    let conflict_entries = install_merge(
+        shared,
+        &ws,
+        plan,
+        &res,
+        MergeInputs {
+            base: base_tree,
+            ours: head_tree,
+            theirs: theirs_tree,
+            label: rev,
+        },
+        Operation::Merge {
+            oid: theirs_oid,
+            label: rev.to_owned(),
+        },
+    )?;
 
     Ok(json!({
         "merged": false,
@@ -2472,6 +2453,7 @@ pub(crate) fn op_ws_cherry_pick(shared: &Shared, req: &Value) -> io::Result<Valu
     let rev = req_str(req, "rev")?;
     let no_commit = flag(req, "no_commit");
     let _commit_guard = ws.commit_lock.lock().unwrap();
+    let plan = OverlayPlan::start(&ws);
     ws.check_recovery()?;
     if ws.has_conflicts() {
         return Err(bad("workspace already has unresolved conflicts; run `giv resolve` first"));
@@ -2517,44 +2499,19 @@ pub(crate) fn op_ws_cherry_pick(shared: &Shared, req: &Value) -> io::Result<Valu
 
     if res.conflicts.is_empty() {
         if no_commit {
-            let diffs = merge::diff_trees(&shared.store, Some(&head_tree), Some(&res.tree_oid))?;
-            let mut ops = Vec::with_capacity(diffs.len());
-            {
-                let mut staged = ws.staged.write().unwrap();
-                for d in diffs {
-                    match d.new_oid {
-                        Some(oid) => {
-                            let kind = kind_from_mode(d.new_mode);
-                            if kind == EntryKind::Module {
-                                continue;
-                            }
-                            let data = shared.store.blob(&oid)?.to_vec();
-                            staged.insert(
-                                d.path.clone(),
-                                StagedEntry::Set {
-                                    oid,
-                                    size: data.len() as u64,
-                                    executable: kind == EntryKind::Exec,
-                                    symlink: kind == EntryKind::Link,
-                                },
-                            );
-                            ops.push(OverlayOp::Write {
-                                path: d.path.into_bytes(),
-                                kind,
-                                data,
-                            });
-                        }
-                        None => {
-                            staged.insert(d.path.clone(), StagedEntry::Delete);
-                            ops.push(OverlayOp::Delete {
-                                path: d.path.into_bytes(),
-                            });
-                        }
-                    }
-                }
-            }
-            ws.save_staged()?;
-            setbase::apply_overlay_ops(shared, &ws, &ops)?;
+            install_merge(
+                shared,
+                &ws,
+                plan,
+                &res,
+                MergeInputs {
+                    base: Some(parent_tree),
+                    ours: head_tree,
+                    theirs: pick_c.tree,
+                    label: &format!("{} ({})", pick_oid.short(8), pick_c.subject()),
+                },
+                Operation::Keep,
+            )?;
             return Ok(json!({
                 "cherry_picked": true,
                 "status": "no_commit",
@@ -2600,83 +2557,24 @@ pub(crate) fn op_ws_cherry_pick(shared: &Shared, req: &Value) -> io::Result<Valu
         }));
     }
 
-    // Conflict path: stage clean hunks + write conflict markers into upper/.
-    let conflict_set: BTreeSet<String> = res.conflicts.iter().map(|c| c.path.clone()).collect();
-    let clean_diffs = merge::diff_trees(&shared.store, Some(&head_tree), Some(&res.tree_oid))?;
-    let mut ops = Vec::new();
-    {
-        let mut staged = ws.staged.write().unwrap();
-        for d in clean_diffs {
-            if conflict_set.contains(&d.path) {
-                continue;
-            }
-            match d.new_oid {
-                Some(oid) => {
-                    let kind = kind_from_mode(d.new_mode);
-                    if kind == EntryKind::Module {
-                        continue;
-                    }
-                    let data = shared.store.blob(&oid)?.to_vec();
-                    staged.insert(
-                        d.path.clone(),
-                        StagedEntry::Set {
-                            oid,
-                            size: data.len() as u64,
-                            executable: kind == EntryKind::Exec,
-                            symlink: kind == EntryKind::Link,
-                        },
-                    );
-                    ops.push(OverlayOp::Write {
-                        path: d.path.into_bytes(),
-                        kind,
-                        data,
-                    });
-                }
-                None => {
-                    staged.insert(d.path.clone(), StagedEntry::Delete);
-                    ops.push(OverlayOp::Delete {
-                        path: d.path.into_bytes(),
-                    });
-                }
-            }
-        }
-    }
-    ws.save_staged()?;
-
-    let mut conflict_entries = Vec::new();
     let label = format!("{} ({})", pick_oid.short(8), pick_c.subject());
-    for c in &res.conflicts {
-        let (op, entry) = materialize_merge_conflict(
-            shared,
-            c,
-            Some(&parent_tree),
-            Some(&head_tree),
-            Some(&pick_c.tree),
-            "HEAD",
-            &label,
-        )?;
-        if let Some(op) = op {
-            ops.push(op);
-        }
-        conflict_entries.push(entry);
-    }
-    shared.store.sync_slab()?;
-    setbase::apply_overlay_ops(shared, &ws, &ops)?;
-    {
-        let mut cmap = ws.conflicts.write().unwrap();
-        for ce in &conflict_entries {
-            cmap.insert(ce.path.clone(), ce.clone());
-        }
-    }
-    ws.save_conflicts()?;
-    write_cherry_pick_head(
+    let conflict_entries = install_merge(
+        shared,
         &ws,
-        &CherryPickState {
+        plan,
+        &res,
+        MergeInputs {
+            base: Some(parent_tree),
+            ours: head_tree,
+            theirs: pick_c.tree,
+            label: &label,
+        },
+        Operation::CherryPick(CherryPickState {
             oid: pick_oid,
-            label,
+            label: label.clone(),
             author: pick_c.author.clone(),
             message: pick_c.message.clone(),
-        },
+        }),
     )?;
 
     Ok(json!({
@@ -2800,6 +2698,7 @@ pub(crate) fn op_ws_stash_push(shared: &Shared, req: &Value) -> io::Result<Value
     if ws.has_conflicts() {
         return Err(bad("cannot stash while workspace has unresolved conflicts"));
     }
+    let mut plan = OverlayPlan::start(&ws);
     let paths = str_list(req, "paths").filter(|v| !v.is_empty());
     let keep_index = flag(req, "keep_index");
     let message = opt_str(req, "message")
@@ -2845,23 +2744,17 @@ pub(crate) fn op_ws_stash_push(shared: &Shared, req: &Value) -> io::Result<Value
         }));
     }
 
-    shared.store.sync_slab()?;
-    let snap = shared.meta.put_snapshot(snap)?;
-    let index_snapshot_id = if index.changes.is_empty() {
-        None
-    } else {
-        Some(shared.meta.put_snapshot(index)?.id)
-    };
-    let stash = shared.meta.push_stash(StashEntry {
+    let index = (!index.changes.is_empty()).then_some(index);
+    let entry = StashEntry {
         id: String::new(),
         workspace: name.to_string(),
         base_commit: snap.base_commit,
         base_tree: snap.base_tree,
         snapshot_id: snap.id.clone(),
-        index_snapshot_id,
+        index_snapshot_id: index.as_ref().map(|s| s.id.clone()),
         message,
         created_at: now_unix(),
-    })?;
+    };
 
     let mut staged = ws.staged.read().unwrap().clone();
     let mut changed_paths: BTreeSet<String> = snap
@@ -2872,29 +2765,39 @@ pub(crate) fn op_ws_stash_push(shared: &Shared, req: &Value) -> io::Result<Value
         })
         .collect();
     changed_paths.extend(staged.keys().filter(|p| filter.matches(p)).cloned());
-    let mut ops = Vec::with_capacity(changed_paths.len());
+    plan.files.reserve(changed_paths.len());
     for p in &changed_paths {
         let path = p.as_bytes().to_vec();
         let op = match staged.get(p).filter(|_| keep_index) {
             Some(se @ StagedEntry::Set { oid, .. }) => OverlayOp::Write {
                 path,
                 kind: se.kind().unwrap(),
-                data: shared.store.blob(oid)?.to_vec(),
+                data: *oid,
             },
             Some(StagedEntry::Intent { .. }) => return Err(bad("cannot stash intent-to-add entries")),
             Some(StagedEntry::Delete) => OverlayOp::Delete { path },
             None => OverlayOp::RevertToLower { path },
         };
-        ops.push(op);
+        plan.files.push(op);
         if !keep_index {
             staged.remove(p);
         }
     }
-    setbase::apply_overlay_ops(shared, &ws, &ops)?;
     if !keep_index {
-        ws.persist_index(&staged)?;
-        *ws.staged.write().unwrap() = staged;
+        plan.index = Some(staged);
     }
+    let mut snapshots = vec![snap];
+    snapshots.extend(index);
+    let mut stash = None;
+    plan.publish(
+        shared,
+        &ws,
+        None,
+        Some(Box::new(|receipt| {
+            stash = Some(shared.meta.push_stash(entry, snapshots, Some(receipt))?);
+            Ok(())
+        })),
+    )?;
 
     Ok(json!({
         "stashed": true,
@@ -2941,6 +2844,7 @@ pub(crate) fn op_ws_stash_apply(shared: &Shared, req: &Value) -> io::Result<Valu
         return Err(bad("cannot apply stash while workspace has unresolved conflicts"));
     }
 
+    let mut plan = OverlayPlan::start(&ws);
     let entry = shared
         .meta
         .resolve_stash(spec, Some(name))
@@ -2994,7 +2898,7 @@ pub(crate) fn op_ws_stash_apply(shared: &Shared, req: &Value) -> io::Result<Valu
         restore = Some(staged);
     }
     let diffs = merge::diff_trees(&shared.store, Some(&entry.base_tree), Some(&stash_tree))?;
-    let mut ops = Vec::with_capacity(diffs.len());
+    plan.files.reserve(diffs.len());
     let mut conflict_entries = Vec::new();
     let mut touched_paths = Vec::with_capacity(diffs.len());
     let label = format!("stash {}", entry.id);
@@ -3006,32 +2910,21 @@ pub(crate) fn op_ws_stash_apply(shared: &Shared, req: &Value) -> io::Result<Valu
         let theirs = read_tree_blob(shared, Some(&stash_tree), pb)?;
         let ours = read_live_ws_bytes(shared, &ws, &head_root, pb)?.map(|(k, b)| (k, None, b));
         let (op, ce) = resolve_3way_path_to_overlay(shared, &d.path, base, ours, theirs, "HEAD", &label)?;
-        ops.push(op);
+        plan.add(&shared.store, op)?;
         if let Some(c) = ce {
             conflict_entries.push(c);
         }
     }
-    shared.store.sync_slab()?;
-    setbase::apply_overlay_ops(shared, &ws, &ops)?;
-
-    if !conflict_entries.is_empty() {
-        let mut cmap = ws.conflicts.write().unwrap();
-        for c in &conflict_entries {
-            cmap.insert(c.path.clone(), c.clone());
+    let popped = pop && conflict_entries.is_empty();
+    if conflict_entries.is_empty() {
+        plan.index = restore;
+        if popped {
+            plan.pop = Some(entry.id.clone());
         }
-        drop(cmap);
-        ws.save_conflicts()?;
-    }
-
-    if let Some(staged) = restore.filter(|_| conflict_entries.is_empty()) {
-        ws.persist_index(&staged)?;
-        *ws.staged.write().unwrap() = staged;
-    }
-    let popped = if pop && conflict_entries.is_empty() {
-        shared.meta.drop_stash(&entry.id)?
     } else {
-        false
-    };
+        plan.conflicts = Some(conflict_entries.iter().map(|e| (e.path.clone(), e.clone())).collect());
+    }
+    plan.publish(shared, &ws, None, None)?;
 
     Ok(json!({
         "applied": conflict_entries.is_empty(),
@@ -3114,6 +3007,7 @@ fn advance_rebase(
     shared: &Shared,
     ws: &Workspace,
     mut state: RebaseState,
+    plan: OverlayPlan,
     author_opt: Option<&str>,
     started: Instant,
 ) -> io::Result<Value> {
@@ -3160,90 +3054,20 @@ fn advance_rebase(
             continue;
         }
 
-        // Conflict encountered: pause rebase, sync workspace to `current_base`, stage clean diffs,
-        // write conflict markers into upper/, and persist `rebase_state.json`.
-        shared.store.sync_slab()?;
-        let _ = setbase::set_base(
+        state.current_commit = Some(pick_oid);
+        let conflict_entries = install_merge(
             shared,
             ws,
-            state.current_base,
-            state.current_tree,
-            SyncMode::Reset,
-            true,
+            plan,
+            &res,
+            MergeInputs {
+                base: Some(parent_tree),
+                ours: state.current_tree,
+                theirs: pick_c.tree,
+                label: &format!("{} ({})", pick_oid.short(8), pick_c.subject()),
+            },
+            Operation::Rebase(state.clone()),
         )?;
-        ws.staged.write().unwrap().clear();
-        ws.conflicts.write().unwrap().clear();
-
-        let conflict_set: BTreeSet<String> = res.conflicts.iter().map(|c| c.path.clone()).collect();
-        let clean_diffs = merge::diff_trees(&shared.store, Some(&state.current_tree), Some(&res.tree_oid))?;
-        let mut ops = Vec::new();
-        {
-            let mut staged = ws.staged.write().unwrap();
-            for d in clean_diffs {
-                if conflict_set.contains(&d.path) {
-                    continue;
-                }
-                match d.new_oid {
-                    Some(oid) => {
-                        let kind = kind_from_mode(d.new_mode);
-                        if kind == EntryKind::Module {
-                            continue;
-                        }
-                        let data = shared.store.blob(&oid)?.to_vec();
-                        staged.insert(
-                            d.path.clone(),
-                            StagedEntry::Set {
-                                oid,
-                                size: data.len() as u64,
-                                executable: kind == EntryKind::Exec,
-                                symlink: kind == EntryKind::Link,
-                            },
-                        );
-                        ops.push(OverlayOp::Write {
-                            path: d.path.into_bytes(),
-                            kind,
-                            data,
-                        });
-                    }
-                    None => {
-                        staged.insert(d.path.clone(), StagedEntry::Delete);
-                        ops.push(OverlayOp::Delete {
-                            path: d.path.into_bytes(),
-                        });
-                    }
-                }
-            }
-        }
-
-        let mut conflict_entries = Vec::new();
-        let label = format!("{} ({})", pick_oid.short(8), pick_c.subject());
-        for c in &res.conflicts {
-            let (op, entry) = materialize_merge_conflict(
-                shared,
-                c,
-                Some(&parent_tree),
-                Some(&state.current_tree),
-                Some(&pick_c.tree),
-                "HEAD",
-                &label,
-            )?;
-            if let Some(op) = op {
-                ops.push(op);
-            }
-            conflict_entries.push(entry);
-        }
-        shared.store.sync_slab()?;
-        setbase::apply_overlay_ops(shared, ws, &ops)?;
-        {
-            let mut cmap = ws.conflicts.write().unwrap();
-            for ce in &conflict_entries {
-                cmap.insert(ce.path.clone(), ce.clone());
-            }
-        }
-        ws.save_staged()?;
-        ws.save_conflicts()?;
-        state.current_commit = Some(pick_oid);
-        state.save(ws)?;
 
         return Ok(json!({
             "rebased": false,
@@ -3316,6 +3140,7 @@ pub(crate) fn op_ws_rebase(shared: &Shared, req: &Value) -> io::Result<Value> {
     }
     let _commit_guard = ws.commit_lock.lock().unwrap();
     ws.check_recovery()?;
+    let plan = OverlayPlan::start(&ws);
 
     match action {
         "abort" => {
@@ -3347,7 +3172,7 @@ pub(crate) fn op_ws_rebase(shared: &Shared, req: &Value) -> io::Result<Value> {
             let mut state = read_rebase_state(&ws)?.ok_or_else(|| bad("no rebase in progress"))?;
             state.current_commit = None;
             state.checkpoint(shared, &ws, SyncMode::Reset)?;
-            advance_rebase(shared, &ws, state, author_opt, started)
+            advance_rebase(shared, &ws, state, plan, author_opt, started)
         }
         "continue" => {
             let mut state = read_rebase_state(&ws)?.ok_or_else(|| bad("no rebase in progress"))?;
@@ -3409,7 +3234,7 @@ pub(crate) fn op_ws_rebase(shared: &Shared, req: &Value) -> io::Result<Value> {
                     // Resolution resulted in no changes -> skip empty commit cleanly.
                 }
             }
-            advance_rebase(shared, &ws, state, author_opt, started)
+            advance_rebase(shared, &ws, state, plan, author_opt, started)
         }
         "start" => {
             if read_rebase_state(&ws)?.is_some() {
@@ -3514,7 +3339,7 @@ pub(crate) fn op_ws_rebase(shared: &Shared, req: &Value) -> io::Result<Value> {
                 current_commit: None,
                 replayed: Vec::new(),
             };
-            advance_rebase(shared, &ws, state, author_opt, started)
+            advance_rebase(shared, &ws, state, plan, author_opt, started)
         }
         other => Err(bad(format!(
             "unknown rebase action `{other}` (expected start, continue, skip, or abort)"
@@ -3532,6 +3357,7 @@ pub(crate) fn op_ws_revert(shared: &Shared, req: &Value) -> io::Result<Value> {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
     }
     let _commit_guard = ws.commit_lock.lock().unwrap();
+    let plan = OverlayPlan::start(&ws);
     ws.check_recovery()?;
     if ws.has_conflicts() {
         return Err(bad("workspace already has unresolved conflicts; resolve them first"));
@@ -3577,44 +3403,19 @@ pub(crate) fn op_ws_revert(shared: &Shared, req: &Value) -> io::Result<Value> {
 
     if res.conflicts.is_empty() {
         if no_commit {
-            let diffs = merge::diff_trees(&shared.store, Some(&head_tree), Some(&res.tree_oid))?;
-            let mut ops = Vec::with_capacity(diffs.len());
-            {
-                let mut staged = ws.staged.write().unwrap();
-                for d in diffs {
-                    match d.new_oid {
-                        Some(oid) => {
-                            let kind = kind_from_mode(d.new_mode);
-                            if kind == EntryKind::Module {
-                                continue;
-                            }
-                            let data = shared.store.blob(&oid)?.to_vec();
-                            staged.insert(
-                                d.path.clone(),
-                                StagedEntry::Set {
-                                    oid,
-                                    size: data.len() as u64,
-                                    executable: kind == EntryKind::Exec,
-                                    symlink: kind == EntryKind::Link,
-                                },
-                            );
-                            ops.push(OverlayOp::Write {
-                                path: d.path.into_bytes(),
-                                kind,
-                                data,
-                            });
-                        }
-                        None => {
-                            staged.insert(d.path.clone(), StagedEntry::Delete);
-                            ops.push(OverlayOp::Delete {
-                                path: d.path.into_bytes(),
-                            });
-                        }
-                    }
-                }
-            }
-            ws.save_staged()?;
-            setbase::apply_overlay_ops(shared, &ws, &ops)?;
+            install_merge(
+                shared,
+                &ws,
+                plan,
+                &res,
+                MergeInputs {
+                    base: Some(rev_c.tree),
+                    ours: head_tree,
+                    theirs: parent_tree,
+                    label: &format!("parent of {} ({})", rev_oid.short(8), rev_c.subject()),
+                },
+                Operation::Keep,
+            )?;
             return Ok(json!({
                 "reverted": true,
                 "status": "no_commit",
@@ -3671,75 +3472,19 @@ pub(crate) fn op_ws_revert(shared: &Shared, req: &Value) -> io::Result<Value> {
         }));
     }
 
-    // Conflict path: stage clean changes + write conflict markers.
-    let conflict_set: BTreeSet<String> = res.conflicts.iter().map(|c| c.path.clone()).collect();
-    let clean_diffs = merge::diff_trees(&shared.store, Some(&head_tree), Some(&res.tree_oid))?;
-    let mut ops = Vec::new();
-    {
-        let mut staged = ws.staged.write().unwrap();
-        for d in clean_diffs {
-            if conflict_set.contains(&d.path) {
-                continue;
-            }
-            match d.new_oid {
-                Some(oid) => {
-                    let kind = kind_from_mode(d.new_mode);
-                    if kind == EntryKind::Module {
-                        continue;
-                    }
-                    let data = shared.store.blob(&oid)?.to_vec();
-                    staged.insert(
-                        d.path.clone(),
-                        StagedEntry::Set {
-                            oid,
-                            size: data.len() as u64,
-                            executable: kind == EntryKind::Exec,
-                            symlink: kind == EntryKind::Link,
-                        },
-                    );
-                    ops.push(OverlayOp::Write {
-                        path: d.path.into_bytes(),
-                        kind,
-                        data,
-                    });
-                }
-                None => {
-                    staged.insert(d.path.clone(), StagedEntry::Delete);
-                    ops.push(OverlayOp::Delete {
-                        path: d.path.into_bytes(),
-                    });
-                }
-            }
-        }
-    }
-    ws.save_staged()?;
-
-    let mut conflict_entries = Vec::new();
-    let label = format!("parent of {} ({})", rev_oid.short(8), rev_c.subject());
-    for c in &res.conflicts {
-        let (op, entry) = materialize_merge_conflict(
-            shared,
-            c,
-            Some(&rev_c.tree),
-            Some(&head_tree),
-            Some(&parent_tree),
-            "HEAD",
-            &label,
-        )?;
-        if let Some(op) = op {
-            ops.push(op);
-        }
-        conflict_entries.push(entry);
-    }
-    shared.store.sync_slab()?;
-    setbase::apply_overlay_ops(shared, &ws, &ops)?;
-    {
-        let mut cmap = ws.conflicts.write().unwrap();
-        for ce in &conflict_entries {
-            cmap.insert(ce.path.clone(), ce.clone());
-        }
-    }
-    ws.save_conflicts()?;
+    let conflict_entries = install_merge(
+        shared,
+        &ws,
+        plan,
+        &res,
+        MergeInputs {
+            base: Some(rev_c.tree),
+            ours: head_tree,
+            theirs: parent_tree,
+            label: &format!("parent of {} ({})", rev_oid.short(8), rev_c.subject()),
+        },
+        Operation::Keep,
+    )?;
 
     Ok(json!({
         "reverted": false,
@@ -4067,6 +3812,7 @@ pub(crate) fn op_ws_rewind(shared: &Shared, req: &Value) -> io::Result<Value> {
         ring[ring.len() - steps].clone()
     };
 
+    let mut plan = OverlayPlan::start(&ws);
     let target_snap = shared
         .meta
         .get_snapshot(&snap_id)
@@ -4089,6 +3835,7 @@ pub(crate) fn op_ws_rewind(shared: &Shared, req: &Value) -> io::Result<Value> {
         };
 
         let snap_tree = ensure_snapshot_tree(shared, &target_snap)?;
+        let _tx = shared.store.begin_write_tx();
         let matches_filter = |rel: &[u8]| -> bool {
             let s = String::from_utf8_lossy(rel);
             paths.iter().any(|p| {
@@ -4123,12 +3870,10 @@ pub(crate) fn op_ws_rewind(shared: &Shared, req: &Value) -> io::Result<Value> {
             let mut cur_files: BTreeSet<Vec<u8>> = BTreeSet::new();
 
             for (up_path, is_dir) in view.uppers() {
-                if !is_dir {
-                    upper_set.insert(up_path.clone());
-                    if matches_filter(&up_path) {
-                        cur_files.insert(up_path);
-                    }
+                if !is_dir && matches_filter(&up_path) {
+                    cur_files.insert(up_path.clone());
                 }
+                upper_set.insert(up_path);
             }
             for p in &paths {
                 let pb = p.as_bytes();
@@ -4154,7 +3899,6 @@ pub(crate) fn op_ws_rewind(shared: &Shared, req: &Value) -> io::Result<Value> {
             (cur_root, cur_files, upper_set, white_set, whited_ancestors)
         };
 
-        let mut ops = Vec::new();
         let mut restored_paths = Vec::new();
         let mut deleted_paths = Vec::new();
 
@@ -4173,14 +3917,13 @@ pub(crate) fn op_ws_rewind(shared: &Shared, req: &Value) -> io::Result<Value> {
                     // Already identical to snapshot via clean lower tree.
                     continue;
                 }
-                ops.push(OverlayOp::RevertToLower { path: path.clone() });
+                plan.files.push(OverlayOp::RevertToLower { path: path.clone() });
                 restored_paths.push(String::from_utf8_lossy(path).into_owned());
             } else {
-                let bytes = shared.store.blob(&entry.oid)?;
-                ops.push(OverlayOp::Write {
+                plan.files.push(OverlayOp::Write {
                     path: path.clone(),
                     kind: entry.kind,
-                    data: (*bytes).clone(),
+                    data: entry.oid,
                 });
                 restored_paths.push(String::from_utf8_lossy(path).into_owned());
             }
@@ -4188,12 +3931,13 @@ pub(crate) fn op_ws_rewind(shared: &Shared, req: &Value) -> io::Result<Value> {
 
         for path in &cur_files {
             if !snap_files.contains_key(path) {
-                ops.push(OverlayOp::Delete { path: path.clone() });
+                plan.files.push(OverlayOp::Delete { path: path.clone() });
                 deleted_paths.push(String::from_utf8_lossy(path).into_owned());
             }
         }
 
-        let replayed = setbase::apply_overlay_ops(shared, &ws, &ops)?;
+        let replayed = plan.files.len();
+        plan.publish(shared, &ws, None, None)?;
         return Ok(json!({
             "rewound": true,
             "partial": true,
@@ -4214,20 +3958,11 @@ pub(crate) fn op_ws_rewind(shared: &Shared, req: &Value) -> io::Result<Value> {
         None
     };
 
-    let target_base_tree = shared.store.commit_tree(&target_snap.base_commit)?;
-    setbase::set_base(
-        shared,
-        &ws,
-        target_snap.base_commit,
-        target_base_tree,
-        SyncMode::Reset,
-        false,
-    )?;
-
-    // Replay the snapshot's O(changed) delta back onto `upper/` and `white.log`.
-    let mut ops = Vec::with_capacity(target_snap.changes.len());
-    for ch in &target_snap.changes {
-        match ch {
+    // Snapshot deltas are relative to the captured tree. The workspace
+    // may have been based on a snapshot rather than the commit's tree.
+    let _tx = shared.store.begin_write_tx();
+    for change in &target_snap.changes {
+        plan.files.push(match change {
             SnapshotDelta::Set {
                 path,
                 executable,
@@ -4242,29 +3977,27 @@ pub(crate) fn op_ws_rewind(shared: &Shared, req: &Value) -> io::Result<Value> {
                 } else {
                     EntryKind::File
                 };
-                let bytes = shared.store.blob(oid)?;
-                ops.push(setbase::OverlayOp::Write {
+                OverlayOp::Write {
                     path: path.as_bytes().to_vec(),
                     kind,
-                    data: (*bytes).clone(),
-                });
+                    data: *oid,
+                }
             }
-            SnapshotDelta::Delete { path } => {
-                ops.push(setbase::OverlayOp::Delete {
-                    path: path.as_bytes().to_vec(),
-                });
-            }
-        }
+            SnapshotDelta::Delete { path } => OverlayOp::Delete {
+                path: path.as_bytes().to_vec(),
+            },
+        });
     }
-    let replayed = setbase::apply_overlay_ops(shared, &ws, &ops)?;
-
-    ws.staged.write().unwrap().clear();
-    ws.conflicts.write().unwrap().clear();
-    ws.save_staged()?;
-    ws.save_conflicts()?;
-    clear_merge_head(&ws);
-    clear_cherry_pick_head(&ws);
-    clear_rebase_state(&ws);
+    let replayed = plan.files.len();
+    plan.index = Some(BTreeMap::new());
+    plan.conflicts = Some(BTreeMap::new());
+    plan.operation = Operation::Clear;
+    plan.publish(
+        shared,
+        &ws,
+        Some((target_snap.base_commit, target_snap.base_tree)),
+        None,
+    )?;
 
     Ok(json!({
         "rewound": true,

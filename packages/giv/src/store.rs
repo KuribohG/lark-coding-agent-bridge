@@ -80,7 +80,7 @@ const MAX_ODB_SLOTS: usize = (1 << 15) - 1;
 
 static STORE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum EntryKind {
     File,
     Exec,

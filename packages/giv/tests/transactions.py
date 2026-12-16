@@ -6,6 +6,12 @@ import resource
 import tempfile
 
 from durability import mounted
+from overlay_checks import (
+    conflict_creation,
+    overlay_paths,
+    rewind_recovery,
+    stash_recovery,
+)
 from reliability import GIT, GIV, run
 from transition_checks import block_file
 
@@ -324,6 +330,10 @@ if __name__ == "__main__":
             interrupted_abort,
             interrupted_rebase,
             stack_publication,
+            conflict_creation,
+            overlay_paths,
+            stash_recovery,
+            rewind_recovery,
             interrupted_land,
         ):
             check(repo)

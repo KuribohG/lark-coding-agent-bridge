@@ -84,7 +84,7 @@ mod unix {
     use super::*;
     use crate::daemon::{lock_state, ws_ops};
     use crate::fs::Shared;
-    use crate::setbase::PendingBase;
+    use crate::setbase::{Operation, OverlayOp, PendingBase};
     use crate::workspace::{read_optional_json, AutoSnapEntry, ConflictEntry, StagedEntry, WorkspaceMeta};
     use std::collections::BTreeMap;
     use std::fs;
@@ -126,6 +126,28 @@ mod unix {
                     self.trees.push(intent.root);
                     if let Some(plan) = intent.install {
                         self.index(&plan.index);
+                        if let Some(state) = plan.rebase {
+                            state.add_roots(self);
+                        }
+                    }
+                    if let Some(plan) = intent.overlay {
+                        for op in plan.files {
+                            if let OverlayOp::Write { data, .. } = op {
+                                self.blobs.insert(data);
+                            }
+                        }
+                        if let Some(index) = &plan.index {
+                            self.index(index);
+                        }
+                        if let Some(conflicts) = &plan.conflicts {
+                            self.conflicts(conflicts);
+                        }
+                        match plan.operation {
+                            Operation::Merge { oid, .. } => self.commits.push(oid),
+                            Operation::CherryPick(pick) => self.commits.push(pick.oid),
+                            Operation::Rebase(state) => state.add_roots(self),
+                            Operation::Keep | Operation::Clear => {}
+                        }
                     }
                 }
             }

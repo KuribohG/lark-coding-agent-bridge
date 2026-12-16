@@ -345,7 +345,7 @@ impl SparseSpec {
 pub struct View {
     pub base: Oid,
     pub root: Oid,
-    // Only base installations advance the persistent recovery generation.
+    // Base and overlay installations advance the persistent recovery generation.
     pub generation: u64,
     pub sparse_revision: u64,
     pub sparse: Option<SparseSpec>,
@@ -828,6 +828,32 @@ impl View {
             }
         }
         paths
+    }
+
+    // Return child directories before parents. A directory-to-file change
+    // must account for every local file before it can start deleting any.
+    #[cfg(unix)]
+    pub(crate) fn replaceable_dirs(&self, path: &[u8], removes: &HashSet<&[u8]>) -> io::Result<Vec<Vec<u8>>> {
+        let mut dirs = vec![path.to_vec()];
+        let mut i = 0;
+        while i < dirs.len() {
+            if let Some(children) = self.upper.get(dirs[i].as_slice()) {
+                for (name, is_dir) in children {
+                    let child = join(&dirs[i], name);
+                    if *is_dir {
+                        dirs.push(child);
+                    } else if !removes.contains(child.as_slice()) {
+                        return Err(io::Error::other(format!(
+                            "local file blocks directory replacement: {:?}",
+                            String::from_utf8_lossy(&child)
+                        )));
+                    }
+                }
+            }
+            i += 1;
+        }
+        dirs.reverse();
+        Ok(dirs)
     }
 
     pub fn upper_is_empty(&self, dir: &[u8]) -> bool {
@@ -2364,7 +2390,7 @@ impl Workspace {
         self.persist_conflicts(&self.conflicts.read().unwrap())
     }
 
-    fn persist_conflicts(&self, conflicts: &BTreeMap<String, ConflictEntry>) -> io::Result<()> {
+    pub(crate) fn persist_conflicts(&self, conflicts: &BTreeMap<String, ConflictEntry>) -> io::Result<()> {
         if !self.persist || self.readonly {
             return Ok(());
         }

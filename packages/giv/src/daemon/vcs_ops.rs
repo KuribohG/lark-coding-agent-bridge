@@ -297,6 +297,7 @@ fn publish_stack_revision(
                 checkout: None,
                 install: None,
                 generation: None,
+                overlay: None,
             };
             setbase::publish_intent(
                 shared,

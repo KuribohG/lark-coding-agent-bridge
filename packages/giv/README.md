@@ -23,6 +23,7 @@ packages/giv/src/
 ├── ignore.rs          # Root + nested `.gitignore` & `<git>/info/exclude` matcher
 ├── workspace.rs       # Per-workspace overlay (`upper/`, `white.log`, `staged.json`, `conflicts.json`, `sparse.json`, `auto_snaps.json`)
 ├── setbase.rs         # O(changed) base-pointer sync (`reset`/`keep`/`merge`) & writeback-safe inode orphaning
+├── setbase/overlay.rs # Replay worktree edits with their index, conflicts and operation state
 ├── transaction.rs     # Match local installation plans to durable repository events
 ├── fs.rs              # FUSE3 server (writeback cache, lower dir rename, hard links, sparse views, virtual `.giv/` browser)
 ├── git_bridge.rs      # Bidirectional Git packfile import/export, tag import, remote mirror sync
@@ -165,6 +166,10 @@ If the error identifies a published commit, record its OID and any change ID. Ch
 On restart, givd can finish the original workspace installation even if a different workspace advanced the same branch. It never republishes the commit or moves the branch back. If givd reports an `unconfirmed legacy publication`, the old writer left no proof of publication. The daemon keeps the local files and index. Compare both histories and reconcile edits before retrying.
 
 An interrupted sync, branch switch, `merge --abort`, `cherry-pick --abort` or `rebase --abort` can also leave a pending installation. Restart the same version to finish applying the base, branch attachment and index cleanup. Hard reset and abort record staged additions to remove during replay, even if the index was already cleared. Unrelated untracked files survive.
+
+The daemon also records worktree edits together with the relevant index, conflicts and operation state for merge, cherry-pick and revert conflicts or `--no-commit`, a rebase paused on conflicts, sync merge conflicts, stash push/apply/pop and full or partial rewind. If installation fails, stop writers, fix the storage error and restart the same version with the original repo and state directory. Older binaries cannot replay these records. Upgrade the daemon and maintenance tools together.
+
+After an interrupted `stash pop`, inspect `git stash list`, the index and the worktree before retrying. A clean pop removes the selected stash by ID after applying the edits. A conflict keeps the stash. Retrying by position can apply a different entry.
 
 When `rebase --continue` or `rebase --skip` installs a resolved or skipped commit, its progress is saved with the index cleanup. After a restart, inspect HEAD and local edits. If the rebase is still in progress with no unresolved conflicts, use `git rebase --continue` to finish the remaining work. Before downgrading, follow [the backup instructions](#upgrading-persistent-workspaces) and restore a matched pre-upgrade repo and state directory.
 

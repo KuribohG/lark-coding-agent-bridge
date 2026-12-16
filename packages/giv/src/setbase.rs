@@ -4,6 +4,9 @@
 //! only touches files in the workspace's own small upper/whiteout overlay and notifies the kernel of
 //! paths that changed between `old_root` and `new_root`.
 
+mod overlay;
+pub(crate) use overlay::{apply_overlay_ops, CherryPickState, Operation, OverlayOp, OverlayPlan};
+
 use crate::fs::Shared;
 use crate::meta::{Receipt, RefUpdate};
 use crate::oid::Oid;
@@ -34,6 +37,8 @@ pub(crate) struct PendingBase {
     pub install: Option<IndexPlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay: Option<Box<OverlayPlan>>,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -55,6 +60,14 @@ pub(crate) struct RebaseState {
 }
 
 impl RebaseState {
+    pub(crate) fn add_roots(&self, roots: &mut crate::gc::Roots) {
+        roots.commits.extend([self.orig_head, self.onto, self.current_base]);
+        roots.commits.extend(self.current_commit);
+        roots.commits.extend(&self.todo);
+        roots.commits.extend(&self.replayed);
+        roots.trees.push(self.current_tree);
+    }
+
     pub(crate) fn save(&self, ws: &Workspace) -> io::Result<()> {
         let bytes = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
         write_whole(&ws.dir.join("rebase_state.json"), &bytes)
@@ -351,35 +364,16 @@ fn tell_kernel(shared: &Shared, ws: &Workspace, changes: &InvalChanges, extra_in
     nodes.len() + names.len()
 }
 
-pub fn set_base(
-    shared: &Shared,
-    ws: &Workspace,
-    to_commit: Oid,
-    new_root: Oid,
-    mode: SyncMode,
-    redo: bool,
-) -> io::Result<SyncOutcome> {
-    let intent = PendingBase {
-        base: to_commit,
-        root: new_root,
-        mode,
-        branch: None,
-        checkout: None,
-        install: None,
-        generation: None,
-    };
-    set_base_inner(shared, ws, intent, redo, None, false)
-}
-
 pub(crate) fn sync_base(
     shared: &Shared,
     ws: &Workspace,
     base: Oid,
     root: Oid,
     mode: SyncMode,
-    redo: bool,
+    overlay: Option<OverlayPlan>,
     checkout: Option<Checkout>,
 ) -> io::Result<SyncOutcome> {
+    let redo = overlay.is_some();
     let intent = PendingBase {
         base,
         root,
@@ -388,6 +382,7 @@ pub(crate) fn sync_base(
         checkout,
         install: (mode == SyncMode::Reset).then(IndexPlan::default),
         generation: None,
+        overlay: overlay.map(Box::new),
     };
     set_base_inner(shared, ws, intent, redo, None, false)
 }
@@ -544,6 +539,7 @@ pub(crate) fn publish_move(
         checkout,
         install,
         generation: None,
+        overlay: None,
     };
     let publish = publication.map(|p| {
         Box::new(move |receipt: &Receipt| shared.meta.publish_move(p, to_commit, &ws.name, receipt)) as Publish<'_>
@@ -551,7 +547,7 @@ pub(crate) fn publish_move(
     publish_intent(shared, ws, intent, allow_local_edits, publish)
 }
 
-type Publish<'a> = Box<dyn FnOnce(&Receipt) -> io::Result<()> + 'a>;
+pub(crate) type Publish<'a> = Box<dyn FnOnce(&Receipt) -> io::Result<()> + 'a>;
 
 pub(crate) fn publish_intent(
     shared: &Shared,
@@ -562,6 +558,7 @@ pub(crate) fn publish_intent(
 ) -> io::Result<()> {
     let mut published = false;
     let to_commit = intent.base;
+    let stash = intent.overlay.is_some();
     let change = intent
         .install
         .as_ref()
@@ -576,7 +573,9 @@ pub(crate) fn publish_intent(
         false,
     )
     .map_err(|e| {
-        if published {
+        if published && stash {
+            io::Error::new(e.kind(), format!("published stash but workspace installation failed: {e}. Restart givd before retrying"))
+        } else if published {
             let target = match change {
                 Some(id) => format!("commit {to_commit} (change {id})"),
                 None => to_commit.to_string(),
@@ -644,6 +643,16 @@ fn begin_installation(
     Ok(receipt)
 }
 
+fn clear_markers(ws: &Workspace, markers: &[&str]) -> io::Result<()> {
+    for name in markers {
+        match fs::remove_file(ws.dir.join(name)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            result => result?,
+        }
+    }
+    Ok(())
+}
+
 impl IndexPlan {
     fn install(
         self,
@@ -666,12 +675,7 @@ impl IndexPlan {
                 &["merge_head.json", "cherry_pick_head.json", "rebase_state.json"]
             }
         };
-        for name in markers {
-            match fs::remove_file(ws.dir.join(name)) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                result => result?,
-            }
-        }
+        clear_markers(ws, markers)?;
         if preserve_edits {
             let ctx = shared.read_ctx();
             for path in &self.preserve {
@@ -705,17 +709,34 @@ fn set_base_inner(
     recovering: bool,
 ) -> io::Result<SyncOutcome> {
     let (to_commit, new_root, mode) = (intent.base, intent.root, intent.mode);
+    if intent.install.is_some() && intent.overlay.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "conflicting workspace installation plans",
+        ));
+    }
     if ws.readonly {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
     }
     let store = &shared.store;
-    let sparse_hint = ws.view.read().unwrap().sparse.clone();
-    store.load_trees_bounded(
-        &new_root,
-        crate::store::configured_preload_trees(),
-        sparse_hint.as_ref(),
-        shared.threads,
-    )?;
+    let overlay_only = intent.overlay.is_some() && mode == SyncMode::Keep && {
+        let view = ws.view.read().unwrap();
+        view.base == to_commit && view.root == new_root && intent.checkout.is_none()
+    };
+    let files = intent
+        .overlay
+        .as_deref()
+        .map(|plan| plan.materialize(store))
+        .transpose()?;
+    if !overlay_only {
+        let sparse_hint = ws.view.read().unwrap().sparse.clone();
+        store.load_trees_bounded(
+            &new_root,
+            crate::store::configured_preload_trees(),
+            sparse_hint.as_ref(),
+            shared.threads,
+        )?;
+    }
 
     let gate = ws.gate.write().unwrap();
     ws.check_recovery()?;
@@ -723,6 +744,9 @@ fn set_base_inner(
     let mut view = ws.view.write().unwrap();
     ws.check_upper_dir(&view, b"")?;
     let old_root = view.root;
+    if let Some(plan) = &intent.overlay {
+        plan.preflight(store, ws, &view, &new_root)?;
+    }
 
     if !recovering {
         if let Some(plan) = intent.install.as_mut() {
@@ -763,7 +787,7 @@ fn set_base_inner(
     let mut live_upper = HashSet::new();
     let mut upper_dirs: Vec<Vec<u8>> = Vec::new();
 
-    for (path, is_dir) in view.uppers() {
+    for (path, is_dir) in if overlay_only { Vec::new() } else { view.uppers() } {
         if incoming.is_some_and(|record| record.incoming.overlaps(&path, is_dir)) {
             return Err(io::Error::other(format!(
                 "automatic merge conflicts with local path {:?}",
@@ -776,6 +800,13 @@ fn set_base_inner(
         }
         let old_hit = lookup_hit(store, &old_root, &path)?;
         let new_hit = lookup_hit(store, &new_root, &path)?;
+        if old_hit == Hit::None && new_hit != Hit::None && intent.overlay.as_ref().is_some_and(|p| p.protect_untracked)
+        {
+            return Err(io::Error::other(format!(
+                "untracked path would be overwritten: {:?}",
+                String::from_utf8_lossy(&path)
+            )));
+        }
         let reset = mode == SyncMode::Reset;
         // The overwhelmingly common case during builds is an untracked
         // output in both trees. Do not stat these on every base move.
@@ -830,7 +861,7 @@ fn set_base_inner(
 
     let gone: HashSet<&[u8]> = dropped.iter().map(|(p, _)| &p[..]).collect();
     let (mut restored, mut deleted) = (Vec::new(), 0usize);
-    for path in view.whites() {
+    for path in if overlay_only { Vec::new() } else { view.whites() } {
         if incoming.is_some_and(|record| record.incoming.overlaps(&path, false)) {
             return Err(io::Error::other(format!(
                 "automatic merge conflicts with local deletion {:?}",
@@ -884,7 +915,7 @@ fn set_base_inner(
         }
     }
 
-    let had_whites = !view.whites().is_empty();
+    let had_whites = mode == SyncMode::Reset && !view.whites().is_empty();
     let needs_overlay_mutation = !dropped.is_empty()
         || !restored.is_empty()
         || !candidate_empty_dirs.is_empty()
@@ -894,6 +925,7 @@ fn set_base_inner(
         || needs_overlay_mutation
         || publication.is_some()
         || intent.install.is_some()
+        || intent.overlay.is_some()
         || intent.checkout.is_some()
         || (ws.persist && (view.base != to_commit || old_root != new_root));
     let receipt = if recovering {
@@ -983,29 +1015,8 @@ fn set_base_inner(
 
     let mut time_updates: Vec<(u64, u64)> = touched_files.into_iter().map(|k| (k, moved_at)).collect();
     time_updates.extend(unchanged_times);
-    ws.retime(&time_updates)?;
-
-    // One meta.json replacement publishes the base and its branch together.
-    // Keep the previous HEAD visible if the installation needs replay.
-    {
-        let mut branch = ws.target_ref.write().unwrap();
-        let next = match intent.checkout {
-            Some(Checkout::Attach(name)) => Some(name),
-            Some(Checkout::Detach) => None,
-            None => branch.clone(),
-        };
-        ws.save_head(to_commit, new_root, view.generation + 1, next.clone())?;
-        *branch = next;
-        view.base = to_commit;
-        view.root = new_root;
-        view.generation += 1;
-    }
-    if journal {
-        transaction::remove(&ws.dir.join("pending.json"))?;
-        if let Some(proof) = receipt {
-            shared.meta.installed(&proof);
-        }
-        ws.recovery_required.store(false, Ordering::Release);
+    if !time_updates.is_empty() {
+        ws.retime(&time_updates)?;
     }
 
     // A base switch may change a lower inode's size/type. A kept regular
@@ -1015,7 +1026,7 @@ fn set_base_inner(
         changes.names.remove(path);
         changes.retyped.remove(path);
     }
-    {
+    if !overlay_only {
         let mut dirty = shared.dirty_mtime.lock().unwrap();
         dirty.retain(|id| (id >> HASH_BITS) != ws.slot);
     }
@@ -1039,11 +1050,54 @@ fn set_base_inner(
             }
         }
     }
-    shared.files.close_slot(ws.slot);
+    if !overlay_only {
+        shared.files.close_slot(ws.slot);
+    }
+    // A base reset (rewind or a paused rebase) and its overlay share one
+    // generation. Notify the kernel even if only a prefix was installed.
+    let result = (|| -> io::Result<()> {
+        if let (Some(plan), Some(files)) = (intent.overlay, files) {
+            overlay::apply_locked(
+                shared,
+                ws,
+                &mut view,
+                new_root,
+                &files,
+                &mut changes,
+                &mut orphaned_inodes,
+            )?;
+            plan.install_metadata(shared, ws)?;
+        }
+        // One meta.json replacement publishes the base and its branch together.
+        // Keep the previous HEAD visible if the installation needs replay.
+        {
+            let mut branch = ws.target_ref.write().unwrap();
+            let next = match intent.checkout {
+                Some(Checkout::Attach(name)) => Some(name),
+                Some(Checkout::Detach) => None,
+                None => branch.clone(),
+            };
+            ws.save_head(to_commit, new_root, view.generation + 1, next.clone())?;
+            *branch = next;
+            view.base = to_commit;
+            view.root = new_root;
+            view.generation += 1;
+        }
+        if journal {
+            transaction::remove(&ws.dir.join("pending.json"))?;
+            if let Some(proof) = receipt {
+                shared.meta.installed(&proof);
+            }
+            ws.recovery_required.store(false, Ordering::Release);
+        }
+
+        Ok(())
+    })();
     let held = started.elapsed();
     drop(view);
     drop(gate);
     let told = tell_kernel(shared, ws, &changes, &orphaned_inodes);
+    result?;
     Ok(SyncOutcome::Done(SyncReport {
         dropped: dropped.len(),
         kept,
@@ -1292,109 +1346,4 @@ fn clean_workspace_inner(
     tell_kernel(shared, ws, &changes, &invalidated);
     result?;
     Ok(reported)
-}
-
-/// Direct overlay mutation applied under `ws.gate.write()` with surgical FUSE cache invalidation.
-pub enum OverlayOp {
-    Write { path: Vec<u8>, kind: EntryKind, data: Vec<u8> },
-    Delete { path: Vec<u8> },
-    RevertToLower { path: Vec<u8> },
-}
-
-pub fn apply_overlay_ops(shared: &Shared, ws: &Workspace, ops: &[OverlayOp]) -> io::Result<usize> {
-    if ws.readonly {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
-    }
-    if ops.is_empty() {
-        return Ok(0);
-    }
-    let gate = ws.gate.write().unwrap();
-    ws.check_recovery()?;
-    let mut view = ws.view.write().unwrap();
-    ws.check_upper_dir(&view, b"")?;
-    let root = view.root;
-    let mut changes = InvalChanges::default();
-    let mut extra_inodes = Vec::new();
-
-    // Reject broken metadata before removing the only working copy. Deletes
-    // append their own records, so only a reveal needs a full log replacement.
-    match ws.dir.join("white.log").symlink_metadata() {
-        Ok(md) if !md.is_file() => return Err(io::Error::other("invalid white.log")),
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
-    let mut reveals = HashSet::new();
-    let result = (|| -> io::Result<()> {
-        for op in ops {
-            let (path, replace_inode) = match op {
-                OverlayOp::Write { path, kind, data } => {
-                    ws.ensure_dirs_locked(&mut view, split(path).0)?;
-                    let (real, _parent) = ws.upper_path(path)?;
-                    if *kind == EntryKind::Link {
-                        let tmp = real.with_file_name(format!(".giv-tmp-o-{}", std::process::id()));
-                        let _ = fs::remove_file(&tmp);
-                        std::os::unix::fs::symlink(OsStr::from_bytes(data), &tmp)?;
-                        if let Err(e) = fs::rename(&tmp, &real) {
-                            let _ = fs::remove_file(tmp);
-                            return Err(e);
-                        }
-                    } else {
-                        let mode = if *kind == EntryKind::Exec { 0o755 } else { 0o644 };
-                        crate::workspace::write_whole_mode(&real, data, Some(mode))?;
-                    }
-                    view.add_upper(path, false);
-                    if view.remove_white(path) {
-                        reveals.insert(path);
-                    }
-                    (path, *kind == EntryKind::Link)
-                }
-                OverlayOp::Delete { path } | OverlayOp::RevertToLower { path } => {
-                    let delete = matches!(op, OverlayOp::Delete { .. });
-                    let covered = lookup_hit(&shared.store, &root, path)? != Hit::None;
-                    let white = ws.prepare_whiteouts((delete && covered).then_some(path.as_slice()), None)?;
-                    if view.has_upper(path) {
-                        crate::longpath::unlink(&ws.upper_dir, ws.upper_fd().raw(), path)?;
-                        view.remove_upper(path);
-                    }
-                    if delete {
-                        white.commit(&mut view);
-                        reveals.remove(path);
-                    } else if view.remove_white(path) {
-                        reveals.insert(path);
-                    }
-                    (path, delete || !covered)
-                }
-            };
-            changes.name(path, false);
-            let mut nodes = ws.nodes.lock().unwrap();
-            if let Some(id) = nodes.peek(path) {
-                extra_inodes.push(id);
-                if !nodes.unlink_alias(path) {
-                    if replace_inode || shared.writeback {
-                        nodes.orphan(path, Orphan::Gone);
-                    }
-                    shared.files.close(id);
-                }
-            }
-        }
-        Ok(())
-    })();
-
-    // Never leave old FUSE dentries cached for a successful prefix of a
-    // failed batch. If the replacement fails, keep the in-memory log in sync.
-    let persist = if reveals.is_empty() {
-        Ok(())
-    } else {
-        ws.rewrite_whites(&view).inspect_err(|_| {
-            for path in reveals {
-                view.add_white(path);
-            }
-        })
-    };
-    drop(view);
-    drop(gate);
-    tell_kernel(shared, ws, &changes, &extra_inodes);
-    persist?;
-    result?;
-    Ok(ops.len())
 }

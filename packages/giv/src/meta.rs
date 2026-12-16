@@ -1601,7 +1601,14 @@ impl MetaStore {
         Ok(())
     }
 
-    pub fn push_stash(&self, mut stash: StashEntry) -> io::Result<StashEntry> {
+    // Publish both captured trees, the user-visible stash and the cleanup
+    // receipt together. A short append cannot leave detached snapshots.
+    pub fn push_stash(
+        &self,
+        mut stash: StashEntry,
+        snapshots: Vec<Snapshot>,
+        receipt: Option<&Receipt>,
+    ) -> io::Result<StashEntry> {
         if self.readonly {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "meta store is read-only"));
         }
@@ -1621,8 +1628,12 @@ impl MetaStore {
             );
         }
         let mut st = self.state.write().unwrap();
-        let ev = MetaEvent::PushStash { stash: stash.clone() };
-        self.append_events_batch_locked(&mut st, vec![ev])?;
+        let mut events: Vec<_> = snapshots
+            .into_iter()
+            .map(|snapshot| MetaEvent::PutSnapshot { snapshot })
+            .collect();
+        events.push(MetaEvent::PushStash { stash: stash.clone() });
+        self.append_publication(&mut st, events, receipt)?;
         Ok(stash)
     }
 
@@ -2423,16 +2434,20 @@ mod tests {
             })
             .unwrap();
         let stash = meta
-            .push_stash(StashEntry {
-                id: String::new(),
-                workspace: "main".into(),
-                base_commit: base_c,
-                base_tree: empty,
-                snapshot_id: snap.id.clone(),
-                index_snapshot_id: None,
-                message: "wip".into(),
-                created_at: 10,
-            })
+            .push_stash(
+                StashEntry {
+                    id: String::new(),
+                    workspace: "main".into(),
+                    base_commit: base_c,
+                    base_tree: empty,
+                    snapshot_id: snap.id.clone(),
+                    index_snapshot_id: None,
+                    message: "wip".into(),
+                    created_at: 10,
+                },
+                Vec::new(),
+                None,
+            )
             .unwrap();
 
         // Meta compaction with 1s TTL must keep the snapshot because stash pins it!
