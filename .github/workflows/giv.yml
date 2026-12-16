@@ -1,6 +1,7 @@
 name: GIV
 
 on:
+  workflow_dispatch:
   push:
     paths:
       - 'packages/giv/**'
@@ -48,10 +49,23 @@ jobs:
               GIV_TEST_COPY="$copy" GIV_WRITEBACK="$wb" timeout 180s python3 tests/reliability.py 2>&1 | tee "$RUNNER_TEMP/giv-mounts.log"
             done
           done
+      - name: Verify short writes, concurrent commits and crash recovery
+        run: |
+          export GIV="$PWD/target/debug/giv"
+          rounds=3
+          writers=4
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            rounds=25
+            writers=8
+          fi
+          for wb in 0 1; do
+            echo "GIV_WRITEBACK=$wb rounds=$rounds writers=$writers"
+            GIV_WRITEBACK="$wb" timeout 360s python3 tests/durability.py --rounds "$rounds" --writers "$writers" 2>&1 | tee "$RUNNER_TEMP/giv-durability.log"
+          done
       - name: Summarize failures
         if: failure()
         run: |
-          for log in "$RUNNER_TEMP"/giv-{tests,build,mounts}.log; do
+          for log in "$RUNNER_TEMP"/giv-{tests,build,mounts,durability}.log; do
             [[ -s "$log" ]] || continue
             {
               echo "### $(basename "$log")"

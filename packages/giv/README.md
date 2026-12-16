@@ -201,6 +201,14 @@ If givd reports lost upper files, stop writing and recover the affected workspac
 
 Writable workspace clones are built in scratch storage and published after copying the selected files and metadata. An unreadable or missing source file aborts the clone. The daemon applies directory permissions after copying their contents, so a read-only directory can contain edits. An interrupted copy in scratch storage is discarded on restart.
 
+### Repository journal recovery
+
+The repository writer takes the object-store lock before changing configuration or repairing journals. A second writable process should exit with a lock error. Direct commands to the running daemon with `--control` where supported.
+
+New multi-event writes to `meta/events.jsonl` include a position and a count on each line. Recovery and read-only refresh wait for the entire batch before applying a branch rename or a combined snapshot, change and ref update. Older unmarked events remain readable as individual records. Upgrade readers and writers together to get batch recovery. Previously interrupted unmarked batches cannot be reconstructed automatically.
+
+Writable startup truncates an unterminated tail or an incomplete final batch. A malformed complete record in `events.jsonl` or `ops.jsonl` stops loading and reports a byte offset. Preserve the original files, stop writers and inspect a copy before recovering from a matched backup. Never truncate the log at an error offset without checking for valid history after it. After an uncertain write or failed rollback, compare the branch, workspace and operation history before retrying.
+
 ### Upgrading persistent workspaces
 
 1. Stop writers and cleanly shut down givd. Back up the repo and its `--state` directory together. Keep the pair for rollback. Older binaries cannot safely replay the new installation records or interpret deletion records for filenames containing newlines. Previously misrecorded deletions require comparison with a known good copy.
@@ -238,9 +246,16 @@ for copy in 0 1; do
     GIV="$CARGO_TARGET_DIR/release/giv" GIV_TEST_COPY="$copy" GIV_WRITEBACK="$wb" python3 tests/reliability.py || exit 1
   done
 done
+for wb in 0 1; do
+  GIV="$CARGO_TARGET_DIR/release/giv" GIV_WRITEBACK="$wb" python3 tests/durability.py --rounds 25 --writers 8 || exit 1
+done
 GIV="$CARGO_TARGET_DIR/release/giv" bash tests/bench.sh /path/to/git-repo HEAD
 
 # Bridge native build & workflow-engine integration tests:
 node native/build-giv.mjs
 npx vitest run packages/workflow-engine/tests/giv-workspaces.test.ts
 ```
+
+The GIV workflow runs three rounds with four writers per writeback setting on relevant pushes and pull requests. A manual run uses 25 rounds with eight writers. Each round races staged commits on a shared branch, kills the daemon after it replies, then checks the winning commit, every losing index and all later edits. The test also limits the disposable daemon's file size to force a short journal write.
+
+After metadata compaction, the test shuts the daemon down, copies the self-contained `--copy` repository and state directory to a new location and checks every workspace again with the original paths unavailable. For a Git-backed repository, preserve the backing Git repository as well. Power-loss durability, sustained throughput and restoration from operational backups require separate validation on the deployment storage.
