@@ -458,7 +458,7 @@ fn copy_file_cow(src: &std::path::Path, dst: &std::path::Path) -> io::Result<boo
     if !reflinked {
         io::copy(&mut src_f, &mut dst_f)?;
     }
-    let _ = dst_f.set_permissions(fs::Permissions::from_mode(mode));
+    dst_f.set_permissions(fs::Permissions::from_mode(mode))?;
     if let Ok(mtime) = src_md.modified() {
         let _ = dst_f.set_modified(mtime);
     }
@@ -690,8 +690,10 @@ pub(crate) fn op_ws_clone(shared: &Arc<Shared>, req: &Value) -> io::Result<Value
         && !shared.daemon_readonly;
     let persist = !shared.daemon_readonly && req.get("persist").and_then(Value::as_bool).unwrap_or(true);
 
-    // For a readonly clone of a dirty workspace, capture an immutable snapshot tree first
-    // (before acquiring `src_ws.gate`, because `snapshot` takes its own read lock).
+    let _commit = src_ws.commit_lock.lock().unwrap();
+    src_ws.check_recovery()?;
+    src_ws.check_writeback(false)?;
+    // Snapshot takes the source gate itself.
     let readonly_snap: Option<(Oid, Oid, Option<String>)> = if readonly {
         let (base, root, is_dirty) = {
             let v = src_ws.view.read().unwrap();
@@ -797,17 +799,14 @@ pub(crate) fn op_ws_clone(shared: &Arc<Shared>, req: &Value) -> io::Result<Value
         }));
     }
 
-    // Acquire read gate on source workspace for a consistent point-in-time clone of upper + metadata.
-    let _src_gate = src_ws.gate.read().unwrap();
-    if src_ws.gone.load(Ordering::Relaxed) {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("no workspace `{src_name}`"),
-        ));
-    }
+    // FUSE mutations take the shared gate. Exclude them through the last copy.
+    let _src_gate = src_ws.gate.write().unwrap();
+    src_ws.check_recovery()?;
+    src_ws.check_writeback(false)?;
 
     let (base, root, sparse, mut uppers, whites, ignore_rules) = {
         let v = src_ws.view.read().unwrap();
+        src_ws.check_upper_dir(&v, b"")?;
         let ig = if exclude_ignored {
             Some(crate::ignore::IgnoreRules::load_view(
                 &shared.store,
@@ -825,10 +824,12 @@ pub(crate) fn op_ws_clone(shared: &Arc<Shared>, req: &Value) -> io::Result<Value
     let staged_count = staged.len();
     let whites_count = whites.len();
 
-    let dst_ws = Arc::new(Workspace::create(
+    // A crash during population must never publish a partial persistent clone.
+    let temporary = format!("{}/.clone-{slot}", super::SCRATCH_ROOT);
+    let mut dst_ws = Workspace::create(
         dst_name.to_string(),
         slot,
-        ws_dir.clone(),
+        shared.state.join(&temporary),
         base,
         root,
         false,
@@ -840,7 +841,7 @@ pub(crate) fn op_ws_clone(shared: &Arc<Shared>, req: &Value) -> io::Result<Value
         token,
         marker,
         shared.paths.clone(),
-    )?);
+    )?;
 
     let populate = || -> io::Result<(usize, usize)> {
         let mut dst_view = dst_ws.view.write().unwrap();
@@ -856,24 +857,18 @@ pub(crate) fn op_ws_clone(shared: &Arc<Shared>, req: &Value) -> io::Result<Value
                 .then_with(|| pa.cmp(pb))
         });
 
-        let ensure_ancestors = |ws: &Workspace, view: &mut crate::workspace::View, dir: &[u8]| -> io::Result<()> {
-            if dir.is_empty() {
-                return Ok(());
-            }
-            let mut cur = Vec::new();
-            for part in dir.split(|&b| b == b'/') {
-                if !cur.is_empty() {
-                    cur.push(b'/');
-                }
-                cur.extend_from_slice(part);
-                if !view.has_dir(&cur) {
-                    crate::workspace::make_dir(&ws.real(&cur), true)?;
-                    view.add_upper(&cur, true);
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mut dir_modes = Vec::new();
+        let mut protected = HashSet::new();
+        if exclude_ignored {
+            for path in staged.keys().chain(conflicts.keys()) {
+                let mut rel = path.as_bytes();
+                while !rel.is_empty() {
+                    protected.insert(rel.to_vec());
+                    rel = crate::workspace::split(rel).0;
                 }
             }
-            Ok(())
-        };
-
+        }
         let mut skipped_dirs: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
         let mut copied_files = 0usize;
         let mut reflinked_files = 0usize;
@@ -893,7 +888,10 @@ pub(crate) fn op_ws_clone(shared: &Arc<Shared>, req: &Value) -> io::Result<Value
                     continue;
                 }
                 let p_str = String::from_utf8_lossy(rel_path);
-                if ig.is_ignored(&p_str, *is_dir) && shared.store.lookup_path(&root, rel_path)?.is_none() {
+                if !protected.contains(rel_path)
+                    && ig.is_ignored(&p_str, *is_dir)
+                    && shared.store.lookup_path(&root, rel_path)?.is_none()
+                {
                     if *is_dir {
                         skipped_dirs.insert(rel_path.clone());
                     }
@@ -901,40 +899,37 @@ pub(crate) fn op_ws_clone(shared: &Arc<Shared>, req: &Value) -> io::Result<Value
                 }
             }
 
-            let src_real = src_ws.real(rel_path);
-            let dst_real = dst_ws.real(rel_path);
+            let (src_real, _src_parent) = src_ws.upper_path(rel_path)?;
+            let md = fs::symlink_metadata(&src_real).map_err(|e| {
+                io::Error::new(e.kind(), format!("cannot clone upper path {:?}: {e}", String::from_utf8_lossy(rel_path)))
+            })?;
+            if md.is_dir() != *is_dir {
+                return Err(bad(format!("upper path changed type: {:?}", String::from_utf8_lossy(rel_path))));
+            }
+            let (dst_real, _dst_parent) = dst_ws.upper_path(rel_path)?;
             if *is_dir {
-                let parent = crate::workspace::split(rel_path).0;
-                ensure_ancestors(&dst_ws, &mut dst_view, parent)?;
-                crate::workspace::make_dir(&dst_real, true)?;
-                if let Ok(md) = fs::symlink_metadata(&src_real) {
-                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                    let _ = fs::set_permissions(&dst_real, fs::Permissions::from_mode(md.mode() & 0o7777));
-                }
-                dst_view.add_upper(rel_path, true);
+                fs::create_dir(&dst_real)?;
+                dir_modes.push((rel_path.as_slice(), md.mode() & 0o7777));
             } else {
-                let md = match fs::symlink_metadata(&src_real) {
-                    Ok(m) => m,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                    Err(e) => return Err(e),
-                };
-                let parent = crate::workspace::split(rel_path).0;
-                ensure_ancestors(&dst_ws, &mut dst_view, parent)?;
                 if md.file_type().is_symlink() {
-                    let target = fs::read_link(&src_real)?;
-                    std::os::unix::fs::symlink(&target, &dst_real)?;
-                    dst_view.add_upper(rel_path, false);
-                    copied_files += 1;
-                } else if md.file_type().is_file() {
+                    std::os::unix::fs::symlink(fs::read_link(&src_real)?, &dst_real)?;
+                } else if md.is_file() {
                     if copy_file_cow(&src_real, &dst_real)? {
                         reflinked_files += 1;
                     }
-                    dst_view.add_upper(rel_path, false);
-                    copied_files += 1;
+                } else {
+                    return Err(bad(format!("cannot clone special file {:?}", String::from_utf8_lossy(rel_path))));
                 }
+                copied_files += 1;
             }
+            dst_view.add_upper(rel_path, *is_dir);
         }
 
+        // Set restrictive modes only after all descendants have been populated.
+        for (rel, mode) in dir_modes.into_iter().rev() {
+            let (real, _parent) = dst_ws.upper_path(rel)?;
+            fs::set_permissions(real, fs::Permissions::from_mode(mode))?;
+        }
         for w in &whites {
             dst_view.add_white(w);
         }
@@ -957,15 +952,33 @@ pub(crate) fn op_ws_clone(shared: &Arc<Shared>, req: &Value) -> io::Result<Value
         Ok((copied_files, reflinked_files))
     };
 
-    let (copied_files, reflinked_files) = match populate() {
+    let finish = || -> io::Result<(usize, usize)> {
+        let counts = populate()?;
+        let final_name = ws_dir.strip_prefix(&shared.state).map_err(io::Error::other)?;
+        crate::longpath::rename_rel(
+            &shared.state,
+            None,
+            temporary.as_bytes(),
+            final_name.as_os_str().as_bytes(),
+            libc::RENAME_NOREPLACE,
+        )?;
+        Ok(counts)
+    };
+    let result = finish();
+    drop(_src_gate);
+    drop(_commit);
+    let (copied_files, reflinked_files) = match result {
         Ok(counts) => counts,
         Err(e) => {
-            let _ = fs::remove_dir_all(&ws_dir);
+            if let Err(cleanup) = super::remove_disposable(&dst_ws.dir) {
+                log::warn!("clone cleanup deferred until restart: {cleanup}");
+            }
             return Err(e);
         }
     };
-    drop(_src_gate);
-
+    dst_ws.upper_dir = ws_dir.join("upper");
+    dst_ws.dir = ws_dir;
+    let dst_ws = Arc::new(dst_ws);
     if let Some(ref tr) = target_ref {
         if !shared.daemon_readonly && shared.meta.get_ref(tr).is_none() {
             if let Err(e) = shared.meta.create_ref(
@@ -974,21 +987,17 @@ pub(crate) fn op_ws_clone(shared: &Arc<Shared>, req: &Value) -> io::Result<Value
                 dst_name,
                 json!({ "workspace": dst_name, "cloned_from": src_name }),
             ) {
-                let _ = fs::remove_dir_all(&ws_dir);
+                let scratch = shared.state.join(&temporary);
+                fs::rename(&dst_ws.dir, &scratch)?;
+                let _ = super::remove_disposable(&scratch);
                 return Err(e);
             }
         }
     }
 
     {
+        // The pending name reservation remains held through publication.
         let mut tbl = shared.table.write().unwrap();
-        if tbl.by_name.contains_key(dst_name) {
-            let _ = fs::remove_dir_all(&ws_dir);
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("workspace `{dst_name}` already exists"),
-            ));
-        }
         tbl.by_name.insert(dst_name.to_string(), slot);
         tbl.by_token.insert(dst_ws.token.clone(), slot);
         tbl.by_slot.insert(slot, dst_ws.clone());
@@ -1049,7 +1058,7 @@ pub(crate) fn op_ws_remove(shared: &Arc<Shared>, req: &Value) -> io::Result<Valu
     };
     shared.files.close_slot(ws.slot);
     if has_directory {
-        if let Err(e) = fs::remove_dir_all(&retired) {
+        if let Err(e) = super::remove_disposable(&retired) {
             log::warn!("cleanup of {} deferred until restart: {e}", retired.display());
         }
     }

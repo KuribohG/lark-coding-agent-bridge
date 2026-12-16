@@ -394,6 +394,30 @@ fn lock_state(state: &Path) -> io::Result<fs::File> {
 
 pub(crate) const SCRATCH_ROOT: &str = ".giv-scratch-v1";
 
+// Only for private scratch and retired workspaces. A copied read-only
+// directory must not prevent the next daemon from opening unrelated workspaces.
+pub(crate) fn remove_disposable(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    match fs::remove_dir_all(dir) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
+        result => return result,
+    }
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        if !path.symlink_metadata()?.is_dir() {
+            continue;
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        for entry in fs::read_dir(&path)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
+    fs::remove_dir_all(dir)
+}
+
 fn prepare_scratch(state: &Path) -> io::Result<()> {
     // Old versions mixed scratch and persistent workspaces in state/ws.
     // Only reclaim the private scratch namespace created by this version.
@@ -408,7 +432,7 @@ fn prepare_scratch(state: &Path) -> io::Result<()> {
             for item in fs::read_dir(&scratch)? {
                 let item = item?;
                 if item.file_type()?.is_dir() {
-                    fs::remove_dir_all(item.path())?;
+                    remove_disposable(&item.path())?;
                 }
             }
         }

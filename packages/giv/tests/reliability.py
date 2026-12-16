@@ -264,6 +264,40 @@ def exercise(root, mount, control, shim, seed):
     assert not lost.exists()
     run(root, *ctl, "ws_remove", "name=lost-data")
 
+    # An indexed file missing from disk must not silently revert to the base
+    # in a clone. A failed copy must also release its reserved name.
+    w = ws("copy-source", "human=true")
+    (w / "ordinary").write_text("unpublished")
+    backing = root / "state/ws/copy-source/upper/ordinary"
+    saved = backing.with_suffix(".saved")
+    backing.rename(saved)
+    clone = (*ctl, "ws_clone", "src=copy-source", "name=copy-result")
+    try:
+        rejected(root, *clone)
+        assert not (mount / "copy-result").exists()
+        assert not (root / "state/ws/copy-result").exists()
+    finally:
+        saved.rename(backing)
+    (w / "locked").mkdir()
+    (w / "locked/data").write_text("nested")
+    (w / "locked").chmod(0o555)
+    (w / "build").mkdir()
+    (w / "build/file").write_text("staged")
+    git(w, "add", "-f", "build/file")
+    (w / "build/file").write_text("later")
+    (w / "build/ignored").write_text("ignored")
+    run(root, *clone, "exclude_ignored=true")
+    copy = mount / "copy-result"
+    assert (copy / "ordinary").read_text() == "unpublished"
+    assert (copy / "locked/data").read_text() == "nested"
+    assert (copy / "locked").stat().st_mode & 0o777 == 0o555
+    assert (copy / "build/file").read_text() == "later"
+    assert not (copy / "build/ignored").exists()
+    assert b"build/file" in git(copy, "diff", "--cached", "--name-only")
+    run(root, *ctl, "ws_remove", "name=copy-result")
+    assert not list((root / "state/.giv-scratch-v1").glob(".removed-*"))
+    (w / "locked").chmod(0o755)
+
     share_history(
         root,
         seed,
@@ -809,6 +843,8 @@ def exercise(root, mount, control, shim, seed):
     # for the daemon restart check below.
     path.write_bytes(b"pending\n")
     (root / "deep-name").write_text(rel)
+    run(root, *ctl, "ws_clone", "src=paths", "name=deep")
+    assert (mount / "deep" / rel).read_bytes() == b"pending\n"
 
     w = ws("live")
     with open(w / "ordinary", "r+b", buffering=0) as f:
@@ -955,6 +991,11 @@ def exercise(root, mount, control, shim, seed):
 def startup_checks(root, repo, mount):
     # No socket or mount should be published for a partially readable state.
     state = root / "state"
+    # Simulate an interrupted clone with restrictive directory modes.
+    partial = state / ".giv-scratch-v1/.clone-999/upper/readonly"
+    partial.mkdir(parents=True)
+    (partial / "payload").write_text("partial")
+    partial.chmod(0o555)
     folder = state / "ws/white-1"
     metadata = folder / "meta.json"
     meta = json.loads(metadata.read_bytes())
@@ -1030,6 +1071,10 @@ def startup_checks(root, repo, mount):
 
 
 def check_recovered(root, mount, shim):
+    assert not (root / "state/.giv-scratch-v1/.clone-999").exists()
+    assert (mount / "deep" / (root / "deep-name").read_text()).read_bytes() == b"pending\n"
+    assert (mount / "copy-source/ordinary").read_text() == "unpublished"
+    assert not (mount / "copy-result").exists()
     assert (mount / "lost-upper/src/main.c").read_bytes() == b"copy up"
     assert not (mount / "lost-upper/old").exists()
     assert (mount / "restored/ordinary").read_text() == "contents\n"
