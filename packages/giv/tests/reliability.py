@@ -1239,6 +1239,8 @@ def startup_checks(root, repo, mount):
             json.dumps(intent)
         )
     detached = json.loads((state / "ws/detached/pending.json").read_bytes())
+    # Legacy detached plans used the exact change revision as their only proof.
+    detached.pop("transaction", None)
     detached["install"]["commit"]["revision"] += 1
     (state / "ws/reuse/pending.json").write_text(json.dumps(detached))
 

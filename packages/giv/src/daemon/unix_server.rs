@@ -568,6 +568,7 @@ pub fn run_daemon(
     if !shared.daemon_readonly {
         open_all_workspaces(&shared)?;
         super::rename::recover(&shared)?;
+        shared.meta.finish_workspace_recovery();
     }
 
     let _ = fs::remove_file(&control);
@@ -862,7 +863,7 @@ fn open_all_workspaces(shared: &Arc<Shared>) -> io::Result<()> {
                 loop {
                     let Some(dir) = queue.lock().unwrap().pop() else { return Ok(()) };
                     let slot = shared.table.write().unwrap().alloc_slot()?;
-                    let (ws, pend) = Workspace::open(
+                    let ws = Workspace::open(
                         dir.clone(),
                         slot,
                         |n, ro, human, tok| shared.marker_json(n, ro, human, tok),
@@ -871,17 +872,10 @@ fn open_all_workspaces(shared: &Arc<Shared>) -> io::Result<()> {
                     .map_err(|e| io::Error::new(e.kind(), format!("cannot reopen {}: {e}", dir.display())))?;
                     ws_ops::validate_operation_state(&ws)
                         .map_err(|e| io::Error::new(e.kind(), format!("cannot reopen {}: {e}", dir.display())))?;
-                    let prepared = dir.join("prepared.json");
-                    if prepared.try_exists()? {
-                        // No part of the workspace installation has started.
-                        // The ref may have advanced in the interval before the rename.
-                        log::warn!("unconfirmed publication for {}: keeping local state; compare HEAD and the branch before retrying", ws.name);
-                        fs::remove_file(prepared)?;
-                    }
                     let ws = Arc::new(ws);
-                    if let Some(value) = pend {
-                        let intent: setbase::PendingBase = serde_json::from_value(value)
-                            .map_err(|e| bad(format!("invalid {}/pending.json: {e}", dir.display())))?;
+                    if let Some(intent) = setbase::recovery_plan(shared, &ws)
+                        .map_err(|e| io::Error::new(e.kind(), format!("cannot reopen {}: {e}", dir.display())))?
+                    {
                         pending.lock().unwrap().push((ws.clone(), intent));
                     }
                     let mut tbl = shared.table.write().unwrap();

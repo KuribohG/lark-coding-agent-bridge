@@ -23,6 +23,7 @@ packages/giv/src/
 ├── ignore.rs          # Root + nested `.gitignore` & `<git>/info/exclude` matcher
 ├── workspace.rs       # Per-workspace overlay (`upper/`, `white.log`, `staged.json`, `conflicts.json`, `sparse.json`, `auto_snaps.json`)
 ├── setbase.rs         # O(changed) base-pointer sync (`reset`/`keep`/`merge`) & writeback-safe inode orphaning
+├── transaction.rs     # Match local installation plans to durable repository events
 ├── fs.rs              # FUSE3 server (writeback cache, lower dir rename, hard links, sparse views, virtual `.giv/` browser)
 ├── git_bridge.rs      # Bidirectional Git packfile import/export, tag import, remote mirror sync
 ├── exec.rs            # Hermetic execution over immutable `snap_id` (`daemon`/`fuse`/`materialize`)
@@ -161,9 +162,11 @@ Capture briefly excludes FUSE mutations while reading the overlay. For up to 4,0
 
 If the error identifies a published commit, record its OID and any change ID. Check `giv ctl --control SOCKET ws_list`. A workspace with `recovery_required` rejects writes while its installation is incomplete. Stop writers, preserve local edits, fix the storage error and restart the same daemon version with the same repo and state directory. Check `git rev-parse HEAD`, the branch tip, `git diff --cached` and `git diff` before resuming. Repeating a commit or hard reset can duplicate work or discard edits.
 
-On restart, a confirmed installation can finish even if another workspace has advanced the branch again. Recovery only updates the local workspace. Detached commits require a matching change revision. A crash between updating a branch and recording confirmation can leave the branch ahead of an untouched workspace. If givd logs `unconfirmed publication`, compare both histories and reconcile local edits before retrying.
+On restart, givd can finish the original workspace installation even if a different workspace advanced the same branch. It never republishes the commit or moves the branch back. If givd reports an `unconfirmed legacy publication`, the old writer left no proof of publication. The daemon keeps the local files and index. Compare both histories and reconcile edits before retrying.
 
-An interrupted sync or branch switch can also leave a pending installation. Restart the same version to finish applying the base and its branch attachment. A hard reset records staged additions to remove during replay, even if the index was already cleared. Before downgrading, follow [the backup instructions](#upgrading-persistent-workspaces) and restore a matched pre-upgrade repo and state directory.
+An interrupted sync, branch switch, `merge --abort`, `cherry-pick --abort` or `rebase --abort` can also leave a pending installation. Restart the same version to finish applying the base, branch attachment and index cleanup. Hard reset and abort record staged additions to remove during replay, even if the index was already cleared. Unrelated untracked files survive.
+
+When `rebase --continue` or `rebase --skip` installs a resolved or skipped commit, its progress is saved with the index cleanup. After a restart, inspect HEAD and local edits. If the rebase is still in progress with no unresolved conflicts, use `git rebase --continue` to finish the remaining work. Before downgrading, follow [the backup instructions](#upgrading-persistent-workspaces) and restore a matched pre-upgrade repo and state directory.
 
 Garbage collection retains the commit, tree and staged files needed for a pending installation. If givd cannot read the required recovery record, object collection stops. Repair the underlying storage or restore a matched backup before retrying maintenance.
 
@@ -217,6 +220,10 @@ The repository writer takes the object-store lock before changing configuration 
 
 New multi-event writes to `meta/events.jsonl` include a position and a count on each line. Recovery and read-only refresh wait for the entire batch before applying a branch rename or a combined snapshot, change and ref update. Older unmarked events remain readable as individual records. Upgrade readers and writers together to get batch recovery. Previously interrupted unmarked batches cannot be reconstructed automatically.
 
+For operations that also change a persistent workspace, givd first saves a local plan. The repository batch contains a receipt with a unique transaction ID and a digest of the plan. A metadata checkpoint preserves outstanding receipts. The writable daemon checks the plan against its receipt before finishing installation. A mismatched digest, a missing receipt for a confirmed transaction, or simultaneous `prepared.json` and `pending.json` files stops writable startup. Preserve the files and restore a matching repository and state backup if needed. Use the upgraded binary for offline maintenance too.
+
+`giv land` publishes the target ref and all successfully landed Change records in one batch. Review the returned conflicts for skipped changes. `giv stack sync` publishes one Change at a time. A competing branch update can stop that step while earlier steps remain published. A dirty workspace stays on its current base and the result reports `synced_workspace: false`. Check the stack and workspace state before retrying.
+
 Writable startup truncates an unterminated tail or an incomplete final batch. A malformed complete record in `events.jsonl` or `ops.jsonl` stops loading and reports a byte offset. Preserve the original files, stop writers and inspect a copy before recovering from a matched backup. Never truncate the log at an error offset without checking for valid history after it. After an uncertain write or failed rollback, compare the branch, workspace and operation history before retrying.
 
 ### Upgrading persistent workspaces
@@ -257,6 +264,7 @@ for copy in 0 1; do
   done
 done
 for wb in 0 1; do
+  GIV="$CARGO_TARGET_DIR/release/giv" GIV_WRITEBACK="$wb" python3 tests/transactions.py || exit 1
   GIV="$CARGO_TARGET_DIR/release/giv" GIV_WRITEBACK="$wb" python3 tests/maintenance.py || exit 1
   GIV="$CARGO_TARGET_DIR/release/giv" GIV_WRITEBACK="$wb" python3 tests/durability.py --rounds 25 --writers 8 || exit 1
 done

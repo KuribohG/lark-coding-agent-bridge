@@ -31,6 +31,8 @@ mod submodule;
 mod sys;
 mod tap;
 mod tap_index;
+#[cfg(unix)]
+mod transaction;
 mod workspace;
 
 use std::env;

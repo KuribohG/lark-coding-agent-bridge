@@ -258,6 +258,10 @@ giv compact --control "$CONTROL" --gc --grace-secs 3600 \
 
 默认分支改名后，仓库默认引用会跟随更新。若提示改名已发布但工作区更新失败，保留 `$STATE/ref_rename.json`，用同一对仓库和状态目录重启新版守护进程，再核对分支和各工作区的 HEAD。
 
+新版把工作区操作的回执和对应的仓库变更写入同一批日志。即使另一个工作区随后推进了同一分支，重启也只会补完原工作区的更新，不会回退分支。看到 `recovery_required` 时先停止写入，修复存储故障，用原仓库和配套的状态目录重启，再检查 HEAD、分支头、暂存区和本地修改。若提示 `unconfirmed legacy publication`，旧版没有留下足够的发布证据，需人工核对两边历史。不要手动删除恢复文件。守护进程、只读端和离线维护工具应一起升级。
+
+`giv land` 会将目标分支和本次成功落地的 Change 一起发布，冲突项见返回结果。`giv stack sync` 逐个发布 Change，后续某一步失败时，前面的成功结果仍然有效。若工作区有未提交的改动，同步会保留工作区原状，并在结果中标记 `synced_workspace: false`。重试前先检查各 Change 的版本和对应分支。
+
 `--grace-secs` 为多节点只读 peer 保留切代宽限期；手动运行 `giv daemon` 可配 `--gc-interval-secs`、`--max-rss-mb` 等后台自动维护。离线导入导出/物化命令（`init`、`import-git`、`export-git`、`sync-remote`、`materialize`、`index-history`）均可通过 `giv help <命令>` 查看用法。
 
 | 现象 | 原因与处理 |

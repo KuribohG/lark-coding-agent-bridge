@@ -1783,7 +1783,7 @@ impl Workspace {
         slot: u64,
         marker_fn: impl Fn(&str, bool, bool, &str) -> Vec<u8>,
         paths: Arc<Paths>,
-    ) -> io::Result<(Workspace, Option<serde_json::Value>)> {
+    ) -> io::Result<Workspace> {
         let meta: WorkspaceMeta = read_optional_json(&dir, "meta.json")?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing meta.json"))?;
         if dir.file_name().and_then(|n| n.to_str()) != Some(meta.name.as_str()) {
@@ -1860,7 +1860,6 @@ impl Workspace {
             }
         }
 
-        let pending = read_optional_json(&dir, "pending.json")?;
         let staged = read_optional_json(&dir, "staged.json")?.unwrap_or_default();
         let conflicts = read_optional_json(&dir, "conflicts.json")?.unwrap_or_default();
         let auto_snaps = read_optional_json(&dir, "auto_snaps.json")?.unwrap_or_default();
@@ -1923,7 +1922,7 @@ impl Workspace {
         if generated_token {
             let _ = ws.save(&ws.view.read().unwrap());
         }
-        Ok((ws, pending))
+        Ok(ws)
     }
 
     pub fn root_id(&self) -> u64 {
@@ -2351,6 +2350,14 @@ impl Workspace {
         }
         let bytes = serde_json::to_vec(staged).map_err(io::Error::other)?;
         write_whole(&path, &bytes)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn clear_conflicts(&self) -> io::Result<()> {
+        let mut current = self.conflicts.write().unwrap();
+        self.persist_conflicts(&BTreeMap::new())?;
+        current.clear();
+        Ok(())
     }
 
     pub fn save_conflicts(&self) -> io::Result<()> {

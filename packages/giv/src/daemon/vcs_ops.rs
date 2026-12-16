@@ -7,8 +7,9 @@ use super::{
 use crate::fs::Shared;
 use crate::git_bridge;
 use crate::merge;
-use crate::meta::{now_unix, Change, ChangeRevision, ChangeStatus};
+use crate::meta::{now_unix, Change, ChangeEdit, ChangeRevision, ChangeStatus, RevisionKind};
 use crate::oid::Oid;
+use crate::setbase::{self, PendingBase, SyncMode};
 use crate::store::CommitObj;
 use serde_json::{json, Value};
 use std::io;
@@ -150,44 +151,31 @@ pub(crate) fn op_change_close(shared: &Shared, req: &Value) -> io::Result<Value>
         return Ok(json!({ "closed": closed }));
     }
     let cid = req_str(req, "change")?;
-    let mut ch = shared
+    let mut update = edit_change(shared, cid)?;
+    update.change.status = status;
+    if let Some(oid_s) = opt_str(req, "landed_oid") {
+        update.change.landed_oid = Some(Oid::from_hex(oid_s)?);
+    }
+    let ch = shared.meta.upsert_change(update)?;
+    Ok(json!({ "change": ch, "closed": 1 }))
+}
+
+fn edit_change(shared: &Shared, cid: &str) -> io::Result<ChangeEdit> {
+    shared
         .meta
         .get_change(cid)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("change `{cid}` not found")))?;
-    ch.status = status;
-    if let Some(oid_s) = opt_str(req, "landed_oid") {
-        ch.landed_oid = Some(Oid::from_hex(oid_s)?);
-    }
-    shared.meta.upsert_change(ch.clone())?;
-    Ok(json!({ "change": ch, "closed": 1 }))
+        .map(ChangeEdit::existing)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("change `{cid}` not found")))
 }
 
 /// Sets or clears `parent_change_id` on a CL (with cycle detection) for stacked changes.
 pub(crate) fn op_change_reparent(shared: &Shared, req: &Value) -> io::Result<Value> {
     let cid = req_str(req, "change")?;
-    let mut ch = shared
-        .meta
-        .get_change(cid)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("change `{cid}` not found")))?;
-    let parent_opt = opt_str(req, "parent").filter(|p| !p.is_empty() && *p != "none" && *p != "null");
-    if let Some(pid) = parent_opt {
-        if pid == cid {
-            return Err(bad("a change cannot be its own parent"));
-        }
-        if shared.meta.get_change(pid).is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("parent change `{pid}` not found"),
-            ));
-        }
-        if shared.meta.has_change_ancestor(pid, cid) {
-            return Err(bad(format!("reparenting `{cid}` onto `{pid}` would create a cycle")));
-        }
-        ch.parent_change_id = Some(pid.to_string());
-    } else {
-        ch.parent_change_id = None;
-    }
-    shared.meta.upsert_change(ch.clone())?;
+    let mut update = edit_change(shared, cid)?;
+    update.change.parent_change_id = opt_str(req, "parent")
+        .filter(|p| !p.is_empty() && *p != "none" && *p != "null")
+        .map(str::to_owned);
+    let ch = shared.meta.upsert_change(update)?;
     Ok(json!({ "change": ch }))
 }
 
@@ -281,11 +269,63 @@ pub(crate) fn op_stack_show(shared: &Shared, req: &Value) -> io::Result<Value> {
     Ok(json!({ "stacks": stacks }))
 }
 
+// Rebase one change, and only move its workspace when it still represents
+// that revision. A failed ref comparison must publish neither half.
+fn publish_stack_revision(
+    shared: &Shared,
+    ws: Option<&crate::workspace::Workspace>,
+    old: Oid,
+    update: ChangeEdit,
+) -> io::Result<bool> {
+    if let Some(ws) = ws.filter(|ws| {
+        !ws.gone.load(std::sync::atomic::Ordering::Acquire)
+            && ws.view.read().unwrap().base == old
+            && ws.change_id.read().unwrap().as_deref() == Some(update.change.id.as_str())
+    }) {
+        ws.check_recovery()?;
+        if ws.staged.read().unwrap().is_empty()
+            && !ws.has_conflicts()
+            && ws.status(&shared.read_ctx(), false)?.is_empty()
+        {
+            let target = ws.target_ref.read().unwrap().clone();
+            let revision = update.change.latest().ok_or_else(|| bad("missing stack revision"))?;
+            let intent = PendingBase {
+                base: revision.commit_oid,
+                root: revision.tree_oid,
+                mode: SyncMode::Keep,
+                branch: target.clone(),
+                checkout: None,
+                install: None,
+                generation: None,
+            };
+            setbase::publish_intent(
+                shared,
+                ws,
+                intent,
+                false,
+                Some(Box::new(move |receipt| {
+                    shared.meta.commit_snapshot_and_change(
+                        None,
+                        update,
+                        target.as_deref().map(|branch| (branch, old)),
+                        RevisionKind::StackSync,
+                        Some(receipt),
+                    )
+                })),
+            )?;
+            return Ok(true);
+        }
+    }
+    shared
+        .meta
+        .commit_snapshot_and_change(None, update, None, RevisionKind::StackSync, None)?;
+    Ok(false)
+}
+
 /// Cascade-rebases all open descendant CLs in topological order purely in memory using rename-aware
 /// 3-way merge, preserving stable `ChangeId`s and optionally syncing attached clean workspaces.
 pub(crate) fn op_stack_sync(shared: &Shared, req: &Value) -> io::Result<Value> {
     let started = Instant::now();
-    let _tx = shared.store.begin_write_tx();
     let root_cid = req_str(req, "change")?;
     let sync_workspaces = req.get("sync_workspaces").and_then(Value::as_bool).unwrap_or(true);
     let onto_override = match opt_str(req, "onto") {
@@ -314,7 +354,7 @@ pub(crate) fn op_stack_sync(shared: &Shared, req: &Value) -> io::Result<Value> {
         if !seen.insert(cid.clone()) {
             continue;
         }
-        let Some(mut ch) = shared.meta.get_change(&cid) else {
+        let Some(ch) = shared.meta.get_change(&cid) else {
             continue;
         };
         if ch.parent_change_id.as_ref().is_some_and(|p| blocked.contains(p)) {
@@ -335,6 +375,16 @@ pub(crate) fn op_stack_sync(shared: &Shared, req: &Value) -> io::Result<Value> {
                 if latest.base_commit == new_base {
                     up_to_date.push(cid.clone());
                 } else {
+                    // Match the commit lock order. A stack may cover many workspaces,
+                    // so only hold the current workspace while publishing its revision.
+                    let workspace = ch
+                        .workspace
+                        .as_deref()
+                        .filter(|_| sync_workspaces)
+                        .and_then(|name| super::find_ws(shared, name).ok())
+                        .filter(|ws| !ws.readonly);
+                    let _commit = workspace.as_ref().map(|ws| ws.commit_lock.lock().unwrap());
+                    let _tx = shared.store.begin_write_tx();
                     let old_base_tree = shared.store.commit_tree(&latest.base_commit)?;
                     let new_base_tree = shared.store.commit_tree(&new_base)?;
                     let merge_opts = merge::MergeOptions::for_commit_replay(
@@ -368,7 +418,8 @@ pub(crate) fn op_stack_sync(shared: &Shared, req: &Value) -> io::Result<Value> {
                         let new_commit_oid = shared.store.write_commit(&new_c)?;
                         let _ = shared.path_index.index_commit(&shared.store, &new_commit_oid);
                         let next_rev = ch.revisions.len() as u32 + 1;
-                        ch.revisions.push(ChangeRevision {
+                        let mut update = ChangeEdit::existing(ch);
+                        update.change.revisions.push(ChangeRevision {
                             rev: next_rev,
                             base_commit: new_base,
                             commit_oid: new_commit_oid,
@@ -379,39 +430,9 @@ pub(crate) fn op_stack_sync(shared: &Shared, req: &Value) -> io::Result<Value> {
                             author: latest.author,
                             created_at: now_unix(),
                         });
-                        shared.meta.upsert_change(ch.clone())?;
-
-                        // If an attached clean workspace points at the old commit, move it forward seamlessly.
-                        let mut synced_ws = false;
-                        if sync_workspaces {
-                            if let Some(ref wn) = ch.workspace {
-                                if let Ok(ws) = super::find_ws(shared, wn) {
-                                    let ws_base = ws.view.read().unwrap().base;
-                                    if ws_base == latest.commit_oid && !ws.readonly {
-                                        if let Ok(crate::setbase::SyncOutcome::Done(_)) = crate::setbase::set_base(
-                                            shared,
-                                            &ws,
-                                            new_commit_oid,
-                                            merged.tree_oid,
-                                            crate::setbase::SyncMode::Keep,
-                                            false,
-                                        ) {
-                                            if let Some(tr) = ws.target_ref.read().unwrap().clone() {
-                                                let _ = shared.meta.set_ref_cas(
-                                                    &tr,
-                                                    Some(latest.commit_oid),
-                                                    new_commit_oid,
-                                                    wn,
-                                                    "stack_sync",
-                                                    json!({ "change_id": cid }),
-                                                );
-                                            }
-                                            synced_ws = true;
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        shared.store.sync_slab()?;
+                        let synced_ws =
+                            publish_stack_revision(shared, workspace.as_deref(), latest.commit_oid, update)?;
 
                         let mut entry = json!({
                             "id": cid,
@@ -435,7 +456,6 @@ pub(crate) fn op_stack_sync(shared: &Shared, req: &Value) -> io::Result<Value> {
         }
     }
 
-    shared.store.sync_slab()?;
     Ok(json!({
         "root": root_cid,
         "rebased": rebased,
@@ -707,10 +727,10 @@ pub(crate) fn op_land(shared: &Shared, req: &Value) -> io::Result<Value> {
 
     let mut landed_entries = Vec::new();
     let mut skipped_conflicts = Vec::new();
-    let mut updated_changes: Vec<Change> = Vec::new();
+    let mut updated_changes = Vec::new();
 
     for spec in &items {
-        let mut ch_opt = shared.meta.get_change(spec);
+        let ch_opt = shared.meta.get_change(spec);
         let (src_commit_oid, src_tree, src_base_tree) = if let Some(ch) = &ch_opt {
             let latest = ch
                 .latest()
@@ -747,12 +767,11 @@ pub(crate) fn op_land(shared: &Shared, req: &Value) -> io::Result<Value> {
             continue;
         }
         if merged.tree_oid == cur_tree {
-            if let Some(ch) = ch_opt.as_mut() {
-                if !dry_run {
-                    ch.status = ChangeStatus::Landed;
-                    ch.landed_oid = Some(cur_tip);
-                    updated_changes.push(ch.clone());
-                }
+            if let Some(ch) = ch_opt.filter(|_| !dry_run) {
+                let mut update = ChangeEdit::existing(ch);
+                update.change.status = ChangeStatus::Landed;
+                update.change.landed_oid = Some(cur_tip);
+                updated_changes.push(update);
             }
             let mut entry = json!({
                 "id": spec,
@@ -787,27 +806,27 @@ pub(crate) fn op_land(shared: &Shared, req: &Value) -> io::Result<Value> {
             let _ = shared.path_index.index_commit(&shared.store, &new_commit_oid);
         }
 
-        if let Some(ch) = ch_opt.as_mut() {
-            if !dry_run {
-                ch.status = ChangeStatus::Landed;
-                ch.landed_oid = Some(new_commit_oid);
-                if new_commit_oid != src_commit_oid {
-                    let next_rev = (ch.revisions.len() as u32) + 1;
-                    let last = ch.latest().unwrap().clone();
-                    ch.revisions.push(ChangeRevision {
-                        rev: next_rev,
-                        base_commit: prev_tip,
-                        commit_oid: new_commit_oid,
-                        tree_oid: merged.tree_oid,
-                        snapshot_id: last.snapshot_id,
-                        changed_paths: last.changed_paths,
-                        message: last.message,
-                        author: last.author,
-                        created_at: now_unix(),
-                    });
-                }
-                updated_changes.push(ch.clone());
+        if let Some(ch) = ch_opt.filter(|_| !dry_run) {
+            let mut update = ChangeEdit::existing(ch);
+            let ch = &mut update.change;
+            ch.status = ChangeStatus::Landed;
+            ch.landed_oid = Some(new_commit_oid);
+            if new_commit_oid != src_commit_oid {
+                let next_rev = (ch.revisions.len() as u32) + 1;
+                let last = ch.latest().unwrap().clone();
+                ch.revisions.push(ChangeRevision {
+                    rev: next_rev,
+                    base_commit: prev_tip,
+                    commit_oid: new_commit_oid,
+                    tree_oid: merged.tree_oid,
+                    snapshot_id: last.snapshot_id,
+                    changed_paths: last.changed_paths,
+                    message: last.message,
+                    author: last.author,
+                    created_at: now_unix(),
+                });
             }
+            updated_changes.push(update);
         }
         let mut entry = json!({
             "id": spec,
@@ -823,28 +842,20 @@ pub(crate) fn op_land(shared: &Shared, req: &Value) -> io::Result<Value> {
 
     shared.store.sync_slab()?;
 
-    let mut main_rev = shared.meta.main_rev();
-    if dry_run && cur_tip != orig_tip {
-        pin_ephemeral_root(shared, cur_tip, true);
-    } else if !dry_run {
+    let main_rev = if dry_run {
         if cur_tip != orig_tip {
-            let (_, rev) = shared.meta.set_ref_cas(
-                &target_ref,
-                Some(orig_tip),
-                cur_tip,
-                "land",
-                "land",
-                json!({ "landed": landed_entries.len(), "conflicts": skipped_conflicts.len() }),
-            )?;
-            main_rev = rev;
+            pin_ephemeral_root(shared, cur_tip, true);
         }
-        if !updated_changes.is_empty() {
-            for ch in &mut updated_changes {
-                ch.landed_rev = Some(main_rev);
-            }
-            shared.meta.upsert_changes_batch(updated_changes)?;
-        }
-    }
+        shared.meta.main_rev()
+    } else {
+        shared.meta.land(
+            &target_ref,
+            orig_tip,
+            cur_tip,
+            updated_changes,
+            json!({ "landed": landed_entries.len(), "conflicts": skipped_conflicts.len() }),
+        )?
+    };
 
     Ok(json!({
         "target": target_ref,

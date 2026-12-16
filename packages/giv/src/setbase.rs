@@ -5,8 +5,10 @@
 //! paths that changed between `old_root` and `new_root`.
 
 use crate::fs::Shared;
+use crate::meta::{Receipt, RefUpdate};
 use crate::oid::Oid;
 use crate::store::{EntryKind, ObjectStore};
+use crate::transaction::{self, Decision};
 use crate::workspace::{natural, split, write_whole, Found, Low, Orphan, StagedEntry, Workspace, HASH_BITS};
 use fuser::INodeNo;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -40,8 +42,46 @@ pub(crate) enum Checkout {
     Detach,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RebaseState {
+    pub orig_head: Oid,
+    pub orig_ref: Option<String>,
+    pub onto: Oid,
+    pub current_base: Oid,
+    pub current_tree: Oid,
+    pub todo: Vec<Oid>,
+    pub current_commit: Option<Oid>,
+    pub replayed: Vec<Oid>,
+}
+
+impl RebaseState {
+    pub(crate) fn save(&self, ws: &Workspace) -> io::Result<()> {
+        let bytes = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
+        write_whole(&ws.dir.join("rebase_state.json"), &bytes)
+    }
+
+    // A resolved or skipped pick moves the local base only. Record progress
+    // with index cleanup so a retry cannot replay the old pick or lose its result.
+    pub(crate) fn checkpoint(&self, shared: &Shared, ws: &Workspace, mode: SyncMode) -> io::Result<()> {
+        let plan = IndexPlan {
+            rebase: Some(Box::new(self.clone())),
+            ..Default::default()
+        };
+        publish_move(
+            shared,
+            ws,
+            self.current_base,
+            self.current_tree,
+            None,
+            Move::Reset(mode, plan),
+        )
+    }
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct IndexPlan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebase: Option<Box<RebaseState>>,
     pub commit: Option<CommitRecord>,
     pub index: BTreeMap<String, StagedEntry>,
     // After a hard reset installs the empty index, replay can no longer
@@ -346,24 +386,73 @@ pub(crate) fn sync_base(
         mode,
         branch: None,
         checkout,
-        install: (mode == SyncMode::Reset).then(|| IndexPlan {
-            commit: None,
-            index: BTreeMap::new(),
-            reset_tracked: BTreeSet::new(),
-            preserve: Vec::new(),
-        }),
+        install: (mode == SyncMode::Reset).then(IndexPlan::default),
         generation: None,
     };
     set_base_inner(shared, ws, intent, redo, None, false)
 }
 
-pub(crate) fn recover_base(shared: &Shared, ws: &Workspace, intent: PendingBase) -> io::Result<()> {
+pub(crate) struct Recovery {
+    intent: PendingBase,
+    verified: bool,
+}
+
+// A receipt verifies the exact plan, even if another workspace advanced
+// the ref or a checkpoint pruned the closed change before startup.
+pub(crate) fn recovery_plan(shared: &Shared, ws: &Workspace) -> io::Result<Option<Recovery>> {
+    let prepared = ws.dir.join("prepared.json");
+    let pending = ws.dir.join("pending.json");
+    let read = |path: &std::path::Path| transaction::decision(&shared.meta, path, Some(ws.name.clone()));
+    if let Some(decision) = read(&pending)? {
+        if prepared.try_exists()? {
+            return Err(io::Error::other(
+                "both prepared.json and pending.json exist, inspect workspace before recovery",
+            ));
+        }
+        return match decision {
+            Decision::Published(intent) => Ok(Some(Recovery { intent, verified: true })),
+            Decision::Legacy(intent) => Ok(Some(Recovery {
+                intent,
+                verified: false,
+            })),
+            Decision::Unpublished => Err(io::Error::other(format!(
+                "missing publication receipt for {}",
+                pending.display()
+            ))),
+        };
+    }
+    let Some(decision) = read(&prepared)? else {
+        return Ok(None);
+    };
+    match decision {
+        Decision::Published(intent) => {
+            promote(ws)?;
+            Ok(Some(Recovery { intent, verified: true }))
+        }
+        Decision::Legacy(_) | Decision::Unpublished => {
+            if matches!(decision, Decision::Legacy(_)) {
+                log::warn!("unconfirmed legacy publication for {}: keeping local state, compare HEAD and the branch before retrying", ws.name);
+            }
+            transaction::remove(&prepared)?;
+            Ok(None)
+        }
+    }
+}
+
+fn promote(ws: &Workspace) -> io::Result<()> {
+    fs::rename(ws.dir.join("prepared.json"), ws.dir.join("pending.json"))?;
+    crate::store::sync_dir(&ws.dir);
+    Ok(())
+}
+
+pub(crate) fn recover_base(shared: &Shared, ws: &Workspace, recovery: Recovery) -> io::Result<()> {
+    let Recovery { intent, verified } = recovery;
     let pending = ws.dir.join("pending.json");
     // Legacy journals were written before CAS and had no separate receipt.
     if intent.generation.is_none() {
         if let Some(branch) = &intent.branch {
             if shared.meta.get_ref(branch) != Some(intent.base) {
-                return fs::remove_file(pending);
+                return transaction::remove(&pending);
             }
         }
     }
@@ -376,12 +465,17 @@ pub(crate) fn recover_base(shared: &Shared, ws: &Workspace, intent: PendingBase)
                 && view.base == intent.base
                 && view.root == intent.root
             {
-                return fs::remove_file(pending);
+                return transaction::remove(&pending);
             }
             return Err(io::Error::other(format!("stale recovery record {}", pending.display())));
         }
     }
-    if let Some(record) = intent.install.as_ref().and_then(|plan| plan.commit.as_ref()) {
+    if let Some(record) = intent
+        .install
+        .as_ref()
+        .and_then(|plan| plan.commit.as_ref())
+        .filter(|_| !verified)
+    {
         let accepted = shared.meta.get_change(&record.change_id).is_some_and(|change| {
             change
                 .revisions
@@ -396,18 +490,10 @@ pub(crate) fn recover_base(shared: &Shared, ws: &Workspace, intent: PendingBase)
                 )));
             }
             // A detached workspace has no ref. The revision is its receipt.
-            return fs::remove_file(pending);
+            return transaction::remove(&pending);
         }
     }
     set_base_inner(shared, ws, intent, true, None, true).map(|_| ())
-}
-
-/// A branch move is conditional on both the workspace preflight and the expected ref.
-pub(crate) struct Publication<'a> {
-    pub branch: &'a str,
-    pub expected: Oid,
-    pub kind: &'a str,
-    pub details: serde_json::Value,
 }
 
 pub(crate) fn publish_base(
@@ -415,9 +501,16 @@ pub(crate) fn publish_base(
     ws: &Workspace,
     to_commit: Oid,
     new_root: Oid,
-    publication: Option<Publication<'_>>,
+    publication: Option<RefUpdate<'_>>,
 ) -> io::Result<()> {
-    publish_move(shared, ws, to_commit, new_root, publication, None)
+    publish_move(shared, ws, to_commit, new_root, publication, Move::Advance)
+}
+
+pub(crate) enum Move {
+    Advance,
+    Reset(SyncMode, IndexPlan),
+    FinishRebase(Checkout),
+    Abort(Option<Checkout>),
 }
 
 pub(crate) fn publish_move(
@@ -425,35 +518,46 @@ pub(crate) fn publish_move(
     ws: &Workspace,
     to_commit: Oid,
     new_root: Oid,
-    publication: Option<Publication<'_>>,
-    reset: Option<(SyncMode, IndexPlan)>,
+    publication: Option<RefUpdate<'_>>,
+    movement: Move,
 ) -> io::Result<()> {
+    let (mode, mut install, checkout, allow_local_edits) = match movement {
+        Move::Advance => (SyncMode::Keep, None, None, false),
+        Move::Reset(mode, plan) => (mode, Some(plan), None, true),
+        Move::FinishRebase(target) => (SyncMode::Keep, Some(IndexPlan::default()), Some(target), false),
+        Move::Abort(target) => (SyncMode::Reset, Some(IndexPlan::default()), target, false),
+    };
+    // Staging is serialized by commit_lock. Hard reset and abort remove
+    // staged additions. Plain sync --mode reset leaves them as local files.
+    if let Some(plan) = install.as_mut().filter(|_| mode == SyncMode::Reset) {
+        for (path, entry) in ws.staged.read().unwrap().iter() {
+            if !matches!(entry, StagedEntry::Delete) {
+                plan.reset_tracked.insert(path.clone());
+            }
+        }
+    }
     let intent = PendingBase {
         base: to_commit,
         root: new_root,
-        mode: reset.as_ref().map_or(SyncMode::Keep, |r| r.0),
+        mode,
         branch: publication.as_ref().map(|p| p.branch.to_owned()),
-        checkout: None,
-        install: reset.map(|r| r.1),
+        checkout,
+        install,
         generation: None,
     };
     let publish = publication.map(|p| {
-        Box::new(move || {
-            shared
-                .meta
-                .set_ref_cas(p.branch, Some(p.expected), to_commit, &ws.name, p.kind, p.details)?;
-            Ok(())
-        }) as Publish<'_>
+        Box::new(move |receipt: &Receipt| shared.meta.publish_move(p, to_commit, &ws.name, receipt)) as Publish<'_>
     });
-    publish_intent(shared, ws, intent, publish)
+    publish_intent(shared, ws, intent, allow_local_edits, publish)
 }
 
-type Publish<'a> = Box<dyn FnOnce() -> io::Result<()> + 'a>;
+type Publish<'a> = Box<dyn FnOnce(&Receipt) -> io::Result<()> + 'a>;
 
 pub(crate) fn publish_intent(
     shared: &Shared,
     ws: &Workspace,
     intent: PendingBase,
+    allow_local_edits: bool,
     publish: Option<Publish<'_>>,
 ) -> io::Result<()> {
     let mut published = false;
@@ -463,7 +567,6 @@ pub(crate) fn publish_intent(
         .as_ref()
         .and_then(|p| p.commit.as_ref())
         .map(|r| r.change_id.clone());
-    let allow_local_edits = intent.install.is_some();
     let outcome = set_base_inner(
         shared,
         ws,
@@ -491,6 +594,105 @@ pub(crate) fn publish_intent(
             "local files would be overwritten: {}",
             paths.join(", ")
         ))),
+    }
+}
+
+// Runs under the exclusive workspace gate after all preflight checks.
+// A local move starts as pending. Repository changes must pass through
+// prepared and acquire a receipt in the durable event batch first.
+fn begin_installation(
+    ws: &Workspace,
+    intent: &mut PendingBase,
+    generation: u64,
+    publication: Option<(Publish<'_>, &mut bool)>,
+) -> io::Result<Option<Receipt>> {
+    let pending = ws.dir.join("pending.json");
+    let prepared = ws.dir.join("prepared.json");
+    if pending.try_exists()? || prepared.try_exists()? {
+        return Err(io::Error::other(
+            "unfinished workspace transaction; restart givd before retrying",
+        ));
+    }
+    intent.generation = Some(generation);
+    let mut receipt = None;
+    if let Some((publish, published)) = publication {
+        let proof = transaction::prepare(&prepared, Some(ws.name.clone()), intent)?;
+        if let Err(e) = publish(&proof) {
+            if transaction::uncertain(&e) {
+                ws.recovery_required.store(true, Ordering::Release);
+                return Err(e);
+            }
+            if let Err(cleanup) = transaction::remove(&prepared) {
+                ws.recovery_required.store(true, Ordering::Release);
+                return Err(io::Error::other(format!(
+                    "{e}; cannot discard prepared.json: {cleanup}; restart givd"
+                )));
+            }
+            return Err(e);
+        }
+        *published = true;
+        receipt = Some(proof);
+    } else {
+        write_whole(&pending, &serde_json::to_vec(intent).map_err(io::Error::other)?)?;
+    }
+
+    // From here a failure must block new edits until the committed plan is replayed.
+    ws.recovery_required.store(true, Ordering::Release);
+    if receipt.is_some() {
+        promote(ws)?;
+    }
+    Ok(receipt)
+}
+
+impl IndexPlan {
+    fn install(
+        self,
+        shared: &Shared,
+        ws: &Workspace,
+        view: &mut crate::workspace::View,
+        preserve_edits: bool,
+    ) -> io::Result<()> {
+        ws.persist_index(&self.index)?;
+        *ws.staged.write().unwrap() = self.index;
+        let markers: &[&str] = if let Some(record) = self.commit {
+            *ws.change_id.write().unwrap() = Some(record.change_id);
+            &["merge_head.json", "cherry_pick_head.json"]
+        } else {
+            ws.clear_conflicts()?;
+            if let Some(state) = self.rebase {
+                state.save(ws)?;
+                &[]
+            } else {
+                &["merge_head.json", "cherry_pick_head.json", "rebase_state.json"]
+            }
+        };
+        for name in markers {
+            match fs::remove_file(ws.dir.join(name)) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                result => result?,
+            }
+        }
+        if preserve_edits {
+            let ctx = shared.read_ctx();
+            for path in &self.preserve {
+                let path = path.as_bytes();
+                if view.has_whited_ancestor(path) {
+                    continue;
+                }
+                match view.find(&ctx, path)? {
+                    Some(Found::Lower(low)) if !low.kind.is_dir() && low.kind != EntryKind::Module => {
+                        ws.ensure_dirs_locked(view, split(path).0)?;
+                        ws.materialize_rel(&ctx, &low, path, true, ws.modified(path))?;
+                        view.add_upper(path, false);
+                    }
+                    None if matches!(lookup_hit(&shared.store, &view.root, path)?, Hit::None) => {
+                        ws.prepare_whiteouts(Some(path), None)?.commit(view);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -688,82 +890,22 @@ fn set_base_inner(
         || !candidate_empty_dirs.is_empty()
         || (mode == SyncMode::Reset && had_whites);
 
-    let pending = ws.dir.join("pending.json");
-    // A ref can move again, even to the same OID, before we restart. Only
-    // promote an attached workspace's intent after its own CAS succeeded.
-    // A crash before the rename leaves the old overlay and index untouched.
-    let prepared = ws.dir.join("prepared.json");
-    let needs_receipt = publication.is_some() && intent.branch.is_some();
-    let journal_path = if needs_receipt { &prepared } else { &pending };
-    let journal = needs_overlay_mutation
+    let journal = recovering
+        || needs_overlay_mutation
         || publication.is_some()
         || intent.install.is_some()
         || intent.checkout.is_some()
         || (ws.persist && (view.base != to_commit || old_root != new_root));
-    if !recovering && pending.try_exists()? {
-        return Err(io::Error::other(
-            "workspace has a pending base change; restart givd before retrying",
-        ));
-    }
-    if journal && !recovering {
-        intent.generation = Some(view.generation);
-        write_whole(journal_path, &serde_json::to_vec(&intent).map_err(io::Error::other)?)?;
-    }
-    if let Some((publish, published)) = publication {
-        if let Err(e) = publish() {
-            fs::remove_file(journal_path)?;
-            return Err(e);
-        }
-        *published = true;
-    }
-
-    // The exclusive gate blocks FUSE mutations throughout installation.
-    // If we return early, keep this workspace read-only until replay. A
-    // queued hard reset must never discard edits made after an error.
-    if journal || recovering {
+    let receipt = if recovering {
         ws.recovery_required.store(true, Ordering::Release);
-    }
-    if needs_receipt {
-        fs::rename(&prepared, &pending)?;
-        crate::store::sync_dir(&ws.dir);
-    }
+        None
+    } else if journal {
+        begin_installation(ws, &mut intent, view.generation, publication)?
+    } else {
+        None
+    };
     if let Some(plan) = intent.install {
-        ws.persist_index(&plan.index)?;
-        *ws.staged.write().unwrap() = plan.index;
-        let markers: &[&str] = if let Some(record) = plan.commit {
-            *ws.change_id.write().unwrap() = Some(record.change_id);
-            &["merge_head.json", "cherry_pick_head.json"]
-        } else {
-            ws.conflicts.write().unwrap().clear();
-            ws.save_conflicts()?;
-            &["merge_head.json", "cherry_pick_head.json", "rebase_state.json"]
-        };
-        for name in markers {
-            match fs::remove_file(ws.dir.join(name)) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                result => result?,
-            }
-        }
-        if old_root != new_root && mode == SyncMode::Keep {
-            let ctx = shared.read_ctx();
-            for path in &plan.preserve {
-                let path = path.as_bytes();
-                if view.has_whited_ancestor(path) {
-                    continue;
-                }
-                match view.find(&ctx, path)? {
-                    Some(Found::Lower(low)) if !low.kind.is_dir() && low.kind != EntryKind::Module => {
-                        ws.ensure_dirs_locked(&mut view, split(path).0)?;
-                        ws.materialize_rel(&ctx, &low, path, true, ws.modified(path))?;
-                        view.add_upper(path, false);
-                    }
-                    None if matches!(lookup_hit(store, &old_root, path)?, Hit::None) => {
-                        ws.prepare_whiteouts(Some(path), None)?.commit(&mut view);
-                    }
-                    _ => {}
-                }
-            }
-        }
+        plan.install(shared, ws, &mut view, old_root != new_root && mode == SyncMode::Keep)?;
     }
 
     let moved_at = SystemTime::now()
@@ -858,8 +1000,11 @@ fn set_base_inner(
         view.root = new_root;
         view.generation += 1;
     }
-    if journal || recovering {
-        fs::remove_file(&pending)?;
+    if journal {
+        transaction::remove(&ws.dir.join("pending.json"))?;
+        if let Some(proof) = receipt {
+            shared.meta.installed(&proof);
+        }
         ws.recovery_required.store(false, Ordering::Release);
     }
 

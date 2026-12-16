@@ -1,0 +1,80 @@
+//! Bridge the repository event batch and a separately stored installation plan.
+//! Publication is decided by the complete event batch. Filesystem installation
+//! may be retried, but recovery must never publish the repository change again.
+use crate::meta::{unique_suffix, MetaStore, Receipt, UncertainPublication};
+use crate::oid::{ObjKind, Oid};
+use crate::workspace::write_whole;
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::fs;
+use std::io;
+use std::path::Path;
+
+#[derive(Serialize, Deserialize)]
+struct Plan<T> {
+    // Older plans have no transaction ID and retain their original recovery
+    // policy. Keep the other fields at top level for GC and older readers.
+    #[serde(default)]
+    transaction: Option<String>,
+    #[serde(flatten)]
+    intent: T,
+}
+
+pub(crate) enum Decision<T> {
+    Legacy(T),
+    Unpublished,
+    Published(T),
+}
+
+pub(crate) fn prepare(path: &Path, workspace: Option<String>, intent: &impl Serialize) -> io::Result<Receipt> {
+    let id = unique_suffix();
+    let bytes = serde_json::to_vec(&Plan {
+        transaction: Some(id.clone()),
+        intent,
+    })
+    .map_err(io::Error::other)?;
+    write_whole(path, &bytes)?;
+    Ok(Receipt {
+        workspace,
+        id,
+        digest: Oid::hash_git_object(ObjKind::Blob, &bytes),
+    })
+}
+
+pub(crate) fn decision<T: DeserializeOwned>(
+    meta: &MetaStore,
+    path: &Path,
+    workspace: Option<String>,
+) -> io::Result<Option<Decision<T>>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io::Error::new(e.kind(), format!("cannot read {}: {e}", path.display()))),
+    };
+    let plan: Plan<T> = serde_json::from_slice(&bytes)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid {}: {e}", path.display())))?;
+    let Some(id) = plan.transaction else {
+        return Ok(Some(Decision::Legacy(plan.intent)));
+    };
+    let Some(receipt) = meta.receipt(&workspace).filter(|r| r.id == id) else {
+        return Ok(Some(Decision::Unpublished));
+    };
+    if receipt.digest != Oid::hash_git_object(ObjKind::Blob, &bytes) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("published plan differs from its receipt: {}", path.display()),
+        ));
+    }
+    Ok(Some(Decision::Published(plan.intent)))
+}
+
+pub(crate) fn uncertain(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|e| e.is::<UncertainPublication>())
+}
+
+pub(crate) fn remove(path: &Path) -> io::Result<()> {
+    fs::remove_file(path)?;
+    if let Some(dir) = path.parent() {
+        crate::store::sync_dir(dir);
+    }
+    Ok(())
+}

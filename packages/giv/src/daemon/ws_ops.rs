@@ -7,9 +7,11 @@ use super::{
 };
 use crate::fs::Shared;
 use crate::merge;
-use crate::meta::{now_unix, Change, ChangeRevision, ChangeStatus, SnapshotDelta, StashEntry};
+use crate::meta::{
+    now_unix, Change, ChangeEdit, ChangeRevision, ChangeStatus, RefUpdate, RevisionKind, SnapshotDelta, StashEntry,
+};
 use crate::oid::Oid;
-use crate::setbase::{self, OverlayOp, SyncMode, SyncOutcome};
+use crate::setbase::{self, OverlayOp, RebaseState, SyncMode, SyncOutcome};
 use crate::store::{CommitObj, EntryKind};
 use crate::workspace::{ConflictEntry, StagedEntry, StatusKind, Workspace};
 use fuser::INodeNo;
@@ -73,18 +75,6 @@ fn clear_cherry_pick_head(ws: &Workspace) {
     let _ = fs::remove_file(ws.dir.join("cherry_pick_head.json"));
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-struct RebaseState {
-    orig_head: Oid,
-    orig_ref: Option<String>,
-    onto: Oid,
-    current_base: Oid,
-    current_tree: Oid,
-    todo: Vec<Oid>,
-    current_commit: Option<Oid>,
-    replayed: Vec<Oid>,
-}
-
 fn read_rebase_state(ws: &Workspace) -> io::Result<Option<RebaseState>> {
     crate::workspace::read_optional_json(&ws.dir, "rebase_state.json")
 }
@@ -109,11 +99,6 @@ pub(crate) fn operation_roots(dir: &std::path::Path, roots: &mut crate::gc::Root
         roots.trees.push(state.current_tree);
     }
     Ok(())
-}
-
-fn write_rebase_state(ws: &Workspace, state: &RebaseState) -> io::Result<()> {
-    let bytes = serde_json::to_vec_pretty(state).map_err(io::Error::other)?;
-    crate::workspace::write_whole(&ws.dir.join("rebase_state.json"), &bytes)
 }
 
 fn clear_rebase_state(ws: &Workspace) {
@@ -1286,15 +1271,7 @@ pub(crate) fn op_ws_reset(shared: &Shared, req: &Value) -> io::Result<Value> {
 
     let mut preserve = Vec::new();
     let mut new_staged = BTreeMap::new();
-    let mut reset_tracked = BTreeSet::new();
-    if mode == "hard" {
-        for (path, entry) in ws.staged.read().unwrap().iter() {
-            if !matches!(entry, StagedEntry::Delete) && shared.store.lookup_path(&old_root, path.as_bytes())?.is_none()
-            {
-                reset_tracked.insert(path.clone());
-            }
-        }
-    } else {
+    if mode != "hard" {
         let delta_entries = merge::diff_trees(&shared.store, Some(&target_tree), Some(&old_root))?;
         {
             let view = ws.view.read().unwrap();
@@ -1364,21 +1341,17 @@ pub(crate) fn op_ws_reset(shared: &Shared, req: &Value) -> io::Result<Value> {
         &ws,
         target_oid,
         target_tree,
-        target_ref.as_deref().map(|branch| setbase::Publication {
-            branch,
-            expected: old_head,
-            kind: &kind,
-            details: json!({ "from": old_head, "to": target_oid }),
-        }),
-        Some((
+        target_ref
+            .as_deref()
+            .map(|branch| RefUpdate::cas(branch, old_head, &kind, json!({ "from": old_head, "to": target_oid }))),
+        setbase::Move::Reset(
             sync,
             setbase::IndexPlan {
-                commit: None,
                 index: new_staged,
-                reset_tracked,
                 preserve,
+                ..Default::default()
             },
-        )),
+        ),
     )?;
 
     Ok(json!({
@@ -1667,18 +1640,25 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
         .or_else(|| if amend { Some(head_commit.message.clone()) } else { None })
         .ok_or_else(|| bad("message is required"))?;
 
-    let existing_cid = if new_change {
+    let existing = if new_change {
         None
     } else {
-        ws.change_id.read().unwrap().clone().filter(|cid| {
-            shared
-                .meta
-                .get_change(cid)
-                .is_some_and(|c| c.status == ChangeStatus::Open)
-        })
+        ws.change_id
+            .read()
+            .unwrap()
+            .as_deref()
+            .and_then(|cid| shared.meta.get_change(cid))
+            .filter(|c| c.status == ChangeStatus::Open)
     };
-    let change_id = existing_cid.unwrap_or_else(|| {
-        crate::oid::make_id("chg", &[name.as_bytes(), tree_oid.as_bytes(), &ts.to_le_bytes()])
+    let change_id = existing.as_ref().map(|ch| ch.id.clone()).unwrap_or_else(|| {
+        crate::oid::make_id(
+            "chg",
+            &[
+                name.as_bytes(),
+                tree_oid.as_bytes(),
+                crate::meta::unique_suffix().as_bytes(),
+            ],
+        )
     });
 
     let msg_with_trailer = if raw_msg.contains("Giv-Change-Id:") {
@@ -1711,28 +1691,20 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
     shared.store.sync_slab()?;
     let _ = shared.path_index.index_commit(&shared.store, &commit_oid);
 
-    let parent_change_req = opt_str(req, "parent_change").map(str::to_string);
-    if let Some(ref pc) = parent_change_req {
-        if shared.meta.get_change(pc).is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("parent change `{pc}` not found"),
-            ));
-        }
-    }
-    let mut change = shared.meta.get_change(&change_id).unwrap_or(Change {
-        id: change_id.clone(),
-        status: ChangeStatus::Open,
-        workspace: Some(name.to_string()),
-        parent_change_id: parent_change_req.clone(),
-        landed_oid: None,
-        landed_rev: None,
-        revisions: Vec::new(),
+    let mut update = existing.map(ChangeEdit::existing).unwrap_or_else(|| {
+        ChangeEdit::new(Change {
+            id: change_id.clone(),
+            status: ChangeStatus::Open,
+            workspace: Some(name.to_string()),
+            parent_change_id: None,
+            landed_oid: None,
+            landed_rev: None,
+            revisions: Vec::new(),
+        })
     });
-    if let Some(pc) = parent_change_req {
-        if pc != change.id && !shared.meta.has_change_ancestor(&pc, &change.id) {
-            change.parent_change_id = Some(pc);
-        }
+    let change = &mut update.change;
+    if let Some(pc) = opt_str(req, "parent_change") {
+        change.parent_change_id = Some(pc.to_owned());
     }
     let rev_base_commit = if amend {
         head_commit.parents.first().copied().unwrap_or(base_commit)
@@ -1777,23 +1749,29 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
                 incoming,
             }),
             index,
-            reset_tracked: BTreeSet::new(),
             // Resolve later deletions and restores against the live view
             // under the installation gate.
             preserve: changed_paths.clone(),
+            ..Default::default()
         }),
     };
     setbase::publish_intent(
         shared,
         &ws,
         intent,
-        Some(Box::new(|| {
+        true,
+        Some(Box::new(|receipt| {
             ws.check_writeback(true)?;
             shared.meta.commit_snapshot_and_change(
                 pending_snap,
-                change,
+                update,
                 target_ref.as_deref().map(|tr| (tr, base_commit)),
-                amend,
+                if amend {
+                    RevisionKind::Amend
+                } else {
+                    RevisionKind::Commit
+                },
+                Some(receipt),
             )?;
             rollback.1 = None;
             Ok(())
@@ -2132,19 +2110,15 @@ pub(crate) fn op_ws_merge(shared: &Shared, req: &Value) -> io::Result<Value> {
     if action == "abort" {
         let _commit_guard = ws.commit_lock.lock().unwrap();
         ws.check_recovery()?;
-        if read_merge_head(&ws)?.is_none() && !ws.has_conflicts() {
+        if read_merge_head(&ws)?.is_none() {
             return Err(bad("There is no merge to abort (MERGE_HEAD missing)"));
         }
         let (head_oid, head_tree) = {
             let v = ws.view.read().unwrap();
             (v.base, v.root)
         };
-        let _ = setbase::set_base(shared, &ws, head_oid, head_tree, SyncMode::Reset, false)?;
-        ws.conflicts.write().unwrap().clear();
-        ws.staged.write().unwrap().clear();
-        ws.save_conflicts()?;
-        ws.save_staged()?;
-        clear_merge_head(&ws);
+        take_auto_snapshot(shared, &ws, "auto:pre-merge-abort", false)?;
+        setbase::publish_move(shared, &ws, head_oid, head_tree, None, setbase::Move::Abort(None))?;
         return Ok(json!({
             "merged": false,
             "aborted": true,
@@ -2229,11 +2203,13 @@ pub(crate) fn op_ws_merge(shared: &Shared, req: &Value) -> io::Result<Value> {
             &ws,
             theirs_oid,
             theirs_tree,
-            target_ref.as_deref().map(|branch| setbase::Publication {
-                branch,
-                expected: head_oid,
-                kind: "merge_ff",
-                details: json!({ "from": head_oid, "to": theirs_oid }),
+            target_ref.as_deref().map(|branch| {
+                RefUpdate::cas(
+                    branch,
+                    head_oid,
+                    "merge_ff",
+                    json!({ "from": head_oid, "to": theirs_oid }),
+                )
             }),
         )?;
         return Ok(json!({
@@ -2338,11 +2314,13 @@ pub(crate) fn op_ws_merge(shared: &Shared, req: &Value) -> io::Result<Value> {
             &ws,
             merge_oid,
             res.tree_oid,
-            target_ref.as_deref().map(|branch| setbase::Publication {
-                branch,
-                expected: head_oid,
-                kind: "merge",
-                details: json!({ "ours": head_oid, "theirs": theirs_oid }),
+            target_ref.as_deref().map(|branch| {
+                RefUpdate::cas(
+                    branch,
+                    head_oid,
+                    "merge",
+                    json!({ "ours": head_oid, "theirs": theirs_oid }),
+                )
             }),
         )?;
         return Ok(json!({
@@ -2451,19 +2429,15 @@ pub(crate) fn op_ws_cherry_pick(shared: &Shared, req: &Value) -> io::Result<Valu
     if action == "abort" {
         let _commit_guard = ws.commit_lock.lock().unwrap();
         ws.check_recovery()?;
-        if read_cherry_pick_head(&ws)?.is_none() && !ws.has_conflicts() {
+        if read_cherry_pick_head(&ws)?.is_none() {
             return Err(bad("no cherry-pick in progress"));
         }
         let (head_oid, head_tree) = {
             let v = ws.view.read().unwrap();
             (v.base, v.root)
         };
-        let _ = setbase::set_base(shared, &ws, head_oid, head_tree, SyncMode::Reset, false)?;
-        ws.conflicts.write().unwrap().clear();
-        ws.staged.write().unwrap().clear();
-        ws.save_conflicts()?;
-        ws.save_staged()?;
-        clear_cherry_pick_head(&ws);
+        take_auto_snapshot(shared, &ws, "auto:pre-cherry_pick-abort", false)?;
+        setbase::publish_move(shared, &ws, head_oid, head_tree, None, setbase::Move::Abort(None))?;
         return Ok(json!({
             "cherry_picked": false,
             "aborted": true,
@@ -2485,7 +2459,6 @@ pub(crate) fn op_ws_cherry_pick(shared: &Shared, req: &Value) -> io::Result<Valu
             "author": opt_str(req, "author").unwrap_or(&cp.author),
         });
         let cv = op_ws_commit(shared, &creq)?;
-        clear_cherry_pick_head(&ws);
         return Ok(json!({
             "cherry_picked": true,
             "picked": cp.oid,
@@ -2611,12 +2584,9 @@ pub(crate) fn op_ws_cherry_pick(shared: &Shared, req: &Value) -> io::Result<Valu
             &ws,
             new_oid,
             res.tree_oid,
-            target_ref.as_deref().map(|branch| setbase::Publication {
-                branch,
-                expected: head_oid,
-                kind: "cherry_pick",
-                details: json!({ "picked": pick_oid }),
-            }),
+            target_ref
+                .as_deref()
+                .map(|branch| RefUpdate::cas(branch, head_oid, "cherry_pick", json!({ "picked": pick_oid }))),
         )?;
         return Ok(json!({
             "cherry_picked": true,
@@ -3273,7 +3243,7 @@ fn advance_rebase(
         ws.save_staged()?;
         ws.save_conflicts()?;
         state.current_commit = Some(pick_oid);
-        write_rebase_state(ws, &state)?;
+        state.save(ws)?;
 
         return Ok(json!({
             "rebased": false,
@@ -3295,34 +3265,32 @@ fn advance_rebase(
         }
     }
     shared.store.sync_slab()?;
-    setbase::publish_base(
+    setbase::publish_move(
         shared,
         ws,
         state.current_base,
         state.current_tree,
-        state.orig_ref.as_deref().map(|branch| setbase::Publication {
-            branch,
-            expected: state.orig_head,
-            kind: "rebase",
-            details: json!({
-                "from": state.orig_head,
-                "onto": state.onto,
-                "to": state.current_base,
-                "replayed": state.replayed.len(),
-            }),
+        state.orig_ref.as_deref().map(|branch| {
+            RefUpdate::cas(
+                branch,
+                state.orig_head,
+                "rebase",
+                json!({
+                    "from": state.orig_head,
+                    "onto": state.onto,
+                    "to": state.current_base,
+                    "replayed": state.replayed.len(),
+                }),
+            )
         }),
+        setbase::Move::FinishRebase(
+            state
+                .orig_ref
+                .clone()
+                .map(setbase::Checkout::Attach)
+                .unwrap_or(setbase::Checkout::Detach),
+        ),
     )?;
-    ws.staged.write().unwrap().clear();
-    ws.conflicts.write().unwrap().clear();
-    ws.save_staged()?;
-    ws.save_conflicts()?;
-    clear_rebase_state(ws);
-    clear_merge_head(ws);
-
-    if let Some(ref tr) = state.orig_ref {
-        *ws.target_ref.write().unwrap() = Some(tr.clone());
-        ws.save(&ws.view.read().unwrap())?;
-    }
 
     Ok(json!({
         "rebased": true,
@@ -3353,16 +3321,20 @@ pub(crate) fn op_ws_rebase(shared: &Shared, req: &Value) -> io::Result<Value> {
         "abort" => {
             let state = read_rebase_state(&ws)?.ok_or_else(|| bad("no rebase in progress"))?;
             let orig_tree = shared.store.commit_tree(&state.orig_head)?;
-            let _ = setbase::set_base(shared, &ws, state.orig_head, orig_tree, SyncMode::Reset, true)?;
-            ws.staged.write().unwrap().clear();
-            ws.conflicts.write().unwrap().clear();
-            ws.save_staged()?;
-            ws.save_conflicts()?;
-            clear_rebase_state(&ws);
-            if let Some(ref tr) = state.orig_ref {
-                *ws.target_ref.write().unwrap() = Some(tr.clone());
-                ws.save(&ws.view.read().unwrap())?;
-            }
+            take_auto_snapshot(shared, &ws, "auto:pre-rebase-abort", false)?;
+            let checkout = state
+                .orig_ref
+                .clone()
+                .map(setbase::Checkout::Attach)
+                .unwrap_or(setbase::Checkout::Detach);
+            setbase::publish_move(
+                shared,
+                &ws,
+                state.orig_head,
+                orig_tree,
+                None,
+                setbase::Move::Abort(Some(checkout)),
+            )?;
             Ok(json!({
                 "rebased": false,
                 "status": "aborted",
@@ -3374,18 +3346,7 @@ pub(crate) fn op_ws_rebase(shared: &Shared, req: &Value) -> io::Result<Value> {
         "skip" => {
             let mut state = read_rebase_state(&ws)?.ok_or_else(|| bad("no rebase in progress"))?;
             state.current_commit = None;
-            let _ = setbase::set_base(
-                shared,
-                &ws,
-                state.current_base,
-                state.current_tree,
-                SyncMode::Reset,
-                true,
-            )?;
-            ws.staged.write().unwrap().clear();
-            ws.conflicts.write().unwrap().clear();
-            ws.save_staged()?;
-            ws.save_conflicts()?;
+            state.checkpoint(shared, &ws, SyncMode::Reset)?;
             advance_rebase(shared, &ws, state, author_opt, started)
         }
         "continue" => {
@@ -3426,16 +3387,7 @@ pub(crate) fn op_ws_rebase(shared: &Shared, req: &Value) -> io::Result<Value> {
                         state.current_tree = new_tree;
                         state.replayed.push(new_oid);
                     }
-                    ws.staged.write().unwrap().clear();
-                    ws.save_staged()?;
-                    let _ = setbase::set_base(
-                        shared,
-                        &ws,
-                        state.current_base,
-                        state.current_tree,
-                        SyncMode::Keep,
-                        true,
-                    )?;
+                    state.checkpoint(shared, &ws, SyncMode::Keep)?;
                 } else {
                     let dirty_tracked: Vec<String> = ws
                         .status(&ctx, false)?
@@ -3515,11 +3467,13 @@ pub(crate) fn op_ws_rebase(shared: &Shared, req: &Value) -> io::Result<Value> {
                     &ws,
                     onto_oid,
                     onto_tree,
-                    target_ref.as_deref().map(|branch| setbase::Publication {
-                        branch,
-                        expected: head_oid,
-                        kind: "rebase_ff",
-                        details: json!({ "from": head_oid, "to": onto_oid }),
+                    target_ref.as_deref().map(|branch| {
+                        RefUpdate::cas(
+                            branch,
+                            head_oid,
+                            "rebase_ff",
+                            json!({ "from": head_oid, "to": onto_oid }),
+                        )
                     }),
                 )?;
                 return Ok(json!({
@@ -3700,12 +3654,9 @@ pub(crate) fn op_ws_revert(shared: &Shared, req: &Value) -> io::Result<Value> {
             &ws,
             new_oid,
             res.tree_oid,
-            target_ref.as_deref().map(|branch| setbase::Publication {
-                branch,
-                expected: head_oid,
-                kind: "revert",
-                details: json!({ "reverted": rev_oid }),
-            }),
+            target_ref
+                .as_deref()
+                .map(|branch| RefUpdate::cas(branch, head_oid, "revert", json!({ "reverted": rev_oid }))),
         )?;
         return Ok(json!({
             "reverted": true,
@@ -4078,6 +4029,7 @@ pub(crate) fn op_ws_rewind(shared: &Shared, req: &Value) -> io::Result<Value> {
     let started = Instant::now();
     let name = req_str(req, "name")?;
     let ws = find_ws(shared, name)?;
+    let _commit = ws.commit_lock.lock().unwrap();
     ws.check_recovery()?;
     if ws.readonly || shared.daemon_readonly {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));

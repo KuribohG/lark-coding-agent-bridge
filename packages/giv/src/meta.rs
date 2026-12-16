@@ -51,7 +51,7 @@ pub fn process_nonce() -> u64 {
     })
 }
 
-fn tmp_suffix() -> String {
+pub(crate) fn unique_suffix() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as u64);
@@ -195,6 +195,73 @@ pub struct Change {
 impl Change {
     pub fn latest(&self) -> Option<&ChangeRevision> {
         self.revisions.last()
+    }
+}
+
+// Revisions are append-only. Compare their tip and all mutable attributes
+// under the same lock as publication, without copying the revision history.
+#[derive(PartialEq, Eq)]
+struct ChangeVersion {
+    tip: Option<(u32, Oid)>,
+    status: ChangeStatus,
+    workspace: Option<String>,
+    parent: Option<String>,
+    landed_oid: Option<Oid>,
+    landed_rev: Option<u64>,
+}
+
+impl Change {
+    fn version(&self) -> ChangeVersion {
+        ChangeVersion {
+            tip: self.latest().map(|r| (r.rev, r.commit_oid)),
+            status: self.status,
+            workspace: self.workspace.clone(),
+            parent: self.parent_change_id.clone(),
+            landed_oid: self.landed_oid,
+            landed_rev: self.landed_rev,
+        }
+    }
+}
+
+pub(crate) struct ChangeEdit {
+    expected: Option<ChangeVersion>,
+    pub change: Change,
+}
+
+impl ChangeEdit {
+    pub(crate) fn new(change: Change) -> Self {
+        Self { expected: None, change }
+    }
+
+    pub(crate) fn existing(change: Change) -> Self {
+        Self {
+            expected: Some(change.version()),
+            change,
+        }
+    }
+
+    fn checked(self, st: &State) -> io::Result<Change> {
+        let id = &self.change.id;
+        let current = st.changes.get(id);
+        if current.map(Change::version) != self.expected {
+            return Err(io::Error::other(format!("change {id} moved during publication, retry")));
+        }
+        if let Some(parent) = &self.change.parent_change_id {
+            if current.and_then(|c| c.parent_change_id.as_ref()) != Some(parent) {
+                if !st.changes.contains_key(parent) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("parent change `{parent}` not found"),
+                    ));
+                }
+                if st.has_change_ancestor(parent, id) {
+                    return Err(io::Error::other(format!(
+                        "reparenting `{id}` onto `{parent}` would create a cycle"
+                    )));
+                }
+            }
+        }
+        Ok(self.change)
     }
 }
 
@@ -432,8 +499,74 @@ pub struct MetaCompactReport {
     pub pruned_snapshots: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RevisionKind {
+    Commit,
+    Amend,
+    StackSync,
+}
+
+impl RevisionKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Commit => "commit",
+            Self::Amend => "amend",
+            Self::StackSync => "stack_sync",
+        }
+    }
+}
+
+enum ExpectedRef {
+    Any,
+    Absent,
+    At(Oid),
+}
+
+pub(crate) struct RefUpdate<'a> {
+    pub branch: &'a str,
+    expected: ExpectedRef,
+    kind: &'a str,
+    details: serde_json::Value,
+}
+
+impl<'a> RefUpdate<'a> {
+    pub(crate) fn cas(branch: &'a str, expected: Oid, kind: &'a str, details: serde_json::Value) -> Self {
+        Self {
+            branch,
+            expected: ExpectedRef::At(expected),
+            kind,
+            details,
+        }
+    }
+
+    fn check(&self, st: &State) -> io::Result<Option<Oid>> {
+        let name = self.branch;
+        let current = st.refs.get(name).copied();
+        let expected = match self.expected {
+            ExpectedRef::Any => return Ok(current),
+            ExpectedRef::Absent => None,
+            ExpectedRef::At(oid) => Some(oid),
+        };
+        if current != expected {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists,
+                format!("ref {name} CAS mismatch: expected {expected:?}, actual {current:?}. Inspect the ref before retrying")));
+        }
+        Ok(current)
+    }
+}
+
+// A workspace has at most one unfinished publication. None is reserved
+// for the repository-wide branch rename, serialized by the publication gate.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct Receipt {
+    pub workspace: Option<String>,
+    pub id: String,
+    pub digest: Oid,
+}
+
 #[derive(Default)]
 struct State {
+    receipts: BTreeMap<Option<String>, Receipt>,
     config: RepoConfig,
     refs: BTreeMap<String, Oid>,
     main_rev: u64,
@@ -452,6 +585,25 @@ struct State {
 }
 
 impl State {
+    fn has_change_ancestor(&self, start_id: &str, ancestor_id: &str) -> bool {
+        let mut cur = Some(start_id.to_string());
+        let mut seen = HashSet::new();
+        while let Some(id) = cur {
+            if id == ancestor_id {
+                return true;
+            }
+            if !seen.insert(id.clone()) {
+                break;
+            }
+            cur = self.changes.get(&id).and_then(|c| c.parent_change_id.clone());
+        }
+        false
+    }
+
+    fn record_receipt(&mut self, receipt: Receipt) {
+        self.receipts.insert(receipt.workspace.clone(), receipt);
+    }
+
     fn push_op(&mut self, op: OpRecord) {
         self.last_op_id = self.last_op_id.max(op.op_id);
         self.ops.push_back(op);
@@ -470,7 +622,7 @@ pub struct MetaStore {
 
 fn write_atomic_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     let data = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
-    let tmp = path.with_extension(format!("tmp.{}", tmp_suffix()));
+    let tmp = path.with_extension(format!("tmp.{}", unique_suffix()));
     {
         let mut f = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp)?;
         f.write_all(&data)?;
@@ -659,6 +811,27 @@ impl MetaStore {
         }
     }
 
+    pub(crate) fn receipt(&self, workspace: &Option<String>) -> Option<Receipt> {
+        self.state.read().unwrap().receipts.get(workspace).cloned()
+    }
+
+    // This only bounds the next checkpoint. Older log entries are harmless
+    // because every preparation carries a fresh ID, including identical retries.
+    pub(crate) fn installed(&self, receipt: &Receipt) {
+        let mut st = self.state.write().unwrap();
+        if st.receipts.get(&receipt.workspace) == Some(receipt) {
+            st.receipts.remove(&receipt.workspace);
+        }
+    }
+
+    // Only the writable daemon can establish this, after opening the entire
+    // state directory and finishing every installation, before accepting RPCs.
+    // Offline checkpoints have no such evidence and must retain receipts.
+    #[cfg(unix)]
+    pub(crate) fn finish_workspace_recovery(&self) {
+        self.state.write().unwrap().receipts.clear();
+    }
+
     pub fn set_ref_cas(
         &self,
         name: &str,
@@ -668,38 +841,70 @@ impl MetaStore {
         kind: &str,
         details: serde_json::Value,
     ) -> io::Result<(u64, u64)> {
-        self.publish_ref(name, expected.map(Some), new_oid, actor, kind, details, Vec::new())
+        let update = RefUpdate {
+            branch: name,
+            expected: expected.map_or(ExpectedRef::Any, ExpectedRef::At),
+            kind,
+            details,
+        };
+        self.publish_ref_locked(
+            &mut self.state.write().unwrap(),
+            update,
+            new_oid,
+            actor,
+            Vec::new(),
+            None,
+        )
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn publish_move(
+        &self,
+        movement: RefUpdate<'_>,
+        new_oid: Oid,
+        actor: &str,
+        receipt: &Receipt,
+    ) -> io::Result<()> {
+        self.publish_ref_locked(
+            &mut self.state.write().unwrap(),
+            movement,
+            new_oid,
+            actor,
+            Vec::new(),
+            Some(receipt),
+        )?;
+        Ok(())
     }
 
     pub fn create_ref(&self, name: &str, oid: Oid, actor: &str, details: serde_json::Value) -> io::Result<(u64, u64)> {
-        self.publish_ref(name, Some(None), oid, actor, "ref_create", details, Vec::new())
+        let update = RefUpdate {
+            branch: name,
+            expected: ExpectedRef::Absent,
+            kind: "ref_create",
+            details,
+        };
+        self.publish_ref_locked(&mut self.state.write().unwrap(), update, oid, actor, Vec::new(), None)
     }
 
-    // None permits an unconditional admin update. Some(None) requires an absent ref.
-    #[allow(clippy::too_many_arguments)]
-    fn publish_ref(
+    fn publish_ref_locked(
         &self,
-        name: &str,
-        expected: Option<Option<Oid>>,
+        st: &mut State,
+        update: RefUpdate<'_>,
         new_oid: Oid,
         actor: &str,
-        kind: &str,
-        details: serde_json::Value,
         mut events: Vec<MetaEvent>,
+        receipt: Option<&Receipt>,
     ) -> io::Result<(u64, u64)> {
         if self.readonly {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "meta store is read-only"));
         }
-        let mut st = self.state.write().unwrap();
-        let current = st.refs.get(name).copied();
-        if let Some(exp) = expected {
-            if current != exp {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("ref {name} CAS mismatch: expected {exp:?}, actual {current:?}; inspect the ref before retrying"),
-                ));
-            }
-        }
+        let current = update.check(st)?;
+        let RefUpdate {
+            branch: name,
+            kind,
+            details,
+            ..
+        } = update;
         let is_default = name == st.config.default_ref;
         let next_rev = if is_default {
             st.main_rev + 1
@@ -714,11 +919,18 @@ impl MetaStore {
         };
         // The ref must never become visible before its change and snapshot.
         events.push(ev);
-        self.append_events_batch_locked(&mut st, events)?;
-        Ok(self.log_ref_update(&mut st, name, current, new_oid, actor, kind, details))
+        self.append_publication(st, events, receipt)?;
+        Ok(self.log_ref_update(st, name, current, new_oid, actor, kind, details))
     }
 
-    pub fn rename_ref(&self, old: &str, new: &str, force: bool, actor: &str) -> io::Result<Oid> {
+    pub fn rename_ref(
+        &self,
+        old: &str,
+        new: &str,
+        force: bool,
+        actor: &str,
+        receipt: Option<&Receipt>,
+    ) -> io::Result<Oid> {
         if self.readonly {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -744,7 +956,7 @@ impl MetaStore {
         // Validate both names and publish the destination before removing the source under one lock.
         let make_default = old == st.config.default_ref;
         let main_rev = (new == st.config.default_ref).then(|| st.main_rev + 1);
-        self.append_events_batch_locked(
+        self.append_publication(
             &mut st,
             vec![
                 MetaEvent::SetRef {
@@ -755,6 +967,7 @@ impl MetaStore {
                 },
                 MetaEvent::DeleteRef { name: old.to_owned() },
             ],
+            receipt,
         )?;
         // The complete event batch is authoritative even if the config copy
         // cannot be replaced or a peer already has the previous config open.
@@ -895,10 +1108,17 @@ impl MetaStore {
     }
 
     fn append_events_batch_locked(&self, st: &mut State, events: Vec<MetaEvent>) -> io::Result<()> {
+        self.append_publication(st, events, None)
+    }
+
+    fn append_publication(&self, st: &mut State, events: Vec<MetaEvent>, receipt: Option<&Receipt>) -> io::Result<()> {
         if events.is_empty() {
             return Ok(());
         }
-        st.events.append_events(&self.meta_dir, &events)?;
+        st.events.append_events(&self.meta_dir, &events, receipt)?;
+        if let Some(receipt) = receipt {
+            st.record_receipt(receipt.clone());
+        }
         for ev in events {
             apply_event(st, ev);
         }
@@ -921,9 +1141,10 @@ impl MetaStore {
     pub fn commit_snapshot_and_change(
         &self,
         snap: Option<Snapshot>,
-        change: Change,
+        update: ChangeEdit,
         target: Option<(&str, Oid)>,
-        amend: bool,
+        kind: RevisionKind,
+        receipt: Option<&Receipt>,
     ) -> io::Result<()> {
         if self.readonly {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "meta store is read-only"));
@@ -933,6 +1154,11 @@ impl MetaStore {
             Self::assign_snapshot_id(&mut snapshot);
             events.push(MetaEvent::PutSnapshot { snapshot });
         }
+        let mut st = self.state.write().unwrap();
+        let change = update.checked(&st)?;
+        if change.status != ChangeStatus::Open {
+            return Err(io::Error::other(format!("change {} is closed", change.id)));
+        }
         if let Some((name, base)) = target {
             let oid = change
                 .latest()
@@ -941,19 +1167,12 @@ impl MetaStore {
             let actor = change.workspace.clone().unwrap_or_default();
             let details = serde_json::json!({ "change_id": change.id, "workspace": actor });
             events.push(MetaEvent::UpsertChange { change });
-            self.publish_ref(
-                name,
-                Some(Some(base)),
-                oid,
-                &actor,
-                if amend { "amend" } else { "commit" },
-                details,
-                events,
-            )?;
+            let update = RefUpdate::cas(name, base, kind.as_str(), details);
+            self.publish_ref_locked(&mut st, update, oid, &actor, events, receipt)?;
             Ok(())
         } else {
             events.push(MetaEvent::UpsertChange { change });
-            self.append_events_batch_locked(&mut self.state.write().unwrap(), events)
+            self.append_publication(&mut st, events, receipt)
         }
     }
 
@@ -989,32 +1208,46 @@ impl MetaStore {
         v
     }
 
-    pub fn upsert_change(&self, change: Change) -> io::Result<Change> {
+    pub fn upsert_change(&self, update: ChangeEdit) -> io::Result<Change> {
         if self.readonly {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "meta store is read-only"));
         }
         let mut st = self.state.write().unwrap();
-        let ev = MetaEvent::UpsertChange {
-            change: change.clone(),
-        };
+        let change = update.checked(&st)?;
+        let ev = MetaEvent::UpsertChange { change: change.clone() };
         self.append_events_batch_locked(&mut st, vec![ev])?;
         Ok(change)
     }
 
-    /// Atomically upserts multiple `Change` records in one `events.jsonl` write + one `sync_data()`.
-    pub fn upsert_changes_batch(&self, changes: Vec<Change>) -> io::Result<()> {
+    /// A landing and the Change records it closes share a single commit point.
+    /// Even a no-op merge is conditional on the target still containing the work.
+    pub(crate) fn land(
+        &self,
+        target: &str,
+        expected: Oid,
+        tip: Oid,
+        updates: Vec<ChangeEdit>,
+        details: serde_json::Value,
+    ) -> io::Result<u64> {
         if self.readonly {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "meta store is read-only"));
         }
-        if changes.is_empty() {
-            return Ok(());
-        }
-        let events: Vec<MetaEvent> = changes
-            .into_iter()
-            .map(|change| MetaEvent::UpsertChange { change })
-            .collect();
         let mut st = self.state.write().unwrap();
-        self.append_events_batch_locked(&mut st, events)
+        let rev = st.main_rev + u64::from(target == st.config.default_ref && tip != expected);
+        let mut events = Vec::with_capacity(updates.len() + 1);
+        for update in updates {
+            let mut change = update.checked(&st)?;
+            change.landed_rev = Some(rev);
+            events.push(MetaEvent::UpsertChange { change });
+        }
+        let update = RefUpdate::cas(target, expected, "land", details);
+        if tip == expected {
+            update.check(&st)?;
+            self.append_events_batch_locked(&mut st, events)?;
+        } else {
+            self.publish_ref_locked(&mut st, update, tip, "land", events, None)?;
+        }
+        Ok(rev)
     }
 
     /// Marks any Open changes belonging to `workspace` as `status` (e.g. `Abandoned` when a workspace
@@ -1068,22 +1301,6 @@ impl MetaStore {
             .collect()
     }
 
-    pub fn has_change_ancestor(&self, start_id: &str, ancestor_id: &str) -> bool {
-        let st = self.state.read().unwrap();
-        let mut cur = Some(start_id.to_string());
-        let mut seen = HashSet::new();
-        while let Some(id) = cur {
-            if id == ancestor_id {
-                return true;
-            }
-            if !seen.insert(id.clone()) {
-                break;
-            }
-            cur = st.changes.get(&id).and_then(|c| c.parent_change_id.clone());
-        }
-        false
-    }
-
     pub fn obs_dir_for_tree(&self, tree_oid: &Oid) -> PathBuf {
         let hex = tree_oid.to_hex();
         self.meta_dir.join("obs").join(&hex[..2]).join(&hex)
@@ -1106,7 +1323,7 @@ impl MetaStore {
         fs::create_dir_all(&dir)?;
         let data = serde_json::to_vec_pretty(tmpl).map_err(io::Error::other)?;
         let final_path = dir.join(format!("{}.json", tmpl.trace_digest.to_hex()));
-        let tmp_path = dir.join(format!("{}.tmp.{}", tmpl.trace_digest.to_hex(), tmp_suffix()));
+        let tmp_path = dir.join(format!("{}.tmp.{}", tmpl.trace_digest.to_hex(), unique_suffix()));
         {
             let mut f = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp_path)?;
             f.write_all(&data)?;
@@ -1194,7 +1411,7 @@ impl MetaStore {
         fs::create_dir_all(&dir)?;
         let data = serde_json::to_vec_pretty(entry).map_err(io::Error::other)?;
         let final_path = dir.join(format!("{}.json", entry.trace_digest.to_hex()));
-        let tmp_path = dir.join(format!("{}.tmp.{}", entry.trace_digest.to_hex(), tmp_suffix()));
+        let tmp_path = dir.join(format!("{}.tmp.{}", entry.trace_digest.to_hex(), unique_suffix()));
         {
             let mut f = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp_path)?;
             f.write_all(&data)?;
@@ -1291,7 +1508,7 @@ impl MetaStore {
         let write_into = |dir: &Path| -> io::Result<()> {
             fs::create_dir_all(dir)?;
             let final_path = dir.join(format!("{}.json", obs.id));
-            let tmp_path = dir.join(format!("{}.tmp.{}", obs.id, tmp_suffix()));
+            let tmp_path = dir.join(format!("{}.tmp.{}", obs.id, unique_suffix()));
             {
                 let mut f = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp_path)?;
                 f.write_all(&data)?;
@@ -1559,8 +1776,11 @@ impl MetaStore {
 
         // Build canonical checkpoint events representing full live state.
         let mut out = String::new();
+        // An offline checkpoint may run before the affected daemon restarts.
+        // Carry receipts on the first canonical event, independent of ref tips.
+        let mut receipts: Vec<_> = st.receipts.values().cloned().collect();
         let mut push_ev = |ev: &MetaEvent| -> io::Result<()> {
-            let line = serde_json::to_string(ev).map_err(io::Error::other)?;
+            let line = journal::checkpoint_line(ev, std::mem::take(&mut receipts))?;
             out.push_str(&line);
             out.push('\n');
             Ok(())
@@ -1624,6 +1844,15 @@ impl MetaStore {
             push_ev(&MetaEvent::SetExported { oid })?;
         }
 
+        if !receipts.is_empty() {
+            // Empty repository after deleting the last ref. Its absence is
+            // also a valid checkpoint event on which to carry the receipts.
+            out.push_str(&journal::checkpoint_line(
+                &MetaEvent::DeleteRef { name: default_ref },
+                receipts,
+            )?);
+            out.push('\n');
+        }
         st.events.checkpoint(&events_path, out.as_bytes())?;
         let pruned_snapshots = prune.len();
         for id in prune {
@@ -1849,7 +2078,13 @@ mod tests {
                     created_at: now_unix(),
                 }],
             };
-            meta.commit_snapshot_and_change(None, change, Some((tr, base)), false)
+            meta.commit_snapshot_and_change(
+                None,
+                ChangeEdit::new(change),
+                Some((tr, base)),
+                RevisionKind::Commit,
+                None,
+            )
         };
         publish(a, b, "winner").unwrap();
         assert!(publish(a, a, "stale").is_err());
@@ -1957,7 +2192,7 @@ mod tests {
         primary.put_snapshot(mk_snap("snap_old_pinned", now - 7200)).unwrap();
         primary.put_snapshot(mk_snap("snap_recent", now - 10)).unwrap();
         // Pin `snap_old_pinned` via an Open change, and also update it twice to create redundant JSONL lines.
-        let mut ch = Change {
+        let ch = Change {
             id: "chg_open1".into(),
             status: ChangeStatus::Open,
             workspace: Some("w1".into()),
@@ -1976,9 +2211,10 @@ mod tests {
                 created_at: now - 7200,
             }],
         };
-        primary.upsert_change(ch.clone()).unwrap();
-        ch.revisions[0].message = "v2".into();
-        primary.upsert_change(ch).unwrap();
+        primary.upsert_change(ChangeEdit::new(ch.clone())).unwrap();
+        let mut edit = ChangeEdit::existing(ch);
+        edit.change.revisions[0].message = "v2".into();
+        primary.upsert_change(edit).unwrap();
 
         // Sync readonly peer BEFORE compaction.
         ro.refresh().unwrap();
@@ -2057,7 +2293,7 @@ mod tests {
         let meta = MetaStore::init(&dir, RepoConfig::default()).unwrap();
         meta.set_ref_cas("refs/heads/main", None, c2, "t", "init", serde_json::json!({})).unwrap();
         // Record a Landed change whose draft revision c1 should NOT be pinned by GC.
-        meta.upsert_change(Change {
+        meta.upsert_change(ChangeEdit::new(Change {
             id: "chg_landed".into(),
             status: ChangeStatus::Landed,
             workspace: Some("w1".into()),
@@ -2075,7 +2311,7 @@ mod tests {
                 author: "a".into(),
                 created_at: 100,
             }],
-        })
+        }))
         .unwrap();
         let reach = meta.gc_roots(Default::default()).reachable(&store).unwrap();
         assert!(reach.contains(&c2) && reach.contains(&b2));

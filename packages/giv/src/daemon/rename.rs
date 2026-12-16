@@ -2,7 +2,8 @@
 use super::find_ws;
 use crate::fs::Shared;
 use crate::oid::Oid;
-use crate::workspace::{read_optional_json, write_whole, Workspace, WorkspaceMeta};
+use crate::transaction::{self, Decision};
+use crate::workspace::{read_optional_json, Workspace, WorkspaceMeta};
 use std::io;
 
 const JOURNAL: &str = "ref_rename.json";
@@ -13,12 +14,6 @@ struct Rename {
     new: String,
     oid: Oid,
     workspaces: Vec<String>,
-}
-
-fn finish(shared: &Shared) -> io::Result<()> {
-    std::fs::remove_file(shared.state.join(JOURNAL))?;
-    crate::store::sync_dir(&shared.state);
-    Ok(())
 }
 
 fn attach(ws: &Workspace, old: &str, new: &str) -> io::Result<()> {
@@ -37,26 +32,29 @@ fn attach(ws: &Workspace, old: &str, new: &str) -> io::Result<()> {
 }
 
 pub(super) fn recover(shared: &Shared) -> io::Result<()> {
-    let Some(intent) = read_optional_json::<Rename>(&shared.state, JOURNAL)? else {
+    let path = shared.state.join(JOURNAL);
+    let Some(decision) = transaction::decision::<Rename>(&shared.meta, &path, None)? else {
         return Ok(());
     };
-    // The old ref disappears only when the complete batch is durable.
-    // A pre-publication crash leaves every workspace untouched.
-    match (shared.meta.get_ref(&intent.old), shared.meta.get_ref(&intent.new)) {
-        (Some(old), _) if old == intent.oid => {}
-        (None, Some(new)) if new == intent.oid => {
-            for name in &intent.workspaces {
-                let ws = find_ws(shared, name)?;
-                attach(&ws, &intent.old, &intent.new)?;
+    let intent = match decision {
+        Decision::Unpublished => return transaction::remove(&path),
+        Decision::Published(intent) => intent,
+        // Legacy plans have no receipt. Preserve the older rule only for them.
+        Decision::Legacy(intent) => match (shared.meta.get_ref(&intent.old), shared.meta.get_ref(&intent.new)) {
+            (Some(old), _) if old == intent.oid => return transaction::remove(&path),
+            (None, Some(new)) if new == intent.oid => intent,
+            _ => {
+                return Err(io::Error::other(
+                    "refs disagree with pending ref_rename.json; inspect before recovery",
+                ))
             }
-        }
-        _ => {
-            return Err(io::Error::other(
-                "refs disagree with pending ref_rename.json; inspect before recovery",
-            ))
-        }
+        },
+    };
+    for name in &intent.workspaces {
+        let ws = find_ws(shared, name)?;
+        attach(&ws, &intent.old, &intent.new)?;
     }
-    finish(shared)
+    transaction::remove(&path)
 }
 
 pub(super) fn rename(shared: &Shared, old: &str, new: &str, force: bool, actor: &str) -> io::Result<Oid> {
@@ -100,25 +98,23 @@ pub(super) fn rename(shared: &Shared, old: &str, new: &str, force: bool, actor: 
             workspaces.push(ws.name.clone());
         }
     }
-    let durable = !workspaces.is_empty();
-    if durable {
+    let path = shared.state.join(JOURNAL);
+    let receipt = if workspaces.is_empty() {
+        None
+    } else {
         let intent = Rename {
             old: old.to_owned(),
             new: new.to_owned(),
             oid,
             workspaces,
         };
-        let data = serde_json::to_vec(&intent).map_err(io::Error::other)?;
-        write_whole(&shared.state.join(JOURNAL), &data)?;
+        let proof = transaction::prepare(&path, None, &intent)?;
         guard.rename_pending = true;
-    }
-    let publication = shared.meta.rename_ref(old, new, force, actor);
+        Some(proof)
+    };
+    let publication = shared.meta.rename_ref(old, new, force, actor, receipt.as_ref());
     if let Err(error) = &publication {
-        if durable
-            && error
-                .get_ref()
-                .is_some_and(|e| e.is::<crate::meta::UncertainPublication>())
-        {
+        if transaction::uncertain(error) {
             return publication;
         }
     } else {
@@ -131,12 +127,13 @@ pub(super) fn rename(shared: &Shared, old: &str, new: &str, force: bool, actor: 
             })?;
         }
     }
-    if durable {
-        finish(shared).map_err(|e| {
+    if let Some(proof) = receipt {
+        transaction::remove(&path).map_err(|e| {
             io::Error::other(format!(
                 "could not finalize rename journal: {e}; restart givd before writing"
             ))
         })?;
+        shared.meta.installed(&proof);
         guard.rename_pending = false;
     }
     publication

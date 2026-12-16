@@ -1,7 +1,7 @@
 //! The offset always points just past a complete operation or event batch.
 //! A read-only peer may observe any prefix of the writer's append.
 
-use super::{apply_event, tmp_suffix, MetaEvent, OpRecord, State};
+use super::{apply_event, unique_suffix, MetaEvent, OpRecord, Receipt, State};
 use crate::store::sync_dir;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -62,11 +62,21 @@ impl Cursor {
         self.append(&dir.join("ops.jsonl"), &bytes)
     }
 
-    pub(super) fn append_events(&mut self, dir: &Path, events: &[MetaEvent]) -> io::Result<()> {
+    pub(super) fn append_events(
+        &mut self,
+        dir: &Path,
+        events: &[MetaEvent],
+        receipt: Option<&Receipt>,
+    ) -> io::Result<()> {
         let mut bytes = Vec::with_capacity(events.len() * 256);
         for (i, event) in events.iter().enumerate() {
             let line = EventLine {
                 batch: (events.len() > 1).then_some([i, events.len()]),
+                receipts: if i + 1 == events.len() {
+                    receipt.into_iter().cloned().collect()
+                } else {
+                    Vec::new()
+                },
                 event,
             };
             serde_json::to_writer(&mut bytes, &line).map_err(io::Error::other)?;
@@ -82,7 +92,7 @@ impl Cursor {
                 self.check(path, &result?)?;
             }
         }
-        let temp = path.with_added_extension(format!("tmp.{}", tmp_suffix()));
+        let temp = path.with_added_extension(format!("tmp.{}", unique_suffix()));
         let mut file = OpenOptions::new().create_new(true).write(true).open(&temp)?;
         let install = || -> io::Result<()> {
             file.write_all(bytes)?;
@@ -126,8 +136,19 @@ fn append_with_rollback(
 struct EventLine<T> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     batch: Option<[usize; 2]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    receipts: Vec<Receipt>,
     #[serde(flatten)]
     event: T,
+}
+
+pub(super) fn checkpoint_line(event: &MetaEvent, receipts: Vec<Receipt>) -> io::Result<String> {
+    serde_json::to_string(&EventLine {
+        batch: None,
+        receipts,
+        event,
+    })
+    .map_err(io::Error::other)
 }
 
 #[derive(Clone, Copy)]
@@ -195,11 +216,14 @@ impl Log {
                             return Err(invalid("inconsistent event batch"));
                         }
                         total = count;
-                        pending.push(event.event);
+                        pending.push(event);
                         if pending.len() == total {
                             loaded += total;
                             for event in pending.drain(..) {
-                                apply_event(dest, event);
+                                for receipt in event.receipts {
+                                    dest.record_receipt(receipt);
+                                }
+                                apply_event(dest, event.event);
                             }
                         }
                     }
@@ -253,7 +277,7 @@ pub(super) fn load(dir: &Path, st: &mut State, repair: bool) -> io::Result<usize
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn failed_append_restores_original_bytes_before_retry() {
-    let path = std::env::temp_dir().join(format!("giv-append-{}", tmp_suffix()));
+    let path = std::env::temp_dir().join(format!("giv-append-{}", unique_suffix()));
     let mut file = OpenOptions::new().create_new(true).append(true).open(&path).unwrap();
     file.write_all(b"old\n").unwrap();
     let mut full = OpenOptions::new().write(true).open("/dev/full").unwrap();

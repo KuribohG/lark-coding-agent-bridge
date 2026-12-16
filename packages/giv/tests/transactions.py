@@ -1,0 +1,330 @@
+"""Publication and installation failures on disposable Linux FUSE mounts."""
+
+import json
+from pathlib import Path
+import resource
+import tempfile
+
+from durability import mounted
+from reliability import GIT, GIV, run
+from transition_checks import block_file
+
+
+class Repo:
+    def __init__(self, root):
+        self.root = root
+        self.mount = root / "mount"
+        self.mount.mkdir()
+        self.state = root / "state/ws"
+        self.ctl = (GIV, "ctl", "--control", root / "ctl")
+        self.shim = root / "git"
+        self.shim.symlink_to(GIV)
+        seed = root / "seed"
+        run(root, GIT, "init", "-q", "-b", "main", seed)
+        (seed / "f").write_text("base\n")
+        run(seed, GIT, "add", "f")
+        run(seed, GIT, "commit", "-qm", "base")
+        run(root, GIV, "init", "--from-git", seed, "--copy", root / "repo")
+
+    def rpc(self, *args):
+        return json.loads(run(self.root, *self.ctl, *args).stdout)
+
+    def create(self, name, branch, human=True):
+        self.rpc(
+            "ws_create",
+            "name=" + name,
+            "branch=" + branch,
+            f"human={str(human).lower()}",
+        )
+        return self.mount / name
+
+    def git(self, ws, *args):
+        return run(ws, self.shim, *args).stdout.strip()
+
+    def reject_start(self, message):
+        error = run(
+            self.root,
+            GIV,
+            "daemon",
+            "--repo",
+            self.root / "repo",
+            "--state",
+            self.root / "state",
+            "--control",
+            self.root / "bad-ctl",
+            self.mount,
+            check=False,
+        )
+        assert error.returncode and message in error.stderr, error
+        assert not self.mount.is_mount()
+
+
+def publication_gap(repo):
+    state = repo.state / "w"
+    pending, prepared = state / "pending.json", state / "prepared.json"
+    with mounted(repo.root):
+        w = repo.create("w", "topic")
+        base = repo.git(w, "rev-parse", "HEAD")
+        (w / "file").write_text("selected")
+        repo.git(w, "add", "file")
+        (w / "file").write_text("later")
+        with block_file(state / "staged.json"):
+            error = run(w, repo.shim, "commit", "-m", "first", check=False)
+            assert error.returncode and b"published commit" in error.stderr, error
+        accepted = repo.git(w, "rev-parse", "topic")
+        assert accepted != base
+        peer = repo.create("peer", "topic")
+        (peer / "other").write_text("second")
+        repo.git(peer, "add", "other")
+        repo.git(peer, "commit", "-m", "second")
+        tip = repo.git(peer, "rev-parse", "HEAD")
+        assert tip != accepted
+
+    # Recreate the instant after durable publication but before promotion.
+    pending.rename(prepared)
+    run(repo.root, GIV, "compact", "--repo", repo.root / "repo", "--compact-meta")
+    original = prepared.read_bytes()
+    prepared.write_bytes(original + b" ")
+    repo.reject_start(b"differs from its receipt")
+    assert prepared.read_bytes() == original + b" "
+    prepared.write_bytes(original)
+    pending.write_bytes(original)
+    repo.reject_start(b"both prepared.json and pending.json")
+    assert prepared.read_bytes() == pending.read_bytes() == original
+    prepared.unlink()
+    pending.write_bytes(original + b" ")
+    repo.reject_start(b"differs from its receipt")
+    pending.write_text(json.dumps(dict(json.loads(original), transaction="missing")))
+    repo.reject_start(b"missing publication receipt")
+    pending.unlink()
+    prepared.write_bytes(original)
+
+    with mounted(repo.root):
+        assert repo.git(w, "rev-parse", "HEAD") == accepted
+        assert repo.git(w, "show", "HEAD:file") == b"selected"
+        assert not repo.git(w, "diff", "--cached")
+        assert (w / "file").read_text() == "later"
+        assert repo.git(w, "rev-parse", "topic") == tip
+        assert not pending.exists() and not prepared.exists()
+        (w / "file").write_text("after recovery")
+        repo.git(w, "add", "file")
+
+    # An unpublished reset to the same OID must not reuse the old receipt.
+    meta = json.loads((state / "meta.json").read_bytes())
+    plan = dict(
+        transaction="different",
+        base=meta["base"],
+        root=meta["root"],
+        branch="refs/heads/topic",
+        mode="reset",
+        generation=meta["generation"],
+    )
+    prepared.write_text(json.dumps(plan))
+    with mounted(repo.root):
+        assert not prepared.exists()
+        assert (w / "file").read_text() == "after recovery"
+        assert b"after recovery" in repo.git(w, "diff", "--cached")
+        assert repo.git(w, "rev-parse", "topic") == tip
+        # Ordinary reset-mode sync leaves staged additions as local files.
+        local = repo.create("local", "local")
+        (local / "new").write_text("only copy")
+        repo.git(local, "add", "new")
+        repo.rpc("ws_sync", "name=local", "mode=reset")
+        assert not repo.git(local, "diff", "--cached")
+        assert (local / "new").read_text() == "only copy"
+
+
+def interrupted_abort(repo):
+    markers = {
+        "merge": "merge_head.json",
+        "cherry-pick": "cherry_pick_head.json",
+        "rebase": "rebase_state.json",
+    }
+    heads = {}
+    with mounted(repo.root):
+        for name in ("source", *markers):
+            w = repo.create(name, name)
+            (w / "f").write_text(name + "\n")
+            if name == "source":
+                (w / "addition").write_text("in source")
+            repo.git(w, "add", "-A")
+            repo.git(w, "commit", "-m", name)
+            if name == "source":
+                continue
+            heads[name] = repo.git(w, "rev-parse", "HEAD")
+            (w / "untracked").write_text("keep me")
+            state = repo.state / name
+            error = run(w, repo.shim, name, "source", check=False)
+            assert error.returncode and (state / markers[name]).is_file(), error
+            assert (w / "addition").exists() and repo.git(w, "ls-files", "-u")
+            with block_file(state / "conflicts.json"):
+                error = run(w, repo.shim, name, "--abort", check=False)
+                assert error.returncode and (state / "pending.json").exists(), error
+                assert run(w, repo.shim, "add", "f", check=False).returncode
+    with mounted(repo.root):
+        for name, marker in markers.items():
+            w, state = repo.mount / name, repo.state / name
+            assert repo.git(w, "rev-parse", "HEAD") == heads[name]
+            assert repo.git(w, "symbolic-ref", "HEAD") == f"refs/heads/{name}".encode()
+            assert (w / "f").read_text() == name + "\n"
+            assert not (w / "addition").exists()
+            assert (w / "untracked").read_text() == "keep me"
+            assert (
+                not (state / marker).exists() and not (state / "pending.json").exists()
+            )
+            assert not repo.git(w, "ls-files", "-u") and not repo.git(
+                w, "diff", "--cached"
+            )
+
+
+def interrupted_rebase(repo):
+    cases = {"continue": b"resolved", "skip": b"upstream"}
+    with mounted(repo.root):
+        for name in ("upstream", *cases):
+            w = repo.create(name, name)
+            (w / "f").write_text(name + "\n")
+            repo.git(w, "add", "f")
+            repo.git(w, "commit", "-m", name)
+            if name == "upstream":
+                continue
+            state = repo.state / name
+            assert run(w, repo.shim, "rebase", "upstream", check=False).returncode
+            assert repo.git(w, "ls-files", "-u")
+            if name == "continue":
+                (w / "f").write_text("resolved\n")
+                repo.git(w, "add", "f")
+            # Fail after the index is cleared but before saving the local HEAD.
+            with block_file(state / "meta.json"):
+                error = run(w, repo.shim, "rebase", "--" + name, check=False)
+                assert error.returncode and (state / "pending.json").is_file(), error
+    with mounted(repo.root):
+        for name, content in cases.items():
+            w, state = repo.mount / name, repo.state / name
+            assert repo.git(w, "show", "HEAD:f") == content
+            assert not repo.git(w, "ls-files", "-u")
+            assert (
+                json.loads((state / "rebase_state.json").read_bytes())["current_commit"]
+                is None
+            )
+            # Now interrupt final cleanup after the ref has been published.
+            with block_file(state / "conflicts.json"):
+                error = run(w, repo.shim, "rebase", "--continue", check=False)
+                assert error.returncode and b"published" in error.stderr, error
+                assert (state / "pending.json").is_file()
+            assert repo.git(w, "show", name + ":f") == content
+    with mounted(repo.root):
+        for name, content in cases.items():
+            w, state = repo.mount / name, repo.state / name
+            assert repo.git(w, "show", "HEAD:f") == content
+            assert repo.git(w, "rev-parse", "HEAD") == repo.git(w, "rev-parse", name)
+            assert repo.git(w, "symbolic-ref", "HEAD") == f"refs/heads/{name}".encode()
+            assert not (state / "rebase_state.json").exists()
+            assert not (state / "pending.json").exists()
+
+
+def stack_publication(repo):
+    def commit(name, branch):
+        w = repo.create(name, branch, human=False)
+        (w / name).write_text(name)
+        return repo.rpc("ws_commit", "name=" + name, "message=" + name)
+
+    def head(name):
+        return repo.rpc("resolve_rev", "workspace=" + name, "rev=HEAD")["oid"]
+
+    def revisions(change):
+        return repo.rpc("change_show", "change=" + change["change_id"])["change"][
+            "revisions"
+        ]
+
+    with mounted(repo.root):
+        child = commit("child", "stack")
+        onto = commit("onto", "other")
+        peer = commit("sibling", "stack")
+        target = "onto=" + onto["commit_oid"]
+
+        def sync(change):
+            return run(
+                repo.root,
+                *repo.ctl,
+                "stack_sync",
+                "change=" + change["change_id"],
+                target,
+                check=False,
+            )
+
+        error = sync(child)
+        assert error.returncode and b"CAS mismatch" in error.stderr, error
+        assert head("child") == child["commit_oid"] and len(revisions(child)) == 1
+        assert repo.rpc("refs")["refs"]["refs/heads/stack"] == peer["commit_oid"]
+        assert not (repo.state / "child/prepared.json").exists()
+
+        clean = commit("clean", "clean")
+        with block_file(repo.state / "clean/meta.json"):
+            error = sync(clean)
+            assert error.returncode and b"published" in error.stderr, error
+        new = repo.rpc("refs")["refs"]["refs/heads/clean"]
+        assert new != clean["commit_oid"] and head("clean") == clean["commit_oid"]
+        assert len(revisions(clean)) == 2 and revisions(clean)[-1]["commit_oid"] == new
+
+    with mounted(repo.root):
+        assert (
+            head("clean") == new and (repo.mount / "clean/onto").read_text() == "onto"
+        )
+        assert not (repo.state / "clean/pending.json").exists()
+        assert (
+            not json.loads(sync(clean).stdout)["rebased"] and len(revisions(clean)) == 2
+        )
+        dirty = commit("dirty", "dirty")
+        (repo.mount / "dirty/dirty").write_text("edited")
+        assert not json.loads(sync(dirty).stdout)["rebased"][0]["synced_workspace"]
+        assert head("dirty") == dirty["commit_oid"] and len(revisions(dirty)) == 2
+        assert (repo.mount / "dirty/dirty").read_text() == "edited"
+
+
+def interrupted_land(repo):
+    with mounted(repo.root) as daemon:
+        w = repo.create("draft", "draft", human=False)
+        (w / "draft").write_text("land me")
+        cid = repo.rpc("ws_commit", "name=draft", "message=draft")["change_id"]
+        args = (GIV, "land", "--control", repo.root / "ctl", cid)
+        journal = repo.root / "repo/meta/events.jsonl"
+        before = journal.read_bytes()
+        original = repo.rpc("refs")["refs"]["refs/heads/main"]
+        limits = resource.prlimit(daemon.pid, resource.RLIMIT_FSIZE)
+        try:
+            # A standalone ref update fits, but a complete landing does not.
+            resource.prlimit(
+                daemon.pid, resource.RLIMIT_FSIZE, (len(before) + 240, limits[1])
+            )
+            result = run(repo.root, *args, check=False)
+            assert result.returncode and b"File too large" in result.stderr, result
+        finally:
+            resource.prlimit(daemon.pid, resource.RLIMIT_FSIZE, limits)
+        assert repo.rpc("refs")["refs"]["refs/heads/main"] == original
+        assert repo.rpc("change_show", "change=" + cid)["change"]["status"] == "open"
+        assert journal.read_bytes() == before
+        landed = json.loads(run(repo.root, *args).stdout)
+    with mounted(repo.root):
+        change = repo.rpc("change_show", "change=" + cid)["change"]
+        assert (
+            change["status"] == "landed" and change["landed_rev"] == landed["main_rev"]
+        )
+        assert (
+            change["landed_oid"]
+            == repo.rpc("refs")["refs"]["refs/heads/main"]
+            != original
+        )
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="giv-tx-") as directory:
+        repo = Repo(Path(directory))
+        for check in (
+            publication_gap,
+            interrupted_abort,
+            interrupted_rebase,
+            stack_publication,
+            interrupted_land,
+        ):
+            check(repo)
+            print(f"{check.__name__} passed", flush=True)
