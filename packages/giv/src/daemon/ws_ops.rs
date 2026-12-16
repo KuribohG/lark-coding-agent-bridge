@@ -3796,6 +3796,8 @@ pub(crate) fn op_ws_clean(shared: &Shared, req: &Value) -> io::Result<Value> {
         ));
     }
     let ws = find_ws(shared, name)?;
+    let _commit_guard = ws.commit_lock.lock().unwrap();
+    ws.check_recovery()?;
     if !dry_run {
         let _ = take_auto_snapshot(shared, &ws, "auto:pre-clean", false);
     }

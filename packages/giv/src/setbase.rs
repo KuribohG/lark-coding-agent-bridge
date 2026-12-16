@@ -847,79 +847,12 @@ pub fn clean_untracked(shared: &Shared, ws: &Workspace) -> io::Result<usize> {
     if ws.readonly {
         return Ok(0);
     }
-    let gate = ws.gate.write().unwrap();
-    ws.check_recovery()?;
-    let mut view = ws.view.write().unwrap();
-    let ig = crate::ignore::IgnoreRules::load_view(&shared.store, &view, Some(&ws.upper_dir))?;
-    let mut removed = Vec::new();
-    for (path, is_dir) in view.uppers() {
-        if is_dir {
-            continue;
-        }
-        if lookup_hit(&shared.store, &view.root, &path)? != Hit::None {
-            continue;
-        }
-        let rel = String::from_utf8_lossy(&path);
-        if ig.is_ignored(&rel, false) {
-            continue;
-        }
-        removed.push(path);
-    }
-    if removed.is_empty() {
-        return Ok(0);
-    }
-
-    let mut changes = InvalChanges::default();
-    let mut emptied: BTreeMap<usize, HashSet<Vec<u8>>> = BTreeMap::new();
-    let depth = |dir: &[u8]| dir.iter().filter(|&&b| b == b'/').count() + 1;
-    let mut cleaned = 0usize;
-    for path in &removed {
-        let real = ws.real(path);
-        if fs::remove_file(&real).is_ok() || !real.exists() {
-            cleaned += 1;
-        }
-        view.remove_upper(path);
-        let closed_id = {
-            let mut nodes = ws.nodes.lock().unwrap();
-            let id = nodes.peek(path);
-            nodes.orphan(path, crate::workspace::Orphan::Gone);
-            id
-        };
-        if let Some(id) = closed_id {
-            shared.files.close(id);
-        }
-        changes.name(path, false);
-        let dir = split(path).0;
-        if !dir.is_empty() {
-            emptied.entry(depth(dir)).or_default().insert(dir.to_vec());
-        }
-    }
-
-    while let Some((_, level)) = emptied.pop_last() {
-        for dir in level {
-            if view.has_dir(&dir) && view.upper_is_empty(&dir) && ws.remove_dir(&dir).is_ok() {
-                view.remove_upper(&dir);
-                let above = split(&dir).0;
-                if !above.is_empty() {
-                    emptied.entry(depth(above)).or_default().insert(above.to_vec());
-                }
-                match lookup_hit(&shared.store, &view.root, &dir)? {
-                    Hit::Entry(low) if low.kind.is_dir() => changes.content(&dir),
-                    _ => {
-                        ws.nodes.lock().unwrap().orphan(&dir, crate::workspace::Orphan::Gone);
-                        changes.name(&dir, false);
-                    }
-                }
-            }
-        }
-    }
-
-    drop(view);
-    drop(gate);
-    let _ = tell_kernel(shared, ws, &changes, &[]);
-    Ok(cleaned)
+    // Sync cleans untracked files recursively, preserving pre-existing empty directories.
+    let opts = CleanOpts { dirs: true, ..CleanOpts::default() };
+    Ok(clean_workspace_inner(shared, ws, &opts, false)?.len())
 }
 
+#[derive(Default)]
 pub struct CleanOpts {
     pub dry_run: bool,
     pub dirs: bool,
@@ -935,6 +868,15 @@ pub struct CleanOpts {
 /// files (and optionally untracked directories with `dirs=true`, ignored files with `include_ignored=true`),
 /// never deleting files currently staged in `ws.staged`.
 pub fn clean_workspace(shared: &Shared, ws: &Workspace, opts: &CleanOpts) -> io::Result<Vec<String>> {
+    clean_workspace_inner(shared, ws, opts, opts.dirs)
+}
+
+fn clean_workspace_inner(
+    shared: &Shared,
+    ws: &Workspace,
+    opts: &CleanOpts,
+    include_empty_dirs: bool,
+) -> io::Result<Vec<String>> {
     if ws.readonly {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
     }
@@ -942,7 +884,8 @@ pub fn clean_workspace(shared: &Shared, ws: &Workspace, opts: &CleanOpts) -> io:
     ws.check_recovery()?;
     let mut view = ws.view.write().unwrap();
     let ig = crate::ignore::IgnoreRules::load_view(&shared.store, &view, Some(&ws.upper_dir))?;
-    let staged_keys: HashSet<String> = ws.staged.read().unwrap().keys().cloned().collect();
+    let mut staged_keys: HashSet<String> = ws.staged.read().unwrap().keys().cloned().collect();
+    staged_keys.extend(ws.conflicts.read().unwrap().keys().cloned());
 
     let git_filter = crate::pathspec::Paths::query(&opts.paths, opts.git_paths)?;
     let mut excluded = crate::ignore::IgnoreRules::default();
@@ -998,7 +941,7 @@ pub fn clean_workspace(shared: &Shared, ws: &Workspace, opts: &CleanOpts) -> io:
 
     // Track originally-empty untracked directories when `-d` is passed.
     let mut empty_untracked_dirs: Vec<Vec<u8>> = Vec::new();
-    if opts.dirs {
+    if include_empty_dirs {
         for dir in &upper_dirs {
             if lookup_hit(&shared.store, &view.root, dir)? != Hit::None {
                 continue;
@@ -1045,55 +988,65 @@ pub fn clean_workspace(shared: &Shared, ws: &Workspace, opts: &CleanOpts) -> io:
     let mut emptied: BTreeMap<usize, HashSet<Vec<u8>>> = BTreeMap::new();
     let depth = |dir: &[u8]| dir.iter().filter(|&&b| b == b'/').count() + 1;
 
-    for path in &removed_files {
-        let real = ws.real(path);
-        let _ = fs::remove_file(&real);
-        view.remove_upper(path);
-        let closed_id = {
+    // A partial clean must invalidate the successful removals even if a later
+    // unlink fails. Never hide a failed removal from the live overlay.
+    let mut invalidated = Vec::new();
+    let result = (|| -> io::Result<()> {
+        ws.check_upper_dir(&view, b"")?;
+        let upper = ws.upper_fd();
+        for path in &removed_files {
+            crate::longpath::unlink(&ws.upper_dir, upper.raw(), path).map_err(|e| {
+                io::Error::new(e.kind(), format!("cannot clean {:?}: {e}", String::from_utf8_lossy(path)))
+            })?;
+            view.remove_upper(path);
             let mut nodes = ws.nodes.lock().unwrap();
-            let id = nodes.peek(path);
-            nodes.orphan(path, crate::workspace::Orphan::Gone);
-            id
-        };
-        if let Some(id) = closed_id {
-            shared.files.close(id);
-        }
-        changes.name(path, false);
-        let dir = split(path).0;
-        if !dir.is_empty() {
-            emptied.entry(depth(dir)).or_default().insert(dir.to_vec());
-        }
-    }
-    for dir in &empty_untracked_dirs {
-        emptied.entry(depth(dir)).or_default().insert(dir.clone());
-    }
-
-    while let Some((_, level)) = emptied.pop_last() {
-        for dir in level {
-            let rel = String::from_utf8_lossy(&dir);
-            if !matches_filter(&rel) || excluded.is_ignored(&rel, true) || rel == opts.prefix {
-                continue;
-            }
-            if view.has_dir(&dir) && view.upper_is_empty(&dir) && ws.remove_dir(&dir).is_ok() {
-                view.remove_upper(&dir);
-                let above = split(&dir).0;
-                if !above.is_empty() {
-                    emptied.entry(depth(above)).or_default().insert(above.to_vec());
+            if let Some(id) = nodes.peek(path) {
+                invalidated.push(id);
+                if !nodes.unlink_alias(path) {
+                    nodes.orphan(path, Orphan::Gone);
+                    shared.files.close(id);
                 }
-                match lookup_hit(&shared.store, &view.root, &dir)? {
-                    Hit::Entry(low) if low.kind.is_dir() => changes.content(&dir),
-                    _ => {
-                        ws.nodes.lock().unwrap().orphan(&dir, crate::workspace::Orphan::Gone);
-                        changes.name(&dir, false);
+            }
+            changes.name(path, false);
+            let dir = split(path).0;
+            if !dir.is_empty() {
+                emptied.entry(depth(dir)).or_default().insert(dir.to_vec());
+            }
+        }
+        for dir in &empty_untracked_dirs {
+            emptied.entry(depth(dir)).or_default().insert(dir.clone());
+        }
+
+        while let Some((_, level)) = emptied.pop_last() {
+            for dir in level {
+                let rel = String::from_utf8_lossy(&dir);
+                if !matches_filter(&rel) || excluded.is_ignored(&rel, true) || rel == opts.prefix {
+                    continue;
+                }
+                if view.has_dir(&dir) && view.upper_is_empty(&dir) {
+                    let lower = lookup_hit(&shared.store, &view.root, &dir)?;
+                    ws.remove_dir(&dir).map_err(|e| io::Error::new(e.kind(), format!("cannot clean {rel:?}: {e}")))?;
+                    view.remove_upper(&dir);
+                    let above = split(&dir).0;
+                    if !above.is_empty() {
+                        emptied.entry(depth(above)).or_default().insert(above.to_vec());
+                    }
+                    match lower {
+                        Hit::Entry(low) if low.kind.is_dir() => changes.content(&dir),
+                        _ => {
+                            ws.nodes.lock().unwrap().orphan(&dir, Orphan::Gone);
+                            changes.name(&dir, false);
+                        }
                     }
                 }
             }
         }
-    }
-
+        Ok(())
+    })();
     drop(view);
     drop(gate);
-    let _ = tell_kernel(shared, ws, &changes, &[]);
+    tell_kernel(shared, ws, &changes, &invalidated);
+    result?;
     Ok(reported)
 }
 

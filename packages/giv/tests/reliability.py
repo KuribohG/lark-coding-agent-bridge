@@ -396,6 +396,44 @@ def exercise(root, mount, control, shim, seed):
     git(w, "clean", "-f", "--exclude=keep")
     assert (w / "keep").read_text() == "keep" and not (w / "discard").exists()
 
+    w = ws("clean-links", "human=true")
+    (w / "ordinary").write_bytes(b"saved")
+    os.link(w / "ordinary", w / "junk")
+    with (w / "ordinary").open("r+b", buffering=0) as survivor:
+        git(w, "clean", "-f")
+        assert not (w / "junk").exists()
+        assert os.pwrite(survivor.fileno(), b"edit!", 0) == 5
+        os.fsync(survivor.fileno())
+        assert (w / "ordinary").read_bytes() == b"edit!"
+        assert (root / "state/ws/clean-links/upper/ordinary").read_bytes() == b"edit!"
+
+    w = ws("clean-sync", "human=true")
+    (w / "new").write_text("in index")
+    git(w, "add", "new")
+    (w / "new").write_text("post-add edit")
+    (w / "discard").write_text("untracked")
+    run(root, *ctl, "ws_sync", "name=clean-sync", "mode=keep", "clean_untracked=true")
+    assert not (w / "discard").exists()
+    assert (w / "new").read_text() == "post-add edit"
+    assert git(w, "status", "--porcelain") == b"AM new\n"
+
+    if os.geteuid() != 0:
+        w = ws("partial-clean", "human=true")
+        (w / "before").write_text("removed first")
+        blocked = w / "denied"
+        blocked.mkdir()
+        (blocked / "file").write_text("keep")
+        blocked.chmod(0o555)
+        try:
+            rejected(w, shim, "clean", "-fd")
+            assert not (w / "before").exists()
+            assert (blocked / "file").read_text() == "keep"
+            assert b"denied/file" in git(w, "status", "--porcelain", "-uall")
+        finally:
+            blocked.chmod(0o755)
+        git(w, "clean", "-fd")
+        assert not blocked.exists()
+
     # A failed index replacement must be observable and cannot silently remove
     # the only working copy. Do this on an otherwise clean workspace.
     w = ws("index-io", "human=true", "branch=index-io")
