@@ -477,6 +477,7 @@ fn set_base_inner(
     ws.check_recovery()?;
     let started = Instant::now();
     let mut view = ws.view.write().unwrap();
+    ws.check_upper_dir(&view, b"")?;
     let old_root = view.root;
 
     if !recovering {
@@ -718,7 +719,7 @@ fn set_base_inner(
     let mut emptied: BTreeMap<usize, HashSet<Vec<u8>>> = BTreeMap::new();
     let depth = |dir: &[u8]| dir.iter().filter(|&&b| b == b'/').count() + 1;
     for (path, _) in &dropped {
-        crate::longpath::unlink(&ws.upper_dir, ws.upper_raw_fd(), path)?;
+        crate::longpath::unlink(&ws.upper_dir, ws.upper_fd().raw(), path)?;
         view.remove_upper(path);
         let dir = split(path).0;
         if !dir.is_empty() {
@@ -1118,24 +1119,6 @@ pub fn apply_overlay_ops(shared: &Shared, ws: &Workspace, ops: &[OverlayOp]) -> 
     let mut extra_inodes = Vec::new();
     let mut applied = 0usize;
 
-    let ensure_upper_parents = |ws: &Workspace, view: &mut crate::workspace::View, dir: &[u8]| -> io::Result<()> {
-        if dir.is_empty() {
-            return Ok(());
-        }
-        let mut cur = Vec::new();
-        for part in dir.split(|&b| b == b'/') {
-            if !cur.is_empty() {
-                cur.push(b'/');
-            }
-            cur.extend_from_slice(part);
-            if !view.has_dir(&cur) {
-                crate::workspace::make_dir(&ws.real(&cur), false)?;
-                view.add_upper(&cur, true);
-            }
-        }
-        Ok(())
-    };
-
     fn remove_if_present(path: &std::path::Path) -> io::Result<()> {
         match fs::remove_file(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -1147,7 +1130,7 @@ pub fn apply_overlay_ops(shared: &Shared, ws: &Workspace, ops: &[OverlayOp]) -> 
         match op {
             OverlayOp::Write { path, kind, data } => {
                 let parent = split(path).0;
-                ensure_upper_parents(ws, &mut view, parent)?;
+                ws.ensure_dirs_locked(&mut view, parent)?;
                 let real = ws.real(path);
                 if *kind == EntryKind::Link {
                     let tmp = real.with_file_name(format!(".giv-tmp-o-{}", std::process::id()));

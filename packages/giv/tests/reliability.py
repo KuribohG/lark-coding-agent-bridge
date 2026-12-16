@@ -211,6 +211,59 @@ def exercise(root, mount, control, shim, seed):
         assert result.returncode, (cmd, result)
 
     ctl = (GIV, "ctl", "--control", control)
+    # FUSE may still serve cached parents after the backing directory is gone.
+    repaired = ws("lost-upper")
+    upper = root / "state/ws/lost-upper/upper"
+    marker = (repaired / ".giv-ws").read_bytes()
+    moved = upper.with_name("moved")
+    upper.rename(moved)
+    try:
+        rejected(repaired, GIV, "status")
+        assert not upper.exists()
+        upper.symlink_to(moved, target_is_directory=True)
+        rejected(repaired, GIV, "status")
+        upper.unlink()
+        upper.mkdir()
+        rejected(repaired, GIV, "status")
+        upper.rmdir()
+    finally:
+        moved.rename(upper)
+    upper.rmdir()
+    (repaired / "first").write_text("new")
+    assert (upper / "first").read_text() == "new"
+    (repaired / "first").unlink()
+    (repaired / "old").unlink()
+    (repaired / "src/nested/out").mkdir()
+    shutil.rmtree(upper)
+    (repaired / "src/nested/out/result").write_text("nested")
+    assert (upper / "src/nested/out/result").read_text() == "nested"
+    (repaired / "src/nested/out/result").unlink()
+    (repaired / "sibling").write_text("keep")
+    shutil.rmtree(upper / "src")
+    (repaired / "src/main.c").write_text("copy up")
+    assert (upper / "src/main.c").read_text() == "copy up"
+    assert (upper / "sibling").read_text() == "keep"
+    assert (repaired / ".giv-ws").read_bytes() == marker
+    assert not (repaired / "old").exists()
+    commit(repaired)
+    assert git(repaired, "show", "HEAD:src/main.c") == b"copy up"
+
+    # Never turn lost file contents into an apparently clean workspace.
+    damaged = ws("lost-data")
+    lost = root / "state/ws/lost-data/upper"
+    (damaged / "ordinary").write_text("unsaved")
+    shutil.rmtree(lost)
+    for cmd in (("status",), ("snap",), ("commit", "-m", "unsafe")):
+        result = run(damaged, GIV, *cmd, check=False)
+        assert result.returncode and b"upper" in result.stderr, result
+    try:
+        (damaged / "new").touch()
+        raise AssertionError("recreated a nonempty upper")
+    except OSError as error:
+        assert error.errno == errno.EIO, error
+    assert not lost.exists()
+    run(root, *ctl, "ws_remove", "name=lost-data")
+
     share_history(
         root,
         seed,
@@ -662,6 +715,13 @@ def exercise(root, mount, control, shim, seed):
         backup.rename(metadata)
 
     w = ws("paths")
+    # Status on the worker socket must refresh the descriptor used for long
+    # paths too, even when several requests race to repair the same root.
+    upper = root / "state/ws/paths/upper"
+    upper.rmdir()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(lambda _: run(w, GIV, "status"), range(8)))
+    assert upper.is_dir()
     for byte in (b"\xff", b"\xfe"):
         try:
             with open(os.fsencode(w) + b"/file-" + byte, "wb"):
@@ -862,6 +922,7 @@ def startup_checks(root, repo, mount):
     meta = json.loads(metadata.read_bytes())
     for filename, payload in (
         ("meta.json", None),
+        ("upper", None),
         (
             "pending.json",
             json.dumps({"base": meta["base"], "root": meta["root"], "mode": "typo"}),
@@ -875,9 +936,12 @@ def startup_checks(root, repo, mount):
         ("auto_snaps.json", "{"),
     ):
         path = folder / filename
-        saved = path.read_bytes() if path.exists() else None
+        saved = path.read_bytes() if path.is_file() else None
+        backup = folder / "saved-upper"
         try:
-            if payload is None:
+            if filename == "upper":
+                path.rename(backup)
+            elif payload is None:
                 path.unlink()
             else:
                 path.write_text(payload)
@@ -896,9 +960,12 @@ def startup_checks(root, repo, mount):
             )
             assert error.returncode and filename.encode() in error.stderr, error
             assert not mount.is_mount()
-            assert (folder / "upper/ordinary").read_text() == "local"
+            upper = backup if filename == "upper" else folder / "upper"
+            assert (upper / "ordinary").read_text() == "local"
         finally:
-            if saved is not None:
+            if filename == "upper":
+                backup.rename(path)
+            elif saved is not None:
                 path.write_bytes(saved)
             else:
                 path.unlink()
@@ -925,6 +992,8 @@ def startup_checks(root, repo, mount):
 
 
 def check_recovered(root, mount, shim):
+    assert (mount / "lost-upper/src/main.c").read_bytes() == b"copy up"
+    assert not (mount / "lost-upper/old").exists()
     assert (mount / "restored/ordinary").read_text() == "contents\n"
     assert (mount / "node1/second").read_text() == "node2"
     with (mount / "node1/large").open("rb", buffering=0) as f:

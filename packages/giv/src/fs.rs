@@ -207,7 +207,8 @@ impl Files {
         if let Some(file) = self.open.lock().unwrap().hit(id, write) {
             return Ok(file);
         }
-        let ufd = ws.upper_raw_fd();
+        let upper = ws.upper_fd();
+        let ufd = upper.raw();
         let (file, writable) = match longpath::open_file(
             &ws.upper_dir,
             ufd,
@@ -590,7 +591,28 @@ impl Shared {
                     if self.late_times && self.dirty_mtime.lock().unwrap().remove(&id) {
                         self.files.sync_if_open(id);
                     }
-                    let st = longpath::lstat(&ws.upper_dir, ws.upper_raw_fd(), path)?;
+                    // An indexed entry missing on disk must not turn into a year-long
+                    // negative dentry. Recheck the backing directory before replying.
+                    let stat = || {
+                        if longpath::needs_dirfd(&ws.upper_dir, path) {
+                            longpath::lstat(&ws.upper_dir, ws.upper_fd().raw(), path)
+                        } else {
+                            longpath::lstat(&ws.upper_dir, None, path)
+                        }
+                    };
+                    let st = match stat() {
+                        Ok(st) if *dir && st.st_mode & libc::S_IFMT != libc::S_IFDIR => return Err(Errno::EIO),
+                        Ok(st) => st,
+                        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                        Err(_) if *dir => {
+                            ws.check_upper_dir(&ws.view.read().unwrap(), path)?;
+                            stat()?
+                        }
+                        Err(_) if matches!(self.find(ws, path)?.0, Some(Found::Upper { .. })) => {
+                            return Err(Errno::EIO)
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
                     let mut a = self.upper_attr_stat(id, &st);
                     if *dir && under.is_some() {
                         a.nlink = self.dir_nlink(ws, path, found);
@@ -1075,7 +1097,7 @@ impl Mount {
                     }
                     Err(Errno::EINVAL)
                 }
-                Some(Found::Upper { .. }) => Ok(longpath::readlink(&ws.upper_dir, ws.upper_raw_fd(), &path)?),
+                Some(Found::Upper { .. }) => Ok(longpath::readlink(&ws.upper_dir, ws.upper_fd().raw(), &path)?),
                 Some(_) => Err(Errno::EINVAL),
                 None => Err(Errno::ENOENT),
             },
@@ -1137,7 +1159,8 @@ impl Mount {
             },
         };
 
-        let ufd = ws.upper_raw_fd();
+        let upper = ws.upper_fd();
+        let ufd = upper.raw();
         if let Some(new_size) = size {
             let f = match &target {
                 Target::Abs(real) => shared
@@ -1278,7 +1301,8 @@ impl Mount {
             }
             Found::Upper { under, .. } => {
                 let white = ws.prepare_whiteouts(under.is_some().then_some(path.as_slice()), None)?;
-                let ufd = ws.upper_raw_fd();
+                let upper = ws.upper_fd();
+                let ufd = upper.raw();
                 let disk_multi_link = !dir
                     && longpath::lstat(&ws.upper_dir, ufd, &path)
                         .is_ok_and(|st| st.st_nlink > 1);
@@ -1380,7 +1404,9 @@ impl Mount {
         {
             return Err(Errno::EROFS);
         }
-        let ufd = ws.upper_raw_fd();
+        ws.check_upper_dir(&ws.view.read().unwrap(), b"")?;
+        let upper = ws.upper_fd();
+        let ufd = upper.raw();
         let covered = |f: &Found| matches!(f, Found::Lower(_) | Found::Upper { under: Some(_), .. });
 
         // Copy up at the source before recording a deletion. A failed copy
@@ -1637,8 +1663,9 @@ impl Mount {
             }
             Found::Upper { .. } => {}
         }
-        let ufd = ws.upper_raw_fd();
         ws.ensure_dirs(split(&dst_path).0)?;
+        let upper = ws.upper_fd();
+        let ufd = upper.raw();
         longpath::hard_link(&ws.upper_dir, ufd, &src_path, &dst_path)?;
         ws.view.write().unwrap().add_upper(&dst_path, false);
         let gen = ws
@@ -1937,7 +1964,7 @@ impl Filesystem for Mount {
     ) {
         self.0.count(Count::Change);
         let made = self.make(parent.0, name.as_bytes(), false, |ws, rel| {
-            longpath::mknod(&ws.upper_dir, ws.upper_raw_fd(), rel, mode, device)?;
+            longpath::mknod(&ws.upper_dir, ws.upper_fd().raw(), rel, mode, device)?;
             Ok(None)
         });
         answer!(made, reply, |a| reply.entry(&KEEP, &a, Generation(0)))
@@ -1946,7 +1973,7 @@ impl Filesystem for Mount {
     fn mkdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, mode: u32, _umask: u32, reply: ReplyEntry) {
         self.0.count(Count::Change);
         let made = self.make(parent.0, name.as_bytes(), true, |ws, rel| {
-            longpath::mkdir(&ws.upper_dir, ws.upper_raw_fd(), rel, mode & 0o7777)?;
+            longpath::mkdir(&ws.upper_dir, ws.upper_fd().raw(), rel, mode & 0o7777)?;
             Ok(None)
         });
         answer!(made, reply, |a| reply.entry(&KEEP, &a, Generation(0)))
@@ -1965,7 +1992,7 @@ impl Filesystem for Mount {
     fn symlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, target: &Path, reply: ReplyEntry) {
         self.0.count(Count::Change);
         let made = self.make(parent.0, name.as_bytes(), false, |ws, rel| {
-            longpath::symlink(&ws.upper_dir, ws.upper_raw_fd(), target.as_os_str().as_bytes(), rel)?;
+            longpath::symlink(&ws.upper_dir, ws.upper_fd().raw(), target.as_os_str().as_bytes(), rel)?;
             Ok(None)
         });
         answer!(made, reply, |a| reply.entry(&KEEP, &a, Generation(0)))
@@ -2242,7 +2269,7 @@ impl Filesystem for Mount {
         let made = self.make(parent.0, name.as_bytes(), false, |ws, rel| {
             let f = longpath::open_file(
                 &ws.upper_dir,
-                ws.upper_raw_fd(),
+                ws.upper_fd().raw(),
                 rel,
                 libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
                 mode & 0o7777,

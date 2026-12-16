@@ -181,6 +181,12 @@ For versions of the same regular Git blob larger than 4 MiB and up to 256 MiB, G
 
 FUSE can read a requested window directly from raw records and these aligned deltas. A zlib stream or external Git base can require full decompression. First write to a lower file still performs copy-up, and computing the canonical Git object ID still reads the complete logical content. Reuse is per base version. There is no repository-wide chunk index.
 
+### Missing workspace directories
+
+Keep `--state` private to givd. If a live workspace loses its `upper/` directory, run `giv status` inside that workspace. The running daemon can recreate the directory tree when its in-memory index shows that no files were lost. Creating a file or copying a tracked file up for editing also triggers this check. This preserves the workspace identity, base and deletion records. Recreated directories use default permissions.
+
+If givd reports lost upper files, stop writing and recover the affected workspace from a matched backup. Cached reads can still return old bytes. Moving or replacing `upper/` does not count as a deletion. After a restart the live index is gone, so a missing persistent `upper/` still stops startup.
+
 ### Upgrading persistent workspaces
 
 1. Stop writers and cleanly shut down givd. Back up the repo and its `--state` directory together. Keep the pair for rollback. Older binaries cannot safely replay the new installation records or interpret deletion records for filenames containing newlines. Previously misrecorded deletions require comparison with a known good copy.

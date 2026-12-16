@@ -21,7 +21,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 #[cfg(unix)]
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, RawFd};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -1367,13 +1369,51 @@ fn is_trace_ignored_path(path: &[u8]) -> bool {
         || path.split(|&b| b == b'/').any(|seg| seg.starts_with(HIDDEN))
 }
 
+// Keep an in-flight operation's descriptor alive across a directory repair.
+#[cfg(unix)]
+#[derive(Clone, Default)]
+pub struct UpperDir {
+    file: Option<Arc<File>>,
+    identity: (u64, u64),
+}
+
+#[cfg(unix)]
+impl UpperDir {
+    fn open(path: &Path) -> io::Result<Self> {
+        let file = File::from(longpath::open_dir_fd(path)?);
+        let meta = file.metadata()?;
+        Ok(Self {
+            file: Some(Arc::new(file)),
+            identity: (meta.dev(), meta.ino()),
+        })
+    }
+
+    pub fn raw(&self) -> Option<RawFd> {
+        self.file.as_deref().map(AsRawFd::as_raw_fd)
+    }
+
+    fn exists(&self, base: &Path, dir: &[u8]) -> io::Result<bool> {
+        // A pinned descriptor still stats successfully after rmdir. Check the name.
+        let fd = if dir.is_empty() { None } else { self.raw() };
+        match longpath::lstat(base, fd, dir) {
+            Ok(st) if st.st_mode & libc::S_IFMT != libc::S_IFDIR => Err(io::Error::other("invalid upper directory")),
+            Ok(st) if dir.is_empty() && self.file.is_some() && self.identity != (st.st_dev, st.st_ino) => Err(
+                io::Error::other("upper directory was replaced. Inspect workspace state"),
+            ),
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 pub struct Workspace {
     pub name: String,
     pub slot: u64,
     pub dir: PathBuf,
     pub upper_dir: PathBuf,
     #[cfg(unix)]
-    pub upper_fd: Option<OwnedFd>,
+    upper_fd: RwLock<UpperDir>,
     pub readonly: bool,
     pub human: bool,
     pub persist: bool,
@@ -1555,9 +1595,9 @@ impl Workspace {
         }
         #[cfg(unix)]
         let upper_fd = if !readonly {
-            longpath::open_dir_fd(&upper_dir).ok()
+            UpperDir::open(&upper_dir).unwrap_or_default()
         } else {
-            None
+            UpperDir::default()
         };
         let ws = Workspace {
             name,
@@ -1565,7 +1605,7 @@ impl Workspace {
             dir,
             upper_dir,
             #[cfg(unix)]
-            upper_fd,
+            upper_fd: RwLock::new(upper_fd),
             readonly,
             human,
             persist,
@@ -1706,9 +1746,9 @@ impl Workspace {
         let marker_bytes = marker_fn(&meta.name, meta.readonly, meta.human, &token);
         #[cfg(unix)]
         let upper_fd = if !meta.readonly {
-            longpath::open_dir_fd(&upper_dir).ok()
+            UpperDir::open(&upper_dir).unwrap_or_default()
         } else {
-            None
+            UpperDir::default()
         };
         let ws = Workspace {
             name: meta.name,
@@ -1716,7 +1756,7 @@ impl Workspace {
             dir,
             upper_dir,
             #[cfg(unix)]
-            upper_fd,
+            upper_fd: RwLock::new(upper_fd),
             readonly: meta.readonly,
             human: meta.human,
             persist: true,
@@ -1764,13 +1804,15 @@ impl Workspace {
         #[cfg(target_os = "linux")]
         if longpath::needs_dirfd(&self.upper_dir, path) {
             use std::os::unix::ffi::OsStrExt;
-            if let Some(fd) = self.upper_raw_fd() {
-                let (hold, parent, leaf) = longpath::resolve_parent(fd, path)?;
-                let dir = PathBuf::from(format!("/proc/self/fd/{parent}"));
-                return Ok((
-                    dir.join(std::ffi::OsStr::from_bytes(leaf.to_bytes())),
-                    hold.map(File::from),
-                ));
+            let upper = self.upper_fd();
+            if let Some(root) = upper.file {
+                let (hold, _, leaf) = longpath::resolve_parent(root.as_raw_fd(), path)?;
+                let parent = match hold {
+                    Some(parent) => File::from(parent),
+                    None => root.try_clone()?,
+                };
+                let dir = PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd()));
+                return Ok((dir.join(std::ffi::OsStr::from_bytes(leaf.to_bytes())), Some(parent)));
             }
         }
         Ok((self.real(path), None))
@@ -1809,8 +1851,8 @@ impl Workspace {
 
     #[cfg(unix)]
     #[inline]
-    pub fn upper_raw_fd(&self) -> Option<RawFd> {
-        self.upper_fd.as_ref().map(AsRawFd::as_raw_fd)
+    pub fn upper_fd(&self) -> UpperDir {
+        self.upper_fd.read().unwrap().clone()
     }
 
     pub fn orphan_rel(&self, id: u64) -> Vec<u8> {
@@ -2184,20 +2226,108 @@ impl Workspace {
         self.conflicts.read().unwrap().values().cloned().collect()
     }
 
-    pub fn ensure_dirs(&self, dir: &[u8]) -> io::Result<()> {
-        if dir.is_empty() {
+    /// The live view can prove a missing directory contained only directories.
+    /// Startup has no such evidence and must still reject missing persistent state.
+    #[cfg(unix)]
+    pub(crate) fn check_upper_dir(&self, view: &View, dir: &[u8]) -> io::Result<()> {
+        if self.readonly {
             return Ok(());
+        }
+        {
+            let upper = self.upper_fd.read().unwrap();
+            if upper.exists(&self.upper_dir, b"")? && (dir.is_empty() || upper.exists(&self.upper_dir, dir)?) {
+                return Ok(());
+            }
+        }
+        self.rebuild_upper_dirs(view, dir)
+    }
+
+    #[cfg(unix)]
+    fn rebuild_upper_dirs(&self, view: &View, dir: &[u8]) -> io::Result<()> {
+        self.check_recovery()?;
+        // Recheck under the exclusive lock. Status and FUSE lookup may race
+        // with one another while holding shared locks on the same view.
+        let mut upper = self.upper_fd.write().unwrap();
+        let mut missing = dir;
+        if !upper.exists(&self.upper_dir, b"")? {
+            if !self.dir.symlink_metadata()?.is_dir()
+                || !matches!(&upper.file, Some(file) if file.metadata()?.nlink() == 0)
+            {
+                return Err(io::Error::other("upper directory was moved. Inspect workspace state"));
+            }
+            if self.persist {
+                let meta = read_optional_json::<WorkspaceMeta>(&self.dir, "meta.json")?;
+                if !meta.is_some_and(|m| m.name == self.name && m.token.as_ref() == Some(&self.token)) {
+                    return Err(io::Error::other(
+                        "cannot rebuild upper directory without matching workspace metadata",
+                    ));
+                }
+            }
+            missing = b"";
+        } else {
+            if dir.is_empty() || upper.exists(&self.upper_dir, dir)? {
+                return Ok(());
+            }
+            while !split(missing).0.is_empty() && !upper.exists(&self.upper_dir, split(missing).0)? {
+                missing = split(missing).0;
+            }
+        }
+        if !view.has_dir(missing) {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let mut dirs = Vec::new();
+        for (path, names) in &view.upper {
+            if within(path, missing) {
+                if names.values().any(|&is_dir| !is_dir) {
+                    return Err(io::Error::other(format!(
+                        "workspace {} lost upper files below {}. Restore the workspace from backup",
+                        self.name,
+                        self.real(missing).display()
+                    )));
+                }
+                if !path.is_empty() {
+                    dirs.push(path.as_ref());
+                }
+            }
+        }
+        if missing.is_empty() {
+            fs::create_dir(&self.upper_dir)?;
+            *upper = UpperDir::open(&self.upper_dir)?;
+        }
+        dirs.sort_unstable();
+        for path in dirs {
+            longpath::mkdir(&self.upper_dir, upper.raw(), path, 0o755)?;
+        }
+        log::warn!("rebuilt missing upper directory {}", self.real(missing).display());
+        Ok(())
+    }
+
+    pub fn ensure_dirs(&self, dir: &[u8]) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            let view = self.view.read().unwrap();
+            if view.has_dir(dir) {
+                return self.check_upper_dir(&view, dir);
+            }
         }
         self.ensure_dirs_locked(&mut self.view.write().unwrap(), dir)
     }
 
     pub(crate) fn ensure_dirs_locked(&self, view: &mut View, dir: &[u8]) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            let mut parent = dir;
+            while !parent.is_empty() && !view.has_dir(parent) {
+                parent = split(parent).0;
+            }
+            self.check_upper_dir(view, parent)?;
+        }
         if dir.is_empty() {
             return Ok(());
         }
         let mut cur = Vec::new();
         #[cfg(unix)]
-        let ufd = self.upper_raw_fd();
+        let upper = self.upper_fd();
         for part in dir.split(|&b| b == b'/') {
             if !cur.is_empty() {
                 cur.push(b'/');
@@ -2205,7 +2335,7 @@ impl Workspace {
             cur.extend_from_slice(part);
             if !view.has_dir(&cur) {
                 #[cfg(unix)]
-                let mk = longpath::mkdir(&self.upper_dir, ufd, &cur, 0o755);
+                let mk = longpath::mkdir(&self.upper_dir, upper.raw(), &cur, 0o755);
                 #[cfg(not(unix))]
                 let mk = fs::create_dir(crate::sys::verbatim_path(&self.real(&cur)));
                 match mk {
@@ -2254,11 +2384,16 @@ impl Workspace {
     }
 
     pub fn remove_dir(&self, path: &[u8]) -> io::Result<()> {
+        if path.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot prune the upper root",
+            ));
+        }
         #[cfg(unix)]
         {
-            let ufd = self.upper_raw_fd();
             if longpath::needs_dirfd(&self.upper_dir, path) {
-                return longpath::rmdir(&self.upper_dir, ufd, path);
+                return longpath::rmdir(&self.upper_dir, self.upper_fd().raw(), path);
             }
         }
         let real = crate::sys::verbatim_path(&self.real(path));
@@ -2291,7 +2426,8 @@ impl Workspace {
             if !longpath::needs_dirfd(&self.upper_dir, rel) {
                 return self.materialize(ctx, low, &self.real(rel), writable, mtime_nanos);
             }
-            let ufd = self.upper_raw_fd();
+            let upper = self.upper_fd();
+            let ufd = upper.raw();
             let (parent, _leaf) = split(rel);
             let tmp_name = format!(
                 ".giv-tmp-m-{}-{}",
@@ -2412,6 +2548,8 @@ impl Workspace {
     pub fn status_locked(&self, ctx: &ReadCtx<'_>, include_ignored: bool) -> io::Result<Vec<StatusEntry>> {
         self.check_writeback(false)?;
         let view = self.view.read().unwrap();
+        #[cfg(unix)]
+        self.check_upper_dir(&view, b"")?;
         if self.readonly {
             return Ok(Vec::new());
         }
@@ -3100,6 +3238,8 @@ impl Workspace {
         self.check_writeback(false)?;
         let _gate = self.gate.read().unwrap();
         let view = self.view.read().unwrap();
+        #[cfg(unix)]
+        self.check_upper_dir(&view, b"")?;
         let base_commit = view.base;
         let base_tree = view.root;
         let store = ctx.store;
@@ -3208,6 +3348,8 @@ impl Workspace {
         self.check_writeback(false)?;
         let _gate = self.gate.write().unwrap();
         let view = self.view.read().unwrap();
+        #[cfg(unix)]
+        self.check_upper_dir(&view, b"")?;
         let base_commit = view.base;
         let base_tree = view.root;
         let store = ctx.store;
