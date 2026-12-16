@@ -877,7 +877,10 @@ except PermissionError:
     pass
 # Must succeed writing inside workdir and TMPDIR
 pathlib.Path(sys.argv[4]).write_text("written_ok")
-pathlib.Path(os.environ["TMPDIR"], "t.txt").write_text("tmp_ok")
+# The dynamic loader can strip TMPDIR for a Python executable with
+# file capabilities. tempfile must still resolve to the private scratch.
+import tempfile
+pathlib.Path(tempfile.gettempdir(), "t.txt").write_text("tmp_ok")
 # Must fail creating IPv4 TCP/UDP sockets when net=deny
 for stype in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
     try:
@@ -934,6 +937,7 @@ print("STRICT_OK")
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(String::from_utf8_lossy(&out.stdout).contains("STRICT_OK"));
+        assert_eq!(fs::read_to_string(scratch.join("sandbox-tmp/t.txt")).unwrap(), "tmp_ok");
 
         // 2) SandboxNet::Allow permits loopback TCP while still blocking outside_secret
         let net_script = r#"
