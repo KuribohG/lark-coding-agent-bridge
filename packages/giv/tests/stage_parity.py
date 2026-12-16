@@ -1,5 +1,7 @@
 """Compare Git's index, worktree and committed tree after staging transitions."""
 
+import re
+
 ADD = (
     ("ordinary", "absent"),
     ("absent",),
@@ -13,6 +15,9 @@ ADD = (
     (":!src",),
     ("old",),
     ("-u", "new"),
+    ("-u", "ordinary", "new"),
+    ("-u", "docs"),
+    ("-u", "docs/*.txt"),
     ("-u", "ordinary", "absent"),
     ("-u", "*.c"),
     ("-u", "src"),
@@ -49,6 +54,7 @@ ADD = (
 AFTER_DELETE = (
     ("add", "-u"),
     ("add", "-u", "ordinary"),
+    ("add", "-u", "new", "ordinary"),
     ("add", "-u", "new"),
     ("add", "-u", "."),
     ("add", "-A"),
@@ -74,6 +80,11 @@ AFTER_DELETE = (
 
 
 def compare(root, seed, git, shim, run, ws):
+    version = run(root, git, "--version").stdout
+    match = re.search(rb"git version (\d+)\.(\d+)", version)
+    assert match, version
+    legacy_update = tuple(map(int, match.groups())) < (2, 45)
+
     def outcome(w, exe, cmd, after_delete):
         def query(*args):
             return run(w, exe, *args).stdout
@@ -97,7 +108,19 @@ def compare(root, seed, git, shim, run, ws):
                 "build/tmp",
             ):
                 (w / p).write_text("change")
-        result = run(w, exe, *cmd, check=False)
+        # Git before 2.45 sometimes accepted an untracked -u path and even
+        # staged the other paths. Require modern Git's failure and unchanged
+        # index on those hosts too, using the untouched reference checkout.
+        untracked = "ordinary" if after_delete else "new"
+        if (
+            legacy_update
+            and exe == git
+            and cmd[:2] == ("add", "-u")
+            and untracked in cmd[2:]
+        ):
+            failed = True
+        else:
+            failed = bool(run(w, exe, *cmd, check=False).returncode)
         index = sorted(query("ls-files", "-s").splitlines())
         files = tuple(
             (w / p).read_bytes() if (w / p).exists() else None
@@ -108,7 +131,7 @@ def compare(root, seed, git, shim, run, ws):
             if after_delete
             else None
         )
-        return bool(result.returncode), index, files, tree
+        return failed, index, files, tree
 
     commands = [("add", *args) for args in ADD] + list(AFTER_DELETE)
     for i, cmd in enumerate(commands):
@@ -118,4 +141,7 @@ def compare(root, seed, git, shim, run, ws):
         w = ws(name, "human=true", "branch=" + name)
         expected = outcome(ref, git, cmd, i >= len(ADD))
         actual = outcome(w, shim, cmd, i >= len(ADD))
-        assert actual == expected, (i, cmd, actual, expected)
+        for field, got, want in zip(
+            ("failure", "index", "files", "tree"), actual, expected
+        ):
+            assert got == want, (i, cmd, field, version, got, want)

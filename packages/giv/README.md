@@ -118,7 +118,9 @@ Upgrade the shim and daemon together before using Git writes. The shim checks da
 
 In a human workspace, `git add --dry-run` and `git commit --dry-run` preview workspace status without staging or committing. Use `git stash push -u` to include untracked files and `git stash pop --index` to restore the staged versions recorded by this release. If a branch update reports that publication succeeded but installation failed, follow [the recovery steps](#concurrent-commits-and-recovery) before retrying.
 
-Upgrade the Git shim and daemon together for `git add`. The daemon checks the pathspecs, including glob and exclusion rules, before staging edits or clearing conflicts. An unmatched path aborts staging. As in Git, explicitly naming an ignored file alongside valid paths can stage the valid paths and still return an error. Check `git diff --cached` after a failure. If you stage a deletion and then recreate the file, `git add -u` and `git commit -a` leave the replacement untracked. Use `git add -- path` to include it.
+The daemon checks `git add` pathspecs, including glob and exclusion rules, before staging edits or clearing conflicts. An unmatched path aborts staging. As in Git, explicitly naming an ignored file alongside valid paths can stage the valid paths and still return an error. Check `git diff --cached` after a failure.
+
+`git add -u` follows Git 2.45 and later. Each positive pathspec must match a file in the index. If you stage a deletion and then recreate the file, `git add -u` and `git commit -a` leave the replacement untracked. Use `git add -- path` to include it.
 
 `git restore .` and `git checkout -- .` restore tracked files from the index and leave untracked files alone. `git restore --source=HEAD -- path` updates only the working copy. Add `--staged --worktree` to update both copies. The native `giv restore` command can also discard an explicitly named untracked file. Upgrade the shim and daemon together to use the new Git restore operation.
 

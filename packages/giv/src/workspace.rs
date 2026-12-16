@@ -379,13 +379,20 @@ impl View {
         status_entries: &[StatusEntry],
         ig: &IgnoreRules,
         force: bool,
-        update_only: bool,
+        update_index: Option<&BTreeMap<String, StagedEntry>>,
     ) -> io::Result<Vec<String>> {
         let mut ignored = Vec::new();
         if !paths.is_empty() {
-            // Check every positive pathspec before changing the index. Status is
-            // O(changes); only an unmatched wildcard needs a clean tree walk.
-            let names: BTreeSet<&str> = status_entries.iter().map(|e| e.path.as_str()).collect();
+            // Git 2.45+ validates -u against the index. A replacement at a
+            // staged deletion is visible in the worktree but no longer tracked.
+            let removed = |path: &str| matches!(update_index.and_then(|i| i.get(path)), Some(StagedEntry::Delete));
+            let names: BTreeSet<&str> = status_entries
+                .iter()
+                .filter(|e| {
+                    update_index.is_none() || e.conflicted || (e.kind != StatusKind::Untracked && !removed(&e.path))
+                })
+                .map(|e| e.path.as_str())
+                .collect();
             let mut scanned = false;
             let mut lower = Vec::new();
             for raw in paths {
@@ -394,12 +401,11 @@ impl View {
                     continue;
                 }
                 let literal = !raw.starts_with(':') && !raw.contains(['*', '?', '[', '\\']);
-                if literal {
+                if literal && update_index.is_none() {
                     let path = raw.trim_end_matches('/');
                     if let Some(found) = self.find(ctx, path.as_bytes())? {
                         if !raw.ends_with('/') || found.is_dir() {
                             if !force
-                                && !update_only
                                 && ig.is_ignored(path, found.is_dir())
                                 && ctx.store.lookup_path(&self.root, path.as_bytes())?.is_none()
                             {
@@ -412,7 +418,29 @@ impl View {
                 if spec.unmatched_names(names.iter().copied()).is_none() {
                     continue;
                 }
-                if !literal {
+                if literal {
+                    if update_index.is_some() {
+                        let path = raw.trim_end_matches('/');
+                        if let Some(entry) = ctx.store.lookup_path(&self.root, path.as_bytes())? {
+                            if entry.kind.is_dir() {
+                                // All changed descendants were checked above. A clean
+                                // descendant also makes the directory a valid match.
+                                let mut files = Vec::new();
+                                ctx.store.list_files(&entry.oid, path.as_bytes(), &mut files)?;
+                                if files.iter().any(|(p, _)| {
+                                    self.sparse_allows(p, false) && std::str::from_utf8(p).is_ok_and(|s| !removed(s))
+                                }) {
+                                    continue;
+                                }
+                            } else if !raw.ends_with('/')
+                                && !removed(path)
+                                && self.sparse_allows(path.as_bytes(), false)
+                            {
+                                continue;
+                            }
+                        }
+                    }
+                } else {
                     if !scanned {
                         ctx.store.list_files(&self.root, b"", &mut lower)?;
                         scanned = true;
@@ -420,7 +448,8 @@ impl View {
                     let visible = lower
                         .iter()
                         .filter(|(p, e)| self.sparse_allows(p, e.kind.is_dir()))
-                        .filter_map(|(p, _)| std::str::from_utf8(p).ok());
+                        .filter_map(|(p, _)| std::str::from_utf8(p).ok())
+                        .filter(|p| !removed(p));
                     if spec.unmatched_names(visible).is_none() {
                         continue;
                     }
@@ -3111,7 +3140,8 @@ impl Workspace {
         let matches_path = |p: &str| filter.matches(p);
         let mut resolved = BTreeSet::new();
         let ignored = if git_paths {
-            view.validate_git_add(ctx, paths, &status_entries, &ig, force, update_only)?
+            let index = update_only.then(|| self.staged.read().unwrap());
+            view.validate_git_add(ctx, paths, &status_entries, &ig, force, index.as_deref())?
         } else {
             Vec::new()
         };
