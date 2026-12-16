@@ -8,7 +8,6 @@ use crate::daemon::rpc_call;
 use crate::git_bridge;
 use crate::git_shim;
 use crate::meta::{now_unix, MetaStore, RepoConfig};
-use crate::store::ObjectStore;
 use crate::workspace::{make_dir, write_whole};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -320,17 +319,12 @@ pub(crate) fn cmd_open(args: &[String]) {
         };
         let git_remote = git_bridge::read_origin_remote_url(&canon_repo);
         let cfg = RepoConfig {
-            base_git_dir: base_git_dir.clone(),
+            base_git_dir,
             git_remote,
             default_ref: branch_ref.clone(),
             ..Default::default()
         };
-        let meta = MetaStore::init(&entry.repo_dir, cfg).unwrap_or_else(|e| die(e));
-        let store = ObjectStore::open(
-            &entry.repo_dir.join("objects"),
-            base_git_dir.as_deref().map(Path::new),
-        )
-        .unwrap_or_else(|e| die(e));
+        let (store, meta) = MetaStore::init_writer(&entry.repo_dir, cfg).unwrap_or_else(|e| die(e));
         let _ = git_bridge::import_from_git(
             &store,
             &meta,

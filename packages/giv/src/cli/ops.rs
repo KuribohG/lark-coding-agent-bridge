@@ -83,13 +83,11 @@ pub(crate) fn cmd_init(args: &[String]) {
         .and_then(|g| git_bridge::read_origin_remote_url(g));
 
     let cfg = RepoConfig {
-        base_git_dir: base_git_dir.clone(),
+        base_git_dir,
         git_remote,
         ..Default::default()
     };
-    let meta = MetaStore::init(&repo_dir, cfg).unwrap_or_else(|e| die(e));
-    let store = ObjectStore::open(&repo_dir.join("objects"), base_git_dir.as_deref().map(Path::new))
-        .unwrap_or_else(|e| die(e));
+    let (store, meta) = MetaStore::init_writer(&repo_dir, cfg).unwrap_or_else(|e| die(e));
 
     if let Some(git_repo) = from_git {
         let rep = git_bridge::import_from_git(
@@ -153,10 +151,7 @@ pub(crate) fn cmd_import_git(args: &[String]) {
     let dst_ref = get_opt(args, "--as").unwrap_or("refs/heads/main");
     let copy = has_flag(args, "--copy");
     let skip_adm = has_flag(args, "--skip-admission");
-    let meta = MetaStore::open(&repo_dir).unwrap_or_else(|e| die(e));
-    let base_git = meta.config().base_git_dir;
-    let store = ObjectStore::open(&repo_dir.join("objects"), base_git.as_deref().map(Path::new))
-        .unwrap_or_else(|e| die(e));
+    let (store, meta) = MetaStore::open_writer(&repo_dir).unwrap_or_else(|e| die(e));
     let rep = git_bridge::import_from_git(&store, &meta, &from_git, src_ref, dst_ref, copy, skip_adm)
         .unwrap_or_else(|e| die(e));
     if has_flag(args, "--tags") {
@@ -187,14 +182,11 @@ pub(crate) fn cmd_export_git(args: &[String]) {
         return;
     }
     let repo_dir = PathBuf::from(get_opt(args, "--repo").unwrap_or_else(|| die("--repo required")));
-    let meta = MetaStore::open(&repo_dir).unwrap_or_else(|e| die(e));
-    let base_git = meta.config().base_git_dir;
-    let store = ObjectStore::open(&repo_dir.join("objects"), base_git.as_deref().map(Path::new))
-        .unwrap_or_else(|e| die(e));
+    let (store, meta) = MetaStore::open_writer(&repo_dir).unwrap_or_else(|e| die(e));
     let real_git = git_shim::find_real_git();
     let rep = git_bridge::export_to_git(&store, &meta, &to_git, src_ref, dst_ref, &real_git)
         .unwrap_or_else(|e| die(e));
-    let lfs = LfsStore::open(Some(&repo_dir), base_git.as_deref().map(Path::new));
+    let lfs = LfsStore::open(Some(&repo_dir), meta.config().base_git_dir.as_deref().map(Path::new));
     let _ = lfs.copy_objects_to_git(&to_git);
     println!("{}", serde_json::to_string_pretty(&rep).unwrap());
 }
@@ -204,10 +196,7 @@ pub(crate) fn cmd_sync_remote(args: &[String]) {
     let remote_url = get_opt(args, "--remote").unwrap_or_else(|| die("--remote required"));
     let src_ref = get_opt(args, "--ref").unwrap_or("refs/heads/main");
     let remote_ref = get_opt(args, "--remote-ref").unwrap_or("refs/heads/main");
-    let meta = MetaStore::open(&repo_dir).unwrap_or_else(|e| die(e));
-    let base_git = meta.config().base_git_dir;
-    let store = ObjectStore::open(&repo_dir.join("objects"), base_git.as_deref().map(Path::new))
-        .unwrap_or_else(|e| die(e));
+    let (store, meta) = MetaStore::open_writer(&repo_dir).unwrap_or_else(|e| die(e));
     let real_git = git_shim::find_real_git();
     let rep = git_bridge::sync_remote(&store, &meta, &repo_dir, remote_url, src_ref, remote_ref, &real_git)
         .unwrap_or_else(|e| die(e));
@@ -260,12 +249,7 @@ pub(crate) fn cmd_compact(args: &[String]) {
     if get_opt(args, "--control").is_none() {
         if let Some(repo) = get_opt(args, "--repo") {
             let repo_dir = PathBuf::from(repo);
-            let ro_meta = MetaStore::open_readonly(&repo_dir).unwrap_or_else(|e| die(e));
-            let base_git = ro_meta.config().base_git_dir;
-            drop(ro_meta);
-            let store = ObjectStore::open(&repo_dir.join("objects"), base_git.as_deref().map(Path::new))
-                .unwrap_or_else(|e| die(e));
-            let meta = MetaStore::open(&repo_dir).unwrap_or_else(|e| die(e));
+            let (store, meta) = MetaStore::open_writer(&repo_dir).unwrap_or_else(|e| die(e));
             let meta_rep = if do_meta {
                 Some(meta.compact_meta(prune_age, keep_snaps).unwrap_or_else(|e| die(e)))
             } else {

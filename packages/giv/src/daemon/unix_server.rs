@@ -501,18 +501,16 @@ pub fn run_daemon(
     }
     let mountpoint = fs::canonicalize(&mountpoint)?;
 
-    let meta = if daemon_readonly {
-        MetaStore::open_readonly(&repo_dir)?
+    let (store, meta) = if daemon_readonly {
+        let meta = MetaStore::open_readonly(&repo_dir)?;
+        let base = meta.config().base_git_dir;
+        let store = ObjectStore::open_readonly(&repo_dir.join("objects"), base.as_deref().map(Path::new))?;
+        (store, meta)
     } else {
-        MetaStore::open(&repo_dir)?
+        MetaStore::open_writer(&repo_dir)?
     };
     let cfg = meta.config();
     let base_git = cfg.base_git_dir.as_deref().map(PathBuf::from);
-    let store = if daemon_readonly {
-        ObjectStore::open_readonly(&repo_dir.join("objects"), base_git.as_deref())?
-    } else {
-        ObjectStore::open(&repo_dir.join("objects"), base_git.as_deref())?
-    };
     let submodules = SubmoduleRegistry::open(Some(&repo_dir), base_git.as_deref());
     let lfs = LfsStore::open(Some(&repo_dir), base_git.as_deref());
     let path_index = Arc::new(PathIndex::open(&repo_dir, daemon_readonly)?);

@@ -6,16 +6,18 @@
 #![cfg_attr(not(unix), allow(dead_code))]
 
 use crate::oid::{make_id, ObjKind, Oid};
-use crate::store::sync_dir;
+use crate::store::{sync_dir, ObjectStore};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::hash::{BuildHasher, Hasher, RandomState};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+mod journal;
 
 const MAX_INMEM_OPS: usize = 4_096;
 const OPS_COMPACT_BYTES: u64 = 4 << 20;
@@ -426,10 +428,8 @@ struct State {
     last_op_id: u64,
     /// Legacy observations loaded from `events.jsonl` (`RecordObs`); new file-backed observations live under `meta/obs/`.
     obs_by_tree: HashMap<Oid, Vec<Observation>>,
-    events_offset: u64,
-    events_ino: u64,
-    ops_offset: u64,
-    ops_ino: u64,
+    events: journal::Cursor,
+    ops_log: journal::Cursor,
 }
 
 impl State {
@@ -449,20 +449,6 @@ pub struct MetaStore {
     state: RwLock<State>,
 }
 
-fn append_jsonl<T: Serialize>(path: &Path, value: &T) -> io::Result<u64> {
-    let mut line = serde_json::to_string(value).map_err(io::Error::other)?;
-    line.push('\n');
-    let bytes = line.as_bytes();
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    let orig_len = file.metadata().map_or(0, |m| m.len());
-    if let Err(e) = file.write_all(bytes) {
-        let _ = file.set_len(orig_len);
-        return Err(e);
-    }
-    file.sync_data()?;
-    Ok(bytes.len() as u64)
-}
-
 fn write_atomic_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     let data = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
     let tmp = path.with_extension(format!("tmp.{}", tmp_suffix()));
@@ -476,24 +462,6 @@ fn write_atomic_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
         sync_dir(parent);
     }
     Ok(())
-}
-
-fn trim_ascii_whitespace(mut s: &[u8]) -> &[u8] {
-    while let Some((&first, rest)) = s.split_first() {
-        if first.is_ascii_whitespace() {
-            s = rest;
-        } else {
-            break;
-        }
-    }
-    while let Some((&last, rest)) = s.split_last() {
-        if last.is_ascii_whitespace() {
-            s = rest;
-        } else {
-            break;
-        }
-    }
-    s
 }
 
 /// Lock-free cached `[[discover]]` result bound to a Constructive Trace (or static input set)
@@ -519,6 +487,31 @@ pub struct DiscoverCacheEntry {
 }
 
 impl MetaStore {
+    // Opening metadata for writing can truncate an incomplete append. Own the
+    // repository writer lock before recovery or replacement of config.json.
+    pub fn open_writer(repo_dir: &Path) -> io::Result<(ObjectStore, Self)> {
+        let base = Self::read_config(repo_dir)?.base_git_dir;
+        let store = ObjectStore::open(&repo_dir.join("objects"), base.as_deref().map(Path::new))?;
+        let meta = Self::open(repo_dir)?;
+        if meta.config().base_git_dir != base {
+            return Err(io::Error::other("repository configuration changed during open, retry"));
+        }
+        Ok((store, meta))
+    }
+
+    pub fn init_writer(repo_dir: &Path, config: RepoConfig) -> io::Result<(ObjectStore, Self)> {
+        let store = ObjectStore::open(&repo_dir.join("objects"), config.base_git_dir.as_deref().map(Path::new))?;
+        Ok((store, Self::init(repo_dir, config)?))
+    }
+
+    fn read_config(repo_dir: &Path) -> io::Result<RepoConfig> {
+        match fs::read(repo_dir.join("config.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(RepoConfig::default()),
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn init(repo_dir: &Path, config: RepoConfig) -> io::Result<MetaStore> {
         let meta_dir = repo_dir.join("meta");
         fs::create_dir_all(&meta_dir)?;
@@ -539,91 +532,12 @@ impl MetaStore {
         if !readonly && !meta_dir.exists() {
             fs::create_dir_all(&meta_dir)?;
         }
-        let cfg_path = repo_dir.join("config.json");
-        let config: RepoConfig = if cfg_path.exists() {
-            serde_json::from_slice(&fs::read(&cfg_path)?).map_err(io::Error::other)?
-        } else {
-            RepoConfig::default()
-        };
-
         let mut st = State {
-            config,
+            config: Self::read_config(repo_dir)?,
             ..Default::default()
         };
 
-        let events_path = meta_dir.join("events.jsonl");
-        if events_path.exists() {
-            let file = fs::File::open(&events_path)?;
-            let md = file.metadata()?;
-            st.events_ino = crate::sys::file_identity_of(&file).map_or_else(|_| crate::sys::file_identity(&md).1, |(_, i)| i);
-            let file_len = md.len();
-            let mut reader = BufReader::new(file);
-            let mut pos = 0u64;
-            let mut buf = Vec::new();
-            loop {
-                buf.clear();
-                let n = reader.read_until(b'\n', &mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                if !buf.ends_with(b"\n") {
-                    break;
-                }
-                let trimmed = trim_ascii_whitespace(&buf);
-                if !trimmed.is_empty() {
-                    let Ok(ev) = serde_json::from_slice::<MetaEvent>(trimmed) else {
-                        log::warn!("ignoring torn tail line in meta/events.jsonl at offset {pos}");
-                        break;
-                    };
-                    apply_event(&mut st, ev);
-                }
-                pos += n as u64;
-            }
-            if !readonly && pos < file_len {
-                log::warn!("truncating torn tail in meta/events.jsonl from {file_len} to {pos} bytes");
-                let f = OpenOptions::new().write(true).open(&events_path)?;
-                f.set_len(pos)?;
-                f.sync_all()?;
-            }
-            st.events_offset = pos;
-        }
-
-        let ops_path = meta_dir.join("ops.jsonl");
-        if ops_path.exists() {
-            let file = fs::File::open(&ops_path)?;
-            let md = file.metadata()?;
-            st.ops_ino = crate::sys::file_identity_of(&file).map_or_else(|_| crate::sys::file_identity(&md).1, |(_, i)| i);
-            let file_len = md.len();
-            let mut reader = BufReader::new(file);
-            let mut pos = 0u64;
-            let mut buf = Vec::new();
-            loop {
-                buf.clear();
-                let n = reader.read_until(b'\n', &mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                if !buf.ends_with(b"\n") {
-                    break;
-                }
-                let trimmed = trim_ascii_whitespace(&buf);
-                if !trimmed.is_empty() {
-                    let Ok(op) = serde_json::from_slice::<OpRecord>(trimmed) else {
-                        log::warn!("ignoring torn tail line in meta/ops.jsonl at offset {pos}");
-                        break;
-                    };
-                    st.push_op(op);
-                }
-                pos += n as u64;
-            }
-            if !readonly && pos < file_len {
-                log::warn!("truncating torn tail in meta/ops.jsonl from {file_len} to {pos} bytes");
-                let f = OpenOptions::new().write(true).open(&ops_path)?;
-                f.set_len(pos)?;
-                f.sync_all()?;
-            }
-            st.ops_offset = pos;
-        }
+        journal::load(&meta_dir, &mut st, !readonly)?;
 
         Ok(MetaStore {
             repo_dir: repo_dir.to_path_buf(),
@@ -636,89 +550,7 @@ impl MetaStore {
     /// Incrementally loads newly appended events/ops written by the primary givd on shared storage.
     /// Automatically detects checkpoint-compacted `events.jsonl` / `ops.jsonl` (inode change or file shrink) and reloads cleanly.
     pub fn refresh(&self) -> io::Result<usize> {
-        use std::io::Seek;
-        let mut st = self.state.write().unwrap();
-        let mut loaded = 0usize;
-        let events_path = self.meta_dir.join("events.jsonl");
-        if events_path.exists() {
-            let mut file = fs::File::open(&events_path)?;
-            let md = file.metadata()?;
-            let cur_ino = crate::sys::file_identity_of(&file).map_or_else(|_| crate::sys::file_identity(&md).1, |(_, i)| i);
-            let len = md.len();
-            let replaced = (st.events_ino != 0 && cur_ino != st.events_ino) || len < st.events_offset;
-            if replaced {
-                st.refs.clear();
-                st.main_rev = 0;
-                st.rev_to_oid.clear();
-                st.snapshots.clear();
-                st.changes.clear();
-                st.stashes.clear();
-                st.obs_by_tree.clear();
-                st.events_offset = 0;
-                st.events_ino = cur_ino;
-            } else if st.events_ino == 0 {
-                st.events_ino = cur_ino;
-            }
-            if len > st.events_offset {
-                file.seek(io::SeekFrom::Start(st.events_offset))?;
-                let mut reader = BufReader::new(file);
-                let mut buf = Vec::new();
-                loop {
-                    buf.clear();
-                    let n = reader.read_until(b'\n', &mut buf)?;
-                    if n == 0 || !buf.ends_with(b"\n") {
-                        break;
-                    }
-                    let trimmed = trim_ascii_whitespace(&buf);
-                    if !trimmed.is_empty() {
-                        if let Ok(ev) = serde_json::from_slice::<MetaEvent>(trimmed) {
-                            apply_event(&mut st, ev);
-                            loaded += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    st.events_offset += n as u64;
-                }
-            }
-        }
-        let ops_path = self.meta_dir.join("ops.jsonl");
-        if ops_path.exists() {
-            let mut file = fs::File::open(&ops_path)?;
-            let md = file.metadata()?;
-            let cur_ino = crate::sys::file_identity_of(&file).map_or_else(|_| crate::sys::file_identity(&md).1, |(_, i)| i);
-            let len = md.len();
-            let replaced = (st.ops_ino != 0 && cur_ino != st.ops_ino) || len < st.ops_offset;
-            if replaced {
-                st.ops.clear();
-                st.ops_offset = 0;
-                st.ops_ino = cur_ino;
-            } else if st.ops_ino == 0 {
-                st.ops_ino = cur_ino;
-            }
-            if len > st.ops_offset {
-                file.seek(io::SeekFrom::Start(st.ops_offset))?;
-                let mut reader = BufReader::new(file);
-                let mut buf = Vec::new();
-                loop {
-                    buf.clear();
-                    let n = reader.read_until(b'\n', &mut buf)?;
-                    if n == 0 || !buf.ends_with(b"\n") {
-                        break;
-                    }
-                    let trimmed = trim_ascii_whitespace(&buf);
-                    if !trimmed.is_empty() {
-                        if let Ok(op) = serde_json::from_slice::<OpRecord>(trimmed) {
-                            st.push_op(op);
-                        } else {
-                            break;
-                        }
-                    }
-                    st.ops_offset += n as u64;
-                }
-            }
-        }
-        Ok(loaded)
+        journal::load(&self.meta_dir, &mut self.state.write().unwrap(), false)
     }
 
     /// Collects all root commit/tree/blob OIDs referenced by refs, open changes, snapshots, and optional
@@ -1031,11 +863,8 @@ impl MetaStore {
             main_rev: st.main_rev,
             details,
         };
-        match append_jsonl(&self.meta_dir.join("ops.jsonl"), &op) {
-            Ok(n) => {
-                st.ops_offset += n;
-                st.push_op(op);
-            }
+        match st.ops_log.append_op(&self.meta_dir, &op) {
+            Ok(()) => st.push_op(op),
             Err(e) => {
                 log::warn!("set_ref_cas({name}) committed but failed to append ops.jsonl: {e}");
                 st.push_op(op);
@@ -1054,38 +883,18 @@ impl MetaStore {
             return Ok(0);
         }
         let mut st = self.state.write().unwrap();
-        let mut buf = String::new();
         let mut applied = Vec::new();
         for (name, oid) in refs {
-            if st.refs.get(name) == Some(oid) {
-                continue;
+            if st.refs.get(name) != Some(oid) {
+                applied.push(MetaEvent::SetRef {
+                    name: name.clone(),
+                    oid: *oid,
+                    main_rev: None,
+                });
             }
-            let ev = MetaEvent::SetRef {
-                name: name.clone(),
-                oid: *oid,
-                main_rev: None,
-            };
-            buf.push_str(&serde_json::to_string(&ev).map_err(io::Error::other)?);
-            buf.push('\n');
-            applied.push(ev);
         }
-        if applied.is_empty() {
-            return Ok(0);
-        }
-        let events_path = self.meta_dir.join("events.jsonl");
-        let mut file = OpenOptions::new().create(true).append(true).open(&events_path)?;
-        let orig_len = file.metadata().map_or(0, |m| m.len());
-        let bytes = buf.as_bytes();
-        if let Err(e) = file.write_all(bytes) {
-            let _ = file.set_len(orig_len);
-            return Err(e);
-        }
-        file.sync_data()?;
-        st.events_offset += bytes.len() as u64;
         let count = applied.len();
-        for ev in applied {
-            apply_event(&mut st, ev);
-        }
+        self.append_events_batch_locked(&mut st, applied)?;
         Ok(count)
     }
 
@@ -1114,7 +923,7 @@ impl MetaStore {
             main_rev: st.main_rev,
             details,
         };
-        st.ops_offset += append_jsonl(&self.meta_dir.join("ops.jsonl"), &op)?;
+        st.ops_log.append_op(&self.meta_dir, &op)?;
         st.push_op(op);
         Ok(op_id)
     }
@@ -1152,24 +961,7 @@ impl MetaStore {
         if events.is_empty() {
             return Ok(());
         }
-        let mut buf = String::with_capacity(events.len() * 256);
-        for ev in &events {
-            buf.push_str(&serde_json::to_string(ev).map_err(io::Error::other)?);
-            buf.push('\n');
-        }
-        let events_path = self.meta_dir.join("events.jsonl");
-        let mut file = OpenOptions::new().create(true).append(true).open(&events_path)?;
-        let orig_len = file.metadata()?.len();
-        let bytes = buf.as_bytes();
-        if let Err(e) = file.write_all(bytes).and_then(|_| file.sync_data()) {
-            if let Err(rollback) = file.set_len(orig_len).and_then(|_| file.sync_data()) {
-                return Err(io::Error::other(format!(
-                    "metadata write failed: {e}; rollback failed: {rollback}. Publication uncertain, inspect history before retrying"
-                )));
-            }
-            return Err(e);
-        }
-        st.events_offset += bytes.len() as u64;
+        st.events.append_events(&self.meta_dir, &events)?;
         for ev in events {
             apply_event(st, ev);
         }
@@ -1183,8 +975,7 @@ impl MetaStore {
         Self::assign_snapshot_id(&mut snap);
         let mut st = self.state.write().unwrap();
         let ev = MetaEvent::PutSnapshot { snapshot: snap.clone() };
-        st.events_offset += append_jsonl(&self.meta_dir.join("events.jsonl"), &ev)?;
-        apply_event(&mut st, ev);
+        self.append_events_batch_locked(&mut st, vec![ev])?;
         Ok(snap)
     }
 
@@ -1238,8 +1029,7 @@ impl MetaStore {
             id: id.to_string(),
             tree_oid,
         };
-        st.events_offset += append_jsonl(&self.meta_dir.join("events.jsonl"), &ev)?;
-        apply_event(&mut st, ev);
+        self.append_events_batch_locked(&mut st, vec![ev])?;
         Ok(())
     }
 
@@ -1265,8 +1055,7 @@ impl MetaStore {
         let ev = MetaEvent::UpsertChange {
             change: change.clone(),
         };
-        st.events_offset += append_jsonl(&self.meta_dir.join("events.jsonl"), &ev)?;
-        apply_event(&mut st, ev);
+        self.append_events_batch_locked(&mut st, vec![ev])?;
         Ok(change)
     }
 
@@ -1299,14 +1088,15 @@ impl MetaStore {
             .filter(|c| c.status == ChangeStatus::Open && c.workspace.as_deref() == Some(workspace))
             .cloned()
             .collect();
-        let mut closed = 0usize;
-        for mut ch in to_close {
-            ch.status = status;
-            let ev = MetaEvent::UpsertChange { change: ch };
-            st.events_offset += append_jsonl(&self.meta_dir.join("events.jsonl"), &ev)?;
-            apply_event(&mut st, ev);
-            closed += 1;
-        }
+        let closed = to_close.len();
+        let events = to_close
+            .into_iter()
+            .map(|mut change| {
+                change.status = status;
+                MetaEvent::UpsertChange { change }
+            })
+            .collect();
+        self.append_events_batch_locked(&mut st, events)?;
         Ok(closed)
     }
 
@@ -1645,8 +1435,7 @@ impl MetaStore {
         }
         let mut st = self.state.write().unwrap();
         let ev = MetaEvent::SetExported { oid };
-        st.events_offset += append_jsonl(&self.meta_dir.join("events.jsonl"), &ev)?;
-        apply_event(&mut st, ev);
+        self.append_events_batch_locked(&mut st, vec![ev])?;
         if let Err(e) = write_atomic_json(&self.repo_dir.join("config.json"), &st.config) {
             log::warn!("set_last_exported committed to events.jsonl but failed to update config.json: {e}");
         }
@@ -1674,8 +1463,7 @@ impl MetaStore {
         }
         let mut st = self.state.write().unwrap();
         let ev = MetaEvent::PushStash { stash: stash.clone() };
-        st.events_offset += append_jsonl(&self.meta_dir.join("events.jsonl"), &ev)?;
-        apply_event(&mut st, ev);
+        self.append_events_batch_locked(&mut st, vec![ev])?;
         Ok(stash)
     }
 
@@ -1716,8 +1504,7 @@ impl MetaStore {
             return Ok(false);
         }
         let ev = MetaEvent::DropStash { id: id.to_string() };
-        st.events_offset += append_jsonl(&self.meta_dir.join("events.jsonl"), &ev)?;
-        apply_event(&mut st, ev);
+        self.append_events_batch_locked(&mut st, vec![ev])?;
         Ok(true)
     }
 
@@ -1792,15 +1579,16 @@ impl MetaStore {
         let before_bytes = fs::metadata(&events_path).map_or(0, |m| m.len());
         let before_snapshots = st.snapshots.len();
 
-        let mut pruned_snapshots = 0usize;
+        // The previous checkpoint remains authoritative until atomic replacement.
+        let mut prune = HashSet::new();
         if max_snapshot_age_secs.is_some() || keep_recent_snapshots.is_some() {
-            let to_remove = select_pruneable_snapshots(&st, max_snapshot_age_secs, keep_recent_snapshots);
-            for sid in to_remove {
-                if st.snapshots.remove(&sid).is_some() {
-                    pruned_snapshots += 1;
-                }
-            }
+            prune.extend(select_pruneable_snapshots(
+                &st,
+                max_snapshot_age_secs,
+                keep_recent_snapshots,
+            ));
         }
+        let mut prune_changes = HashSet::new();
 
         // Bound closed (Landed/Abandoned) changes so long-running multi-day workloads don't grow events.jsonl unboundedly.
         let closed_count = st
@@ -1820,7 +1608,7 @@ impl MetaStore {
                 .collect();
             closed.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
             for (cid, _) in closed.into_iter().skip(MAX_CLOSED_CHANGES) {
-                st.changes.remove(&cid);
+                prune_changes.insert(cid);
             }
         }
 
@@ -1859,10 +1647,10 @@ impl MetaStore {
                 main_rev: None,
             })?;
         }
-        for ch in st.changes.values() {
+        for ch in st.changes.values().filter(|ch| !prune_changes.contains(&ch.id)) {
             push_ev(&MetaEvent::UpsertChange { change: ch.clone() })?;
         }
-        let mut snaps: Vec<&Snapshot> = st.snapshots.values().collect();
+        let mut snaps: Vec<&Snapshot> = st.snapshots.values().filter(|s| !prune.contains(&s.id)).collect();
         snaps.sort_by(|a, b| {
             let sa = st.snapshot_seq.get(&a.id).copied().unwrap_or(0);
             let sb = st.snapshot_seq.get(&b.id).copied().unwrap_or(0);
@@ -1889,19 +1677,15 @@ impl MetaStore {
             push_ev(&MetaEvent::SetExported { oid })?;
         }
 
-        let tmp = self.meta_dir.join(format!("events.jsonl.tmp.{}", tmp_suffix()));
-        {
-            let mut f = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp)?;
-            f.write_all(out.as_bytes())?;
-            f.sync_all()?;
+        st.events.checkpoint(&events_path, out.as_bytes())?;
+        let pruned_snapshots = prune.len();
+        for id in prune {
+            st.snapshots.remove(&id);
+            st.snapshot_seq.remove(&id);
         }
-        crate::sys::atomic_replace(&tmp, &events_path)?;
-        sync_dir(&self.meta_dir);
-        let md = fs::metadata(&events_path)?;
-        st.events_offset = md.len();
-        st.events_ino = fs::File::open(&events_path)
-            .and_then(|f| crate::sys::file_identity_of(&f))
-            .map_or_else(|_| crate::sys::file_identity(&md).1, |(_, i)| i);
+        for id in prune_changes {
+            st.changes.remove(&id);
+        }
 
         // Compact `ops.jsonl` if it has grown past `OPS_COMPACT_BYTES`, keeping the recent in-memory ring.
         let ops_path = self.meta_dir.join("ops.jsonl");
@@ -1914,29 +1698,15 @@ impl MetaStore {
                     ops_out.push('\n');
                 }
             }
-            let ops_tmp = self.meta_dir.join(format!("ops.jsonl.tmp.{}", tmp_suffix()));
-            if let Ok(mut f) = OpenOptions::new().create(true).write(true).truncate(true).open(&ops_tmp) {
-                if f.write_all(ops_out.as_bytes()).is_ok()
-                    && f.sync_all().is_ok()
-                    && crate::sys::atomic_replace(&ops_tmp, &ops_path).is_ok()
-                {
-                    sync_dir(&self.meta_dir);
-                    if let Ok(omd) = fs::metadata(&ops_path) {
-                        st.ops_offset = omd.len();
-                        st.ops_ino = fs::File::open(&ops_path)
-                            .and_then(|f| crate::sys::file_identity_of(&f))
-                            .map_or_else(|_| crate::sys::file_identity(&omd).1, |(_, i)| i);
-                    }
-                } else {
-                    let _ = fs::remove_file(&ops_tmp);
-                }
+            if let Err(e) = st.ops_log.checkpoint(&ops_path, ops_out.as_bytes()) {
+                log::warn!("unable to compact ops.jsonl: {e}");
             }
         }
 
         let after_snapshots = st.snapshots.len();
         Ok(MetaCompactReport {
             before_bytes,
-            after_bytes: md.len(),
+            after_bytes: out.len() as u64,
             before_snapshots,
             after_snapshots,
             pruned_snapshots,
@@ -1970,11 +1740,8 @@ impl MetaStore {
             main_rev: st.main_rev,
             details: serde_json::json!({}),
         };
-        match append_jsonl(&self.meta_dir.join("ops.jsonl"), &op) {
-            Ok(n) => {
-                st.ops_offset += n;
-                st.push_op(op);
-            }
+        match st.ops_log.append_op(&self.meta_dir, &op) {
+            Ok(()) => st.push_op(op),
             Err(e) => {
                 log::warn!("delete_ref({name}) committed but failed to append ops.jsonl: {e}");
                 st.push_op(op);
@@ -2088,6 +1855,9 @@ fn apply_event(st: &mut State, ev: MetaEvent) {
         }
     }
 }
+
+#[cfg(test)]
+mod recovery_tests;
 
 #[cfg(test)]
 mod tests {
