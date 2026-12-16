@@ -16,6 +16,26 @@ use std::path::Path;
 const LONG_PATH_THRESHOLD: usize = 3900;
 const CHUNK_LIMIT: usize = 3500;
 
+/// After rmdir some filesystems report a constant link count or fail fstat. Linux
+/// returns ENOENT when iterating the dead directory, while a renamed or
+/// empty directory still returns entries or EOF. readdir hides this errno.
+#[cfg(target_os = "linux")]
+pub(crate) fn directory_removed(dir: &File) -> io::Result<bool> {
+    let mut buf = [0_u8; 4096];
+    // The pinned directory is opened for reading and otherwise only used
+    // as an *at anchor. No caller relies on its directory stream position.
+    let rc = unsafe { libc::syscall(libc::SYS_getdents64, dir.as_raw_fd(), buf.as_mut_ptr(), buf.len()) };
+    if rc >= 0 {
+        return Ok(false);
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ENOENT) {
+        Ok(true)
+    } else {
+        Err(error)
+    }
+}
+
 pub fn open_dir_fd(path: &Path) -> io::Result<OwnedFd> {
     let c = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
@@ -452,6 +472,23 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::os::fd::AsRawFd;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_empty_directory_and_renamed_directory_are_not_deleted() {
+        let root = std::env::temp_dir().join(format!("giv-dir-fd-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let dir = root.join("upper");
+        let moved = root.join("upper (deleted)");
+        fs::create_dir(&dir).unwrap();
+        let file = File::from(open_dir_fd(&dir).unwrap());
+        assert!(!directory_removed(&file).unwrap());
+        fs::rename(&dir, &moved).unwrap();
+        assert!(!directory_removed(&file).unwrap());
+        fs::remove_dir(&moved).unwrap();
+        assert!(directory_removed(&file).unwrap());
+        fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn longpath_operations_succeed_past_path_max() {

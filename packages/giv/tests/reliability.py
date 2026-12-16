@@ -183,8 +183,8 @@ def share_history(root, seed, shim, local, clash):
             except subprocess.TimeoutExpired:
                 daemon.kill()
                 daemon.wait()
-            if mount.is_mount():
-                run(root, "fusermount3", "-uz", mount)
+            # is_mount() can return false for a disconnected FUSE endpoint.
+            run(root, "fusermount3", "-uz", mount, check=False)
 
 
 def restore_parity(root, seed, shim, ws):
@@ -273,9 +273,12 @@ def exercise(root, mount, control, shim, seed):
     repaired = ws("lost-upper")
     upper = root / "state/ws/lost-upper/upper"
     marker = (repaired / ".giv-ws").read_bytes()
-    moved = upper.with_name("moved")
+    # A name ending in the same suffix as a deleted /proc/self/fd link
+    # must not be mistaken for a removed directory, even after repeated reads.
+    moved = upper.with_name("upper (deleted)")
     upper.rename(moved)
     try:
+        rejected(repaired, GIV, "status")
         rejected(repaired, GIV, "status")
         assert not upper.exists()
         upper.symlink_to(moved, target_is_directory=True)
@@ -1459,8 +1462,7 @@ def main():
                     except subprocess.TimeoutExpired:
                         daemon.kill()
                         daemon.wait()
-                    if mount.is_mount():
-                        run(root, "fusermount3", "-uz", mount)
+                    run(root, "fusermount3", "-uz", mount, check=False)
         print("GIV reliability and Git parity checks passed")
 
 

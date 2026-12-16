@@ -2284,9 +2284,14 @@ impl Workspace {
         let mut upper = self.upper_fd.write().unwrap();
         let mut missing = dir;
         if !upper.exists(&self.upper_dir, b"")? {
-            if !self.dir.symlink_metadata()?.is_dir()
-                || !matches!(&upper.file, Some(file) if file.metadata()?.nlink() == 0)
-            {
+            let removed = match &upper.file {
+                #[cfg(target_os = "linux")]
+                Some(file) => longpath::directory_removed(file)?,
+                #[cfg(not(target_os = "linux"))]
+                Some(file) => file.metadata()?.nlink() == 0,
+                None => false,
+            };
+            if !self.dir.symlink_metadata()?.is_dir() || !removed {
                 return Err(io::Error::other("upper directory was moved. Inspect workspace state"));
             }
             if self.persist {
