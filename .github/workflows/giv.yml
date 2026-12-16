@@ -20,18 +20,21 @@ jobs:
     defaults:
       run:
         working-directory: packages/giv
+        shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: Install Linux dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y fuse3 libfuse3-dev
           rustup toolchain install 1.93.0 --profile minimal
           rustup override set 1.93.0
-      - name: Test and build
-        run: |
-          cargo test --locked
-          cargo build --locked
+      - name: Run Rust tests
+        run: cargo test --locked 2>&1 | tee "$RUNNER_TEMP/giv-tests.log"
+      - name: Build daemon and shim
+        run: cargo build --locked 2>&1 | tee "$RUNNER_TEMP/giv-build.log"
       - name: Check real mounts, recovery and Git compatibility
         run: |
           if [[ ! -c /dev/fuse ]]; then
@@ -42,6 +45,20 @@ jobs:
           for copy in 0 1; do
             for wb in 0 1; do
               echo "GIV_TEST_COPY=$copy GIV_WRITEBACK=$wb"
-              GIV_TEST_COPY="$copy" GIV_WRITEBACK="$wb" timeout 180s python3 tests/reliability.py
+              GIV_TEST_COPY="$copy" GIV_WRITEBACK="$wb" timeout 180s python3 tests/reliability.py 2>&1 | tee "$RUNNER_TEMP/giv-mounts.log"
             done
+          done
+      - name: Summarize failures
+        if: failure()
+        run: |
+          for log in "$RUNNER_TEMP"/giv-{tests,build,mounts}.log; do
+            [[ -s "$log" ]] || continue
+            {
+              echo "### $(basename "$log")"
+              tail -35 "$log" | cut -c1-300 | sed 's/^/    /'
+            } >> "$GITHUB_STEP_SUMMARY"
+            if grep -Eq '^error|FAILED|^Traceback|^AssertionError' "$log"; then
+              summary=$(tail -24 "$log" | cut -c1-180 | sed 's/%/%25/g' | tr '\n\r' ' ')
+              echo "::error title=$(basename "$log")::$summary"
+            fi
           done
