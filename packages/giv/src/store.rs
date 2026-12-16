@@ -525,9 +525,18 @@ struct BaseGit {
     dedup_pool: Mutex<(u64, Vec<gix::Repository>)>,
 }
 
-fn is_odb_capacity_error(e: &impl std::fmt::Display) -> bool {
-    let msg = e.to_string();
-    msg.contains("too few index slots") || msg.contains("Cannot advance the object database generation")
+fn is_odb_capacity_error(err: &io::Error) -> bool {
+    let Some(err) = err.get_ref().and_then(|e| e.downcast_ref::<gix::Error>()) else {
+        return false;
+    };
+    // gix-odb documents the slot counts on the cause, which may be wrapped in
+    // additional context. A limit alone can also refer to an oversized multi-pack index.
+    err.iter_errors().any(|e| {
+        e.downcast_ref::<gix::error::Message>().is_some_and(|msg| {
+            (msg.values.contains_key("current") && msg.values.contains_key("needed"))
+                || msg.message == "Cannot advance the object database generation"
+        })
+    })
 }
 
 fn slots_for_min(min_slots: usize) -> gix::odb::store::init::Slots {
@@ -545,7 +554,7 @@ fn open_gix_repo(path: &Path, slots: gix::odb::store::init::Slots) -> io::Result
     let opts = gix::open::Options::default()
         .config_overrides(["core.deltaBaseCacheLimit=0"])
         .object_store_slots(slots);
-    let repo = gix::open_opts(path, opts).map_err(other)?;
+    let repo = gix::open_opts(path, opts).map_err(io::Error::other)?;
     if repo.object_hash() != gix::hash::Kind::Sha1 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -947,10 +956,6 @@ fn oid_matches_hex_prefix(oid: &Oid, lower_hex: &[u8]) -> bool {
         }
     }
     true
-}
-
-fn other(e: impl std::fmt::Display) -> io::Error {
-    io::Error::other(e.to_string())
 }
 
 fn record_crc(kind: u8, flags: u8, oid: &Oid, raw_len: u32, stored_len: u32, payload: &[u8]) -> u32 {
@@ -1698,18 +1703,17 @@ impl ObjectStore {
         self.lookup_slab_loc(oid).is_some()
     }
 
-    pub fn has_object(&self, oid: &Oid) -> bool {
+    pub fn has_object(&self, oid: &Oid) -> io::Result<bool> {
         if self.has_in_slab(oid) {
-            return true;
+            return Ok(true);
         }
         self.with_base_git_retry(|repo| {
             Ok(repo
                 .try_find_header(gix::ObjectId::from(*oid))
-                .map_err(other)?
+                .map_err(io::Error::other)?
                 .is_some())
         })
-        .and_then(Result::ok)
-        .unwrap_or(false)
+        .unwrap_or(Ok(false))
     }
 
     /// Computes delta chain depth for an existing slab object (0 for full/base_git objects).
@@ -2423,7 +2427,7 @@ impl ObjectStore {
         if let Some(res) = self.with_base_git_retry(|repo| -> io::Result<(ObjKind, Vec<u8>)> {
             let obj = repo
                 .try_find_object(gix::ObjectId::from(*oid))
-                .map_err(other)?
+                .map_err(io::Error::other)?
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("object {oid} not found")))?;
             let kind = match obj.kind {
                 gix::object::Kind::Commit => ObjKind::Commit,
@@ -2446,7 +2450,7 @@ impl ObjectStore {
         if let Some(res) = self.with_base_git_retry(|repo| -> io::Result<(ObjKind, u64)> {
             let hdr = repo
                 .try_find_header(gix::ObjectId::from(*oid))
-                .map_err(other)?
+                .map_err(io::Error::other)?
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("object {oid} not found")))?;
             let kind = match hdr.kind() {
                 gix::object::Kind::Commit => ObjKind::Commit,
@@ -2863,7 +2867,10 @@ impl ObjectStore {
                         .collect();
                     workers
                         .into_iter()
-                        .map(|w| w.join().unwrap_or_else(|_| Err(other("tree loader panicked"))))
+                        .map(|w| {
+                            w.join()
+                                .unwrap_or_else(|_| Err(io::Error::other("tree loader panicked")))
+                        })
                         .collect()
                 });
                 for r in results {
@@ -3062,7 +3069,7 @@ impl ObjectStore {
         }
         if prefix.len() == 40 {
             if let Ok(oid) = Oid::from_hex(prefix) {
-                if self.has_object(&oid) {
+                if self.has_object(&oid)? {
                     return Ok(Some(oid));
                 }
             }
@@ -3101,7 +3108,7 @@ impl ObjectStore {
             let Ok(p) = gix::hash::Prefix::from_hex(&lower) else {
                 return Ok(None);
             };
-            match repo.objects.lookup_prefix(p, None).map_err(other)? {
+            match repo.objects.lookup_prefix(p, None).map_err(io::Error::other)? {
                 Some(Ok(id)) => Ok(Some(Oid::from(id))),
                 Some(Err(())) => Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -3466,6 +3473,43 @@ mod tests {
     }
 
     #[test]
+    fn odb_capacity_check_uses_the_cause_not_the_outer_message() {
+        use gix::error::{ErrorExt, Message};
+
+        let slots = Message::new("index capacity").with("current", 2usize).with("needed", 7usize);
+        let wrapped = slots.and_raise(Message::new("refresh failed"));
+        assert!(is_odb_capacity_error(&io::Error::other(wrapped)));
+        let oversized = Message::new("oversized multi-pack index").with("limit", 10usize).raise();
+        assert!(!is_odb_capacity_error(&io::Error::other(oversized)));
+        assert!(!is_odb_capacity_error(&io::Error::other("path: too few index slots")));
+    }
+
+    #[test]
+    fn base_git_lookup_distinguishes_an_unreadable_pack_directory_from_a_miss() {
+        let tmp = std::env::temp_dir().join(format!("giv-base-lookup-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let base = tmp.join("base");
+        fs::create_dir_all(&base).unwrap();
+        gix::init_bare(&base).unwrap();
+        let store = ObjectStore::open(&tmp.join("slab"), Some(&base)).unwrap();
+        let missing = Oid([0xab; 20]).to_hex();
+        assert_eq!(store.resolve_oid_prefix(&missing).unwrap(), None);
+
+        // ENOTDIR works even when the test runs as root.
+        let pack = base.join("objects/pack");
+        fs::remove_dir(&pack).unwrap();
+        fs::write(&pack, b"not a directory").unwrap();
+        assert!(store.resolve_oid_prefix(&missing).is_err());
+        assert!(store.resolve_oid_prefix(&missing[..12]).is_err());
+        assert_eq!(store.base_git.as_ref().unwrap().epoch.load(AtomOrd::Acquire), 1);
+        fs::remove_file(&pack).unwrap();
+        fs::create_dir(&pack).unwrap();
+        assert_eq!(store.resolve_oid_prefix(&missing).unwrap(), None);
+        drop(store);
+        fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
     fn base_git_reopens_odb_when_packs_exceed_initial_slots() {
         use std::process::Command;
 
@@ -3474,6 +3518,8 @@ mod tests {
                 .arg("-C")
                 .arg(dir)
                 .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
                 .env("GIT_AUTHOR_NAME", "giv")
                 .env("GIT_AUTHOR_EMAIL", "giv@test")
                 .env("GIT_COMMITTER_NAME", "giv")
@@ -3510,7 +3556,7 @@ mod tests {
         .unwrap();
 
         let seed_oid = Oid::from_hex(run_git(&git_dir, &["rev-parse", "HEAD"]).trim()).unwrap();
-        assert!(store.has_object(&seed_oid));
+        assert!(store.has_object(&seed_oid).unwrap());
 
         // Add 8 incremental packs to base_git (simulating repeated exports / loose-objects maintenance).
         let mut latest = seed_oid;
@@ -3528,7 +3574,12 @@ mod tests {
         assert_eq!(&*store.blob(&new_blob).unwrap(), b"slab-only-payload\n");
 
         // Reading the latest commit from pack #9 in base_git must transparently reopen base_git.
-        assert!(store.has_object(&latest));
+        assert!(
+            store.has_object(&latest).unwrap(),
+            "missing packed commit {latest}, epoch={}, git reports {}",
+            store.base_git.as_ref().unwrap().epoch.load(AtomOrd::Acquire),
+            run_git(&git_dir, &["count-objects", "-v"])
+        );
         let tree = store.commit_tree(&latest).unwrap();
         let entry = store.lookup_path(&tree, b"p7.txt").unwrap().unwrap();
         assert_eq!(&*store.blob(&entry.oid).unwrap(), b"base-pack-7\n");

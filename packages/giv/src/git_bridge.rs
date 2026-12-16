@@ -271,7 +271,7 @@ pub fn import_from_git(
     }
 
     let mut imported_objects = 0usize;
-    if copy_objects || !store.has_object(&commit_oid) {
+    if copy_objects || !store.has_object(&commit_oid)? {
         // Collect missing commits first, then ingest strictly bottom-up (blobs -> subtrees -> tree ->
         // oldest commits -> tip) so a crash mid-import never leaves a parent in the slab with missing children!
         let mut seen_commits = HashSet::new();
@@ -281,7 +281,7 @@ pub fn import_from_git(
         seen_commits.insert(commit_oid);
 
         while let Some(cid) = cqueue.pop_front() {
-            if store.has_in_slab(&cid) || (!copy_objects && store.has_object(&cid)) {
+            if store.has_in_slab(&cid) || (!copy_objects && store.has_object(&cid)?) {
                 continue;
             }
             let obj = repo.find_object(gix::ObjectId::from(cid)).map_err(other)?;
@@ -340,7 +340,7 @@ fn ingest_gix_tree(
     if !seen.insert(tree_oid) {
         return Ok(());
     }
-    if store.has_in_slab(&tree_oid) || (!copy_objects && store.has_object(&tree_oid)) {
+    if store.has_in_slab(&tree_oid) || (!copy_objects && store.has_object(&tree_oid)?) {
         return Ok(());
     }
     let obj = repo.find_object(gix::ObjectId::from(tree_oid)).map_err(other)?;
@@ -360,7 +360,7 @@ fn ingest_gix_tree(
                 if !seen.insert(child_oid) {
                     continue;
                 }
-                if store.has_in_slab(&child_oid) || (!copy_objects && store.has_object(&child_oid)) {
+                if store.has_in_slab(&child_oid) || (!copy_objects && store.has_object(&child_oid)?) {
                     continue;
                 }
                 let bobj = repo.find_object(e.oid.to_owned()).map_err(other)?;
@@ -451,7 +451,7 @@ pub fn export_to_git(
     let mut rebased_on_remote = false;
     // Check fast-forward against target_tip; if target moved (human pushed to GitLab), import & replay!
     if let Some(orig_remote_oid) = target_tip {
-        if !store.has_object(&orig_remote_oid) || !merge::is_ancestor(store, &orig_remote_oid, &giv_tip)? {
+        if !store.has_object(&orig_remote_oid)? || !merge::is_ancestor(store, &orig_remote_oid, &giv_tip)? {
             // Import remote commits into giv first (copying objects so we can merge in-memory),
             // and use the freshly imported commit OID as our rebase target & CAS expectation.
             let imp = import_from_git(store, meta, target_git, dst_git_ref, "refs/giv/remote-import", true, false)?;
