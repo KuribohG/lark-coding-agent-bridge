@@ -3517,6 +3517,9 @@ mod tests {
             let out = Command::new("git")
                 .arg("-C")
                 .arg(dir)
+                // Detached maintenance after commit can coalesce packs or race
+                // the explicit loose-objects pass below.
+                .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
                 .args(args)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
@@ -3569,6 +3572,15 @@ mod tests {
             latest = Oid::from_hex(run_git(&git_dir, &["rev-parse", "HEAD"]).trim()).unwrap();
         }
 
+        let pack_dir = git_dir.join(".git/objects/pack");
+        let indices = fs::read_dir(&pack_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "idx"))
+            .count();
+        assert_eq!(indices, 9, "expected a seed pack and eight incremental packs");
+        assert!(!pack_dir.join("multi-pack-index").exists());
+
         // Writing new slab objects must not fail or break dedup even before reopen.
         let new_blob = store.write_blob(b"slab-only-payload\n").unwrap();
         assert_eq!(&*store.blob(&new_blob).unwrap(), b"slab-only-payload\n");
@@ -3584,6 +3596,15 @@ mod tests {
         let entry = store.lookup_path(&tree, b"p7.txt").unwrap().unwrap();
         assert_eq!(&*store.blob(&entry.oid).unwrap(), b"base-pack-7\n");
         assert!(store.base_git.as_ref().unwrap().epoch.load(AtomOrd::Acquire) >= 2);
+
+        // A real repack may collapse those indices into one. A new tip must
+        // still be visible to the same reader without requiring slot exhaustion.
+        run_git(&git_dir, &["commit", "-q", "--allow-empty", "-m", "after pack growth"]);
+        let tip = Oid::from_hex(run_git(&git_dir, &["rev-parse", "HEAD"]).trim()).unwrap();
+        run_git(&git_dir, &["repack", "-q", "-a", "-d"]);
+        run_git(&git_dir, &["multi-pack-index", "write"]);
+        assert!(store.has_object(&tip).unwrap());
+        assert_eq!(store.commit_tree(&tip).unwrap(), tree);
 
         let _ = fs::remove_dir_all(&tmp);
     }
