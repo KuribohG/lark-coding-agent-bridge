@@ -589,6 +589,44 @@ def exercise(root, mount, control, shim, seed):
     ]:
         assert run(w, shim, *args, data=b"bad input\n", check=False).returncode
 
+    # An interrupted reset may be the last reference to another worker's
+    # draft after that worker has been removed. GC must retain its objects.
+    source = ws("gc-source")
+    (source / "ordinary").write_text("only in pending target")
+    commit(source)
+    target = git(source, "rev-parse", "HEAD").decode().strip()
+    ws("gc-pending")
+    directory = root / "state/ws/gc-pending"
+    index = directory / "staged.json"
+    index.mkdir()
+    try:
+        rejected(
+            root, *ctl, "ws_reset", "name=gc-pending", "mode=hard", f"target={target}"
+        )
+        assert (directory / "pending.json").is_file()
+    finally:
+        index.rmdir()
+    run(root, *ctl, "ws_remove", "name=gc-source", "abandon_changes=true")
+    pending = directory / "pending.json"
+    original = pending.read_bytes()
+    try:
+        pending.unlink()
+        rejected(root, *ctl, "compact", "gc=true")
+        pending.write_text("{")
+        rejected(root, *ctl, "compact", "gc=true")
+    finally:
+        pending.write_bytes(original)
+    run(
+        root,
+        *ctl,
+        "compact",
+        "gc=true",
+        "grace_secs=0",
+        "compact_meta=true",
+        "keep_snapshots=0",
+        "prune_snapshots_older_than=0",
+    )
+
 
 def startup_checks(root, repo, mount):
     # No socket or mount should be published for a partially readable state.
@@ -661,6 +699,10 @@ def startup_checks(root, repo, mount):
 
 
 def check_recovered(root, mount, shim):
+    w = mount / "gc-pending"
+    assert (w / "ordinary").read_text() == "only in pending target"
+    assert run(w, shim, "show", "HEAD:ordinary").stdout == b"only in pending target"
+    assert not (root / "state/ws/gc-pending/pending.json").exists()
     assert (mount / "reuse/ordinary").read_text() == "contents\n"
     assert not (root / "state/ws/reuse/pending.json").exists()
     assert not (root / "state/ws/white-0/pending.json").exists()

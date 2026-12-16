@@ -144,6 +144,8 @@ If the error identifies a published commit, record its OID and any change ID. Ch
 
 On restart, a confirmed installation can finish even if another workspace has advanced the branch again. Recovery only updates the local workspace. Detached commits require a matching change revision. A crash between updating a branch and recording confirmation can leave the branch ahead of an untouched workspace. If givd logs `unconfirmed publication`, compare both histories and reconcile local edits before retrying.
 
+Garbage collection retains the commit, tree and staged files needed for a pending installation. If givd cannot read the required recovery record, object collection stops. Repair the underlying storage or restore a matched backup before retrying maintenance.
+
 On Linux, new names must be valid UTF-8. Inaccessible upper files abort status and snapshot capture. If a kernel writeback error is reported, verify the affected bytes against a known good copy and rewrite any lost changes. The daemon retains the first such error in memory until a commit attempt reports it. Finish writing and check fsync results before committing. The daemon does not provide a barrier against concurrent writers or a power-loss guarantee.
 
 Upgrade the daemon and CLI together. Git path queries require protocol version 2. The shim supports recursive `diff-tree` with a revision pair or one full commit ID per line on `--stdin`. Unsupported forms can return a nonzero exit. A long-lived `cat-file --batch-check` resolves symbolic names for each request.

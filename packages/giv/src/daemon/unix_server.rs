@@ -13,7 +13,7 @@ use crate::path_index::PathIndex;
 use crate::setbase;
 use crate::store::{EntryKind, ObjectStore, TreePatch};
 use crate::submodule::SubmoduleRegistry;
-use crate::workspace::{make_dir, Paths, Workspace};
+use crate::workspace::{make_dir, read_optional_json, Paths, Workspace};
 use fuser::{Config, MountOption, Session};
 use serde_json::{json, Value};
 use std::fs;
@@ -1333,8 +1333,25 @@ pub(crate) fn reachable_with_workspaces(shared: &Shared) -> io::Result<std::coll
             let v = ws.view.read().unwrap();
             ws_commits.push(v.base);
             ws_trees.push(v.root);
+            // Installation holds the view write lock. After a failure the
+            // journal may be the last owner of a detached target or index.
+            let pending = if ws.recovery_required.load(Ordering::Acquire) {
+                let intent: setbase::PendingBase = match read_optional_json(&ws.dir, "pending.json")? {
+                    Some(intent) => intent,
+                    None => read_optional_json(&ws.dir, "prepared.json")?
+                        .ok_or_else(|| io::Error::other(format!("missing recovery record for {}", ws.name)))?,
+                };
+                ws_commits.push(intent.base);
+                ws_trees.push(intent.root);
+                intent.install
+            } else {
+                None
+            };
             let staged = ws.staged.read().unwrap();
-            for se in staged.values() {
+            for se in staged
+                .values()
+                .chain(pending.iter().flat_map(|plan| plan.index.values()))
+            {
                 if let crate::workspace::StagedEntry::Set { oid, .. } = se {
                     staged_blobs.push(*oid);
                 }
