@@ -1215,6 +1215,9 @@ impl Mount {
         dir: bool,
         build: impl FnOnce(&Workspace, &[u8]) -> io::Result<Option<File>>,
     ) -> Res<FileAttr> {
+        if std::str::from_utf8(name).is_err() {
+            return Err(Errno::EINVAL);
+        }
         let shared = &self.0;
         if parent == 1 {
             return Err(Errno::EPERM);
@@ -1326,6 +1329,9 @@ impl Mount {
     }
 
     fn rename_in(&self, parent: u64, name: &[u8], new_parent: u64, new_name: &[u8], flags: RenameFlags) -> Res<()> {
+        if std::str::from_utf8(new_name).is_err() {
+            return Err(Errno::EINVAL);
+        }
         if name.len() > 255 || new_name.len() > 255 {
             return Err(Errno::ENAMETOOLONG);
         }
@@ -1716,6 +1722,9 @@ impl Mount {
     }
 
     fn link_in(&self, ino: u64, new_parent: u64, new_name: &[u8]) -> Res<(FileAttr, u64)> {
+        if std::str::from_utf8(new_name).is_err() {
+            return Err(Errno::EINVAL);
+        }
         let shared = &self.0;
         if new_parent == 1 {
             return Err(Errno::EPERM);
@@ -2184,7 +2193,7 @@ impl Filesystem for Mount {
         _fh: FileHandle,
         offset: u64,
         data: &[u8],
-        _wflags: WriteFlags,
+        wflags: WriteFlags,
         _flags: OpenFlags,
         _owner: Option<LockOwner>,
         reply: ReplyWrite,
@@ -2194,6 +2203,12 @@ impl Filesystem for Mount {
         let ws = enter!(self.0, id.0, reply);
         let _gate = ws.gate.read().unwrap();
         let entered = Instant::now();
+        let fail = |err: Errno, reply: ReplyWrite| {
+            if wflags.contains(WriteFlags::FUSE_WRITE_CACHE) {
+                ws.record_writeback_error(id.0, err);
+            }
+            reply.error(err);
+        };
         match self.0.file(&ws, id.0, true) {
             Ok(Data::File(file)) => {
                 let resolved = Instant::now();
@@ -2209,11 +2224,11 @@ impl Filesystem for Mount {
                         ws.mark_dirty();
                         reply.written(data.len() as u32)
                     }
-                    Err(e) => reply.error(e.into()),
+                    Err(e) => fail(e.into(), reply),
                 }
             }
-            Ok(Data::Blob(_)) => reply.error(Errno::EIO),
-            Err(e) => reply.error(e),
+            Ok(Data::Blob(_)) => fail(Errno::EIO, reply),
+            Err(e) => fail(e, reply),
         }
     }
 

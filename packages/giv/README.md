@@ -132,6 +132,16 @@ A worker's detached HEAD advances independently of `main`. The workflow supplies
 
 Object queries include `ls-tree -rlz`, `cat-file blob`, `--batch`, `--batch-check` (objectname, objecttype, objectsize), and `rev-parse REV:path`. Batch consumers should verify each header, payload length, delimiter, record count and exit status. Missing objects have an explicit `missing` record. The shim implements a subset of Git. In particular, `rev-parse --git-path` returns workspace-local virtual paths for HEAD and operation-marker probes.
 
+### Concurrent commits and recovery
+
+For an attached workspace, a commit advances the branch only if its tip still matches the workspace base. A competing commit or branch deletion causes a nonzero exit. Review `git diff --cached` and `git diff` before retrying. If the branch still exists, run `giv sync --mode keep` to bring in non-overlapping changes. With no explicit target, sync uses the attached branch or the configured default ref for a detached workspace. Check the exit status and resolve conflicts before committing. Creating an existing branch or lightweight tag requires an explicit force option.
+
+A publication error and a workspace installation error require different recovery steps. If the error identifies a published commit, inspect that OID and the branch before making any changes. The workspace may still have its previous HEAD. Preserve local edits and reconcile the workspace with the accepted commit. Do not blindly repeat the commit.
+
+On Linux, new names must be valid UTF-8. Inaccessible upper files abort status and snapshot capture. If a kernel writeback error is reported, verify the affected bytes against a known good copy and rewrite any lost changes. The daemon retains the first such error in memory until a commit attempt reports it. Finish writing and check fsync results before committing. The daemon does not provide a barrier against concurrent writers or a power-loss guarantee.
+
+Upgrade the daemon and CLI together. Git path queries require protocol version 2. The shim supports recursive `diff-tree` with a revision pair or one full commit ID per line on `--stdin`. Unsupported forms can return a nonzero exit. A long-lived `cat-file --batch-check` resolves symbolic names for each request.
+
 ### Many builds on one mount
 
 Each workspace needs a private build directory on a writable filesystem outside the mount. With a worker-specific TMPDIR, use `cmake -S . -B "$TMPDIR/build" -G Ninja`. On incremental builds let Ninja check its CMake inputs and configured globs. Avoid recursive timestamp scans over the whole mount.
@@ -156,6 +166,13 @@ export CARGO_TARGET_DIR="/tmp/giv-build-$(id -u)"
 cargo test --release --offline --locked
 cargo build --release --offline --locked
 GIV="$CARGO_TARGET_DIR/release/giv" bash tests/smoke.sh
+
+# Linux with /dev/fuse, fusermount3, native Git and a mountable local TMPDIR
+for copy in 0 1; do
+  for wb in 0 1; do
+    GIV="$CARGO_TARGET_DIR/release/giv" GIV_TEST_COPY="$copy" GIV_WRITEBACK="$wb" python3 tests/reliability.py || exit 1
+  done
+done
 GIV="$CARGO_TARGET_DIR/release/giv" bash tests/bench.sh /path/to/git-repo HEAD
 
 # Bridge native build & workflow-engine integration tests:

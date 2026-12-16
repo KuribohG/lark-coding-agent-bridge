@@ -1,0 +1,121 @@
+# Working directory | Git arguments separated by spaces (no shell expansion)
+. | diff --quiet no-such-revision
+. | diff --quiet no-such-revision -- src
+. | diff --quiet HEAD -- src/*.c
+. | diff --quiet -- :!docs
+. | diff --quiet -- :(exclude)src
+. | diff --quiet -- :(glob)src/*.c
+. | diff --check
+. | diff --check -- src/main.c
+. | diff --check -- src/added.c
+. | diff --stat --check
+. | diff --check --stat
+. | diff --name-only --diff-filter=R HEAD^ HEAD
+. | diff --name-status -M HEAD^ HEAD
+. | diff --name-status HEAD^ HEAD
+. | diff --summary HEAD^ HEAD
+. | diff --name-only -M --diff-filter=A HEAD^ HEAD
+. | diff --name-only HEAD^ HEAD -- *.c
+. | diff --name-only HEAD^ HEAD -- . :(exclude)src
+. | diff --name-only --diff-filter=A HEAD
+. | diff --exit-code --quiet HEAD -- src/added.c
+. | diff-tree --no-commit-id -r --name-only HEAD -- *.c
+. | diff-tree --no-commit-id -r --name-only HEAD -- :(exclude)src
+. | diff-tree --no-commit-id -r --name-only --diff-filter=D HEAD
+. | diff-tree --no-commit-id -r --name-only --diff-filter=A HEAD
+. | diff-tree --no-commit-id -r --quiet HEAD
+. | diff-tree --no-commit-id -r --name-only HEAD^
+. | diff-tree --no-commit-id -r --name-only --root HEAD^ -- src
+. | diff-tree --no-commit-id -r --name-status -M HEAD
+. | show --format= HEAD
+. | show --format= --stat HEAD
+. | show --format= --name-only --diff-filter=A HEAD
+. | show --format= --name-only --diff-filter=R HEAD
+. | show --format= --name-only --diff-filter=D HEAD
+. | show -s --format=%s non-existent
+. | show --name-status --format= HEAD
+. | log -1 --format=%s bad-reference
+. | log -1 --format=%s -- *.c
+. | log --format=%s --follow -- moved
+. | log -1 --format=%s --diff-filter=R
+. | log --format=%s -- src/nested/unit.c
+. | log --format=%s --diff-filter=Z
+. | log --format=%s --no-merges
+. | log -0 --format=%s
+. | rev-list --count HEAD HEAD^
+. | rev-list --count HEAD^..HEAD
+. | rev-list --count bad-ref
+. | rev-parse --verify HEAD^{blob}
+. | rev-parse --verify HEAD^{tree}
+. | rev-parse --verify HEAD:src/
+. | rev-parse --verify HEAD:./src/main.c
+. | rev-parse --verify HEAD:src/../src/main.c
+. | rev-parse --verify HEAD HEAD^
+. | rev-parse --verify HEAD:src/main.c
+. | rev-parse --verify HEAD:added.bin
+. | grep -l -F after HEAD -- *.c
+. | grep -l -F abc HEAD -- added.bin
+. | grep -l -F abc -- added.bin
+. | grep -l -F dirty -- src
+. | grep -l -F before HEAD^ -- src
+. | grep -l -F dirty HEAD -- src
+. | grep -l -F dirty -- :(exclude)src
+. | grep -l -F after HEAD -- :(glob)src/*.c
+. | grep -l -F after HEAD -- src/
+. | grep -l -F dirty -- .
+. | grep -l -F dirty -- :/
+. | grep -l -F dirty -- :!docs
+. | grep -l -F dirty -- :!src
+. | grep -l -F dirty -- :(icase)SRC
+. | grep -l -F dirty -- :(icase)SRC/main.c
+. | grep -l -F x -- *
+. | status --porcelain=v1 -z
+. | status --porcelain -- *.c
+. | status --porcelain -- :(exclude)src
+. | ls-files -s
+. | ls-files -m
+. | ls-files --others --exclude-standard
+. | ls-files --error-unmatch -- src/main.c nonexisting
+. | ls-files -- :(icase)SRC
+. | ls-files -- :(icase)SRC/
+. | ls-files -- :(glob)src/**/*.c
+. | ls-files -- src/*.c
+. | ls-files -- . :!src
+. | ls-files -- src/added.c/
+. | ls-files -- :(literal)src/main.c
+. | ls-files -z -- *.c
+. | ls-tree -r --name-only HEAD -- *.c
+. | ls-tree -r -l HEAD -- src docs
+. | ls-tree --name-only HEAD:src
+. | ls-tree --name-only HEAD -- src/
+. | ls-tree -r --name-only HEAD -- src/
+. | ls-tree --name-only HEAD -- src/main.c/
+. | cat-file -t HEAD:src/
+. | cat-file -t HEAD:./src/main.c
+. | cat-file -t HEAD:src/../src/main.c
+. | cat-file -t HEAD:
+. | cat-file -t :src/main.c
+. | cat-file -e HEAD~99:src/main.c
+. | merge-base --is-ancestor HEAD^ HEAD
+. | merge-base --is-ancestor no-such HEAD
+. | merge-base --is-ancestor HEAD HEAD^
+. | check-ignore -q --no-index file.tmp
+. | check-ignore -q file.tmp
+. | check-ignore -q src/main.c
+src | rev-parse --verify HEAD:./main.c
+src | show HEAD:./main.c
+src | ls-tree -r --name-only HEAD
+src | ls-files
+src | ls-files -- ../docs ../ordinary
+src | ls-files -- .
+src | ls-files -- :/
+src | ls-files -- :/ordinary
+src | ls-files -- :(top)ordinary
+src | grep -l -F after HEAD -- .
+src | grep -l -F dirty -- .
+src | log --format=%s -- .
+src | status --porcelain
+src | diff --name-only
+src | diff --name-only -- .
+src | diff --quiet -- ../ordinary
+src | diff --quiet -- .

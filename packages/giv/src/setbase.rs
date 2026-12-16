@@ -302,6 +302,7 @@ pub fn set_base(
 
     let (mut dropped, mut kept, mut conflicts) = (Vec::new(), 0usize, Vec::new());
     let mut unchanged_times: Vec<(u64, u64)> = Vec::new();
+    let mut live_upper = HashSet::new();
     let mut upper_dirs: Vec<Vec<u8>> = Vec::new();
 
     for (path, is_dir) in view.uppers() {
@@ -311,59 +312,42 @@ pub fn set_base(
         }
         let old_hit = lookup_hit(store, &old_root, &path)?;
         let new_hit = lookup_hit(store, &new_root, &path)?;
-        let real = ws.real(&path);
-        let drop = match mode {
-            SyncMode::Reset => {
-                !matches!(old_hit, Hit::None | Hit::InSubmodule)
-                    || !matches!(new_hit, Hit::None | Hit::InSubmodule)
+        let reset = mode == SyncMode::Reset;
+        // The overwhelmingly common case during builds is an untracked
+        // output in both trees. Do not stat these on every base move.
+        if matches!(old_hit, Hit::None | Hit::InSubmodule) && new_hit == old_hit {
+            kept += 1;
+            continue;
+        }
+        let (real, _hold) = ws.upper_path(&path)?;
+        let meta = fs::symlink_metadata(&real)?;
+        let same = match new_hit {
+            Hit::Entry(low) if !low.kind.is_dir() && (reset || !view.has_whited_ancestor(&path)) => {
+                let is_lfs = shared.lfs.rules_for_tree(store, &new_root)?.matches(&path);
+                crate::workspace::same_blob_content_with_lfs(store, &real, &meta, low.kind, &low.oid, low.size, is_lfs)
+                    .unwrap_or(false)
             }
-            SyncMode::Keep => {
-                // Never drop an upper file under a whited-out ancestor directory in Keep mode,
-                // otherwise the directory whiteout would hide the file after dropping it from upper!
-                let under_white = view.has_whited_ancestor(&path);
-                match new_hit {
-                    Hit::InSubmodule => false,
-                    Hit::Entry(low)
-                        if !under_white
-                            && !low.kind.is_dir()
-                            && fs::symlink_metadata(&real)
-                                .ok()
-                                .is_some_and(|m| {
-                                    let is_lfs = shared
-                                        .lfs
-                                        .rules_for_tree(store, &new_root)
-                                        .is_ok_and(|r| r.matches(&path));
-                                    crate::workspace::same_blob_content_with_lfs(
-                                        store, &real, &m, low.kind, &low.oid, low.size, is_lfs,
-                                    )
-                                    .unwrap_or(false)
-                                }) =>
-                    {
-                        true
-                    }
-                    _ if redo || new_hit == old_hit => false,
-                    _ => {
-                        conflicts.push(String::from_utf8_lossy(&path).into_owned());
-                        false
-                    }
-                }
+            _ => false,
+        };
+        if !reset && meta.is_file() {
+            // Keep mode preserves the existing regular file, including when
+            // identical bytes move to lower. A linked file must stay in upper.
+            live_upper.insert(path.clone());
+        }
+        let drop = if reset {
+            !matches!(old_hit, Hit::None | Hit::InSubmodule) || !matches!(new_hit, Hit::None | Hit::InSubmodule)
+        } else if same {
+            meta.nlink() == 1
+        } else {
+            if !redo && new_hit != old_hit && new_hit != Hit::InSubmodule {
+                conflicts.push(String::from_utf8_lossy(&path).into_owned());
             }
+            false
         };
         if drop {
-            if let (Hit::Entry(low), Ok(meta)) = (new_hit, fs::symlink_metadata(&real)) {
-                let is_lfs = shared
-                    .lfs
-                    .rules_for_tree(store, &new_root)
-                    .is_ok_and(|r| r.matches(&path));
-                if !low.kind.is_dir()
-                    && crate::workspace::same_blob_content_with_lfs(
-                        store, &real, &meta, low.kind, &low.oid, low.size, is_lfs,
-                    )
-                    .unwrap_or(false)
-                {
-                    let at = (meta.mtime().max(0) as u64) * 1_000_000_000 + meta.mtime_nsec() as u64;
-                    unchanged_times.push((natural(&path), at));
-                }
+            if same {
+                let at = (meta.mtime().max(0) as u64) * 1_000_000_000 + meta.mtime_nsec() as u64;
+                unchanged_times.push((natural(&path), at));
             }
             dropped.push((path, matches!(new_hit, Hit::Entry(low) if !low.kind.is_dir())));
         } else {
@@ -407,6 +391,9 @@ pub fn set_base(
     for dir in &upper_dirs {
         let new_hit = lookup_hit(store, &new_root, dir)?;
         let old_hit = lookup_hit(store, &old_root, dir)?;
+        if mode == SyncMode::Keep && matches!(new_hit, Hit::Entry(low) if low.kind.is_dir()) {
+            live_upper.insert(dir.clone());
+        }
         let conflicts_with_file = matches!(new_hit, Hit::Blocked)
             || matches!(new_hit, Hit::Entry(low) if !low.kind.is_dir());
         let reset_tracked = mode == SyncMode::Reset
@@ -442,7 +429,7 @@ pub fn set_base(
     let mut emptied: BTreeMap<usize, HashSet<Vec<u8>>> = BTreeMap::new();
     let depth = |dir: &[u8]| dir.iter().filter(|&&b| b == b'/').count() + 1;
     for (path, _) in &dropped {
-        let _ = fs::remove_file(ws.real(path));
+        crate::longpath::unlink(&ws.upper_dir, ws.upper_raw_fd(), path)?;
         view.remove_upper(path);
         let dir = split(path).0;
         if !dir.is_empty() {
@@ -518,9 +505,13 @@ pub fn set_base(
         let _ = fs::remove_file(&pending);
     }
 
-    // Flush/clear pending dirty_mtime entries for this workspace slot and orphan retyped nodes
-    // (and under FUSE_WRITEBACK_CACHE, EVERY content-changed node!) so the kernel never reuses
-    // a cached inode with a stale S_IFMT, symlink target, i_size, or mtime.
+    // A base switch may change a lower inode's size/type. A kept regular
+    // upper, however, still represents the same live file after publication.
+    for path in &live_upper {
+        changes.paths.remove(path);
+        changes.names.remove(path);
+        changes.retyped.remove(path);
+    }
     {
         let mut dirty = shared.dirty_mtime.lock().unwrap();
         dirty.retain(|id| (id >> HASH_BITS) != ws.slot);

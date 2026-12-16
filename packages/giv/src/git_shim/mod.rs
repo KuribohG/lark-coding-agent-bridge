@@ -312,8 +312,8 @@ pub fn run_git_shim(args: &[String]) -> ! {
         "diff" => read::handle_diff(&marker, &rel_prefix, rest),
         "ls-files" => read::handle_ls_files(&marker, &rel_prefix, rest),
         "log" => read::handle_log(&marker, &rel_prefix, rest),
-        "show" => read::handle_show(&marker, rest),
-        "cat-file" => read::handle_cat_file(&marker, rest),
+        "show" => read::handle_show(&marker, &rel_prefix, rest),
+        "cat-file" => read::handle_cat_file(&marker, &rel_prefix, rest),
         "ls-tree" => read::handle_ls_tree(&marker, &rel_prefix, rest),
         "merge-base" => read::handle_merge_base(&marker, rest),
         "rev-list" => read::handle_rev_list(&marker, rest),
@@ -406,7 +406,7 @@ pub(super) fn call(marker: &WorkspaceMarker, mut req: Value) -> Result<Value, St
         }
     }
     let answer = rpc_call(Path::new(&marker.socket), &req).map_err(|e| e.to_string())?;
-    if req["git_paths"] == true && answer["git_paths"] != true {
+    if req["git_paths"] == true && answer["git_query_version"] != 2 {
         return Err("givd lacks Git query support. Upgrade the daemon together with the shim".into());
     }
     Ok(answer)

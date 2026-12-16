@@ -602,9 +602,13 @@ pub(crate) fn op_ref_set(shared: &Shared, req: &Value) -> io::Result<Value> {
         None => None,
     };
     let actor = opt_str(req, "actor").unwrap_or("admin");
-    let (op_id, main_rev) = shared
-        .meta
-        .set_ref_cas(name, expected, oid, actor, "ref_set", json!({}))?;
+    let (op_id, main_rev) = if req["op"] == "ref_create" {
+        shared.meta.create_ref(name, oid, actor, json!({}))?
+    } else {
+        shared
+            .meta
+            .set_ref_cas(name, expected, oid, actor, "ref_set", json!({}))?
+    };
     Ok(json!({ "name": name, "oid": oid, "op_id": op_id, "main_rev": main_rev }))
 }
 
@@ -620,23 +624,7 @@ pub(crate) fn op_ref_rename(shared: &Shared, req: &Value) -> io::Result<Value> {
     let new_name = req_str(req, "new")?;
     let force = flag(req, "force");
     let actor = opt_str(req, "actor").unwrap_or("admin");
-    let oid = shared
-        .meta
-        .get_ref(old_name)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("ref `{old_name}` not found")))?;
-    if old_name == new_name {
-        return Ok(json!({ "old": old_name, "new": new_name, "oid": oid }));
-    }
-    if !force && shared.meta.get_ref(new_name).is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("a branch named `{new_name}` already exists"),
-        ));
-    }
-    shared
-        .meta
-        .set_ref_cas(new_name, None, oid, actor, "ref_rename", json!({ "from": old_name }))?;
-    let _ = shared.meta.delete_ref(old_name, actor)?;
+    let oid = shared.meta.rename_ref(old_name, new_name, force, actor)?;
     // Update any workspace whose `target_ref` pointed to `old_name`.
     let workspaces: Vec<std::sync::Arc<crate::workspace::Workspace>> = shared
         .table

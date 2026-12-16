@@ -1,0 +1,47 @@
+name: GIV
+
+on:
+  push:
+    paths:
+      - 'packages/giv/**'
+      - '.github/workflows/giv.yml'
+  pull_request:
+    paths:
+      - 'packages/giv/**'
+      - '.github/workflows/giv.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: packages/giv
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fuse3 libfuse3-dev
+          rustup toolchain install 1.93.0 --profile minimal
+          rustup override set 1.93.0
+      - name: Test and build
+        run: |
+          cargo test --locked
+          cargo build --locked
+      - name: Check real mounts, recovery and Git compatibility
+        run: |
+          if [[ ! -c /dev/fuse ]]; then
+            sudo modprobe fuse
+          fi
+          test -r /dev/fuse && test -w /dev/fuse || { echo "::error::FUSE unavailable"; exit 1; }
+          export GIV="$PWD/target/debug/giv"
+          for copy in 0 1; do
+            for wb in 0 1; do
+              echo "GIV_TEST_COPY=$copy GIV_WRITEBACK=$wb"
+              GIV_TEST_COPY="$copy" GIV_WRITEBACK="$wb" timeout 180s python3 tests/reliability.py
+            done
+          done

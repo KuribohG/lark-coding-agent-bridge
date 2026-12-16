@@ -899,16 +899,35 @@ impl MetaStore {
         kind: &str,
         details: serde_json::Value,
     ) -> io::Result<(u64, u64)> {
+        self.publish_ref(name, expected.map(Some), new_oid, actor, kind, details, Vec::new())
+    }
+
+    pub fn create_ref(&self, name: &str, oid: Oid, actor: &str, details: serde_json::Value) -> io::Result<(u64, u64)> {
+        self.publish_ref(name, Some(None), oid, actor, "ref_create", details, Vec::new())
+    }
+
+    // None permits an unconditional admin update. Some(None) requires an absent ref.
+    #[allow(clippy::too_many_arguments)]
+    fn publish_ref(
+        &self,
+        name: &str,
+        expected: Option<Option<Oid>>,
+        new_oid: Oid,
+        actor: &str,
+        kind: &str,
+        details: serde_json::Value,
+        mut events: Vec<MetaEvent>,
+    ) -> io::Result<(u64, u64)> {
         if self.readonly {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "meta store is read-only"));
         }
         let mut st = self.state.write().unwrap();
         let current = st.refs.get(name).copied();
         if let Some(exp) = expected {
-            if current != Some(exp) {
+            if current != exp {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
-                    format!("ref {name} CAS mismatch: expected {exp}, actual {current:?}"),
+                    format!("ref {name} CAS mismatch: expected {exp:?}, actual {current:?}; inspect the ref before retrying"),
                 ));
             }
         }
@@ -923,9 +942,72 @@ impl MetaStore {
             oid: new_oid,
             main_rev: if is_default { Some(next_rev) } else { None },
         };
-        st.events_offset += append_jsonl(&self.meta_dir.join("events.jsonl"), &ev)?;
-        apply_event(&mut st, ev);
+        // The ref must never become visible before its change and snapshot.
+        events.push(ev);
+        self.append_events_batch_locked(&mut st, events)?;
+        Ok(self.log_ref_update(&mut st, name, current, new_oid, actor, kind, details))
+    }
 
+    pub fn rename_ref(&self, old: &str, new: &str, force: bool, actor: &str) -> io::Result<Oid> {
+        if self.readonly {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "meta store is read-only",
+            ));
+        }
+        let mut st = self.state.write().unwrap();
+        let oid = st
+            .refs
+            .get(old)
+            .copied()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("ref `{old}` not found")))?;
+        if old == new {
+            return Ok(oid);
+        }
+        let current = st.refs.get(new).copied();
+        if !force && current.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("ref `{new}` already exists"),
+            ));
+        }
+        // Validate both names and publish the destination before removing the source under one lock.
+        let main_rev = (new == st.config.default_ref).then(|| st.main_rev + 1);
+        self.append_events_batch_locked(
+            &mut st,
+            vec![
+                MetaEvent::SetRef {
+                    name: new.to_owned(),
+                    oid,
+                    main_rev,
+                },
+                MetaEvent::DeleteRef { name: old.to_owned() },
+            ],
+        )?;
+        self.log_ref_update(
+            &mut st,
+            new,
+            current,
+            oid,
+            actor,
+            "ref_rename",
+            serde_json::json!({"from":old}),
+        );
+        self.log_ref_delete(&mut st, old, oid, actor);
+        Ok(oid)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn log_ref_update(
+        &self,
+        st: &mut State,
+        name: &str,
+        current: Option<Oid>,
+        new_oid: Oid,
+        actor: &str,
+        kind: &str,
+        details: serde_json::Value,
+    ) -> (u64, u64) {
         let op_id = st.last_op_id + 1;
         let op = OpRecord {
             op_id,
@@ -948,7 +1030,7 @@ impl MetaStore {
                 st.push_op(op);
             }
         }
-        Ok((op_id, st.main_rev))
+        (op_id, st.main_rev)
     }
 
     /// Atomically imports many refs (e.g. `refs/tags/*`) in a single buffered append + single `sync_data()`,
@@ -1066,13 +1148,16 @@ impl MetaStore {
         }
         let events_path = self.meta_dir.join("events.jsonl");
         let mut file = OpenOptions::new().create(true).append(true).open(&events_path)?;
-        let orig_len = file.metadata().map_or(0, |m| m.len());
+        let orig_len = file.metadata()?.len();
         let bytes = buf.as_bytes();
-        if let Err(e) = file.write_all(bytes) {
-            let _ = file.set_len(orig_len);
+        if let Err(e) = file.write_all(bytes).and_then(|_| file.sync_data()) {
+            if let Err(rollback) = file.set_len(orig_len).and_then(|_| file.sync_data()) {
+                return Err(io::Error::other(format!(
+                    "metadata write failed: {e}; rollback failed: {rollback}. Publication uncertain, inspect history before retrying"
+                )));
+            }
             return Err(e);
         }
-        file.sync_data()?;
         st.events_offset += bytes.len() as u64;
         for ev in events {
             apply_event(st, ev);
@@ -1098,24 +1183,39 @@ impl MetaStore {
         &self,
         snap: Option<Snapshot>,
         change: Change,
-    ) -> io::Result<(Option<Snapshot>, Change)> {
+        target: Option<(&str, Oid)>,
+        amend: bool,
+    ) -> io::Result<()> {
         if self.readonly {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "meta store is read-only"));
         }
-        let mut events = Vec::with_capacity(2);
-        let out_snap = if let Some(mut s) = snap {
-            Self::assign_snapshot_id(&mut s);
-            events.push(MetaEvent::PutSnapshot { snapshot: s.clone() });
-            Some(s)
+        let mut events = Vec::with_capacity(3);
+        if let Some(mut snapshot) = snap {
+            Self::assign_snapshot_id(&mut snapshot);
+            events.push(MetaEvent::PutSnapshot { snapshot });
+        }
+        if let Some((name, base)) = target {
+            let oid = change
+                .latest()
+                .ok_or_else(|| io::Error::other("missing revision"))?
+                .commit_oid;
+            let actor = change.workspace.clone().unwrap_or_default();
+            let details = serde_json::json!({ "change_id": change.id, "workspace": actor });
+            events.push(MetaEvent::UpsertChange { change });
+            self.publish_ref(
+                name,
+                Some(Some(base)),
+                oid,
+                &actor,
+                if amend { "amend" } else { "commit" },
+                details,
+                events,
+            )?;
+            Ok(())
         } else {
-            None
-        };
-        events.push(MetaEvent::UpsertChange {
-            change: change.clone(),
-        });
-        let mut st = self.state.write().unwrap();
-        self.append_events_batch_locked(&mut st, events)?;
-        Ok((out_snap, change))
+            events.push(MetaEvent::UpsertChange { change });
+            self.append_events_batch_locked(&mut self.state.write().unwrap(), events)
+        }
     }
 
     pub fn set_snapshot_tree(&self, id: &str, tree_oid: Oid) -> io::Result<()> {
@@ -1840,11 +1940,13 @@ impl MetaStore {
         let Some(prev) = st.refs.get(name).copied() else {
             return Ok(false);
         };
-        let ev = MetaEvent::DeleteRef {
-            name: name.to_string(),
-        };
-        st.events_offset += append_jsonl(&self.meta_dir.join("events.jsonl"), &ev)?;
-        apply_event(&mut st, ev);
+        let ev = MetaEvent::DeleteRef { name: name.to_string() };
+        self.append_events_batch_locked(&mut st, vec![ev])?;
+        self.log_ref_delete(&mut st, name, prev, actor);
+        Ok(true)
+    }
+
+    fn log_ref_delete(&self, st: &mut State, name: &str, prev: Oid, actor: &str) {
         let op_id = st.last_op_id + 1;
         let op = OpRecord {
             op_id,
@@ -1867,7 +1969,6 @@ impl MetaStore {
                 st.push_op(op);
             }
         }
-        Ok(true)
     }
 
     pub fn events_file_bytes(&self) -> u64 {
@@ -1979,6 +2080,51 @@ fn apply_event(st: &mut State, ev: MetaEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publication_rejects_stale_and_deleted_refs_without_publishing_a_revision() {
+        let tmp = std::env::temp_dir().join(format!("giv-publish-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        let meta = MetaStore::init(&tmp, RepoConfig::default()).unwrap();
+        let tr = "refs/heads/main";
+        let a = Oid([1; 20]);
+        let b = Oid([2; 20]);
+        meta.create_ref(tr, a, "test", serde_json::json!({})).unwrap();
+        assert!(meta.create_ref(tr, b, "test", serde_json::json!({})).is_err());
+        let publish = |base, new, id: &str| {
+            let change = Change {
+                id: id.to_owned(),
+                status: ChangeStatus::Open,
+                workspace: Some("writer".into()),
+                parent_change_id: None,
+                landed_oid: None,
+                landed_rev: None,
+                revisions: vec![ChangeRevision {
+                    rev: 1,
+                    base_commit: base,
+                    commit_oid: new,
+                    tree_oid: new,
+                    snapshot_id: None,
+                    changed_paths: vec![],
+                    message: "test".into(),
+                    author: "tester".into(),
+                    created_at: now_unix(),
+                }],
+            };
+            meta.commit_snapshot_and_change(None, change, Some((tr, base)), false)
+        };
+        publish(a, b, "winner").unwrap();
+        assert!(publish(a, a, "stale").is_err());
+        assert_eq!(meta.get_ref(tr), Some(b));
+        assert!(meta.delete_ref(tr, "test").unwrap());
+        assert!(publish(b, a, "deleted").is_err());
+        let restored = MetaStore::open(&tmp).unwrap();
+        assert_eq!(restored.get_ref(tr), None);
+        assert!(restored.get_change("winner").is_some());
+        assert!(restored.get_change("stale").is_none());
+        assert!(restored.get_change("deleted").is_none());
+        fs::remove_dir_all(tmp).unwrap();
+    }
 
     #[test]
     fn meta_refresh_tails_without_duplicating_self_writes() {

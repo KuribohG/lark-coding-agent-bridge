@@ -1139,6 +1139,7 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
                 | "land"
                 | "revert"
                 | "ref_set"
+                | "ref_create"
                 | "ref_del"
                 | "ref_rename"
                 | "import_git"
@@ -1201,7 +1202,7 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
         "graft" => vcs_ops::op_graft(shared, req),
         "land" => vcs_ops::op_land(shared, req),
         "revert" => vcs_ops::op_revert(shared, req),
-        "ref_set" => vcs_ops::op_ref_set(shared, req),
+        "ref_set" | "ref_create" => vcs_ops::op_ref_set(shared, req),
         "ref_del" => vcs_ops::op_ref_del(shared, req),
         "ref_rename" => vcs_ops::op_ref_rename(shared, req),
         "import_git" => vcs_ops::op_import_git(shared, req),
@@ -1250,6 +1251,7 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
             }?;
             if flag(req, "git_paths") {
                 response["git_paths"] = json!(true);
+                response["git_query_version"] = json!(2);
             }
             Ok(response)
         }

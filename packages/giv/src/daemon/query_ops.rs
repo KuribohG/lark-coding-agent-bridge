@@ -319,9 +319,13 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
     let context = req["context"].as_u64().unwrap_or(3).min(1_000_000) as usize;
     // Case 1: tree-to-tree diff (`rev_a` vs `rev_b`, supporting commits, refs, snapshots, `@~N`, and raw trees).
     if let (Some(a), Some(b)) = (rev_a, rev_b) {
-        let (tree_a, _) = resolve_tree_spec(shared, ws_name, a, allow_at_snap)?;
+        let tree_a = if flag(req, "empty_base") {
+            None
+        } else {
+            Some(resolve_tree_spec(shared, ws_name, a, allow_at_snap)?.0)
+        };
         let (tree_b, _) = resolve_tree_spec(shared, ws_name, b, allow_at_snap)?;
-        let entries: Vec<_> = merge::diff_trees(&shared.store, Some(&tree_a), Some(&tree_b))?
+        let entries: Vec<_> = merge::diff_trees(&shared.store, tree_a.as_ref(), Some(&tree_b))?
             .into_iter()
             .filter(|e| matches_path(&e.path))
             .collect();
@@ -430,7 +434,8 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
                 entries_map.insert(st.path, ("D".into(), idx_oid, idx_mode, None, None));
                 continue;
             }
-            let live = match read_upper_diff_bytes(&ws.real(pb))? {
+            let (real, _hold) = ws.upper_path(pb)?;
+            let live = match read_upper_diff_bytes(&real)? {
                 Some(pair) => Some(pair),
                 None => shared
                     .store
@@ -471,7 +476,8 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
                 }
                 continue;
             }
-            let live = match read_upper_diff_bytes(&ws.real(pb))? {
+            let (real, _hold) = ws.upper_path(pb)?;
+            let live = match read_upper_diff_bytes(&real)? {
                 Some(pair) => Some(pair),
                 None => shared
                     .store
@@ -568,19 +574,23 @@ fn format_diff_shortstat(rows: &[(String, usize, usize)]) -> String {
     format_diff_summary_line(rows.len(), tot_ins, tot_del)
 }
 
-fn format_diff_stat(rows: &[(String, usize, usize)]) -> String {
+fn format_diff_stat(rows: &[(String, usize, usize)], binaries: &HashMap<String, (usize, usize)>) -> String {
     if rows.is_empty() {
         return String::new();
     }
     let max_path = rows.iter().map(|(p, _, _)| p.len()).max().unwrap_or(0).min(56);
     let max_chg = rows.iter().map(|(_, i, d)| i + d).max().unwrap_or(0);
-    let count_w = max_chg.to_string().len();
+    let count_w = max_chg.to_string().len().max(if binaries.is_empty() { 1 } else { 3 });
     let max_graph = 80usize.saturating_sub(max_path + count_w + 6).clamp(10, 48);
 
     let mut out = String::new();
     let mut tot_ins = 0usize;
     let mut tot_del = 0usize;
     for (path, ins, del) in rows {
+        if let Some((before, after)) = binaries.get(path) {
+            out.push_str(&format!(" {path:<max_path$} | Bin {before} -> {after} bytes\n"));
+            continue;
+        }
         let chg = ins + del;
         tot_ins += ins;
         tot_del += del;
@@ -631,6 +641,27 @@ fn status_matches(filter: &str, status: &str) -> bool {
         && !filter.contains(kind.to_ascii_lowercase())
 }
 
+fn pair_renames(
+    store: &ObjectStore,
+    entries: &mut Vec<merge::TreeDiffEntry>,
+) -> io::Result<HashMap<String, merge::DetectedRename>> {
+    let mut moves = HashMap::new();
+    let mut removed = HashSet::new();
+    for r in merge::detect_renames(store, entries, 50)? {
+        removed.insert(r.old_path.clone());
+        moves.insert(r.new_path.clone(), r);
+    }
+    entries.retain(|e| !removed.contains(&e.path));
+    for e in entries {
+        if let Some(r) = moves.get(&e.path) {
+            e.status = format!("R{:03}", r.score);
+            e.old_mode = Some(r.old_mode);
+            e.old_oid = Some(r.old_oid);
+        }
+    }
+    Ok(moves)
+}
+
 fn git_diff_response(
     store: &ObjectStore,
     mut entries: Vec<merge::TreeDiffEntry>,
@@ -640,20 +671,11 @@ fn git_diff_response(
     renames: bool,
     context: usize,
 ) -> io::Result<Value> {
-    let mut moves = HashMap::new();
-    if renames && matches!(mode, "summary" | "name_only" | "name_status") {
-        let mut removed = HashSet::new();
-        for r in merge::detect_renames(store, &entries, 50)? {
-            removed.insert(r.old_path.clone());
-            moves.insert(r.new_path.clone(), r);
-        }
-        entries.retain(|e| !removed.contains(&e.path));
-        for e in &mut entries {
-            if let Some(r) = moves.get(&e.path) {
-                e.status = format!("R{:03}", r.score);
-            }
-        }
-    }
+    let moves = if renames && mode != "check" {
+        pair_renames(store, &mut entries)?
+    } else {
+        HashMap::new()
+    };
     if !filter.is_empty() {
         entries.retain(|e| status_matches(filter, &e.status));
     }
@@ -671,11 +693,29 @@ fn render_diff(
     let mut text = String::new();
     let mut items = Vec::with_capacity(entries.len());
     let mut stat_rows: Vec<(String, usize, usize)> = Vec::new();
+    let mut binaries = HashMap::new();
 
     for e in entries {
         let rename = moves.get(&e.path);
         items.push(json!({ "status": e.status, "path": e.path,"old_path":rename.map(|r|&r.old_path) }));
         match mode {
+            "raw" | "raw_z" => {
+                let (sep, end) = if mode == "raw_z" { ('\0', '\0') } else { ('\t', '\n') };
+                text.push_str(&format!(
+                    ":{:06o} {:06o} {} {} {}{sep}",
+                    e.old_mode.unwrap_or(0),
+                    e.new_mode.unwrap_or(0),
+                    e.old_oid.unwrap_or_default(),
+                    e.new_oid.unwrap_or_default(),
+                    e.status
+                ));
+                if let Some(r) = rename {
+                    text.push_str(&r.old_path);
+                    text.push(sep);
+                }
+                text.push_str(&e.path);
+                text.push(end);
+            }
             "name_only" => {
                 text.push_str(&e.path);
                 text.push('\n');
@@ -724,7 +764,16 @@ fn render_diff(
                         text.push_str(&format!("{ins}\t{del}\t{}\n", e.path));
                     }
                 } else {
-                    stat_rows.push((e.path.clone(), ins, del));
+                    let name = rename.map_or_else(|| e.path.clone(), |r| format!("{} => {}", r.old_path, r.new_path));
+                    if is_bin {
+                        binaries.insert(
+                            name.clone(),
+                            (old_b.as_ref().map_or(0, Vec::len), new_b.as_ref().map_or(0, Vec::len)),
+                        );
+                        stat_rows.push((name, 0, 0));
+                    } else {
+                        stat_rows.push((name, ins, del));
+                    }
                 }
             }
             _ => {
@@ -749,19 +798,21 @@ fn render_diff(
                     );
                     continue;
                 }
-                text.push_str(&merge::unified_diff_with_modes(
+                text.push_str(&merge::git_patch(
                     &e.path,
                     old_b.as_deref(),
                     new_b.as_deref(),
                     e.old_mode,
                     e.new_mode,
                     context,
+                    rename,
+                    mode == "patch_full",
                 ));
             }
         }
     }
     if mode == "stat" {
-        text = format_diff_stat(&stat_rows);
+        text = format_diff_stat(&stat_rows, &binaries);
     } else if mode == "shortstat" {
         text = format_diff_shortstat(&stat_rows);
     }
@@ -1019,13 +1070,22 @@ pub(crate) fn op_log(shared: &Shared, req: &Value) -> io::Result<Value> {
                 Some(p) => Some(shared.store.commit_tree(p)?),
                 None => None,
             };
-            let diff = merge::diff_trees(&shared.store, parent_tree.as_ref(), Some(&c.tree))?;
+            let mut diff = merge::diff_trees(&shared.store, parent_tree.as_ref(), Some(&c.tree))?;
+            diff.retain(|d| filters.matches(&d.path));
+            let moves = if flag(req, "renames") && (include_files || diff_filter.is_some()) {
+                pair_renames(&shared.store, &mut diff)?
+            } else {
+                HashMap::new()
+            };
             let matched: Vec<_> = diff
                 .into_iter()
-                .filter(|d| {
-                    let df_ok = diff_filter.is_none_or(|f| status_matches(f, &d.status));
-                    let p_ok = filters.matches(&d.path);
-                    df_ok && p_ok
+                .filter(|d| diff_filter.is_none_or(|f| status_matches(f, &d.status)))
+                .map(|d| {
+                    let mut file = json!(d);
+                    if let Some(r) = moves.get(&d.path) {
+                        file["old_path"] = json!(r.old_path);
+                    }
+                    file
                 })
                 .collect();
             if (!path_filters.is_empty() || diff_filter.is_some()) && matched.is_empty() {
@@ -1148,11 +1208,12 @@ pub(crate) fn op_cat_file(shared: &Shared, req: &Value) -> io::Result<Value> {
         if path.is_empty() {
             tree
         } else {
-            shared
+            let entry = shared
                 .store
-                .lookup_path(&tree, path.trim_start_matches('/').as_bytes())?
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("path not found: {spec}")))?
-                .oid
+                .lookup_path(&tree, path.trim_end_matches('/').as_bytes())?
+                .filter(|entry| !path.ends_with('/') || entry.kind == EntryKind::Dir)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("path not found: {spec}")))?;
+            entry.oid
         }
     } else {
         resolve_rev_spec(shared, ws_name, spec)?
@@ -1273,9 +1334,19 @@ pub(crate) fn op_rev_list(shared: &Shared, req: &Value) -> io::Result<Value> {
     };
     let merges = flag(req, "merges");
     let no_merges = flag(req, "no_merges");
-    let mut list = merge::rev_walk(
+    let mut tips = vec![tip];
+    if let Some(extra) = req["extra_tips"].as_array() {
+        for spec in extra {
+            tips.push(resolve_rev_spec(
+                shared,
+                ws_name,
+                spec.as_str().ok_or_else(|| bad("invalid tip"))?,
+            )?);
+        }
+    }
+    let mut list = merge::rev_walk_many(
         &shared.store,
-        &tip,
+        &tips,
         stop_oid.as_ref(),
         if merges || no_merges { usize::MAX } else { limit },
     )?;
@@ -1384,15 +1455,15 @@ mod tests {
 
     #[test]
     fn format_diff_stat_matches_git_histogram_and_summary() {
-        let out = format_diff_stat(&[
-            ("a.rs".into(), 3, 1),
-            ("src/longer_file.rs".into(), 2, 0),
-        ]);
+        let out = format_diff_stat(
+            &[("a.rs".into(), 3, 1), ("src/longer_file.rs".into(), 2, 0)],
+            &HashMap::new(),
+        );
         assert!(out.contains(" a.rs               | 4 +++-\n"), "{out}");
         assert!(out.contains(" src/longer_file.rs | 2 ++\n"), "{out}");
         assert!(out.contains(" 2 files changed, 5 insertions(+), 1 deletion(-)\n"), "{out}");
 
-        let large = format_diff_stat(&[("big.rs".into(), 400, 100)]);
+        let large = format_diff_stat(&[("big.rs".into(), 400, 100)], &HashMap::new());
         assert!(large.contains(" big.rs | 500 "), "{large}");
         assert!(large.contains('+'));
         assert!(large.contains('-'));

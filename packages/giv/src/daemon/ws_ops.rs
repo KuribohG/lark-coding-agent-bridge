@@ -547,9 +547,7 @@ pub(crate) fn op_ws_create(shared: &Arc<Shared>, req: &Value) -> io::Result<Valu
     // If a human workspace requested a brand-new branch ref, create it pointing at `base`.
     if let Some(ref tr) = target_ref {
         if !readonly && !shared.daemon_readonly && shared.meta.get_ref(tr).is_none() {
-            shared
-                .meta
-                .set_ref_cas(tr, None, base, name, "branch_create", json!({ "workspace": name }))?;
+            shared.meta.create_ref(tr, base, name, json!({ "workspace": name }))?;
         }
     }
 
@@ -950,12 +948,10 @@ pub(crate) fn op_ws_clone(shared: &Arc<Shared>, req: &Value) -> io::Result<Value
 
     if let Some(ref tr) = target_ref {
         if !shared.daemon_readonly && shared.meta.get_ref(tr).is_none() {
-            shared.meta.set_ref_cas(
+            shared.meta.create_ref(
                 tr,
-                None,
                 base,
                 dst_name,
-                "branch_create",
                 json!({ "workspace": dst_name, "cloned_from": src_name }),
             )?;
         }
@@ -1056,6 +1052,7 @@ pub(crate) fn op_ws_sync(shared: &Shared, req: &Value) -> io::Result<Value> {
     let started = Instant::now();
     let name = req_str(req, "name")?;
     let ws = find_ws(shared, name)?;
+    let _commit_guard = ws.commit_lock.lock().unwrap();
     if ws.readonly {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
     }
@@ -1230,6 +1227,7 @@ pub(crate) fn op_ws_reset(shared: &Shared, req: &Value) -> io::Result<Value> {
         let v = ws.view.read().unwrap();
         (v.base, v.root)
     };
+    check_attached_head(shared, &ws, old_head)?;
     let _ = take_auto_snapshot(shared, &ws, &format!("auto:pre-reset-{mode}"), false);
 
     if mode == "hard" {
@@ -1350,10 +1348,9 @@ pub(crate) fn op_ws_reset(shared: &Shared, req: &Value) -> io::Result<Value> {
 
     let target_ref = ws.target_ref.read().unwrap().clone();
     if let Some(ref tr) = target_ref {
-        let cur = shared.meta.get_ref(tr);
         shared.meta.set_ref_cas(
             tr,
-            cur,
+            Some(old_head),
             target_oid,
             name,
             &format!("reset_{mode}"),
@@ -1411,6 +1408,26 @@ pub(crate) fn op_ws_snap(shared: &Shared, req: &Value) -> io::Result<Value> {
     Ok(json!({ "snapshot": snap, "ms": ms(started) }))
 }
 
+fn check_attached_head(shared: &Shared, ws: &Workspace, head: Oid) -> io::Result<()> {
+    if let Some(tr) = ws.target_ref.read().unwrap().as_deref() {
+        if shared.meta.get_ref(tr) != Some(head) {
+            return Err(bad(format!("branch {tr} moved or was deleted; expected {head}. Run giv sync --mode keep and inspect your changes before retrying")));
+        }
+    }
+    Ok(())
+}
+
+// commit -a constructs an ephemeral index. Restore the exact staged blobs on any
+// pre-publication error, including a competing commit after the initial check.
+struct TemporaryIndex<'a>(&'a Workspace, Option<BTreeMap<String, StagedEntry>>);
+impl Drop for TemporaryIndex<'_> {
+    fn drop(&mut self) {
+        if let Some(index) = self.1.take() {
+            *self.0.staged.write().unwrap() = index;
+        }
+    }
+}
+
 pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
     let started = Instant::now();
     let name = req_str(req, "name")?;
@@ -1445,7 +1462,12 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
     let _tx = shared.store.begin_write_tx();
     let ctx = shared.read_ctx();
     let merge_head = read_merge_head(&ws);
+    let target_ref = ws.target_ref.read().unwrap().clone();
+    ws.check_writeback(true)?;
+    let initial_head = ws.view.read().unwrap().base;
+    check_attached_head(shared, &ws, initial_head)?;
     let staged_was_nonempty = !ws.staged.read().unwrap().is_empty();
+    let mut rollback = TemporaryIndex(&ws, None);
 
     enum CommitSource {
         MessageOnlyAmend,
@@ -1460,6 +1482,7 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
         if require_staged {
             // Match `git commit -a`: stage all tracked modified/deleted files in-memory + keep
             // already-staged new files, avoiding redundant intermediate slab/staged.json fsyncs.
+            rollback.1 = Some(ws.staged.read().unwrap().clone());
             ws.stage_paths_in_tx_opt(&ctx, false, true, &[], false)?;
             CommitSource::StagedIndex
         } else {
@@ -1640,7 +1663,6 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
         author,
         created_at: ts,
     });
-    shared.meta.commit_snapshot_and_change(pending_snap, change)?;
 
     // Track any newly-added staged files that were deleted in worktree BEFORE commit (`AD` status),
     // so after `set_base` moves lower to `tree_oid` we place whiteouts and preserve their deleted state.
@@ -1660,57 +1682,52 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
         Vec::new()
     };
 
-    *ws.change_id.write().unwrap() = Some(change_id.clone());
-    // Clear committed entries from staged map while keeping untouched staged entries for explicit-path commits.
-    if clear_all_staged {
-        ws.staged.write().unwrap().clear();
-        if staged_was_nonempty {
+    ws.check_writeback(true)?;
+    shared.meta.commit_snapshot_and_change(
+        pending_snap,
+        change,
+        target_ref.as_deref().map(|tr| (tr, base_commit)),
+        amend,
+    )?;
+    rollback.1 = None;
+    // Publication is durable at this point. If workspace installation fails,
+    // identify the accepted commit so a caller can reconcile without replay.
+    let install = || -> io::Result<()> {
+        *ws.change_id.write().unwrap() = Some(change_id.clone());
+        // Clear committed entries from staged map while keeping untouched staged entries for explicit-path commits.
+        if clear_all_staged {
+            ws.staged.write().unwrap().clear();
+            if staged_was_nonempty {
+                ws.save_staged()?;
+            }
+        } else if let Some(ref pf) = committed_explicit {
+            let mut staged = ws.staged.write().unwrap();
+            for p in &changed_paths {
+                staged.remove(p);
+            }
+            for p in pf {
+                staged.remove(p.trim_matches('/'));
+            }
+            drop(staged);
             ws.save_staged()?;
         }
-    } else if let Some(ref pf) = committed_explicit {
-        let mut staged = ws.staged.write().unwrap();
-        for p in &changed_paths {
-            staged.remove(p);
-        }
-        for p in pf {
-            staged.remove(p.trim_matches('/'));
-        }
-        drop(staged);
-        ws.save_staged()?;
-    }
-    clear_merge_head(&ws);
-    clear_cherry_pick_head(&ws);
+        clear_merge_head(&ws);
+        clear_cherry_pick_head(&ws);
 
-    // Advance workspace base with `redo = true` in Keep mode:
-    // - Upper files matching `tree_oid` drop cleanly (zero stale upper!).
-    // - Upper files edited AFTER `git add` (differing from `tree_oid`) stay intact as unstaged edits!
-    let _ = setbase::set_base(shared, &ws, commit_oid, tree_oid, SyncMode::Keep, true)?;
-    if !ad_deleted_paths.is_empty() {
-        let del_ops: Vec<OverlayOp> = ad_deleted_paths
-            .into_iter()
-            .map(|path| OverlayOp::Delete { path })
-            .collect();
-        setbase::apply_overlay_ops(shared, &ws, &del_ops)?;
-    }
+        let _ = setbase::set_base(shared, &ws, commit_oid, tree_oid, SyncMode::Keep, true)?;
+        if !ad_deleted_paths.is_empty() {
+            let del_ops: Vec<OverlayOp> = ad_deleted_paths
+                .into_iter()
+                .map(|path| OverlayOp::Delete { path })
+                .collect();
+            setbase::apply_overlay_ops(shared, &ws, &del_ops)?;
+        }
 
-    // If workspace is attached to a named branch (`target_ref`), advance that branch ref atomically.
-    let target_ref = ws.target_ref.read().unwrap().clone();
-    if let Some(ref tr) = target_ref {
-        let cur_ref = shared.meta.get_ref(tr);
-        let expected = if cur_ref == Some(base_commit) {
-            Some(base_commit)
-        } else {
-            cur_ref
-        };
-        shared.meta.set_ref_cas(
-            tr,
-            expected,
-            commit_oid,
-            name,
-            if amend { "amend" } else { "commit" },
-            json!({ "change_id": change_id, "workspace": name }),
-        )?;
-    }
+        Ok(())
+    };
+    install().map_err(|e| io::Error::new(e.kind(), format!(
+        "published commit {commit_oid} (change {change_id}), but workspace installation failed: {e}. Inspect the commit before retrying"
+    )))?;
 
     Ok(json!({
         "change_id": change_id,
@@ -1733,6 +1750,7 @@ pub(crate) fn op_ws_stage(shared: &Shared, req: &Value) -> io::Result<Value> {
     let rm_cached = flag(req, "rm_cached");
     let paths = str_list(req, "paths").unwrap_or_default();
     let ws = find_ws(shared, name)?;
+    let _commit_guard = ws.commit_lock.lock().unwrap();
     if ws.readonly {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
     }
@@ -1752,11 +1770,13 @@ pub(crate) fn op_ws_unstage(shared: &Shared, req: &Value) -> io::Result<Value> {
     let all = flag(req, "all");
     let paths = str_list(req, "paths").unwrap_or_default();
     let ws = find_ws(shared, name)?;
+    let _commit_guard = ws.commit_lock.lock().unwrap();
     if ws.readonly {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
     }
     {
-        let mut staged = ws.staged.write().unwrap();
+        let mut index = ws.staged.write().unwrap();
+        let mut staged = index.clone();
         if all || paths.is_empty() {
             staged.clear();
         } else {
@@ -1767,8 +1787,9 @@ pub(crate) fn op_ws_unstage(shared: &Shared, req: &Value) -> io::Result<Value> {
                 })
             });
         }
+        ws.persist_index(&staged)?;
+        *index = staged;
     }
-    ws.save_staged()?;
     let remaining: Vec<String> = ws.staged.read().unwrap().keys().cloned().collect();
     Ok(json!({ "staged": remaining }))
 }
@@ -2052,6 +2073,7 @@ pub(crate) fn op_ws_merge(shared: &Shared, req: &Value) -> io::Result<Value> {
         let v = ws.view.read().unwrap();
         (v.base, v.root)
     };
+    check_attached_head(shared, &ws, head_oid)?;
     let theirs_oid = resolve_rev_spec(shared, Some(name), rev)?;
     let theirs_tree = shared.store.commit_tree(&theirs_oid)?;
 
@@ -2070,10 +2092,9 @@ pub(crate) fn op_ws_merge(shared: &Shared, req: &Value) -> io::Result<Value> {
         let _ = setbase::set_base(shared, &ws, theirs_oid, theirs_tree, SyncMode::Keep, false)?;
         let target_ref = ws.target_ref.read().unwrap().clone();
         if let Some(ref tr) = target_ref {
-            let cur = shared.meta.get_ref(tr);
             shared.meta.set_ref_cas(
                 tr,
-                cur,
+                Some(head_oid),
                 theirs_oid,
                 name,
                 "merge_ff",
@@ -2179,10 +2200,9 @@ pub(crate) fn op_ws_merge(shared: &Shared, req: &Value) -> io::Result<Value> {
         let _ = setbase::set_base(shared, &ws, merge_oid, res.tree_oid, SyncMode::Keep, false)?;
         let target_ref = ws.target_ref.read().unwrap().clone();
         if let Some(ref tr) = target_ref {
-            let cur = shared.meta.get_ref(tr);
             shared.meta.set_ref_cas(
                 tr,
-                cur,
+                Some(head_oid),
                 merge_oid,
                 name,
                 "merge",
@@ -2370,6 +2390,7 @@ pub(crate) fn op_ws_cherry_pick(shared: &Shared, req: &Value) -> io::Result<Valu
         let v = ws.view.read().unwrap();
         (v.base, v.root)
     };
+    check_attached_head(shared, &ws, head_oid)?;
 
     let _tx = shared.store.begin_write_tx();
     let merge_opts = merge::MergeOptions::for_commit_replay(
@@ -2450,10 +2471,9 @@ pub(crate) fn op_ws_cherry_pick(shared: &Shared, req: &Value) -> io::Result<Valu
         let _ = setbase::set_base(shared, &ws, new_oid, res.tree_oid, SyncMode::Keep, false)?;
         let target_ref = ws.target_ref.read().unwrap().clone();
         if let Some(ref tr) = target_ref {
-            let cur = shared.meta.get_ref(tr);
             shared.meta.set_ref_cas(
                 tr,
-                cur,
+                Some(head_oid),
                 new_oid,
                 name,
                 "cherry_pick",
@@ -3070,6 +3090,11 @@ fn advance_rebase(
     }
 
     // All commits replayed cleanly: finalize workspace base and attached branch ref.
+    if let Some(tr) = &state.orig_ref {
+        if shared.meta.get_ref(tr) != Some(state.orig_head) {
+            return Err(bad(format!("branch {tr} moved during rebase; abort and retry")));
+        }
+    }
     shared.store.sync_slab()?;
     let _ = setbase::set_base(
         shared,
@@ -3089,10 +3114,9 @@ fn advance_rebase(
     if let Some(ref tr) = state.orig_ref {
         *ws.target_ref.write().unwrap() = Some(tr.clone());
         ws.save(&ws.view.read().unwrap())?;
-        let cur = shared.meta.get_ref(tr);
         shared.meta.set_ref_cas(
             tr,
-            cur,
+            Some(state.orig_head),
             state.current_base,
             &ws.name,
             "rebase",
@@ -3271,6 +3295,7 @@ pub(crate) fn op_ws_rebase(shared: &Shared, req: &Value) -> io::Result<Value> {
                 let v = ws.view.read().unwrap();
                 (v.base, v.root)
             };
+            check_attached_head(shared, &ws, head_oid)?;
             let onto_oid = resolve_rev_spec(shared, Some(name), onto_spec)?;
             let onto_tree = shared.store.commit_tree(&onto_oid)?;
             let upstream_oid = resolve_rev_spec(shared, Some(name), upstream_spec)?;
@@ -3291,10 +3316,9 @@ pub(crate) fn op_ws_rebase(shared: &Shared, req: &Value) -> io::Result<Value> {
             if upstream_oid == onto_oid && merge::is_ancestor(&shared.store, &head_oid, &onto_oid)? {
                 let _ = setbase::set_base(shared, &ws, onto_oid, onto_tree, SyncMode::Keep, false)?;
                 if let Some(ref tr) = target_ref {
-                    let cur = shared.meta.get_ref(tr);
                     shared.meta.set_ref_cas(
                         tr,
-                        cur,
+                        Some(head_oid),
                         onto_oid,
                         name,
                         "rebase_ff",
@@ -3384,6 +3408,7 @@ pub(crate) fn op_ws_revert(shared: &Shared, req: &Value) -> io::Result<Value> {
         let v = ws.view.read().unwrap();
         (v.base, v.root)
     };
+    check_attached_head(shared, &ws, head_oid)?;
 
     let _tx = shared.store.begin_write_tx();
     let merge_opts = merge::MergeOptions::for_commit_replay(
@@ -3474,10 +3499,9 @@ pub(crate) fn op_ws_revert(shared: &Shared, req: &Value) -> io::Result<Value> {
         let _ = setbase::set_base(shared, &ws, new_oid, res.tree_oid, SyncMode::Keep, false)?;
         let target_ref = ws.target_ref.read().unwrap().clone();
         if let Some(ref tr) = target_ref {
-            let cur = shared.meta.get_ref(tr);
             shared.meta.set_ref_cas(
                 tr,
-                cur,
+                Some(head_oid),
                 new_oid,
                 name,
                 "revert",

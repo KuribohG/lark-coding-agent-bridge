@@ -37,7 +37,12 @@ pub fn qualify(prefix: &str, input: &str) -> String {
             _ => parts.push(part),
         }
     }
-    format!("{magic}{}", parts.join("/"))
+    let slash = if !parts.is_empty() && input.ends_with('/') {
+        "/"
+    } else {
+        ""
+    };
+    format!("{magic}{}{slash}", parts.join("/"))
 }
 
 struct Pattern<'a> {
@@ -50,15 +55,22 @@ struct Pattern<'a> {
 impl Pattern<'_> {
     fn matches(&self, path: &str) -> bool {
         let p = self.text;
+        if let Some(dir) = p.strip_suffix('/') {
+            if path == dir || (self.mode.contains(Mode::IGNORE_CASE) && path.eq_ignore_ascii_case(dir)) {
+                return false;
+            }
+            return Pattern { text: dir, ..*self }.matches(path);
+        }
         if p.is_empty() || p == "." || path == p || path.strip_prefix(p).is_some_and(|s| s.starts_with('/')) {
             return true;
         }
-        if self.literal {
-            return self.mode.contains(Mode::IGNORE_CASE)
-                && path.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p))
-                && (path.len() == p.len() || path.as_bytes()[p.len()] == b'/');
+        if self.mode.contains(Mode::IGNORE_CASE)
+            && path.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p))
+            && (path.len() == p.len() || path.as_bytes()[p.len()] == b'/')
+        {
+            return true;
         }
-        wild(p, path, self.mode)
+        !self.literal && wild(p, path, self.mode)
     }
 }
 
@@ -116,7 +128,6 @@ impl<'a> Paths<'a> {
             } else if s.starts_with(':') {
                 return Err(io::Error::other(format!("unsupported pathspec {s}")));
             }
-            p.text = p.text.trim_end_matches('/');
             patterns.push(p);
         }
         Ok(Self(patterns))
@@ -153,6 +164,8 @@ mod tests {
     fn read_filters() {
         for (spec, path, yes) in [
             ("*.py", "src/a.py", true),
+            (":(icase)SRC/", "src/a.py", true),
+            ("src/a.py/", "src/a.py", false),
             (":(glob)*.py", "src/a.py", false),
             (":(glob)src/**/*.py", "src/a.py", true),
             (":(literal)*.py", "a.py", false),

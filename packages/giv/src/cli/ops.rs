@@ -1043,7 +1043,7 @@ pub(crate) fn cmd_sync(args: &[String]) {
     let ctx = discover_ctx(args);
     let ws = ctx.ws.clone().unwrap_or_else(|| die("workspace not detected"));
     let pos = positional(args, &["--control", "--ws", "--token", "--mode"]);
-    let target = pos.first().map(String::as_str).unwrap_or("main");
+    let target = pos.first().map(String::as_str);
     let mode = get_opt(args, "--mode").unwrap_or("keep");
     let resp = rpc_call_ctx(
         &ctx,
@@ -1051,6 +1051,9 @@ pub(crate) fn cmd_sync(args: &[String]) {
     )
     .unwrap_or_else(|e| die(e));
     println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+    if resp["synced"].as_bool() != Some(true) {
+        std::process::exit(1);
+    }
 }
 
 pub(crate) fn cmd_land(args: &[String]) {

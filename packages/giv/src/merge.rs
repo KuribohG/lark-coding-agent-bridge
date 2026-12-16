@@ -2464,10 +2464,24 @@ pub fn unified_diff_with_modes(
     new_mode: Option<u32>,
     context: usize,
 ) -> String {
-    let old_b = old_bytes.unwrap_or(b"");
-    let new_b = new_bytes.unwrap_or(b"");
-    let mut out = String::new();
-    out.push_str(&format!("diff --git a/{path} b/{path}\n"));
+    git_patch(path, old_bytes, new_bytes, old_mode, new_mode, context, None, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn git_patch(
+    path: &str,
+    old_bytes: Option<&[u8]>,
+    new_bytes: Option<&[u8]>,
+    old_mode: Option<u32>,
+    new_mode: Option<u32>,
+    context: usize,
+    rename: Option<&DetectedRename>,
+    full_index: bool,
+) -> String {
+    let old_b = old_bytes.unwrap_or_default();
+    let new_b = new_bytes.unwrap_or_default();
+    let old_path = rename.map_or(path, |r| &r.old_path);
+    let mut out = format!("diff --git a/{old_path} b/{path}\n");
     let mode_changed = old_mode.is_some() && new_mode.is_some() && old_mode != new_mode;
     if old_bytes.is_none() {
         out.push_str(&format!("new file mode {:06o}\n", new_mode.unwrap_or(0o100644)));
@@ -2477,31 +2491,41 @@ pub fn unified_diff_with_modes(
         out.push_str(&format!("old mode {:06o}\n", old_mode.unwrap()));
         out.push_str(&format!("new mode {:06o}\n", new_mode.unwrap()));
     }
+    if let Some(r) = rename {
+        out.push_str(&format!(
+            "similarity index {}%\nrename from {old_path}\nrename to {path}\n",
+            r.score
+        ));
+    }
+    if old_bytes == new_bytes {
+        return if mode_changed || rename.is_some() {
+            out
+        } else {
+            String::new()
+        };
+    }
+    let index = |data: Option<&[u8]>| {
+        data.map(|bytes| Oid::hash_git_object(crate::oid::ObjKind::Blob, bytes))
+            .unwrap_or_default()
+            .short(if full_index { 40 } else { 7 })
+    };
+    out.push_str(&format!("index {}..{}", index(old_bytes), index(new_bytes)));
+    if old_bytes.is_some() && new_bytes.is_some() && !mode_changed {
+        out.push_str(&format!(" {:06o}", old_mode.unwrap_or(0o100644)));
+    }
+    out.push('\n');
+    let old_label = old_bytes.map_or_else(|| "/dev/null".into(), |_| format!("a/{old_path}"));
+    let new_label = new_bytes.map_or_else(|| "/dev/null".into(), |_| format!("b/{path}"));
     if is_binary(old_b) || is_binary(new_b) {
-        out.push_str(&format!("Binary files a/{path} and b/{path} differ\n"));
+        out.push_str(&format!("Binary files {old_label} and {new_label} differ\n"));
         return out;
     }
     let a = split_lines(old_b);
     let b = split_lines(new_b);
     let hunks = diff_hunks(&a, &b);
     if hunks.is_empty() {
-        // Still emit header for newly created, deleted, or mode-changed files.
-        return if old_bytes.is_none() || new_bytes.is_none() || mode_changed {
-            out
-        } else {
-            String::new()
-        };
+        return out;
     }
-    let old_label = if old_bytes.is_none() {
-        "/dev/null".to_string()
-    } else {
-        format!("a/{path}")
-    };
-    let new_label = if new_bytes.is_none() {
-        "/dev/null".to_string()
-    } else {
-        format!("b/{path}")
-    };
     out.push_str(&format!("--- {old_label}\n+++ {new_label}\n"));
 
     // Group nearby edit hunks within `2 * context`.
@@ -2579,8 +2603,17 @@ pub fn unified_diff_with_modes(
 
         let a_disp_start = if a_count == 0 { a_ctx_start } else { a_ctx_start + 1 };
         let b_disp_start = if b_count == 0 { b_ctx_start } else { b_ctx_start + 1 };
+        let range = |start: usize, n| {
+            if n == 1 {
+                start.to_string()
+            } else {
+                format!("{start},{n}")
+            }
+        };
         out.push_str(&format!(
-            "@@ -{a_disp_start},{a_count} +{b_disp_start},{b_count} @@\n{body}"
+            "@@ -{} +{} @@\n{body}",
+            range(a_disp_start, a_count),
+            range(b_disp_start, b_count)
         ));
     }
     out
@@ -2763,16 +2796,15 @@ fn resolve_merge_base_tree_rec(store: &ObjectStore, a: &Oid, b: &Oid, depth: usi
 
 /// Walks commits reachable from `tip`, stopping before any commit reachable from `stop` (if any),
 /// in committer-timestamp descending order without walking the entire `stop` history upfront.
-pub fn rev_walk(
-    store: &ObjectStore,
-    tip: &Oid,
-    stop: Option<&Oid>,
-    limit: usize,
-) -> io::Result<Vec<Oid>> {
+pub fn rev_walk(store: &ObjectStore, tip: &Oid, stop: Option<&Oid>, limit: usize) -> io::Result<Vec<Oid>> {
+    rev_walk_many(store, &[*tip], stop, limit)
+}
+
+pub fn rev_walk_many(store: &ObjectStore, tips: &[Oid], stop: Option<&Oid>, limit: usize) -> io::Result<Vec<Oid>> {
     const INTERESTING: u8 = 1;
     const UNINTERESTING: u8 = 2;
 
-    if limit == 0 || stop == Some(tip) {
+    if limit == 0 || tips.is_empty() {
         return Ok(Vec::new());
     }
 
@@ -2782,11 +2814,18 @@ pub fn rev_walk(
     let mut emitted: HashSet<Oid> = HashSet::new();
     let mut out: Vec<Oid> = Vec::new();
 
-    let tip_ts = commit_obj_timestamp(&store.read_commit(tip)?);
-    flags.insert(*tip, INTERESTING);
-    timestamps.insert(*tip, tip_ts);
-    heap.push((tip_ts, *tip));
-    let mut interesting_queued = 1usize;
+    for tip in tips {
+        if stop == Some(tip) || flags.insert(*tip, INTERESTING).is_some() {
+            continue;
+        }
+        let ts = commit_obj_timestamp(&store.read_commit(tip)?);
+        timestamps.insert(*tip, ts);
+        heap.push((ts, *tip));
+    }
+    let mut interesting_queued = heap.len();
+    if interesting_queued == 0 {
+        return Ok(out);
+    }
 
     if let Some(s) = stop {
         let stop_ts = commit_obj_timestamp(&store.read_commit(s)?);

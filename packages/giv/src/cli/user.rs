@@ -655,7 +655,7 @@ pub(crate) fn cmd_branch(args: &[String]) {
         };
         rpc_call_ctx(
             &ctx,
-            json!({ "op": "ref_rename", "old_name": old_ref, "new_name": new_ref, "force": rename_force }),
+            json!({ "op": "ref_rename", "old": old_ref, "new": new_ref, "force": rename_force }),
         )
         .unwrap_or_else(|e| die(e));
         println!("renamed branch to {new_name}");
@@ -710,7 +710,8 @@ pub(crate) fn cmd_branch(args: &[String]) {
         } else {
             format!("refs/heads/{name}")
         };
-        rpc_call_ctx(&ctx, json!({ "op": "ref_set", "name": full, "oid": oid }))
+        let op = if has_flag(args, "-f") || has_flag(args, "--force") { "ref_set" } else { "ref_create" };
+        rpc_call_ctx(&ctx, json!({ "op": op, "name": full, "oid": oid }))
             .unwrap_or_else(|e| die(e));
         println!("created branch {name} at {}", &oid[..oid.len().min(10)]);
         return;
@@ -774,7 +775,8 @@ pub(crate) fn cmd_switch(args: &[String]) {
         )
         .unwrap_or_else(|e| die(e));
         let oid = resolved["oid"].as_str().unwrap_or("");
-        rpc_call_ctx(&ctx, json!({ "op": "ref_set", "name": full, "oid": oid }))
+        let op = if force_create { "ref_set" } else { "ref_create" };
+        rpc_call_ctx(&ctx, json!({ "op": op, "name": full, "oid": oid }))
             .unwrap_or_else(|e| die(e));
         let resp = rpc_call_ctx(
             &ctx,
@@ -788,6 +790,9 @@ pub(crate) fn cmd_switch(args: &[String]) {
         )
         .unwrap_or_else(|e| die(e));
         println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+        if resp["synced"].as_bool() != Some(true) {
+            std::process::exit(1);
+        }
         return;
     }
 

@@ -398,7 +398,10 @@ pub(super) fn handle_switch(marker: &WorkspaceMarker, args: &[String]) -> i32 {
                 return 128;
             }
         };
-        if let Err(e) = call(marker, json!({ "op": "ref_set", "name": full_ref, "oid": oid })) {
+        if let Err(e) = call(
+            marker,
+            json!({ "op": if force_create { "ref_set" } else { "ref_create" }, "name": full_ref, "oid": oid }),
+        ) {
             eprintln!("fatal: {e}");
             return 128;
         }
@@ -807,7 +810,10 @@ pub(super) fn handle_branch_write(marker: &WorkspaceMarker, args: &[String]) -> 
     } else {
         format!("refs/heads/{name}")
     };
-    if let Err(e) = call(marker, json!({ "op": "ref_set", "name": full, "oid": oid })) {
+    if let Err(e) = call(
+        marker,
+        json!({ "op": if force { "ref_set" } else { "ref_create" }, "name": full, "oid": oid }),
+    ) {
         eprintln!("fatal: {e}");
         return 128;
     }

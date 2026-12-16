@@ -32,7 +32,7 @@ fn tree(store: &ObjectStore, id: Oid) -> io::Result<Oid> {
     }
 }
 
-fn batch(marker: &WorkspaceMarker, data: bool, format: &str, buffered: bool) -> io::Result<()> {
+fn batch(marker: &WorkspaceMarker, prefix: &str, data: bool, format: &str, buffered: bool) -> io::Result<()> {
     let mut rest = format;
     while let Some((_, tail)) = rest.split_once('%') {
         rest = if let Some(t) = tail.strip_prefix('%') {
@@ -48,21 +48,28 @@ fn batch(marker: &WorkspaceMarker, data: bool, format: &str, buffered: bool) -> 
         };
     }
     let store = open_marker_store(marker).map_err(io::Error::other)?;
-    let mut last_tree: Option<(String, Oid)> = None;
+    let mut last_tree: Option<(Oid, Oid)> = None;
     let mut out = io::BufWriter::new(io::stdout().lock());
     for line in io::stdin().lock().lines() {
-        let spec = line?;
+        let input = line?;
+        let spec = super::read::object_spec(prefix, &input);
         let mut lookup = || -> io::Result<Option<Oid>> {
             if let Some((rev, path)) = spec.split_once(':') {
                 let rev = if rev.is_empty() { "HEAD" } else { rev };
-                if last_tree.as_ref().is_none_or(|(r, _)| r != rev) {
-                    last_tree = Some((rev.into(), tree(&store, resolve(marker, rev)?)?));
+                // Only object identities are immutable across requests. A
+                // long-lived client may observe a new HEAD on the next line.
+                let id = Oid::from_hex(rev).or_else(|_| resolve(marker, rev))?;
+                if last_tree.is_none_or(|(r, _)| r != id) {
+                    last_tree = Some((id, tree(&store, id)?));
                 }
                 let root = last_tree.as_ref().unwrap().1;
                 return if path.is_empty() {
                     Ok(Some(root))
                 } else {
-                    Ok(store.lookup_path(&root, path.as_bytes())?.map(|e| e.oid))
+                    Ok(store
+                        .lookup_path(&root, path.trim_end_matches('/').as_bytes())?
+                        .filter(|e| !path.ends_with('/') || e.kind == EntryKind::Dir)
+                        .map(|e| e.oid))
                 };
             }
             if let Ok(oid) = Oid::from_hex(&spec) {
@@ -70,7 +77,14 @@ fn batch(marker: &WorkspaceMarker, data: bool, format: &str, buffered: bool) -> 
             }
             resolve(marker, &spec).map(Some)
         };
-        let result = lookup().and_then(|oid| oid.map(|o| store.object_header(&o).map(|h| (o, h))).transpose());
+        let mut request = || lookup().and_then(|oid| oid.map(|o| store.object_header(&o).map(|h| (o, h))).transpose());
+        let result = match request() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                store.refresh()?;
+                request()
+            }
+            result => result,
+        };
         match result {
             Ok(Some((oid, (kind, size)))) => {
                 let mut fmt = format;
@@ -101,7 +115,7 @@ fn batch(marker: &WorkspaceMarker, data: bool, format: &str, buffered: bool) -> 
                 }
             }
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => writeln!(out, "{spec} missing")?,
+            _ => writeln!(out, "{input} missing")?,
         }
         if !buffered {
             out.flush()?;
@@ -110,7 +124,7 @@ fn batch(marker: &WorkspaceMarker, data: bool, format: &str, buffered: bool) -> 
     out.flush()
 }
 
-pub(super) fn cat_batch(marker: &WorkspaceMarker, args: &[String]) -> io::Result<()> {
+pub(super) fn cat_batch(marker: &WorkspaceMarker, prefix: &str, args: &[String]) -> io::Result<()> {
     let mut mode = None;
     let mut buffered = false;
     let mut format = "%(objectname) %(objecttype) %(objectsize)";
@@ -134,6 +148,7 @@ pub(super) fn cat_batch(marker: &WorkspaceMarker, args: &[String]) -> io::Result
     }
     batch(
         marker,
+        prefix,
         mode.ok_or_else(|| io::Error::other("missing batch mode"))?,
         format,
         buffered,
@@ -255,7 +270,7 @@ pub(super) fn ls_tree(marker: &WorkspaceMarker, prefix: &str, args: &[String]) -
         if path.starts_with(':') {
             return Err(io::Error::other("unsupported ls-tree pathspec magic"));
         }
-        if slash && !path.is_empty() {
+        if slash && !path.is_empty() && !path.ends_with('/') {
             path.push('/');
         }
     }

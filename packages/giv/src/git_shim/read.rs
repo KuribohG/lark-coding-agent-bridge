@@ -16,6 +16,21 @@ fn unsupported(arg: &str) -> i32 {
     2
 }
 
+// Git only interprets a tree path relative to the caller if it starts with ./ or ../.
+pub(super) fn object_spec(prefix: &str, spec: &str) -> String {
+    match spec.split_once(':') {
+        Some((rev, path)) if path.starts_with("./") || path.starts_with("../") => {
+            format!("{rev}:{}", qualify(prefix, path))
+        }
+        _ => spec.to_owned(),
+    }
+}
+
+fn worktree_path_exists(marker: &WorkspaceMarker, prefix: &str, path: &str) -> bool {
+    let dir = Path::new(&marker.mount).join(&marker.workspace).join(prefix);
+    fs::symlink_metadata(dir.join(path)).is_ok()
+}
+
 pub(super) fn handle_rev_parse(
     ws_root: &Path,
     rel_prefix: &str,
@@ -71,7 +86,14 @@ pub(super) fn handle_rev_parse(
         }
     }
 
+    if verify && revs.len() != 1 {
+        if !quiet {
+            eprintln!("fatal: Needed a single revision");
+        }
+        return if quiet { 1 } else { 128 };
+    }
     for rev in revs {
+        let rev = object_spec(rel_prefix, &rev);
         match call(
             marker,
             json!({ "op": if rev.contains(':') { "cat_file" } else { "resolve_rev" }, "workspace": marker.workspace, "rev": rev, "spec":rev }),
@@ -96,7 +118,7 @@ pub(super) fn handle_rev_parse(
                 if !quiet {
                     eprintln!("fatal: ambiguous argument '{rev}': {e}");
                 }
-                return if verify { 1 } else { 128 };
+                return if quiet { 1 } else { 128 };
             }
         }
     }
@@ -399,6 +421,33 @@ pub(super) fn handle_status(marker: &WorkspaceMarker, rel_prefix: &str, args: &[
     0
 }
 
+fn write_diff(out: &mut dyn Write, resp: &Value, mode: &str, nul: bool) -> io::Result<()> {
+    if nul && matches!(mode, "name_only" | "name_status") {
+        for e in resp["entries"]
+            .as_array()
+            .ok_or_else(|| io::Error::other("missing diff entries"))?
+        {
+            if mode == "name_status" {
+                write!(out, "{}\0", e["status"].as_str().unwrap_or("M"))?;
+                if let Some(old) = e["old_path"].as_str() {
+                    write!(out, "{old}\0")?;
+                }
+            }
+            write!(
+                out,
+                "{}\0",
+                e["path"].as_str().ok_or_else(|| io::Error::other("missing path"))?
+            )?;
+        }
+        Ok(())
+    } else {
+        let text = resp["text"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("missing diff output"))?;
+        out.write_all(text.as_bytes())
+    }
+}
+
 pub(super) fn handle_diff(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i32 {
     let mut mode = "patch";
     let mut nul = false;
@@ -406,7 +455,7 @@ pub(super) fn handle_diff(marker: &WorkspaceMarker, rel_prefix: &str, args: &[St
     let mut exit_code = false;
     let mut cached = false;
     let mut filter = None;
-    let mut renames = false;
+    let mut renames = true;
     let mut context = 3usize;
     let mut revs = Vec::new();
     let mut paths = Vec::new();
@@ -473,6 +522,7 @@ pub(super) fn handle_diff(marker: &WorkspaceMarker, rel_prefix: &str, args: &[St
                 };
                 context = n;
             }
+            "--full-index" if mode == "patch" => mode = "patch_full",
             "--no-ext-diff" | "--color=never" | "--no-color" | "--patch" | "-p" => {}
             _ if a.starts_with('-') => return unsupported(a),
             tok => {
@@ -491,7 +541,8 @@ pub(super) fn handle_diff(marker: &WorkspaceMarker, rel_prefix: &str, args: &[St
                     .is_ok()
                     {
                         revs.push(tok.to_string());
-                    } else if args[i + 1..].iter().any(|a| a == "--") {
+                    } else if args[i + 1..].iter().any(|a| a == "--") || !worktree_path_exists(marker, rel_prefix, tok)
+                    {
                         eprintln!("fatal: unknown revision {tok}");
                         return 128;
                     } else {
@@ -530,6 +581,9 @@ pub(super) fn handle_diff(marker: &WorkspaceMarker, rel_prefix: &str, args: &[St
         }
     }
 
+    if args.iter().take_while(|s| *s != "--").any(|s| s == "--check") {
+        mode = "check";
+    }
     if mode == "check" && exit_code {
         return unsupported("--check with --exit-code or --quiet");
     }
@@ -560,27 +614,8 @@ pub(super) fn handle_diff(marker: &WorkspaceMarker, rel_prefix: &str, args: &[St
     };
 
     let changed = resp["changed"].as_bool().unwrap_or(false);
-    if !quiet {
-        let mut out = io::stdout().lock();
-        if nul && (mode == "name_only" || mode == "name_status") {
-            if let Some(arr) = resp["entries"].as_array() {
-                for e in arr {
-                    let p = e["path"].as_str().unwrap_or("");
-                    if mode == "name_status" {
-                        let s = e["status"].as_str().unwrap_or("M");
-                        let _ = write!(out, "{s}\0");
-                        if let Some(old) = e["old_path"].as_str() {
-                            let _ = write!(out, "{old}\0");
-                        }
-                        let _ = write!(out, "{p}\0");
-                    } else {
-                        let _ = write!(out, "{p}\0");
-                    }
-                }
-            }
-        } else if let Some(txt) = resp["text"].as_str() {
-            let _ = write!(out, "{txt}");
-        }
+    if !quiet && write_diff(&mut io::stdout().lock(), &resp, mode, nul).is_err() {
+        return 1;
     }
     if mode == "check" && resp["text"].as_str().is_some_and(|s| !s.is_empty()) {
         return 2;
@@ -590,6 +625,16 @@ pub(super) fn handle_diff(marker: &WorkspaceMarker, rel_prefix: &str, args: &[St
     } else {
         0
     }
+}
+
+fn relative_name(prefix: &str, path: &str) -> String {
+    let mut dirs = prefix.split('/').filter(|p| !p.is_empty()).peekable();
+    let mut parts = path.split('/').peekable();
+    while dirs.peek().is_some() && dirs.peek() == parts.peek() {
+        dirs.next();
+        parts.next();
+    }
+    format!("{}{}", "../".repeat(dirs.count()), parts.collect::<Vec<_>>().join("/"))
 }
 
 pub(super) fn handle_ls_files(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i32 {
@@ -683,9 +728,9 @@ pub(super) fn handle_ls_files(marker: &WorkspaceMarker, rel_prefix: &str, args: 
                 let _ = write!(out, "{info}\t");
             }
             let disp = if !full_name && !rel_prefix.is_empty() {
-                p.strip_prefix(&format!("{rel_prefix}/")).unwrap_or(p)
+                relative_name(rel_prefix, p)
             } else {
-                p
+                p.to_string()
             };
             if nul {
                 let _ = write!(out, "{disp}\0");
@@ -768,6 +813,7 @@ pub(super) fn handle_log(marker: &WorkspaceMarker, rel_prefix: &str, args: &[Str
     let mut skip = 0u64;
     let mut oneline = false;
     let mut format: Option<String> = None;
+    let mut renames = true;
     let mut diff_filter: Option<String> = None;
     let mut name_only = false;
     let mut name_status = false;
@@ -802,7 +848,9 @@ pub(super) fn handle_log(marker: &WorkspaceMarker, rel_prefix: &str, args: &[Str
         match a {
             "--" => after_dd = true,
             "--oneline" => oneline = true,
-            "--no-decorate" | "--no-color" | "--no-patch" | "-s" | "--date=raw" | "--no-renames" => (),
+            "--no-decorate" | "--no-color" | "--no-patch" | "-s" | "--date=raw" => (),
+            "--no-renames" => renames = false,
+            "-M" | "--find-renames" => renames = true,
             "--name-only" => name_only = true,
             "--name-status" => name_status = true,
             "--follow" => follow = true,
@@ -960,7 +1008,7 @@ pub(super) fn handle_log(marker: &WorkspaceMarker, rel_prefix: &str, args: &[Str
                     .is_ok()
                 {
                     rev = tok.to_string();
-                } else if args[i + 1..].iter().any(|a| a == "--") {
+                } else if args[i + 1..].iter().any(|a| a == "--") || !worktree_path_exists(marker, rel_prefix, tok) {
                     eprintln!("fatal: unknown revision {tok}");
                     return 128;
                 } else {
@@ -974,10 +1022,17 @@ pub(super) fn handle_log(marker: &WorkspaceMarker, rel_prefix: &str, args: &[Str
         i += 1;
     }
 
+    if diff_filter
+        .as_deref()
+        .is_some_and(|f| f.chars().any(|c| !"ACDMRTUXBacdmrtuxb".contains(c)))
+    {
+        eprintln!("error: invalid --diff-filter");
+        return 129;
+    }
     let resp = match call(
         marker,
         json!({
-            "op": "log", "git_paths": true,
+            "op": "log", "git_paths": true, "renames": renames,
             "workspace": marker.workspace,
             "rev": rev,
             "stop": stop,
@@ -1033,6 +1088,14 @@ pub(super) fn handle_log(marker: &WorkspaceMarker, rel_prefix: &str, args: &[Str
                 if let Some(files) = c["files"].as_array() {
                     for f in files {
                         if name_status {
+                            if let Some(old) = f["old_path"].as_str() {
+                                println!(
+                                    "{}\t{old}\t{}",
+                                    f["status"].as_str().unwrap_or("R"),
+                                    f["path"].as_str().unwrap_or("")
+                                );
+                                continue;
+                            }
                             println!(
                                 "{}\t{}",
                                 f["status"].as_str().unwrap_or("M"),
@@ -1182,7 +1245,7 @@ fn format_commit_line(fmt: &str, c: &Value) -> Option<Vec<u8>> {
     Some(out)
 }
 
-pub(super) fn handle_show(marker: &WorkspaceMarker, args: &[String]) -> i32 {
+pub(super) fn handle_show(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i32 {
     let mut format: Option<String> = None;
     let mut filter = None;
     let mut name_only = false;
@@ -1212,7 +1275,7 @@ pub(super) fn handle_show(marker: &WorkspaceMarker, args: &[String]) -> i32 {
             filter = Some(f);
         } else if a == "--date=raw" || a == "--no-color" {
         } else if !a.starts_with('-') {
-            spec = a.to_string();
+            spec = object_spec(rel_prefix, a);
         } else {
             return unsupported(a);
         }
@@ -1270,30 +1333,20 @@ pub(super) fn handle_show(marker: &WorkspaceMarker, args: &[String]) -> i32 {
         log_args.push(spec.clone());
     }
     let rc = handle_log(marker, "", &log_args);
-    if rc != 0 || no_patch || name_only || name_status || format.is_some() {
+    if rc != 0 || no_patch || name_only || name_status {
         return rc;
     }
-    let diff_mode = if stat { "stat" } else { "patch" };
-    if let Ok(v) = call(
-        marker,
-        json!({
-            "op": "diff",
-            "workspace": marker.workspace,
-            "rev_a": format!("{spec}^"),
-            "rev_b": spec,
-            "mode": diff_mode,
-        }),
-    ) {
-        if let Some(txt) = v["text"].as_str() {
-            let _ = io::stdout().write_all(txt.as_bytes());
-        }
+    let mut diff = vec!["--root".into(), "-r".into(), "-M".into(), "--no-commit-id".into(), spec];
+    diff.push(if stat { "--stat".into() } else { "--patch".into() });
+    if let Some(f) = filter {
+        diff.push(format!("--diff-filter={f}"));
     }
-    0
+    handle_diff_tree(marker, "", &diff)
 }
 
-pub(super) fn handle_cat_file(marker: &WorkspaceMarker, args: &[String]) -> i32 {
+pub(super) fn handle_cat_file(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i32 {
     if args.iter().any(|a| a.starts_with("--batch")) {
-        return match super::objects::cat_batch(marker, args) {
+        return match super::objects::cat_batch(marker, rel_prefix, args) {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("fatal: cat-file: {e}");
@@ -1304,6 +1357,7 @@ pub(super) fn handle_cat_file(marker: &WorkspaceMarker, args: &[String]) -> i32 
     let [mode, spec] = args else {
         return unsupported("cat-file requires a mode and one object");
     };
+    let spec = object_spec(rel_prefix, spec);
     let mode = mode.as_str();
     if !matches!(mode, "-e" | "-p" | "-t" | "-s" | "blob" | "tree" | "commit" | "tag") {
         return unsupported(mode);
@@ -1320,8 +1374,9 @@ pub(super) fn handle_cat_file(marker: &WorkspaceMarker, args: &[String]) -> i32 
     ) {
         Ok(v) => v,
         Err(e) => {
-            if mode != "-e" {
+            if mode != "-e" || spec.contains(':') {
                 eprintln!("fatal: {e}");
+                return 128;
             }
             return 1;
         }
@@ -1430,7 +1485,7 @@ pub(super) fn handle_rev_list(marker: &WorkspaceMarker, args: &[String]) -> i32 
     let mut count_only = false;
     let mut reverse = false;
     let mut limit = 100_000u64;
-    let mut rev = "HEAD".to_string();
+    let mut tips = Vec::new();
     let mut stop: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
@@ -1452,15 +1507,18 @@ pub(super) fn handle_rev_list(marker: &WorkspaceMarker, args: &[String]) -> i32 
             }
             _ if a.starts_with('-') || a.contains("...") => return unsupported(a),
             tok => {
+                if stop.is_some() && (tok.contains("..") || tok.starts_with('^')) {
+                    return unsupported("multiple negative revisions");
+                }
                 if let Some((s, e)) = tok.split_once("..") {
                     if !s.is_empty() {
                         stop = Some(s.to_string());
                     }
-                    rev = if e.is_empty() { "HEAD".into() } else { e.to_string() };
+                    tips.push(if e.is_empty() { "HEAD" } else { e });
                 } else if let Some(excluded) = tok.strip_prefix('^') {
                     stop = Some(excluded.to_string());
                 } else {
-                    rev = tok.to_string();
+                    tips.push(tok);
                 }
             }
         }
@@ -1472,7 +1530,8 @@ pub(super) fn handle_rev_list(marker: &WorkspaceMarker, args: &[String]) -> i32 
         json!({
             "op": "rev_list", "git_paths":true,
             "workspace": marker.workspace,
-            "rev": rev,
+            "rev": tips.first().copied().unwrap_or("HEAD"),
+            "extra_tips": tips.get(1..).unwrap_or_default(),
             "stop": stop,
             "limit": limit,
             "count_only": count_only,
@@ -1796,6 +1855,7 @@ pub(super) fn handle_for_each_ref(marker: &WorkspaceMarker, args: &[String]) -> 
 }
 
 pub(super) fn handle_tag(marker: &WorkspaceMarker, args: &[String], allow_writes: bool) -> i32 {
+    let mut force = false;
     let mut list_mode = args.is_empty();
     let mut delete_mode = false;
     let mut pos = Vec::new();
@@ -1805,7 +1865,8 @@ pub(super) fn handle_tag(marker: &WorkspaceMarker, args: &[String], allow_writes
         match a {
             "-l" | "--list" => list_mode = true,
             "-d" | "--delete" => delete_mode = true,
-            "-a" | "-s" | "-f" | "--force" => {}
+            "-f" | "--force" => force = true,
+            "-a" | "-s" => return unsupported(a),
             "-m" => {
                 i += 1;
             }
@@ -1844,7 +1905,7 @@ pub(super) fn handle_tag(marker: &WorkspaceMarker, args: &[String], allow_writes
         };
         if let Err(e) = call(
             marker,
-            json!({ "op": "ref_set", "name": format!("refs/tags/{tag}"), "oid": oid }),
+            json!({ "op": if force { "ref_set" } else { "ref_create" }, "name": format!("refs/tags/{tag}"), "oid": oid }),
         ) {
             eprintln!("fatal: {e}");
             return 128;
@@ -2258,6 +2319,7 @@ pub(super) fn handle_grep(
     let mut no_filename = false;
     let mut invert_match = false;
     let mut word_regexp = false;
+    let mut skip_binary = false;
     let mut patterns: Vec<String> = Vec::new();
     let mut pos: Vec<String> = Vec::new();
     let mut pathspecs: Vec<String> = Vec::new();
@@ -2282,7 +2344,8 @@ pub(super) fn handle_grep(
             "-F" | "--fixed-strings" => fixed = true,
             "-v" | "--invert-match" => invert_match = true,
             "-w" | "--word-regexp" => word_regexp = true,
-            "-E" | "--extended-regexp" | "-G" | "--basic-regexp" | "-I" => {}
+            "-E" | "--extended-regexp" | "-G" | "--basic-regexp" => {}
+            "-I" => skip_binary = true,
             "-h" => no_filename = true,
             "--no-color" | "--color=never" => (),
             "-e" => {
@@ -2307,7 +2370,8 @@ pub(super) fn handle_grep(
                         'v' => invert_match = true,
                         'w' => word_regexp = true,
                         'o' => only_matching = true,
-                        'E' | 'G' | 'I' => (),
+                        'E' | 'G' => (),
+                        'I' => skip_binary = true,
                         _ => return unsupported(a),
                     }
                 }
@@ -2418,13 +2482,13 @@ pub(super) fn handle_grep(
                     return 128;
                 }
             };
-            if data.iter().take(4096).any(|&b| b == 0) {
+            if skip_binary && data.iter().take(8000).any(|&b| b == 0) {
                 continue;
             }
             let display = if no_filename {
                 String::new()
             } else {
-                format!("{rev_spec}:{p}")
+                format!("{rev_spec}:{}", relative_name(rel_prefix, &p))
             };
             if grep_blob(
                 &re,
@@ -2472,7 +2536,7 @@ pub(super) fn handle_grep(
                         return 128;
                     }
                 };
-                if data.iter().take(4096).any(|&b| b == 0) {
+                if skip_binary && data.iter().take(8000).any(|&b| b == 0) {
                     continue;
                 }
                 let disp = if no_filename {
@@ -2532,6 +2596,10 @@ fn grep_blob(
                 return true;
             }
             if !count_only {
+                if data.iter().take(8000).any(|&b| b == 0) {
+                    let _ = writeln!(out, "Binary file {label} matches");
+                    return true;
+                }
                 let mut emit = |part: &str| {
                     if !label.is_empty() {
                         let _ = write!(out, "{label}:");
@@ -2802,143 +2870,118 @@ pub(super) fn handle_shortlog(marker: &WorkspaceMarker, args: &[String]) -> i32 
 }
 
 pub(super) fn handle_diff_tree(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i32 {
-    let mut mode = "name_status";
-    let mut no_commit_id = false;
+    let mut mode = "raw";
+    let mut no_id = false;
     let mut nul = false;
-    let mut revs: Vec<String> = Vec::new();
-    let mut paths: Vec<String> = Vec::new();
+    let mut stdin = false;
+    let mut root = false;
+    let mut recursive = false;
+    let mut quiet = false;
+    let mut exit_code = false;
+    let mut renames = false;
+    let mut filter = "";
+    let mut revs = Vec::new();
+    let mut paths = Vec::new();
     let mut after_dd = false;
-
     for a in args {
         if after_dd {
-            let qp = qualify_path(rel_prefix, a);
-            if qp != "." {
-                paths.push(qp);
-            }
+            paths.push(qualify(rel_prefix, a));
             continue;
         }
         match a.as_str() {
             "--" => after_dd = true,
-            "--no-commit-id" => no_commit_id = true,
+            "--no-commit-id" => no_id = true,
+            "--stdin" => stdin = true,
+            "--root" => root = true,
+            "-r" => recursive = true,
+            "-z" => nul = true,
             "--name-only" => mode = "name_only",
             "--name-status" => mode = "name_status",
+            "--raw" => mode = "raw",
             "--stat" => mode = "stat",
             "--shortstat" => mode = "shortstat",
             "--numstat" => mode = "numstat",
             "-p" | "--patch" => mode = "patch",
-            "-z" => nul = true,
-            "-r" | "-t" | "--root" | "-m" => {}
-            _ if a.starts_with('-') => {}
-            tok => {
-                if revs.len() < 2 {
-                    revs.push(tok.to_string());
-                } else {
-                    let qp = qualify_path(rel_prefix, tok);
-                    if !qp.is_empty() && qp != "." {
-                        paths.push(qp);
-                    }
-                }
-            }
+            "--quiet" => quiet = true,
+            "--exit-code" => exit_code = true,
+            "--no-renames" => renames = false,
+            "-M" | "--find-renames" => renames = true,
+            "--full-index" | "--no-abbrev" | "--no-color" => (),
+            _ if a.starts_with("--diff-filter=") => filter = &a["--diff-filter=".len()..],
+            _ if a.starts_with('-') => return unsupported(a),
+            rev => revs.push(rev.to_owned()),
         }
     }
-    if revs.is_empty() {
-        return 0;
+    if filter.chars().any(|c| !"ACDMRTUXBacdmrtuxb".contains(c)) {
+        return unsupported("invalid --diff-filter");
     }
-    let (rev_a, rev_b, commit_hdr) = if revs.len() >= 2 {
-        (revs[0].clone(), revs[1].clone(), None)
-    } else {
-        let log_resp = match call(
+    if !recursive && mode != "patch" {
+        return unsupported("non-recursive diff-tree (use -r)");
+    }
+    if (stdin && !revs.is_empty()) || (!stdin && !(1..=2).contains(&revs.len())) {
+        return unsupported("diff-tree requires --stdin or one or two revisions");
+    }
+    if mode == "patch" && args.iter().take_while(|s| *s != "--").any(|s| s == "--full-index") {
+        mode = "patch_full";
+    }
+    if nul && mode == "raw" {
+        mode = "raw_z";
+    }
+    let mut changed = false;
+    let mut emit = |first: &str, second: Option<&str>| -> Result<(), String> {
+        let (base, tip, empty) = if let Some(other) = second {
+            (first.to_owned(), other.to_owned(), false)
+        } else {
+            let log = call(
+                marker,
+                json!({"op":"log","workspace":marker.workspace,"rev":first,"limit":1}),
+            )?;
+            let commit = &log["commits"][0];
+            let oid = commit["oid"].as_str().ok_or("missing commit")?;
+            let parents = commit["parents"].as_array().ok_or("missing parents")?;
+            if parents.len() > 1 || (parents.is_empty() && !root) {
+                return Ok(());
+            }
+            let parent = parents.first().and_then(Value::as_str).unwrap_or(oid);
+            (parent.to_owned(), oid.to_owned(), parents.is_empty())
+        };
+        let resp = call(
             marker,
-            json!({ "op": "log", "workspace": marker.workspace, "rev": revs[0], "limit": 1 }),
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("fatal: {e}");
-                return 128;
-            }
-        };
-        let Some(c) = log_resp["commits"].as_array().and_then(|a| a.first()) else {
-            return 128;
-        };
-        let oid = c["oid"].as_str().unwrap_or(&revs[0]).to_string();
-        let parent = c["parents"]
-            .as_array()
-            .and_then(|p| p.first())
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        match parent {
-            Some(p) => (p, oid.clone(), Some(oid)),
-            None => {
-                // Root commit: list all files in tree as added.
-                let tree = c["tree"].as_str().unwrap_or("");
-                let ls = match call(marker, json!({ "op": "ls_tree", "rev": tree, "recursive": true })) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        eprintln!("fatal: {e}");
-                        return 128;
-                    }
-                };
-                let mut out = io::stdout().lock();
-                if !no_commit_id {
-                    let _ = writeln!(out, "{oid}");
-                }
-                if let Some(entries) = ls["entries"].as_array() {
-                    for e in entries {
-                        let p = e["path"].as_str().unwrap_or("");
-                        if !paths.is_empty() && !paths.iter().any(|pf| p == pf || p.starts_with(&format!("{pf}/"))) {
-                            continue;
-                        }
-                        if mode == "name_only" {
-                            let _ = if nul { write!(out, "{p}\0") } else { writeln!(out, "{p}") };
-                        } else {
-                            let _ = if nul { write!(out, "A\0{p}\0") } else { writeln!(out, "A\t{p}") };
-                        }
-                    }
-                }
-                return 0;
-            }
+            json!({
+                "op":"diff", "workspace":marker.workspace, "rev_a":base, "rev_b":tip,
+                "mode":mode, "paths":paths, "git_paths":true, "empty_base":empty,
+                "diff_filter":filter, "renames":renames
+            }),
+        )?;
+        if !resp["changed"].as_bool().ok_or("invalid diff response")? {
+            return Ok(());
         }
+        changed = true;
+        if quiet {
+            return Ok(());
+        }
+        let mut out = io::stdout().lock();
+        if second.is_none() && !no_id {
+            writeln!(out, "{tip}").map_err(|e| e.to_string())?;
+        }
+        write_diff(&mut out, &resp, mode, nul).map_err(|e| e.to_string())
     };
-
-    let resp = match call(
-        marker,
-        json!({
-            "op": "diff",
-            "workspace": marker.workspace,
-            "rev_a": rev_a,
-            "rev_b": rev_b,
-            "mode": mode,
-            "paths": paths,
-        }),
-    ) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("fatal: {e}");
-            return 128;
-        }
-    };
-    let mut out = io::stdout().lock();
-    if let Some(hdr) = commit_hdr {
-        if !no_commit_id {
-            let _ = writeln!(out, "{hdr}");
-        }
-    }
-    if nul && (mode == "name_only" || mode == "name_status") {
-        if let Some(arr) = resp["entries"].as_array() {
-            for e in arr {
-                let p = e["path"].as_str().unwrap_or("");
-                if mode == "name_status" {
-                    let s = e["status"].as_str().unwrap_or("M");
-                    let _ = write!(out, "{s}\0{p}\0");
-                } else {
-                    let _ = write!(out, "{p}\0");
-                }
+    let result = if stdin {
+        io::stdin().lock().lines().try_for_each(|line| {
+            let line = line.map_err(|e| e.to_string())?;
+            if crate::oid::Oid::from_hex(&line).is_err() {
+                return Err("diff-tree --stdin expects one full commit ID per line".into());
             }
-        }
-    } else if let Some(txt) = resp["text"].as_str() {
-        let _ = write!(out, "{txt}");
+            emit(&line, None)
+        })
+    } else {
+        emit(&revs[0], revs.get(1).map(String::as_str))
+    };
+    if let Err(e) = result {
+        eprintln!("fatal: {e}");
+        return 128;
     }
-    0
+    i32::from((quiet || exit_code) && changed)
 }
 
 pub(super) fn handle_ls_remote(marker: &WorkspaceMarker, args: &[String], full_args: &[String]) -> i32 {
