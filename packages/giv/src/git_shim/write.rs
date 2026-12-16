@@ -137,7 +137,7 @@ pub(super) fn handle_add(marker: &WorkspaceMarker, rel_prefix: &str, args: &[Str
             return invalid_option("empty or absolute path");
         }
         if after_dd {
-            paths.push(qualify_path(rel_prefix, a));
+            paths.push(qualify(rel_prefix, a));
             continue;
         }
         match a.as_str() {
@@ -150,61 +150,43 @@ pub(super) fn handle_add(marker: &WorkspaceMarker, rel_prefix: &str, args: &[Str
             "-f" | "--force" => force = true,
             "-q" | "--quiet" => {}
             _ if a.starts_with('-') => return invalid_option(a),
-            p => {
-                let qp = qualify_path(rel_prefix, p);
-                if qp.is_empty() || qp == "." {
-                    if !update_only {
-                        all = true;
-                    }
-                } else {
-                    paths.push(qp);
-                }
-            }
+            p => paths.push(qualify(rel_prefix, p)),
         }
     }
-    if !paths.is_empty() {
-        all = false;
+    if all && update_only {
+        return invalid_option("cannot combine --all and --update");
     }
     if !all && !update_only && paths.is_empty() {
         eprintln!("Nothing specified, nothing added.");
         return 0;
     }
 
-    if dry_run {
-        return super::read::handle_status(marker, "", &[vec!["--short".into(), "--".into()], paths].concat());
-    }
-
-    // Auto-resolve any conflicted paths that the user explicitly `git add`s (matching standard Git workflow).
-    if let Ok(st) = call(marker, json!({ "op": "ws_status", "name": marker.workspace })) {
-        if !intent && st["conflicts"].as_array().is_some_and(|a| !a.is_empty()) {
-            let res = call(
-                marker,
-                json!({
-                    "op": "ws_resolve",
-                    "name": marker.workspace,
-                    "all": all || (update_only && paths.is_empty()),
-                    "paths": paths,
-                }),
-            );
-            if let Err(e) = res {
-                eprintln!("error: {e}");
-                return 1;
-            }
-        }
-    }
-
+    // Validate the entire selection and stage conflict resolutions in one
+    // daemon operation. Older daemons must not silently ignore pathspecs.
     match call(
         marker,
         json!({
-            "op": "ws_stage",
+            "op": "git_stage",
+            "dry_run": dry_run,
             "name": marker.workspace,
-            "all": all,
+            "all": all && paths.is_empty(),
             "update": update_only,
             "intent": intent,
             "force": force,
             "paths": paths,
         }),
     ) {
+        Ok(result) if result["ignored"].as_array().is_some_and(|ignored| !ignored.is_empty()) => {
+            eprintln!("The following paths are ignored by one of your .gitignore files:");
+            for path in result["ignored"].as_array().unwrap().iter().filter_map(|p| p.as_str()) {
+                eprintln!("{path}");
+            }
+            eprintln!("hint: Use -f to add ignored files.");
+            1
+        }
+        Ok(_) if dry_run => {
+            super::read::handle_status(marker, "", &[vec!["--short".into(), "--".into()], paths].concat())
+        }
         Ok(_) => 0,
         Err(e) => {
             eprintln!("error: {e}");

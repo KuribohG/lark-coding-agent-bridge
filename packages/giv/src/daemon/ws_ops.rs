@@ -248,19 +248,6 @@ fn materialize_merge_conflict(
     Ok((overlay_op, ce))
 }
 
-fn has_conflict_markers(bytes: &[u8]) -> bool {
-    for line in bytes.split(|&b| b == b'\n') {
-        let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
-        if trimmed.starts_with(b"<<<<<<< ")
-            || trimmed == b"======="
-            || trimmed.starts_with(b">>>>>>> ")
-        {
-            return true;
-        }
-    }
-    false
-}
-
 /// Computes `OverlayOp`s and optional `ConflictEntry` for a single 3-way conflicted path.
 #[allow(clippy::too_many_arguments)]
 fn resolve_3way_path_to_overlay(
@@ -1283,7 +1270,15 @@ pub(crate) fn op_ws_reset(shared: &Shared, req: &Value) -> io::Result<Value> {
 
     let mut preserve = Vec::new();
     let mut new_staged = BTreeMap::new();
-    if mode != "hard" {
+    let mut reset_tracked = BTreeSet::new();
+    if mode == "hard" {
+        for (path, entry) in ws.staged.read().unwrap().iter() {
+            if !matches!(entry, StagedEntry::Delete) && shared.store.lookup_path(&old_root, path.as_bytes())?.is_none()
+            {
+                reset_tracked.insert(path.clone());
+            }
+        }
+    } else {
         let delta_entries = merge::diff_trees(&shared.store, Some(&target_tree), Some(&old_root))?;
         {
             let view = ws.view.read().unwrap();
@@ -1364,6 +1359,7 @@ pub(crate) fn op_ws_reset(shared: &Shared, req: &Value) -> io::Result<Value> {
             setbase::IndexPlan {
                 commit: None,
                 index: new_staged,
+                reset_tracked,
                 preserve,
             },
         )),
@@ -1765,6 +1761,7 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
                 incoming,
             }),
             index,
+            reset_tracked: BTreeSet::new(),
             // Resolve later deletions and restores against the live view
             // under the installation gate.
             preserve: changed_paths.clone(),
@@ -1856,11 +1853,20 @@ pub(crate) fn op_ws_stage(shared: &Shared, req: &Value) -> io::Result<Value> {
     } else if rm_cached {
         ws.stage_delete_cached(&ctx, &paths)?
     } else {
+        let git_paths = opt_str(req, "op") == Some("git_stage");
+        let intent = flag(req, "intent");
         let options = crate::workspace::StageOptions {
             force,
-            intent: flag(req, "intent"),
+            intent,
+            git_paths,
+            resolve: git_paths && !intent,
+            dry_run: git_paths && flag(req, "dry_run"),
         };
-        ws.stage_paths_in_tx_full(&ctx, all, update_only, &paths, options, true)?
+        let result = ws.stage_paths_in_tx_full(&ctx, all, update_only, &paths, options, true)?;
+        if git_paths {
+            return Ok(json!({ "ignored": result.ignored }));
+        }
+        result.added
     };
     let all_staged: Vec<String> = ws.staged.read().unwrap().keys().cloned().collect();
     Ok(json!({ "added": added, "staged": all_staged }))
@@ -2076,7 +2082,13 @@ pub(crate) fn op_ws_restore(shared: &Shared, req: &Value) -> io::Result<Value> {
     if next != original {
         ws.persist_index(&next)?;
     }
-    if let Err(e) = setbase::apply_overlay_ops(shared, &ws, &ops) {
+    let result = setbase::apply_overlay_ops(shared, &ws, &ops).and_then(|_| {
+        if resolve {
+            ws.remove_conflicts(&selected)?;
+        }
+        Ok(())
+    });
+    if let Err(e) = result {
         if next != original {
             ws.persist_index(&original)?;
         }
@@ -2084,10 +2096,6 @@ pub(crate) fn op_ws_restore(shared: &Shared, req: &Value) -> io::Result<Value> {
     }
     if next != original {
         *ws.staged.write().unwrap() = next;
-    }
-    if resolve {
-        ws.conflicts.write().unwrap().retain(|p, _| !selected.contains(p));
-        ws.save_conflicts()?;
     }
     // The shim only needs success or failure, even for a repository-wide restore.
     if git {
@@ -2697,6 +2705,7 @@ pub(crate) fn op_ws_cherry_pick(shared: &Shared, req: &Value) -> io::Result<Valu
 pub(crate) fn op_ws_resolve(shared: &Shared, req: &Value) -> io::Result<Value> {
     let name = req_str(req, "name")?;
     let ws = find_ws(shared, name)?;
+    let _commit = ws.commit_lock.lock().unwrap();
     ws.check_recovery()?;
     if ws.readonly {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
@@ -2741,48 +2750,27 @@ pub(crate) fn op_ws_resolve(shared: &Shared, req: &Value) -> io::Result<Value> {
     let mut resolved = Vec::new();
     for ce in &targets {
         match side {
-            Some("ours") => {
-                if let Some(oid) = ce.ours {
-                    let data = shared.store.blob(&oid)?.to_vec();
-                    ops.push(OverlayOp::Write {
-                        path: ce.path.as_bytes().to_vec(),
-                        kind: EntryKind::File,
-                        data,
-                    });
+            Some("ours" | "theirs") => {
+                let (oid, mode) = if side == Some("ours") {
+                    (ce.ours, ce.modes[1])
                 } else {
-                    ops.push(OverlayOp::Delete {
-                        path: ce.path.as_bytes().to_vec(),
-                    });
-                }
-            }
-            Some("theirs") => {
-                if let Some(oid) = ce.theirs {
+                    (ce.theirs, ce.modes[2])
+                };
+                let path = ce.path.as_bytes().to_vec();
+                if let Some(oid) = oid {
+                    let kind = kind_from_mode(mode);
+                    if !matches!(kind, EntryKind::File | EntryKind::Exec | EntryKind::Link) {
+                        return Err(bad(format!("cannot resolve non-file conflict at {}", ce.path)));
+                    }
                     let data = shared.store.blob(&oid)?.to_vec();
-                    ops.push(OverlayOp::Write {
-                        path: ce.path.as_bytes().to_vec(),
-                        kind: EntryKind::File,
-                        data,
-                    });
+                    ops.push(OverlayOp::Write { path, kind, data });
                 } else {
-                    ops.push(OverlayOp::Delete {
-                        path: ce.path.as_bytes().to_vec(),
-                    });
+                    ops.push(OverlayOp::Delete { path });
                 }
             }
             None | Some("merged") => {
                 if !force {
-                    let real = ws.real(ce.path.as_bytes());
-                    if let Ok(md) = fs::symlink_metadata(&real) {
-                        if md.is_file() {
-                            let bytes = fs::read(&real)?;
-                            if has_conflict_markers(&bytes) {
-                                return Err(bad(format!(
-                                    "`{}` still contains conflict markers (`<<<<<<<` / `=======` / `>>>>>>>`); edit it first or pass --force / --ours / --theirs",
-                                    ce.path
-                                )));
-                            }
-                        }
-                    }
+                    ws.check_conflict_markers(&ce.path)?;
                 }
             }
             Some(other) => return Err(bad(format!("unknown resolve side `{other}` (expected ours, theirs, or merged)"))),
@@ -2793,17 +2781,22 @@ pub(crate) fn op_ws_resolve(shared: &Shared, req: &Value) -> io::Result<Value> {
     if !ops.is_empty() {
         setbase::apply_overlay_ops(shared, &ws, &ops)?;
     }
-    {
-        let mut cmap = ws.conflicts.write().unwrap();
-        for p in &resolved {
-            cmap.remove(p);
-        }
-    }
-    ws.save_conflicts()?;
     if ws.human || !ws.staged.read().unwrap().is_empty() {
         let _tx = shared.store.begin_write_tx();
         let ctx = shared.read_ctx();
-        let _ = ws.stage_paths_in_tx(&ctx, false, false, &resolved);
+        ws.stage_paths_in_tx_full(
+            &ctx,
+            false,
+            false,
+            &resolved,
+            crate::workspace::StageOptions {
+                resolve: true,
+                ..Default::default()
+            },
+            true,
+        )?;
+    } else {
+        ws.remove_conflicts(&resolved.iter().cloned().collect())?;
     }
 
     Ok(json!({ "resolved": resolved, "remaining": ws.list_conflicts() }))

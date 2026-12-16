@@ -387,8 +387,7 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
         for (path, se) in &staged_map {
             let base_e = shared.store.lookup_path(&base_tree, path.as_bytes())?;
             match se {
-                crate::workspace::StagedEntry::Intent { .. } => continue,
-                crate::workspace::StagedEntry::Delete => {
+                crate::workspace::StagedEntry::Intent { .. } | crate::workspace::StagedEntry::Delete => {
                     if let Some(be) = base_e {
                         entries_map.insert(
                             path.clone(),

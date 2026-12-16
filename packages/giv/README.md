@@ -118,6 +118,8 @@ Upgrade the shim and daemon together before using Git writes. The shim checks da
 
 In a human workspace, `git add --dry-run` and `git commit --dry-run` preview workspace status without staging or committing. Use `git stash push -u` to include untracked files and `git stash pop --index` to restore the staged versions recorded by this release. If a branch update reports that publication succeeded but installation failed, follow [the recovery steps](#concurrent-commits-and-recovery) before retrying.
 
+Upgrade the Git shim and daemon together for `git add`. The daemon checks the pathspecs, including glob and exclusion rules, before staging edits or clearing conflicts. An unmatched path aborts staging. As in Git, explicitly naming an ignored file alongside valid paths can stage the valid paths and still return an error. Check `git diff --cached` after a failure. If you stage a deletion and then recreate the file, `git add -u` and `git commit -a` leave the replacement untracked. Use `git add -- path` to include it.
+
 `git restore .` and `git checkout -- .` restore tracked files from the index and leave untracked files alone. `git restore --source=HEAD -- path` updates only the working copy. Add `--staged --worktree` to update both copies. The native `giv restore` command can also discard an explicitly named untracked file. Upgrade the shim and daemon together to use the new Git restore operation.
 
 `git clean` skips nested checkouts with a `.git` directory or gitfile unless given two force flags. Preview the matching paths with `git clean -nd`. If cleanup or a multi-file restore reports an I/O error, some earlier paths may already have changed. Check `git status`, `git diff` and `git diff --cached` before retrying. A failed cleanup keeps the files it could not remove visible.
@@ -143,6 +145,8 @@ Object queries include `ls-tree -rlz`, `cat-file blob`, `--batch`, `--batch-chec
 
 ### Concurrent commits and recovery
 
+When sync, reset, restore or clean needs a pre-operation snapshot, a failure to save it stops the operation. Fix the storage error before retrying. Snapshots omit ignored files, so keep a separate copy of any ignored data you need.
+
 By default, a commit advances an attached branch only if its tip still matches the workspace base. A competing commit or branch deletion causes a nonzero exit. Review `git diff --cached` and `git diff` before retrying. If the branch still exists, run `giv sync --mode keep` to bring in non-overlapping changes. With no explicit target, sync uses the attached branch or the configured default ref for a detached workspace. Check the exit status and resolve conflicts before committing. Creating an existing branch or lightweight tag requires an explicit force option.
 
 Use `giv commit --auto-merge -m "message"` to replay changes on a newer tip of the same branch. Each successful publication creates one commit with that tip as parent. The daemon checks the original base is still an ancestor, checks both tree diffs and rechecks live edits before publishing. Overlapping paths, file/descendant collisions and changes to merge policy files such as `.gitattributes` require manual review when the tip moves. A concurrent reset, deletion or ordinary commit can still cause the final compare-and-swap to fail. The Git shim keeps its default behavior.
@@ -154,6 +158,8 @@ Capture briefly excludes FUSE mutations while reading the overlay. For up to 4,0
 If the error identifies a published commit, record its OID and any change ID. Check `giv ctl --control SOCKET ws_list`. A workspace with `recovery_required` rejects writes while its installation is incomplete. Stop writers, preserve local edits, fix the storage error and restart the same daemon version with the same repo and state directory. Check `git rev-parse HEAD`, the branch tip, `git diff --cached` and `git diff` before resuming. Repeating a commit or hard reset can duplicate work or discard edits.
 
 On restart, a confirmed installation can finish even if another workspace has advanced the branch again. Recovery only updates the local workspace. Detached commits require a matching change revision. A crash between updating a branch and recording confirmation can leave the branch ahead of an untouched workspace. If givd logs `unconfirmed publication`, compare both histories and reconcile local edits before retrying.
+
+An interrupted sync or branch switch can also leave a pending installation. Restart the same version to finish applying the base and its branch attachment. A hard reset records staged additions to remove during replay, even if the index was already cleared. Before downgrading, follow [the backup instructions](#upgrading-persistent-workspaces) and restore a matched pre-upgrade repo and state directory.
 
 Garbage collection retains the commit, tree and staged files needed for a pending installation. If givd cannot read the required recovery record, object collection stops. Repair the underlying storage or restore a matched backup before retrying maintenance.
 

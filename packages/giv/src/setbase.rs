@@ -9,7 +9,7 @@ use crate::oid::Oid;
 use crate::store::{EntryKind, ObjectStore};
 use crate::workspace::{natural, split, write_whole, Found, Low, Orphan, StagedEntry, Workspace, HASH_BITS};
 use fuser::INodeNo;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -44,6 +44,10 @@ pub(crate) enum Checkout {
 pub(crate) struct IndexPlan {
     pub commit: Option<CommitRecord>,
     pub index: BTreeMap<String, StagedEntry>,
+    // After a hard reset installs the empty index, replay can no longer
+    // distinguish staged additions from unrelated untracked files.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub reset_tracked: BTreeSet<String>,
     // Only lower paths whose contents must outlive the old base. Do not
     // duplicate blob payloads in the journal or overwrite later edits.
     pub preserve: Vec<String>,
@@ -345,6 +349,7 @@ pub(crate) fn sync_base(
         install: (mode == SyncMode::Reset).then(|| IndexPlan {
             commit: None,
             index: BTreeMap::new(),
+            reset_tracked: BTreeSet::new(),
             preserve: Vec::new(),
         }),
         generation: None,
@@ -572,7 +577,14 @@ fn set_base_inner(
         let reset = mode == SyncMode::Reset;
         // The overwhelmingly common case during builds is an untracked
         // output in both trees. Do not stat these on every base move.
-        if matches!(old_hit, Hit::None | Hit::InSubmodule) && new_hit == old_hit {
+        let staged_addition = reset
+            && old_hit == Hit::None
+            && new_hit == Hit::None
+            && intent
+                .install
+                .as_ref()
+                .is_some_and(|plan| std::str::from_utf8(&path).is_ok_and(|p| plan.reset_tracked.contains(p)));
+        if !staged_addition && matches!(old_hit, Hit::None | Hit::InSubmodule) && new_hit == old_hit {
             kept += 1;
             continue;
         }
@@ -592,7 +604,9 @@ fn set_base_inner(
             live_upper.insert(path.clone());
         }
         let drop = if reset {
-            !matches!(old_hit, Hit::None | Hit::InSubmodule) || !matches!(new_hit, Hit::None | Hit::InSubmodule)
+            staged_addition
+                || !matches!(old_hit, Hit::None | Hit::InSubmodule)
+                || !matches!(new_hit, Hit::None | Hit::InSubmodule)
         } else if same {
             meta.nlink() == 1
         } else {
@@ -762,6 +776,7 @@ fn set_base_inner(
     for (path, _) in &dropped {
         crate::longpath::unlink(&ws.upper_dir, ws.upper_fd().raw(), path)?;
         view.remove_upper(path);
+        ws.nodes.lock().unwrap().unlink_alias(path);
         let dir = split(path).0;
         if !dir.is_empty() {
             emptied.entry(depth(dir)).or_default().insert(dir.to_vec());
@@ -810,7 +825,7 @@ fn set_base_inner(
         if *still {
             changes.content(p);
         } else {
-            changes.name(p, false);
+            changes.retype(p, false);
         }
     }
     for p in &restored {

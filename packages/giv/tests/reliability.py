@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import time
 
+import stage_parity
 import transition_checks
 
 if not __debug__:
@@ -578,6 +579,7 @@ def exercise(root, mount, control, shim, seed):
         assert not blocked.exists()
 
     restore_parity(root, seed, shim, ws)
+    stage_parity.compare(root, seed, GIT, shim, run, ws)
     w = ws("restore-io", "human=true")
     (w / "ordinary").write_text("staged")
     git(w, "add", "ordinary")

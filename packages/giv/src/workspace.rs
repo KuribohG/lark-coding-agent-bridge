@@ -372,6 +372,65 @@ impl View {
         self.generation.saturating_add(self.sparse_revision)
     }
 
+    fn validate_git_add(
+        &self,
+        ctx: &ReadCtx<'_>,
+        paths: &[String],
+        status_entries: &[StatusEntry],
+        ig: &IgnoreRules,
+        force: bool,
+        update_only: bool,
+    ) -> io::Result<Vec<String>> {
+        let mut ignored = Vec::new();
+        if !paths.is_empty() {
+            // Check every positive pathspec before changing the index. Status is
+            // O(changes); only an unmatched wildcard needs a clean tree walk.
+            let names: BTreeSet<&str> = status_entries.iter().map(|e| e.path.as_str()).collect();
+            let mut scanned = false;
+            let mut lower = Vec::new();
+            for raw in paths {
+                let spec = crate::pathspec::Paths::new(std::slice::from_ref(raw))?;
+                if !spec.has_positive() || raw.is_empty() || raw == "." || names.contains(raw.as_str()) {
+                    continue;
+                }
+                let literal = !raw.starts_with(':') && !raw.contains(['*', '?', '[', '\\']);
+                if literal {
+                    let path = raw.trim_end_matches('/');
+                    if let Some(found) = self.find(ctx, path.as_bytes())? {
+                        if !raw.ends_with('/') || found.is_dir() {
+                            if !force
+                                && !update_only
+                                && ig.is_ignored(path, found.is_dir())
+                                && ctx.store.lookup_path(&self.root, path.as_bytes())?.is_none()
+                            {
+                                ignored.push(path.to_owned());
+                            }
+                            continue;
+                        }
+                    }
+                }
+                if spec.unmatched_names(names.iter().copied()).is_none() {
+                    continue;
+                }
+                if !literal {
+                    if !scanned {
+                        ctx.store.list_files(&self.root, b"", &mut lower)?;
+                        scanned = true;
+                    }
+                    let visible = lower
+                        .iter()
+                        .filter(|(p, e)| self.sparse_allows(p, e.kind.is_dir()))
+                        .filter_map(|(p, _)| std::str::from_utf8(p).ok());
+                    if spec.unmatched_names(visible).is_none() {
+                        continue;
+                    }
+                }
+                return Err(io::Error::other(format!("pathspec '{raw}' did not match any files")));
+            }
+        }
+        Ok(ignored)
+    }
+
     pub fn sparse_allows(&self, path: &[u8], is_dir: bool) -> bool {
         match &self.sparse {
             Some(sp) if sp.is_active() => sp.allows_path(path, is_dir),
@@ -1256,10 +1315,28 @@ pub struct WorkspaceMeta {
     pub token: Option<String>,
 }
 
+fn has_conflict_markers(bytes: &[u8]) -> bool {
+    for line in bytes.split(|&b| b == b'\n') {
+        let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+        if trimmed.starts_with(b"<<<<<<< ") || trimmed == b"=======" || trimmed.starts_with(b">>>>>>> ") {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Default)]
 pub(crate) struct StageOptions {
+    pub git_paths: bool,
+    pub resolve: bool,
+    pub dry_run: bool,
     pub force: bool,
     pub intent: bool,
+}
+
+pub(crate) struct StageResult {
+    pub added: Vec<String>,
+    pub ignored: Vec<String>,
 }
 
 /// Persisted content-addressed staging entry (`staged.json`), O(staged) with zero loose objects.
@@ -1943,10 +2020,21 @@ impl Workspace {
     }
 
     pub fn save(&self, view: &View) -> io::Result<()> {
-        self.save_head(view.base, view.root, view.generation, self.target_ref.read().unwrap().clone())
+        self.save_head(
+            view.base,
+            view.root,
+            view.generation,
+            self.target_ref.read().unwrap().clone(),
+        )
     }
 
-    pub(crate) fn save_head(&self, base: Oid, root: Oid, generation: u64, target_ref: Option<String>) -> io::Result<()> {
+    pub(crate) fn save_head(
+        &self,
+        base: Oid,
+        root: Oid,
+        generation: u64,
+        target_ref: Option<String>,
+    ) -> io::Result<()> {
         if !self.persist {
             return Ok(());
         }
@@ -2237,19 +2325,45 @@ impl Workspace {
     }
 
     pub fn save_conflicts(&self) -> io::Result<()> {
+        self.persist_conflicts(&self.conflicts.read().unwrap())
+    }
+
+    fn persist_conflicts(&self, conflicts: &BTreeMap<String, ConflictEntry>) -> io::Result<()> {
         if !self.persist || self.readonly {
             return Ok(());
         }
         let path = self.dir.join("conflicts.json");
-        let conflicts = self.conflicts.read().unwrap();
         if conflicts.is_empty() {
             return match fs::remove_file(&path) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
                 result => result,
             };
         }
-        let bytes = serde_json::to_vec(&*conflicts).map_err(io::Error::other)?;
+        let bytes = serde_json::to_vec(conflicts).map_err(io::Error::other)?;
         write_whole(&path, &bytes)
+    }
+
+    pub(crate) fn remove_conflicts(&self, resolved: &BTreeSet<String>) -> io::Result<()> {
+        let mut current = self.conflicts.write().unwrap();
+        let mut next = current.clone();
+        next.retain(|p, _| !resolved.contains(p));
+        self.persist_conflicts(&next)?;
+        *current = next;
+        Ok(())
+    }
+
+    pub(crate) fn check_conflict_markers(&self, path: &str) -> io::Result<()> {
+        let (real, _hold) = self.upper_path(path.as_bytes())?;
+        let md = match real.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            result => result?,
+        };
+        if md.is_file() && has_conflict_markers(&fs::read(real)?) {
+            return Err(io::Error::other(format!(
+                "`{path}` still contains conflict markers; edit it first or pass --force / --ours / --theirs"
+            )));
+        }
+        Ok(())
     }
 
     pub fn has_conflicts(&self) -> bool {
@@ -2824,8 +2938,8 @@ impl Workspace {
                 let pb = rel.as_bytes();
                 let base_e = store.lookup_path(&view.root, pb)?;
                 let mut idx_ch = match se {
-                    StagedEntry::Intent { .. } => None,
-                    StagedEntry::Delete => base_e.as_ref().map(|_| 'D'),
+                    // Intent after a staged deletion keeps the deletion in the index.
+                    StagedEntry::Intent { .. } | StagedEntry::Delete => base_e.as_ref().map(|_| 'D'),
                     StagedEntry::Set { oid, .. } => {
                         let sk = se.kind().unwrap_or(EntryKind::File);
                         match &base_e {
@@ -2954,20 +3068,8 @@ impl Workspace {
         Ok(entries.into_values().collect())
     }
 
-    /// Stages content-addressed snapshots of matching worktree paths into `self.staged` (O(changed),
-    /// zero loose objects). Callers must hold an active `ctx.store.begin_write_tx()`.
-    pub fn stage_paths_in_tx(
-        &self,
-        ctx: &ReadCtx<'_>,
-        all: bool,
-        update_only: bool,
-        paths: &[String],
-    ) -> io::Result<Vec<String>> {
-        self.stage_paths_in_tx_opt(ctx, all, update_only, paths, true)
-    }
-
-    /// Like [`Self::stage_paths_in_tx`], with optional skip of intermediate slab sync & `staged.json`
-    /// persistence when the caller is an atomic `commit -a` that immediately flushes and clears staging.
+    /// For commit -a the temporary index can skip intermediate persistence.
+    /// Callers hold the workspace commit lock and a store write transaction.
     pub fn stage_paths_in_tx_opt(
         &self,
         ctx: &ReadCtx<'_>,
@@ -2977,6 +3079,7 @@ impl Workspace {
         persist: bool,
     ) -> io::Result<Vec<String>> {
         self.stage_paths_in_tx_full(ctx, all, update_only, paths, StageOptions::default(), persist)
+            .map(|result| result.added)
     }
 
     pub fn stage_paths_in_tx_full(
@@ -2987,33 +3090,38 @@ impl Workspace {
         paths: &[String],
         options: StageOptions,
         persist: bool,
-    ) -> io::Result<Vec<String>> {
-        let StageOptions { force, intent } = options;
+    ) -> io::Result<StageResult> {
+        let StageOptions {
+            force,
+            intent,
+            git_paths,
+            resolve,
+            dry_run,
+        } = options;
         if self.readonly {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
         }
         let _gate = self.gate.write().unwrap();
-        let status_entries = self.status_locked(ctx, false)?;
+        let filter = crate::pathspec::Paths::query(paths, git_paths)?;
+        let status_entries = self.status_locked(ctx, force)?;
         let view = self.view.read().unwrap();
         let store = ctx.store;
         let ig = IgnoreRules::load_view(store, &view, Some(&self.upper_dir))?;
         let lfs_rules = self.worktree_lfs_rules(ctx, &view)?;
-
-        let matches_path = |p: &str| {
-            paths.is_empty()
-                || paths.iter().any(|spec| {
-                    let c = spec.trim_matches('/');
-                    c.is_empty() || c == "." || p == c || p.starts_with(&format!("{c}/"))
-                })
+        let matches_path = |p: &str| filter.matches(p);
+        let mut resolved = BTreeSet::new();
+        let ignored = if git_paths {
+            view.validate_git_add(ctx, paths, &status_entries, &ig, force, update_only)?
+        } else {
+            Vec::new()
         };
-
         let mut candidates: BTreeSet<String> = BTreeSet::new();
         for e in &status_entries {
             if e.kind == StatusKind::SubmoduleModified {
                 continue;
             }
             if update_only {
-                if e.kind == StatusKind::Untracked && !e.staged {
+                if e.kind == StatusKind::Untracked && !e.staged && !e.conflicted {
                     continue;
                 }
                 if !paths.is_empty() && !matches_path(&e.path) {
@@ -3025,7 +3133,7 @@ impl Workspace {
             }
         }
         // Also allow explicitly naming a path (e.g. a reverted file that is still staged) or an ignored file with `-f`.
-        if !all && !update_only {
+        if !all && !update_only && !git_paths {
             let cur_staged = self.staged.read().unwrap();
             for p in cur_staged.keys() {
                 if matches_path(p) {
@@ -3064,10 +3172,31 @@ impl Workspace {
             }
         }
 
+        if resolve {
+            for entry in &status_entries {
+                if entry.conflicted && candidates.contains(&entry.path) {
+                    if git_paths {
+                        self.check_conflict_markers(&entry.path)?;
+                    }
+                    resolved.insert(entry.path.clone());
+                }
+            }
+        }
+        if dry_run {
+            return Ok(StageResult {
+                added: candidates.into_iter().collect(),
+                ignored,
+            });
+        }
         let mut touched = Vec::new();
         let mut index = self.staged.write().unwrap();
         let mut staged = index.clone();
         for rel in candidates {
+            // A new file at a staged deletion is untracked, even if HEAD
+            // still contains the old name. Neither -u nor commit -a adds it.
+            if update_only && matches!(staged.get(&rel), Some(StagedEntry::Delete)) && !resolved.contains(&rel) {
+                continue;
+            }
             let pb = rel.as_bytes();
             if let Some((mod_path, _)) = ctx.submodules.find_enclosing_module(store, &view.root, pb)? {
                 if pb.len() > mod_path.len() {
@@ -3076,18 +3205,23 @@ impl Workspace {
             }
             let base_e = store.lookup_path(&view.root, pb)?;
             if intent {
-                if base_e.is_none()
-                    && !staged.contains_key(&rel)
-                    && matches!(view.find(ctx, pb)?, Some(Found::Upper { dir: false, .. }))
+                if (base_e.is_none() && !staged.contains_key(&rel))
+                    || matches!(staged.get(&rel), Some(StagedEntry::Delete))
                 {
-                    let (_, _hold, meta) = self.inspect_upper(pb)?;
-                    staged.insert(
-                        rel.clone(),
-                        StagedEntry::Intent {
-                            executable: meta.is_file() && crate::sys::is_executable(&meta),
-                            symlink: meta.file_type().is_symlink(),
-                        },
-                    );
+                    let (executable, symlink) = match view.find(ctx, pb)? {
+                        Some(Found::Upper { dir: false, .. }) => {
+                            let (_, _hold, meta) = self.inspect_upper(pb)?;
+                            (
+                                meta.is_file() && crate::sys::is_executable(&meta),
+                                meta.file_type().is_symlink(),
+                            )
+                        }
+                        Some(Found::Lower(low)) if !low.kind.is_dir() => {
+                            (low.kind == EntryKind::Exec, low.kind == EntryKind::Link)
+                        }
+                        _ => continue,
+                    };
+                    staged.insert(rel.clone(), StagedEntry::Intent { executable, symlink });
                     touched.push(rel);
                 }
                 continue;
@@ -3186,9 +3320,18 @@ impl Workspace {
         if persist {
             store.sync_slab()?;
             self.persist_index(&staged)?;
+            if !resolved.is_empty() {
+                if let Err(error) = self.remove_conflicts(&resolved) {
+                    self.persist_index(&index)?;
+                    return Err(error);
+                }
+            }
         }
         *index = staged;
-        Ok(touched)
+        Ok(StageResult {
+            added: touched,
+            ignored,
+        })
     }
 
     /// Stages deletion of tracked paths from the index without removing them from the working tree
@@ -3298,8 +3441,7 @@ impl Workspace {
             let pb = rel.as_bytes();
             let base_e = store.lookup_path(&base_tree, pb)?;
             match se {
-                StagedEntry::Intent { .. } => continue,
-                StagedEntry::Delete => {
+                StagedEntry::Intent { .. } | StagedEntry::Delete => {
                     if base_e.is_some() {
                         changes.push(SnapshotDelta::Delete { path: rel.clone() });
                         patches.push(TreePatch::Delete { path: pb.to_vec() });
