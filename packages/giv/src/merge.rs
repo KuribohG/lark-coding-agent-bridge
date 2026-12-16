@@ -8,7 +8,7 @@ use crate::oid::Oid;
 use crate::path_index::PathIndex;
 use crate::store::{git_tree_cmp, EntryKind, ObjectStore, Tree, TreeEntry, TreePatch};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 
 #[derive(Clone, Debug, Serialize)]
@@ -358,6 +358,82 @@ pub struct TreeDiffEntry {
     pub new_oid: Option<Oid>,
     pub old_mode: Option<u32>,
     pub new_mode: Option<u32>,
+}
+
+/// Incoming leaves, including removals. A file and a child of that file
+/// overlap, but two leaves in the same directory do not.
+#[derive(Default)]
+pub(crate) struct Incoming(BTreeSet<Vec<u8>>);
+
+impl Incoming {
+    pub fn overlaps(&self, path: &[u8], directory: bool) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        if self.0.contains(path)
+            || path
+                .iter()
+                .enumerate()
+                .any(|(i, b)| *b == b'/' && self.0.contains(&path[..i]))
+        {
+            return true;
+        }
+        if directory {
+            return false;
+        }
+        let mut prefix = path.to_vec();
+        prefix.push(b'/');
+        self.0
+            .range(prefix.clone()..)
+            .next()
+            .is_some_and(|p| p.starts_with(&prefix))
+    }
+}
+
+/// Replay only independent paths. No rename heuristics, text conflict
+/// resolution or policy-driven choice of a winner on a shared branch.
+pub(crate) fn merge_disjoint(store: &ObjectStore, base: Oid, local: Oid, tip: Oid) -> io::Result<(Oid, Incoming)> {
+    let mut incoming = Incoming::default();
+    let check = |path: &str| -> io::Result<()> {
+        if path.contains('\u{fffd}') || matches!(path.rsplit('/').next(), Some(".gitattributes" | ".gitmodules")) {
+            return Err(io::Error::other(format!(
+                "automatic merge requires manual review of {path:?}"
+            )));
+        }
+        Ok(())
+    };
+    for entry in diff_trees(store, Some(&base), Some(&tip))? {
+        check(&entry.path)?;
+        incoming.0.insert(entry.path.into_bytes());
+    }
+    let mut patches = Vec::new();
+    for entry in diff_trees(store, Some(&base), Some(&local))? {
+        check(&entry.path)?;
+        if incoming.overlaps(entry.path.as_bytes(), false) {
+            return Err(io::Error::other(format!(
+                "automatic merge conflict at {:?}",
+                entry.path
+            )));
+        }
+        let path = entry.path.into_bytes();
+        patches.push(if entry.new_oid.is_some() {
+            let file = store
+                .lookup_path(&local, &path)?
+                .ok_or_else(|| io::Error::other("missing merge input"))?;
+            TreePatch::Set {
+                path,
+                kind: file.kind,
+                oid: file.oid,
+                size: file.size,
+            }
+        } else {
+            TreePatch::Delete { path }
+        });
+    }
+    if store.patch_tree(base, &patches)? != local {
+        return Err(io::Error::other("automatic merge cannot reproduce the local tree"));
+    }
+    Ok((store.patch_tree(tip, &patches)?, incoming))
 }
 
 /// Computes diff entries between two trees (`old_root` -> `new_root`), skipping identical subtrees in O(1).

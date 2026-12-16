@@ -961,17 +961,62 @@ pub(crate) fn cmd_tap(args: &[String]) {
     }
 }
 
+pub(crate) fn cmd_share(args: &[String]) {
+    let mut args_iter = args.iter();
+    let mut op = None;
+    let mut merge = false;
+    while let Some(arg) = args_iter.next() {
+        let (key, inline) = arg.split_once('=').map_or((arg.as_str(), false), |(k, _)| (k, true));
+        if matches!(key, "--store" | "--branch") || super::GLOBAL_VALUE_FLAGS.contains(&key) {
+            if !inline && args_iter.next().is_none() {
+                die(format!("missing value for {key}"));
+            }
+        } else {
+            match arg.as_str() {
+                "push" if op.is_none() => op = Some("share_push"),
+                "pull" if op.is_none() => op = Some("share_pull"),
+                "--auto-merge" => merge = true,
+                _ => die(format!("invalid share argument: {arg}")),
+            }
+        }
+    }
+    let op = op.unwrap_or_else(|| die("share requires push or pull"));
+    let path = get_opt(args, "--store").unwrap_or_else(|| die("share requires --store"));
+    let path = std::fs::canonicalize(path).unwrap_or_else(|e| die(e));
+    let branch = get_opt(args, "--branch").unwrap_or_else(|| die("share requires --branch"));
+    let ctx = discover_ctx(args);
+    let resp = rpc_call_ctx(
+        &ctx,
+        json!({
+            "op": op, "name": ctx.ws, "store": path, "branch": branch, "auto_merge": merge,
+        }),
+    )
+    .unwrap_or_else(|e| die(e));
+    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+}
+
 pub(crate) fn cmd_commit(args: &[String]) {
-    const VALUE_FLAGS: &[&str] = &["-m", "--message", "--author", "--parent"];
+    const VALUE_FLAGS: &[&str] = &["-m", "--message", "--author", "--parent", "--snapshot"];
+    let mut auto_merge = false;
+    let mut snapshot = None;
     let mut iter = args.iter();
     while let Some(a) = iter.next() {
         if a == "--" {
             break;
         }
         let (key, inline) = a.split_once('=').map_or((a.as_str(), false), |(k, _)| (k, true));
-        if VALUE_FLAGS.contains(&key) || super::GLOBAL_VALUE_FLAGS.contains(&key) {
-            if !inline && iter.next().is_none() {
-                die(format!("missing value for {key}"));
+        if a == "--auto-merge" {
+            auto_merge = true;
+        } else if VALUE_FLAGS.contains(&key) || super::GLOBAL_VALUE_FLAGS.contains(&key) {
+            let value = if inline {
+                &a[key.len() + 1..]
+            } else {
+                iter.next()
+                    .unwrap_or_else(|| die(format!("missing value for {key}")))
+                    .as_str()
+            };
+            if key == "--snapshot" && (value.is_empty() || snapshot.replace(value).is_some()) {
+                die("expected one nonempty --snapshot value");
             }
         } else if a.starts_with('-')
             && !matches!(
@@ -1039,7 +1084,9 @@ pub(crate) fn cmd_commit(args: &[String]) {
     let resp = rpc_call_ctx(
         &ctx,
         json!({
-            "op": "ws_commit",
+            "op": if auto_merge || snapshot.is_some() { "ws_commit_captured" } else { "ws_commit" },
+            "auto_merge": auto_merge,
+            "snapshot": snapshot,
             "name": ws,
             "message": msg,
             "author": author,

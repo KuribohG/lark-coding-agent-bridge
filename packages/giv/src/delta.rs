@@ -232,27 +232,78 @@ pub fn encode_delta(base: &[u8], target: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Applies a binary delta produced by `encode_delta` to `base`, reconstructing `target`.
+/// Large blobs use aligned COPYs so readers can fetch the same window of
+/// the base exactly once, even through a chain of small overwrites.
+pub(crate) const MAX_BLOCK_BLOB: usize = 256 << 20;
+pub(crate) const MAX_BLOCK_DELTA: usize = 1 << 20;
+
+pub(crate) fn encode_blocks(base: &[u8], target: &[u8]) -> Option<Vec<u8>> {
+    if base.len().max(target.len()) > MAX_BLOCK_BLOB {
+        return None;
+    }
+    let mut out = Vec::new();
+    encode_varint(base.len(), &mut out);
+    encode_varint(target.len(), &mut out);
+    let budget = MAX_BLOCK_DELTA.min(target.len() / 8);
+    for (i, block) in target.chunks(MAX_COPY_LEN).enumerate() {
+        let start = i * MAX_COPY_LEN;
+        let old = base.get(start..).unwrap_or_default();
+        let common = old.len().min(block.len());
+        if old[..common] == block[..common] {
+            emit_copy(start, common, &mut out);
+            emit_insert(&block[common..], &mut out);
+        } else {
+            let left = old.iter().zip(block).take_while(|(a, b)| a == b).count();
+            let right = old[left..common]
+                .iter()
+                .rev()
+                .zip(block[left..common].iter().rev())
+                .take_while(|(a, b)| a == b)
+                .count();
+            emit_copy(start, left, &mut out);
+            emit_insert(&block[left..common - right], &mut out);
+            emit_copy(start + common - right, right, &mut out);
+            emit_insert(&block[common..], &mut out);
+        }
+        if out.len() > budget {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Applies a binary delta produced by either encoder.
 pub fn apply_delta(base: &[u8], delta: &[u8]) -> io::Result<Vec<u8>> {
+    apply_window(base, base.len(), delta, 0, usize::MAX)
+}
+
+/// Validate the complete instruction stream, emitting only the requested
+/// window. The supplied base slice begins at the same logical offset.
+pub(crate) fn apply_window(
+    base: &[u8],
+    full_len: usize,
+    delta: &[u8],
+    start: usize,
+    size: usize,
+) -> io::Result<Vec<u8>> {
     let mut pos = 0usize;
     let base_len = decode_varint(delta, &mut pos)?;
     let target_len = decode_varint(delta, &mut pos)?;
-    if base_len != base.len() {
+    if base_len != full_len {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!(
-                "delta base size mismatch: expected {base_len}, got {}",
-                base.len()
-            ),
+            format!("delta base size mismatch: expected {base_len}, got {}", full_len),
         ));
     }
-    if target_len > (256 << 20) {
+    if target_len > MAX_BLOCK_BLOB {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("delta target size {target_len} exceeds safety limit"),
         ));
     }
-    let mut out = Vec::with_capacity(target_len);
+    let stop = start.saturating_add(size).min(target_len);
+    let mut out = Vec::with_capacity(stop.saturating_sub(start));
+    let mut cursor = 0usize;
     while pos < delta.len() {
         let op = delta[pos];
         pos += 1;
@@ -291,17 +342,28 @@ pub fn apply_delta(base: &[u8], delta: &[u8]) -> io::Result<Vec<u8>> {
                 len = MAX_COPY_LEN;
             }
             let end = off.checked_add(len).ok_or_else(out_of_bounds)?;
-            if end > base.len() || out.len().saturating_add(len) > target_len {
+            if end > base_len || cursor.saturating_add(len) > target_len {
                 return Err(out_of_bounds());
             }
-            out.extend_from_slice(&base[off..end]);
+            let left = cursor.max(start);
+            let right = (cursor + len).min(stop);
+            if left < right {
+                let from = (off + (left - cursor)).checked_sub(start).ok_or_else(out_of_bounds)?;
+                out.extend_from_slice(base.get(from..from + (right - left)).ok_or_else(out_of_bounds)?);
+            }
+            cursor += len;
         } else if op != 0 {
             let len = op as usize;
             let end = pos.checked_add(len).ok_or_else(truncated)?;
-            if end > delta.len() || out.len().saturating_add(len) > target_len {
+            if end > delta.len() || cursor.saturating_add(len) > target_len {
                 return Err(out_of_bounds());
             }
-            out.extend_from_slice(&delta[pos..end]);
+            let left = cursor.max(start);
+            let right = (cursor + len).min(stop);
+            if left < right {
+                out.extend_from_slice(&delta[pos + (left - cursor)..pos + (right - cursor)]);
+            }
+            cursor += len;
             pos = end;
         } else {
             return Err(io::Error::new(
@@ -310,13 +372,10 @@ pub fn apply_delta(base: &[u8], delta: &[u8]) -> io::Result<Vec<u8>> {
             ));
         }
     }
-    if out.len() != target_len {
+    if cursor != target_len {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!(
-                "delta output size mismatch: expected {target_len}, got {}",
-                out.len()
-            ),
+            format!("delta output size mismatch: expected {target_len}, got {}", cursor),
         ));
     }
     Ok(out)
@@ -333,6 +392,29 @@ fn out_of_bounds() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aligned_windows_cover_edits_growth_and_truncation() {
+        let base: Vec<_> = (0..(MAX_COPY_LEN * 3 + 153)).map(|i| (i % 251) as u8).collect();
+        for len in [base.len() - 1234, base.len(), base.len() + 1000] {
+            let mut data = base.clone();
+            data.resize(len, 71);
+            data[MAX_COPY_LEN - 15..MAX_COPY_LEN + 101].fill(29);
+            data[len - 17..].fill(89);
+            let mut delta = encode_blocks(&base, &data).unwrap();
+            assert_eq!(apply_delta(&base, &delta).unwrap(), data);
+            for start in [0, MAX_COPY_LEN - 99, MAX_COPY_LEN + 23, len - 21, len, len + 15] {
+                let window = &base[start.min(base.len())..(start + 201).min(base.len())];
+                assert_eq!(
+                    apply_window(window, base.len(), &delta, start, 201).unwrap(),
+                    data[start.min(len)..(start + 201).min(len)]
+                );
+            }
+            delta.pop();
+            assert!(apply_window(&base[..10], base.len(), &delta, 0, 10).is_err());
+        }
+        assert!(encode_blocks(&base, &vec![0; base.len()]).is_none());
+    }
 
     #[test]
     fn roundtrip_single_edit_in_large_file() {

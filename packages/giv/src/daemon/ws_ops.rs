@@ -1472,7 +1472,25 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
     let target_ref = ws.target_ref.read().unwrap().clone();
     ws.check_writeback(true)?;
     let initial_head = ws.view.read().unwrap().base;
-    check_attached_head(shared, &ws, initial_head)?;
+    let captured = opt_str(req, "op") == Some("ws_commit_captured");
+    let auto_merge = captured && flag(req, "auto_merge");
+    let snapshot = opt_str(req, "snapshot").filter(|_| captured);
+    if captured {
+        if !auto_merge && snapshot.is_none() {
+            return Err(bad("expected --snapshot or --auto-merge"));
+        }
+        if amend || merge_head.is_some() || read_cherry_pick_head(&ws)?.is_some() || read_rebase_state(&ws)?.is_some() {
+            return Err(bad(
+                "finish the merge, cherry-pick or rebase first; capture cannot amend",
+            ));
+        }
+        if snapshot.is_some() && (all || explicit_paths.is_some() || !ws.staged.read().unwrap().is_empty()) {
+            return Err(bad("--snapshot requires an empty index and cannot select paths or -a"));
+        }
+    }
+    if !auto_merge {
+        check_attached_head(shared, &ws, initial_head)?;
+    }
     let staged_was_nonempty = !ws.staged.read().unwrap().is_empty();
     let mut rollback = TemporaryIndex(&ws, None);
 
@@ -1483,7 +1501,9 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
         FullWorkspace,
     }
 
-    let source = if let Some(ep) = explicit_paths {
+    let source = if snapshot.is_some() {
+        CommitSource::FullWorkspace
+    } else if let Some(ep) = explicit_paths {
         CommitSource::ExplicitPaths(ep)
     } else if all {
         if require_staged {
@@ -1555,13 +1575,23 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
             (base_c, tree, Some(snap), cp, false, Some(ep))
         }
         CommitSource::FullWorkspace => {
-            let snap = ws.build_snapshot_filtered_in_tx(
-                &ctx,
-                Some("commit".into()),
-                true,
-                None,
-                ignore_submodules,
-            )?;
+            let snap = if let Some(id) = snapshot {
+                let mut snap = shared.meta.get_snapshot(id).ok_or_else(|| bad("unknown snapshot"))?;
+                let view = ws.view.read().unwrap();
+                if snap.workspace != name || snap.base_commit != view.base || snap.base_tree != view.root {
+                    return Err(bad("snapshot does not belong to this workspace and base"));
+                }
+                if snap.tree_oid.is_none() {
+                    return Err(bad(
+                        "commit needs a materialized snapshot; run giv snap without --no-tree",
+                    ));
+                }
+                snap.id.clear();
+                crate::meta::MetaStore::assign_snapshot_id(&mut snap);
+                snap
+            } else {
+                ws.build_snapshot_filtered_in_tx(&ctx, Some("commit".into()), true, None, ignore_submodules)?
+            };
             if snap.changes.is_empty() && !allow_empty && merge_head.is_none() {
                 return Err(bad("nothing to commit (workspace is clean)"));
             }
@@ -1576,6 +1606,40 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
             let tree = snap.tree_oid.expect("compute_tree=true");
             (base_c, tree, Some(snap), cp, true, None)
         }
+    };
+    // Capture can run in parallel. Serialize only final publication among
+    // cooperating writers. The ledger CAS also covers ordinary ref updates.
+    let captured_base = base_commit;
+    let mut pending_snap = pending_snap;
+    let mut incoming = merge::Incoming::default();
+    let mut tree_oid = tree_oid;
+    let mut base_commit = base_commit;
+    let _publisher = if auto_merge {
+        let branch = target_ref
+            .as_deref()
+            .ok_or_else(|| bad("--auto-merge requires an attached branch"))?;
+        let slot = crate::workspace::natural(branch.as_bytes()) as usize % shared.publish_locks.len();
+        let guard = shared.publish_locks[slot].lock().unwrap();
+        let tip = shared.meta.get_ref(branch).ok_or_else(|| bad("branch was deleted"))?;
+        if tip != base_commit {
+            let old = shared.store.read_commit(&base_commit)?.tree;
+            if old != ws.view.read().unwrap().root || !merge::is_ancestor(&shared.store, &base_commit, &tip)? {
+                return Err(bad("automatic merge requires a fast-forward of the original base"));
+            }
+            let new = shared.store.read_commit(&tip)?.tree;
+            (tree_oid, incoming) = merge::merge_disjoint(&shared.store, old, tree_oid, new)?;
+            base_commit = tip;
+            if let Some(snap) = pending_snap.as_mut() {
+                snap.base_commit = tip;
+                snap.base_tree = new;
+                snap.tree_oid = Some(tree_oid);
+                snap.id.clear();
+                crate::meta::MetaStore::assign_snapshot_id(snap);
+            }
+        }
+        Some(guard)
+    } else {
+        None
     };
     let snap_id = pending_snap.as_ref().map(|s| s.id.clone());
 
@@ -1671,24 +1735,6 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
         created_at: ts,
     });
 
-    // Track any newly-added staged files that were deleted in worktree BEFORE commit (`AD` status),
-    // so after `set_base` moves lower to `tree_oid` we place whiteouts and preserve their deleted state.
-    let ad_deleted_paths = if clear_all_staged {
-        let staged_snap = ws.staged.read().unwrap();
-        let view = ws.view.read().unwrap();
-        let mut missing = Vec::new();
-        for (p, se) in staged_snap.iter() {
-            if matches!(se, StagedEntry::Set { .. }) {
-                if view.find(&ctx, p.as_bytes())?.is_none() {
-                    missing.push(p.clone());
-                }
-            }
-        }
-        missing
-    } else {
-        Vec::new()
-    };
-
     let mut index = ws.staged.read().unwrap().clone();
     if clear_all_staged {
         index.retain(|_, entry| matches!(entry, StagedEntry::Intent { .. }));
@@ -1710,9 +1756,12 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
             commit: Some(setbase::CommitRecord {
                 change_id: change_id.clone(),
                 revision: rev_no,
+                incoming,
             }),
             index,
-            preserve: ad_deleted_paths,
+            // Resolve later deletions and restores against the live view
+            // under the installation gate.
+            preserve: changed_paths.clone(),
         }),
     };
     setbase::publish_intent(
@@ -1740,6 +1789,9 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
         "snapshot_id": snap_id,
         "target_ref": target_ref,
         "amend": amend,
+        "captured_base": captured_base,
+        "merged": captured_base != base_commit,
+        "source_snapshot": snapshot,
         "changed_files": changed_paths,
         "ms": ms(started),
     }))

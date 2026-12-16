@@ -33,6 +33,7 @@ packages/giv/src/
 │   ├── mod.rs         # Cross-platform daemon facade (`rpc_call`, `MaintenanceConfig`, Unix/Windows dispatch)
 │   ├── unix_server.rs # Unix `givd` FUSE3 server lifecycle, dual admin/worker socket auth, RPC dispatch, background GC
 │   ├── ws_ops.rs      # Workspace, snapshot, commit, stage, restore, stash, merge, cherry-pick, resolve
+│   ├── share.rs       # Exchange committed history through an offline GIV store
 │   ├── vcs_ops.rs     # Repo-wide ChangeId, graft, land, revert, ref, import/export/sync, compact
 │   └── query_ops.rs   # Read-only diff, log, blame, describe, ls-files, ls-tree, cat-file, obs, stat
 ├── git_shim/
@@ -138,7 +139,13 @@ Object queries include `ls-tree -rlz`, `cat-file blob`, `--batch`, `--batch-chec
 
 ### Concurrent commits and recovery
 
-For an attached workspace, a commit advances the branch only if its tip still matches the workspace base. A competing commit or branch deletion causes a nonzero exit. Review `git diff --cached` and `git diff` before retrying. If the branch still exists, run `giv sync --mode keep` to bring in non-overlapping changes. With no explicit target, sync uses the attached branch or the configured default ref for a detached workspace. Check the exit status and resolve conflicts before committing. Creating an existing branch or lightweight tag requires an explicit force option.
+By default, a commit advances an attached branch only if its tip still matches the workspace base. A competing commit or branch deletion causes a nonzero exit. Review `git diff --cached` and `git diff` before retrying. If the branch still exists, run `giv sync --mode keep` to bring in non-overlapping changes. With no explicit target, sync uses the attached branch or the configured default ref for a detached workspace. Check the exit status and resolve conflicts before committing. Creating an existing branch or lightweight tag requires an explicit force option.
+
+Use `giv commit --auto-merge -m "message"` to replay changes on a newer tip of the same branch. Each successful publication creates one commit with that tip as parent. The daemon checks the original base is still an ancestor, checks both tree diffs and rechecks live edits before publishing. Overlapping paths, file/descendant collisions and changes to merge policy files such as `.gitattributes` require manual review when the tip moves. A concurrent reset, deletion or ordinary commit can still cause the final compare-and-swap to fail. The Git shim keeps its default behavior.
+
+To separate capture from publication, flush your edits, run `giv snap` and save `snapshot.id` from its JSON output. Continue editing, then run `giv commit --snapshot ID -m "message"` with optional `--auto-merge`. The snapshot must still exist, have a materialized tree, and match the workspace, base commit and base tree. This commits the captured workspace including untracked, non-ignored files. It requires an empty staging area. Later changes remain in the worktree. Finish any merge, cherry-pick or rebase first. Neither new mode supports amend. Upgrade both daemon and CLI before using these options.
+
+Capture briefly excludes FUSE mutations while reading the overlay. For up to 4,096 ordinary files totaling at most 32 MiB per capture, hashing and storage encoding can run after releasing the workspace gate. Larger captures can still do work under the gate. The final installation also needs exclusive access.
 
 If the error identifies a published commit, record its OID and any change ID. Check `giv ctl --control SOCKET ws_list`. A workspace with `recovery_required` rejects writes while its installation is incomplete. Stop writers, preserve local edits, fix the storage error and restart the same daemon version with the same repo and state directory. Check `git rev-parse HEAD`, the branch tip, `git diff --cached` and `git diff` before resuming. Repeating a commit or hard reset can duplicate work or discard edits.
 
@@ -149,6 +156,30 @@ Garbage collection retains the commit, tree and staged files needed for a pendin
 On Linux, new names must be valid UTF-8. Inaccessible upper files abort status and snapshot capture. If a kernel writeback error is reported, verify the affected bytes against a known good copy and rewrite any lost changes. The daemon retains the first such error in memory until a commit attempt reports it. Finish writing and check fsync results before committing. The daemon does not provide a barrier against concurrent writers or a power-loss guarantee.
 
 Upgrade the daemon and CLI together. Git path queries require protocol version 2. The shim supports recursive `diff-tree` with a revision pair or one full commit ID per line on `--stdin`. Unsupported forms can return a nonzero exit. A long-lived `cat-file --batch-check` resolves symbolic names for each request.
+
+### Sharing committed history across hosts
+
+Give each writable daemon its own repository, mount and state directory. Initialize a separate self-contained GIV repository once on a trusted shared filesystem. All participating hosts need coherent cross-host `flock`, atomic rename, durable sync and close-to-open visibility. Keep this shared repository offline between exchanges. Only the admin socket of a writable daemon accepts these operations.
+
+```sh
+# Once, from the same seed history as the local repositories
+giv init --from-git /path/to/seed --ref main --copy /shared/team.giv
+
+# In each local human workspace after committing
+giv share push --store /shared/team.giv --branch main --auto-merge
+giv share pull --store /shared/team.giv --branch main
+git merge --ff-only refs/remotes/shared/main
+```
+
+Push sends the committed workspace HEAD. A fast-forward or an already incorporated commit succeeds by default. With `--auto-merge`, divergent work with one merge base and disjoint paths produces a two-parent Git commit. On conflict the shared ref stays unchanged. Pull updates the local tracking ref only. Inspect the returned `tip`, then fast-forward explicitly using the GIV Git shim. A retry of the same published commit is safe. Inspect the shared tip after a timeout before making another commit.
+
+Peers serialize transfers through a shared file lock and acquire the repository writer lock. The exchange copies missing Git objects, checks their Git identities and syncs the object store before publishing a ref. It assumes healthy existing repositories. Workspace state, change ledgers, submodule repositories and external Git LFS payloads remain local. Arrange separate distribution of those payloads when needed. This mode has a single writer at the shared store and relies on the filesystem for coordination and availability.
+
+### Large file updates
+
+For versions of the same regular Git blob larger than 4 MiB and up to 256 MiB, GIV can reuse aligned 64 KiB blocks from the base. Small overwrites store copy instructions and changed bytes in the existing Git delta format. Deltas exceeding one eighth of the file or 1 MiB, and excessively deep chains, fall back to a full record. Compaction flattens a delta when its base is collected. Shared stores can reuse a delta if they already have its base.
+
+FUSE can read a requested window directly from raw records and these aligned deltas. A zlib stream or external Git base can require full decompression. First write to a lower file still performs copy-up, and computing the canonical Git object ID still reads the complete logical content. Reuse is per base version. There is no repository-wide chunk index.
 
 ### Upgrading persistent workspaces
 

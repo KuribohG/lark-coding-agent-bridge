@@ -327,6 +327,9 @@ pub struct Shared {
     pub gid: u32,
     pub threads: usize,
     pub table: RwLock<Table>,
+    // Serialize cooperating publishers after capture. The ref CAS still
+    // protects against other writers (e.g. reset, land or branch deletion).
+    pub publish_locks: [Mutex<()>; 64],
     pub notifier: OnceLock<Notifier>,
     pub files: Files,
     pub paths: Arc<Paths>,
@@ -879,6 +882,9 @@ impl Shared {
             }
             return Ok(Data::Blob(raw));
         }
+        if low.store_id == 0 && low.size >= crate::store::BLOCK_BLOB_MIN as u64 {
+            return Ok(Data::Range(low.oid));
+        }
         Ok(Data::Blob(ctx.blob(low.store_id, &low.oid)?))
     }
 
@@ -934,6 +940,7 @@ impl Shared {
 }
 
 enum Data {
+    Range(Oid),
     Blob(Arc<Vec<u8>>),
     File(Arc<File>),
 }
@@ -2049,6 +2056,10 @@ impl Filesystem for Mount {
             }
         }
         match self.0.file(&ws, id.0, false) {
+            Ok(Data::Range(oid)) => match self.0.store.blob_range(&oid, offset, size as usize) {
+                Ok(data) => reply.data(&data),
+                Err(e) => reply.error(e.into()),
+            },
             Ok(Data::Blob(content)) => {
                 let start = (offset as usize).min(content.len());
                 reply.data(&content[start..(start + size as usize).min(content.len())]);
@@ -2112,7 +2123,7 @@ impl Filesystem for Mount {
                     Err(e) => fail(e.into(), reply),
                 }
             }
-            Ok(Data::Blob(_)) => fail(Errno::EIO, reply),
+            Ok(Data::Blob(_) | Data::Range(_)) => fail(Errno::EIO, reply),
             Err(e) => fail(e, reply),
         }
     }
@@ -2150,7 +2161,7 @@ impl Filesystem for Mount {
                 self.0.fsync_times.record(start, entered, resolved, 0);
                 answer!(r.map_err(Errno::from), reply, |()| reply.ok())
             }
-            Ok(Data::Blob(_)) => reply.ok(),
+            Ok(Data::Blob(_) | Data::Range(_)) => reply.ok(),
             Err(e) => reply.error(e),
         }
     }

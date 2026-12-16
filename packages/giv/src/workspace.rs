@@ -2810,7 +2810,7 @@ impl Workspace {
         if self.readonly {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
         }
-        let _gate = self.gate.read().unwrap();
+        let _gate = self.gate.write().unwrap();
         let status_entries = self.status_locked(ctx, false)?;
         let view = self.view.read().unwrap();
         let store = ctx.store;
@@ -3291,6 +3291,10 @@ impl Workspace {
             }
         }
 
+        // Freeze ordinary file contents under the gate, then hash and encode
+        // outside it. Bound the extra memory even for very large overlays.
+        let mut frozen = Vec::new();
+        let mut remaining = 32u64 << 20;
         // Collect modified/added files (including tracked symlinks & LFS objects) from upper.
         for (up_path, is_dir) in view.uppers() {
             if is_dir {
@@ -3363,7 +3367,9 @@ impl Workspace {
             }
             let executable = crate::sys::is_executable(&meta);
             let is_lfs = lfs_rules.matches(&up_path);
-            if let Some(base_e) = &base_entry {
+            let attributes = up_path.ends_with(b"/.gitattributes") || up_path == b".gitattributes";
+            let defer = !is_lfs && !attributes && frozen.len() < 4096 && meta.len() <= remaining;
+            if let Some(base_e) = base_entry.as_ref().filter(|_| !defer) {
                 if same_blob_content_with_lfs(
                     store,
                     &real,
@@ -3389,7 +3395,12 @@ impl Workspace {
                 }
                 let mut bytes = Vec::with_capacity(meta.len() as usize);
                 f.read_to_end(&mut bytes)?;
-                if up_path.ends_with(b"/.gitattributes") || up_path == b".gitattributes" {
+                if defer {
+                    remaining = remaining.saturating_sub(bytes.len() as u64);
+                    frozen.push((rel, executable, base_entry, bytes));
+                    continue;
+                }
+                if attributes {
                     let violations = admission::check_attributes_bytes(&rel, &bytes);
                     if !violations.is_empty() {
                         return Err(io::Error::new(
@@ -3398,7 +3409,7 @@ impl Workspace {
                         ));
                     }
                 }
-                let oid = store.write_blob(&bytes)?;
+                let oid = store.write_blob_with_base(&bytes, base_entry.as_ref().map(|entry| &entry.oid))?;
                 (oid, bytes.len() as u64)
             };
             delta_map.insert(
@@ -3424,6 +3435,26 @@ impl Workspace {
             ));
         }
 
+        drop(view);
+        drop(_gate);
+        for (path, executable, base, bytes) in frozen {
+            let oid = store.write_blob_with_base(&bytes, base.as_ref().map(|entry| &entry.oid))?;
+            let kind = if executable { EntryKind::Exec } else { EntryKind::File };
+            if base.is_some_and(|entry| entry.oid == oid && entry.kind == kind) {
+                delta_map.remove(&path);
+                continue;
+            }
+            delta_map.insert(
+                path.clone(),
+                SnapshotDelta::Set {
+                    path,
+                    executable,
+                    symlink: false,
+                    oid,
+                    size: bytes.len() as u64,
+                },
+            );
+        }
         let changes: Vec<SnapshotDelta> = delta_map.into_values().collect();
         let tree_oid = if compute_tree {
             for d in &changes {

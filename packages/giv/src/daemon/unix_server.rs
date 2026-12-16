@@ -518,6 +518,7 @@ pub fn run_daemon(
         gid: unsafe { libc::getegid() },
         threads: threads.clamp(4, 128),
         table: RwLock::new(Default::default()),
+        publish_locks: std::array::from_fn(|_| Mutex::new(())),
         notifier: OnceLock::new(),
         files: Default::default(),
         paths: Arc::new(Paths::default()),
@@ -890,6 +891,7 @@ fn authorize_worker(shared: &Shared, op: &str, req: &Value) -> io::Result<()> {
         "ws_status"
             | "ws_snap"
             | "ws_commit"
+            | "ws_commit_captured"
             | "ls_files"
             | "diff"
             | "log"
@@ -1157,6 +1159,9 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
             op,
             "ws_snap"
                 | "ws_commit"
+                | "ws_commit_captured"
+                | "share_push"
+                | "share_pull"
                 | "ws_stage"
                 | "ws_unstage"
                 | "ws_restore"
@@ -1204,7 +1209,8 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
         "ws_sync" => ws_ops::op_ws_sync(shared, req),
         "ws_status" => ws_ops::op_ws_status(shared, req),
         "ws_snap" => ws_ops::op_ws_snap(shared, req),
-        "ws_commit" => ws_ops::op_ws_commit(shared, req),
+        "ws_commit" | "ws_commit_captured" => ws_ops::op_ws_commit(shared, req),
+        "share_push" | "share_pull" => super::share::exchange(shared, req, op == "share_push"),
         "ws_stage" => ws_ops::op_ws_stage(shared, req),
         "ws_unstage" => ws_ops::op_ws_unstage(shared, req),
         "ws_restore" => ws_ops::op_ws_restore(shared, req),

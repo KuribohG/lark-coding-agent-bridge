@@ -43,6 +43,10 @@ pub(crate) struct IndexPlan {
 pub(crate) struct CommitRecord {
     pub change_id: String,
     pub revision: u32,
+    // Checked against the live overlay before publication. Replay must
+    // install the already accepted tree without re-running this check.
+    #[serde(skip)]
+    pub incoming: crate::merge::Incoming,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
@@ -475,12 +479,52 @@ fn set_base_inner(
     let mut view = ws.view.write().unwrap();
     let old_root = view.root;
 
+    if !recovering {
+        if let Some(plan) = intent.install.as_mut() {
+            if let Some(record) = &plan.commit {
+                for p in ws.staged.read().unwrap().keys() {
+                    if record.incoming.overlaps(p.as_bytes(), false) {
+                        return Err(io::Error::other(format!(
+                            "automatic merge conflicts with staged path {p:?}"
+                        )));
+                    }
+                }
+                // Preserve a later restore to the old lower or a new file
+                // removed after capture. The latter has no whiteout yet.
+                // Record both before installation changes the live view.
+                let ctx = shared.read_ctx();
+                let mut preserve = Vec::new();
+                for path in std::mem::take(&mut plan.preserve) {
+                    match view.find(&ctx, path.as_bytes())? {
+                        Some(Found::Lower(low)) if !low.kind.is_dir() => preserve.push(path),
+                        None if matches!(lookup_hit(store, &old_root, path.as_bytes())?, Hit::None) => {
+                            preserve.push(path)
+                        }
+                        _ => {}
+                    }
+                }
+                plan.preserve = preserve;
+            }
+        }
+    }
+    let incoming = intent
+        .install
+        .as_ref()
+        .and_then(|plan| plan.commit.as_ref())
+        .filter(|_| !recovering);
+
     let (mut dropped, mut kept, mut conflicts) = (Vec::new(), 0usize, Vec::new());
     let mut unchanged_times: Vec<(u64, u64)> = Vec::new();
     let mut live_upper = HashSet::new();
     let mut upper_dirs: Vec<Vec<u8>> = Vec::new();
 
     for (path, is_dir) in view.uppers() {
+        if incoming.is_some_and(|record| record.incoming.overlaps(&path, is_dir)) {
+            return Err(io::Error::other(format!(
+                "automatic merge conflicts with local path {:?}",
+                String::from_utf8_lossy(&path)
+            )));
+        }
         if is_dir {
             upper_dirs.push(path);
             continue;
@@ -533,6 +577,12 @@ fn set_base_inner(
     let gone: HashSet<&[u8]> = dropped.iter().map(|(p, _)| &p[..]).collect();
     let (mut restored, mut deleted) = (Vec::new(), 0usize);
     for path in view.whites() {
+        if incoming.is_some_and(|record| record.incoming.overlaps(&path, false)) {
+            return Err(io::Error::other(format!(
+                "automatic merge conflicts with local deletion {:?}",
+                String::from_utf8_lossy(&path)
+            )));
+        }
         let new_hit = lookup_hit(store, &new_root, &path)?;
         let old_hit = lookup_hit(store, &old_root, &path)?;
         let keep = match mode {

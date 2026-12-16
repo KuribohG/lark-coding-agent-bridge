@@ -5,6 +5,7 @@ import errno
 import json
 import os
 from pathlib import Path
+import random
 import select
 import shutil
 import subprocess
@@ -36,6 +37,154 @@ def run(cwd, *cmd, data=None, check=True):
     return result
 
 
+def share_history(root, seed, shim, local, clash):
+    # Two independent stores, daemons, mounts and metadata journals.
+    hub, peer, mount = root / "hub", root / "peer", root / "m2"
+    mount.mkdir()
+    for repo in hub, peer:
+        run(root, GIV, "init", "--from-git", seed, "--ref", "main", "--copy", repo)
+    control = root / "ctl2"
+    ctl = (GIV, "ctl", "--control", control)
+    opts = ("--store", hub, "--branch", "main")
+    push = (GIV, "share", "push", *opts)
+    pull = (GIV, "share", "pull", *opts)
+    with subprocess.Popen(
+        [
+            GIV,
+            "daemon",
+            "--repo",
+            peer,
+            "--state",
+            root / "state2",
+            "--control",
+            control,
+            "--threads",
+            "4",
+            mount,
+        ]
+    ) as daemon:
+        try:
+            deadline = time.monotonic() + 15
+            while not (mount.is_mount() and control.is_socket()):
+                assert daemon.poll() is None and time.monotonic() < deadline
+                time.sleep(0.02)
+            run(
+                root,
+                *ctl,
+                "ws_create",
+                "name=node2",
+                "base=main",
+                "branch=node2",
+                "human=true",
+            )
+            node = mount / "node2"
+            for w, name in [(local, "first"), (node, "second"), (clash, "second")]:
+                (w / name).write_text(w.name)
+                run(w, shim, "add", name)
+                run(w, GIV, "commit", "-m", name)
+            assert run(
+                local,
+                GIV,
+                "share",
+                "push",
+                "--store",
+                peer,
+                "--branch",
+                "main",
+                check=False,
+            ).returncode
+            with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                results = list(
+                    pool.map(lambda w: run(w, *push, "--auto-merge"), [node, local])
+                )
+            assert sum(json.loads(r.stdout)["merged"] for r in results) == 1
+            assert run(clash, *push, check=False).returncode
+            assert run(clash, *push, "--auto-merge", check=False).returncode
+            for w in node, local:
+                retry = json.loads(run(w, *push, "--auto-merge").stdout)
+                assert not retry["updated"] and not retry["objects_copied"]
+                old = run(w, shim, "rev-parse", "HEAD").stdout
+                tip = json.loads(run(w, *pull).stdout)
+                assert tip["tip"] == retry["tip"]
+                assert run(w, shim, "rev-parse", "HEAD").stdout == old
+                run(w, shim, "merge", "--ff-only", tip["ref"])
+                assert (w / "first").read_text() == local.name
+                assert (w / "second").read_text() == node.name
+            dest = root / "export"
+            run(root, GIT, "init", "-q", "-b", "main", "--bare", dest)
+            run(
+                root,
+                GIV,
+                "export-git",
+                "--repo",
+                hub,
+                "--to-git",
+                dest,
+                "--ref",
+                "refs/heads/main",
+            )
+            run(dest, GIT, "fsck", "--full")
+            assert (
+                run(dest, GIT, "rev-parse", "main").stdout.strip().decode()
+                == tip["tip"]
+            )
+            assert (
+                len(run(dest, GIT, "show", "-s", "--format=%P", "main").stdout.split())
+                == 2
+            )
+
+            data = bytearray(random.Random(17).randbytes(5 << 20))
+            path = local / "large"
+            path.write_bytes(data)
+            run(local, GIV, "commit", "-m", "large", "large")
+            run(local, *push)
+            run(node, *pull)
+
+            def written():
+                return json.loads(run(root, *ctl, "stat").stdout)["store"][
+                    "written_bytes"
+                ]
+
+            before = written()
+            patch = random.Random(29).randbytes(4096)
+            data[65400:69496] = patch
+            with path.open("r+b", buffering=0) as f:
+                assert os.pwrite(f.fileno(), patch, 65400) == len(patch)
+            run(local, shim, "add", "large")
+            run(local, GIV, "commit", "-m", "small overwrite")
+            run(local, *push)
+            run(node, *pull)
+            assert 0 < written() - before < 65536
+            run(node, shim, "merge", "--ff-only", tip["ref"])
+            with (node / "large").open("rb", buffering=0) as f:
+                assert os.pread(f.fileno(), 4900, 65200) == data[65200:70100]
+            expected = run(seed, GIT, "hash-object", "--stdin", data=data).stdout
+            assert run(node, shim, "rev-parse", "HEAD:large").stdout == expected
+            run(
+                root,
+                GIV,
+                "export-git",
+                "--repo",
+                hub,
+                "--to-git",
+                dest,
+                "--ref",
+                "refs/heads/main",
+            )
+            run(dest, GIT, "fsck", "--full")
+            assert run(dest, GIT, "show", "main:large").stdout == data
+        finally:
+            if daemon.poll() is None:
+                run(root, *ctl, "shutdown", check=False)
+            try:
+                daemon.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                daemon.kill()
+                daemon.wait()
+            if mount.is_mount():
+                run(root, "fusermount3", "-uz", mount)
+
+
 def exercise(root, mount, control, shim, seed):
     def ws(name, *opts):
         run(
@@ -62,6 +211,16 @@ def exercise(root, mount, control, shim, seed):
         assert result.returncode, (cmd, result)
 
     ctl = (GIV, "ctl", "--control", control)
+    share_history(
+        root,
+        seed,
+        shim,
+        ws("node1", "human=true", "branch=node1"),
+        ws("clash", "human=true", "branch=clash"),
+    )
+    rejected(
+        ws("limited"), GIV, "share", "push", "--store", root / "hub", "--branch", "main"
+    )
     w = ws("reuse")
     (w / "ordinary").write_text("keep until removed")
     scratch = root / "state/.giv-scratch-v1"
@@ -303,6 +462,73 @@ def exercise(root, mount, control, shim, seed):
             b"staged\n" if i == loser else b"unstaged\n"
         )
     assert b"unstaged" in git(w, "diff")
+
+    # Capture once, then keep editing while other writers publish to the branch.
+    writers = [ws(f"parallel{i}", "human=true", "branch=parallel") for i in range(6)]
+    w = ws("captured", "branch=parallel")
+    conflict = ws("collision-auto", "human=true", "branch=parallel")
+    (w / "ordinary").write_text("captured")
+    (w / "temporary").write_text("included")
+    sid = json.loads(run(w, GIV, "snap").stdout)["snapshot"]["id"]
+    publish = (GIV, "commit", "--auto-merge", "-m", "publish")
+    rejected(conflict, *publish, "--snapshot", sid)
+    (w / "ordinary").write_text("later")
+    (w / "temporary").unlink()
+    for i, writer in enumerate(writers):
+        name = f"src/part{i}"
+        (writer / name).write_text(str(i))
+        git(writer, "add", name)
+    with concurrent.futures.ThreadPoolExecutor(len(writers)) as pool:
+        results = list(pool.map(lambda node: run(node, *publish), writers))
+    assert sum(json.loads(r.stdout)["merged"] for r in results) == len(writers) - 1
+    tip = git(w, "rev-parse", "parallel")
+    for i in range(len(writers)):
+        assert git(w, "show", f"parallel:src/part{i}") == str(i).encode()
+    # Staged and unstaged collisions both fail without advancing either HEAD.
+    (conflict / "src/part1").write_text("local")
+    git(conflict, "add", "src/part1")
+    staged = git(conflict, "diff", "--cached")
+    rejected(conflict, *publish)
+    assert git(conflict, "diff", "--cached") == staged
+    (w / "src/part1").write_text("late")
+    rejected(w, *publish, "--snapshot", sid)
+    assert git(w, "rev-parse", "parallel") == tip
+    assert (w / "src/part1").read_text() == "late"
+    (w / "src/part1").unlink()
+    run(w, *publish, "--snapshot", sid)
+    assert git(w, "show", "HEAD:ordinary") == b"captured"
+    assert git(w, "show", "HEAD:temporary") == b"included"
+    assert (w / "ordinary").read_text() == "later"
+    assert not (w / "temporary").exists()
+    assert (w / "src/part1").read_text() == "1"
+    rejected(w, *publish, "--snapshot", sid)
+
+    # A newer restore can expose the old lower file without any upper
+    # entry. Installing the captured revision must keep that restore.
+    w = ws("restored", "human=true", "branch=restored")
+    (w / "ordinary").write_text("frozen")
+    sid = json.loads(run(w, GIV, "snap").stdout)["snapshot"]["id"]
+    git(w, "add", "ordinary")
+    rejected(w, *publish, "--snapshot", sid)
+    git(w, "reset", "HEAD", "--", "ordinary")
+    git(w, "restore", "ordinary")
+    run(w, GIV, "commit", "--snapshot", sid, "-m", "frozen")
+    assert git(w, "show", "HEAD:ordinary") == b"frozen"
+    assert (w / "ordinary").read_text() == "contents\n"
+
+    # File/descendant collisions require review even when the exact
+    # filenames differ. A rejected attempt must leave the index intact.
+    flat, nested = [ws(f"shape{i}", "human=true", "branch=shape") for i in range(2)]
+    (flat / "shape").write_text("file")
+    (nested / "shape").mkdir()
+    (nested / "shape/child").write_text("child")
+    git(flat, "add", "shape")
+    git(nested, "add", "shape/child")
+    run(flat, *publish)
+    rejected(nested, *publish)
+    assert git(nested, "show", "shape:shape") == b"file"
+    assert (nested / "shape/child").read_text() == "child"
+    assert b"shape/child" in git(nested, "diff", "--cached")
 
     # Fail the real metadata append before publication. This only touches the
     # throwaway repo. The retry must retain the staged version on failure.
@@ -699,6 +925,13 @@ def startup_checks(root, repo, mount):
 
 
 def check_recovered(root, mount, shim):
+    assert (mount / "restored/ordinary").read_text() == "contents\n"
+    assert (mount / "node1/second").read_text() == "node2"
+    with (mount / "node1/large").open("rb", buffering=0) as f:
+        assert os.pread(f.fileno(), 4096, 65400) == random.Random(29).randbytes(4096)
+    assert (mount / "captured/ordinary").read_text() == "later"
+    assert not (mount / "captured/temporary").exists()
+    assert (mount / "captured/src/part1").read_text() == "1"
     w = mount / "gc-pending"
     assert (w / "ordinary").read_text() == "only in pending target"
     assert run(w, shim, "show", "HEAD:ordinary").stdout == b"only in pending target"

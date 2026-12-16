@@ -34,6 +34,7 @@ const FLAG_DELTA: u8 = 2;
 const MAX_DELTA_CHAIN: usize = 16;
 const DELTA_WINDOW: usize = 8;
 const DELTA_MAX_OBJ_BYTES: usize = 4 << 20;
+pub(crate) const BLOCK_BLOB_MIN: usize = DELTA_MAX_OBJ_BYTES + 1;
 const COMPRESS_MIN_BYTES: usize = 64;
 const SEGMENT_ROTATE_BYTES: u64 = 64 << 20;
 const BLOB_CACHE_BYTES: usize = 64 << 20;
@@ -1809,12 +1810,27 @@ impl ObjectStore {
         if self.has_in_base_git_cached(&oid) && (!gc_active || !self.has_in_slab(&oid)) {
             return Ok(oid);
         }
-        let (flags, stored_buf) = self.encode_record_payload(kind, raw, base_oid)?;
+        let (flags, stored_buf) = self.encode_record_payload(kind, raw, base_oid.filter(|base| **base != oid))?;
         self.put_encoded_with_oid(kind, oid, raw.len(), flags, &stored_buf)?;
         Ok(oid)
     }
 
     fn encode_record_payload(&self, kind: ObjKind, raw: &[u8], base_oid: Option<&Oid>) -> io::Result<(u8, Vec<u8>)> {
+        if kind == ObjKind::Blob && (BLOCK_BLOB_MIN..=crate::delta::MAX_BLOCK_BLOB).contains(&raw.len()) {
+            if let Some(base) = base_oid {
+                if matches!(self.object_header(base), Ok((ObjKind::Blob, len)) if len >= BLOCK_BLOB_MIN as u64 && len <= crate::delta::MAX_BLOCK_BLOB as u64)
+                    && self.delta_chain_depth(base) + 1 < MAX_DELTA_CHAIN
+                {
+                    let old = self.blob(base)?;
+                    if let Some(delta) = crate::delta::encode_blocks(&old, raw) {
+                        let mut combined = Vec::with_capacity(20 + delta.len());
+                        combined.extend_from_slice(base.as_bytes());
+                        combined.extend_from_slice(&delta);
+                        return compress_delta_payload(&combined);
+                    }
+                }
+            }
+        }
         let (mut best_flags, mut best_buf): (u8, Vec<u8>) = if raw.len() >= COMPRESS_MIN_BYTES {
             let mut enc = ZlibEncoder::new(Vec::with_capacity(raw.len() / 2 + 16), Compression::fast());
             enc.write_all(raw)?;
@@ -2075,6 +2091,13 @@ impl ObjectStore {
         read_manifest(&self.objects_dir).map_or(0, |m| m.retired.len())
     }
 
+    /// Graph import can reuse entire unpublished subtrees without re-putting
+    /// each descendant. Exclude reachability scans until its ref is durable.
+    #[cfg(unix)]
+    pub(crate) fn begin_import(&self) -> MutexGuard<'_, ()> {
+        self.gc_lock.lock().unwrap()
+    }
+
     /// Acquires a shared write-transaction guard covering multi-step slab writes through root publication.
     pub fn begin_write_tx(&self) -> WriteTxGuard<'_> {
         WriteTxGuard {
@@ -2237,26 +2260,39 @@ impl ObjectStore {
                 Ok(())
             };
 
-            // 1. Direct objects: zero-decompression copy unless previously delta-encoded (must materialize safely).
+            // 1. Keep aligned deltas only if their base already survived in
+            // this output segment. Flatten across GC holes and reordering.
+            let mut emitted_large = HashSet::new();
             for (oid, loc) in &direct_entries {
-                if loc.flags & FLAG_DELTA != 0 {
+                let large = loc.kind == ObjKind::Blob && loc.raw_len as usize >= BLOCK_BLOB_MIN;
+                let sf = self
+                    .segments
+                    .read()
+                    .unwrap()
+                    .get(&loc.seg_id)
+                    .cloned()
+                    .ok_or_else(|| io::Error::other(format!("missing segment for {oid}")))?;
+                let keep_delta = if large && loc.flags & FLAG_DELTA != 0 {
+                    let (base, _) = Self::block_payload(loc, &sf)?;
+                    emitted_large.contains(&base)
+                } else {
+                    false
+                };
+                if loc.flags & FLAG_DELTA != 0 && !keep_delta {
                     let (kind, raw) = self.read_raw_depth(oid, 0)?;
                     let (flags, stored) = compress_raw_only(&raw)?;
                     emit_rec(*oid, kind, flags, raw.len() as u32, &stored)?;
                 } else {
-                    let sf = {
-                        let segs = self.segments.read().unwrap();
-                        segs.get(&loc.seg_id).cloned()
-                    }
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::NotFound,
-                            format!("missing segment handle seg-{:06} for object {oid}", loc.seg_id),
-                        )
-                    })?;
                     let mut stored = vec![0u8; loc.stored_len as usize];
                     crate::sys::read_exact_at(&sf, &mut stored, loc.payload_offset)?;
                     emit_rec(*oid, loc.kind, loc.flags, loc.raw_len, &stored)?;
+                    if keep_delta {
+                        delta_objects += 1;
+                        delta_saved_bytes += u64::from(loc.raw_len.saturating_sub(loc.stored_len));
+                    }
+                }
+                if large {
+                    emitted_large.insert(*oid);
                 }
             }
 
@@ -2562,6 +2598,97 @@ impl ObjectStore {
 
     pub fn commit_tree(&self, commit_oid: &Oid) -> io::Result<Oid> {
         Ok(self.read_commit(commit_oid)?.tree)
+    }
+
+    fn block_payload(loc: &ObjLoc, file: &File) -> io::Result<(Oid, Vec<u8>)> {
+        let limit = crate::delta::MAX_BLOCK_DELTA + 20;
+        if loc.stored_len as usize > limit {
+            return Err(io::Error::other("oversized block delta"));
+        }
+        let mut data = vec![0; loc.stored_len as usize];
+        crate::sys::read_exact_at(file, &mut data, loc.payload_offset)?;
+        if loc.flags & FLAG_ZLIB != 0 {
+            let mut decoded = Vec::new();
+            ZlibDecoder::new(&data[..])
+                .take(limit as u64 + 1)
+                .read_to_end(&mut decoded)?;
+            data = decoded;
+        }
+        if !(20..=limit).contains(&data.len()) {
+            return Err(io::Error::other("invalid block delta length"));
+        }
+        Ok((Oid::from_bytes(&data[..20])?, data))
+    }
+
+    /// Transfer an aligned delta when both stores already have its base.
+    /// Validate the reconstructed Git identity before making it reachable.
+    #[cfg(unix)]
+    pub(crate) fn import_blocks(&self, src: &ObjectStore, oid: &Oid) -> io::Result<bool> {
+        let Some((loc, file)) = src.lookup_slab_with_file(oid) else {
+            return Ok(false);
+        };
+        if loc.kind != ObjKind::Blob || loc.flags & FLAG_DELTA == 0 || (loc.raw_len as usize) < BLOCK_BLOB_MIN {
+            return Ok(false);
+        }
+        let (base, payload) = Self::block_payload(&loc, &file)?;
+        if !self.has_object(&base)? || self.delta_chain_depth(&base) + 1 >= MAX_DELTA_CHAIN {
+            return Ok(false);
+        }
+        let data = crate::delta::apply_delta(&self.blob(&base)?, &payload[20..])?;
+        if data.len() != loc.raw_len as usize || Oid::hash_git_object(ObjKind::Blob, &data) != *oid {
+            return Err(io::Error::other(format!("invalid block transfer for {oid}")));
+        }
+        let (flags, stored) = compress_delta_payload(&payload)?;
+        self.put_encoded_with_oid(ObjKind::Blob, *oid, data.len(), flags, &stored)?;
+        Ok(true)
+    }
+
+    pub(crate) fn blob_range(&self, oid: &Oid, offset: u64, size: usize) -> io::Result<Vec<u8>> {
+        let generation = self.manifest_gen.load(AtomOrd::Acquire);
+        let read = self.blob_window(oid, offset, size, 0);
+        // Compaction can flatten a live delta and retire its old base
+        // between looking up the target and reading that base.
+        if read.is_err() && generation != self.manifest_gen.load(AtomOrd::Acquire) {
+            return self.blob_window(oid, offset, size, 0);
+        }
+        read
+    }
+
+    fn blob_window(&self, oid: &Oid, offset: u64, size: usize, depth: usize) -> io::Result<Vec<u8>> {
+        if depth > MAX_DELTA_CHAIN {
+            return Err(io::Error::other("block delta chain too deep"));
+        }
+        if let Some((loc, file)) = self.lookup_slab_with_file(oid) {
+            if loc.kind != ObjKind::Blob {
+                return Err(io::Error::other("expected a blob"));
+            }
+            let len = size.min(u64::from(loc.raw_len).saturating_sub(offset) as usize);
+            if len == 0 {
+                return Ok(Vec::new());
+            }
+            if loc.flags == 0 {
+                if loc.raw_len != loc.stored_len {
+                    return Err(io::Error::other("invalid raw block length"));
+                }
+                let mut buf = vec![0; len];
+                crate::sys::read_exact_at(&file, &mut buf, loc.payload_offset + offset)?;
+                return Ok(buf);
+            }
+            if loc.flags & FLAG_DELTA != 0 && loc.raw_len as usize >= BLOCK_BLOB_MIN {
+                let (base, payload) = Self::block_payload(&loc, &file)?;
+                let base_len = self.object_header(&base)?.1;
+                let bytes = self.blob_window(&base, offset, len, depth + 1)?;
+                let out = crate::delta::apply_window(&bytes, base_len as usize, &payload[20..], offset as usize, len)?;
+                if out.len() != len {
+                    return Err(io::Error::other("short block delta result"));
+                }
+                return Ok(out);
+            }
+        }
+        // Git ODBs and legacy single-stream zlib records have no seek table.
+        let data = self.blob(oid)?;
+        let start = offset.min(data.len() as u64) as usize;
+        Ok(data[start..start + size.min(data.len() - start)].to_vec())
     }
 
     pub fn blob(&self, oid: &Oid) -> io::Result<Arc<Vec<u8>>> {
@@ -3299,6 +3426,32 @@ fn compress_delta_payload(combined: &[u8]) -> io::Result<(u8, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_deltas_survive_compaction_and_detach_from_collected_bases() {
+        let tmp = std::env::temp_dir().join(format!("giv-blocks-{}", std::process::id()));
+        fs::create_dir(&tmp).unwrap();
+        let mut data = vec![5; BLOCK_BLOB_MIN + 1777];
+        let store = ObjectStore::open(&tmp, None).unwrap();
+        let base = store.write_blob(&data).unwrap();
+        data[65_500..66_111].fill(23);
+        let edit = store.write_blob_with_base(&data, Some(&base)).unwrap();
+        data.truncate(data.len() - 137);
+        let tip = store.write_blob_with_base(&data, Some(&edit)).unwrap();
+        assert_eq!(store.delta_chain_depth(&tip), 2);
+        store.compact(None, 0).unwrap();
+        assert_eq!(store.delta_chain_depth(&tip), 2);
+        assert_eq!(store.blob_range(&tip, 65_401, 999).unwrap(), data[65_401..66_400]);
+        store.compact(Some(&HashSet::from([tip])), 0).unwrap();
+        assert!(!store.has_in_slab(&base));
+        assert!(!store.has_in_slab(&edit));
+        assert_eq!(store.delta_chain_depth(&tip), 0);
+        drop(store);
+        let reopened = ObjectStore::open(&tmp, None).unwrap();
+        assert_eq!(reopened.read_raw(&tip).unwrap().1, data);
+        drop(reopened);
+        fs::remove_dir_all(tmp).unwrap();
+    }
 
     #[test]
     fn pack_slab_roundtrip_and_crash_recovery() {

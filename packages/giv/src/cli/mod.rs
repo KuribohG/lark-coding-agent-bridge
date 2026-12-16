@@ -44,8 +44,9 @@ usage:
     giv diff [<revA|snapA|@~N> [<revB|snapB|@~M>]] [--staged] [--name-only|--name-status|--stat|--shortstat|--numstat] [-- <path...>]
     giv snap [--label <label>] [--no-tree]
     giv snap show|list [--repo <giv-repo>|--control <sock>] [<snap_id>]
-    giv commit [-m <msg>] [--author <author>] [--amend [--no-edit]] [-a|--all] [--new] [--parent <chg_id>] [--ignore-submodules] [<path...>]
+    giv commit [-m <msg>] [--auto-merge] [--snapshot <id>] [--author <author>] [--amend [--no-edit]] [-a|--all] [--new] [--parent <chg_id>] [--ignore-submodules] [<path...>]
     giv sync [<target>] [--mode reset|keep|merge]
+    giv share push|pull --store <shared-giv-repo> --branch <branch> [--auto-merge]
     giv land [--stack] <change_id...> [--target <ref>] [--dry-run]
     giv stack [show [<chg_id>] | sync <chg_id> [--onto <rev>] | reparent <chg_id> <parent_id|none>]
     giv revert <rev> [-n|--no-commit] [--target <ref>]
@@ -376,6 +377,7 @@ pub fn run(args: &[String]) {
         "import-git" => ops::cmd_import_git(rest),
         "export-git" => ops::cmd_export_git(rest),
         "sync-remote" => ops::cmd_sync_remote(rest),
+        "share" => ops::cmd_share(rest),
         "materialize" => ops::cmd_materialize(rest),
         "exec" => ops::cmd_exec(rest),
         "tap" => ops::cmd_tap(rest),
