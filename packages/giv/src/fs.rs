@@ -626,7 +626,7 @@ impl Shared {
     fn find(&self, ws: &Workspace, path: &[u8]) -> Res<(Option<Found>, u64)> {
         let view = ws.view.read().unwrap();
         let ctx = self.read_ctx();
-        Ok((view.find(&ctx, path)?, view.generation))
+        Ok((view.find(&ctx, path)?, view.visible_generation()))
     }
 
     fn stat(&self, ws: &Workspace, path: &[u8], id: u64) -> Res<FileAttr> {
@@ -722,7 +722,7 @@ impl Shared {
         let entries = ws.status_locked(&ctx, false)?;
         let (base, root, generation, sparse) = {
             let v = ws.view.read().unwrap();
-            (v.base, v.root, v.generation, v.sparse.clone())
+            (v.base, v.root, v.visible_generation(), v.sparse.clone())
         };
         let target_ref = ws.target_ref.read().unwrap().clone();
         let auto_snaps = ws.list_auto_snaps();
@@ -1762,7 +1762,7 @@ impl Mount {
             let ctx = shared.read_ctx();
             let found = view.find(&ctx, &path)?.ok_or(Errno::ENOENT)?;
             let listing = view.list(&ctx, &path, &found)?.ok_or(Errno::ENOTDIR)?;
-            (found, listing, view.generation)
+            (found, listing, view.visible_generation())
         };
         if offset == 0 {
             ws.record_listed_dir(&path);

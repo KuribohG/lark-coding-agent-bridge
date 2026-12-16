@@ -12,6 +12,8 @@ import subprocess
 import tempfile
 import time
 
+import transition_checks
+
 if not __debug__:
     raise RuntimeError("run without -O so assertions are enabled")
 
@@ -667,6 +669,8 @@ def exercise(root, mount, control, shim, seed):
         assert (w / "left").read_text() == "private"
         assert git(w, "rev-parse", "HEAD") == git(w, "rev-parse", branch) == original
 
+    transition_checks.exercise(root, shim, run, ws, ctl)
+
     # Fail the workspace metadata install after the ref has committed. The
     # durable intent must be enough to finish the switch on restart.
     interrupted = ws("interrupted", "human=true", "branch=interrupted")
@@ -1235,6 +1239,7 @@ def startup_checks(root, repo, mount):
 
 
 def check_recovered(root, mount, shim):
+    transition_checks.check_recovered(root, mount, shim, run)
     assert not (root / "state/.giv-scratch-v1/.clone-999").exists()
     assert (mount / "deep" / (root / "deep-name").read_text()).read_bytes() == b"pending\n"
     assert (mount / "copy-source/ordinary").read_text() == "unpublished"

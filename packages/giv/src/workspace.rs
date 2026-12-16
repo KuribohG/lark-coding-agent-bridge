@@ -345,7 +345,9 @@ impl SparseSpec {
 pub struct View {
     pub base: Oid,
     pub root: Oid,
+    // Only base installations advance the persistent recovery generation.
     pub generation: u64,
+    pub sparse_revision: u64,
     pub sparse: Option<SparseSpec>,
     upper: HashMap<Box<[u8]>, Names>,
     white: HashMap<Box<[u8]>, HashSet<Box<[u8]>>>,
@@ -359,10 +361,15 @@ impl View {
             base,
             root,
             generation,
+            sparse_revision: 0,
             sparse: None,
             upper,
             white: HashMap::new(),
         }
+    }
+
+    pub fn visible_generation(&self) -> u64 {
+        self.generation.saturating_add(self.sparse_revision)
     }
 
     pub fn sparse_allows(&self, path: &[u8], is_dir: bool) -> bool {
@@ -2190,15 +2197,15 @@ impl Workspace {
         let next_seq = ring.last().map_or(1, |e| e.seq + 1);
         let mut rec = entry;
         rec.seq = next_seq;
-        ring.push(rec.clone());
-        if ring.len() > AUTO_SNAP_CAP {
-            let drop_n = ring.len() - AUTO_SNAP_CAP;
-            ring.drain(0..drop_n);
-        }
+        // The last entry is also the deduplication key. Publishing it before
+        // the file is installed would let a retry skip a failed checkpoint.
+        let mut next = ring[ring.len().saturating_sub(AUTO_SNAP_CAP - 1)..].to_vec();
+        next.push(rec.clone());
         if self.persist && !self.readonly {
-            let raw = serde_json::to_vec_pretty(&*ring).map_err(io::Error::other)?;
+            let raw = serde_json::to_vec_pretty(&next).map_err(io::Error::other)?;
             write_whole(&self.dir.join("auto_snaps.json"), &raw)?;
         }
+        *ring = next;
         Ok(rec)
     }
 

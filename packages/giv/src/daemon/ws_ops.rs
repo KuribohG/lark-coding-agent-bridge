@@ -1092,7 +1092,7 @@ pub(crate) fn op_ws_list(shared: &Shared) -> io::Result<Value> {
             "path": shared.mount.join(&ws.name),
             "base": v.base,
             "root": v.root,
-            "generation": v.generation,
+            "generation": v.visible_generation(),
             "readonly": ws.readonly,
             "recovery_required": ws.recovery_required.load(Ordering::Acquire),
             "human": ws.human,
@@ -1164,7 +1164,7 @@ pub(crate) fn op_ws_sync(shared: &Shared, req: &Value) -> io::Result<Value> {
     let old_root = ws.view.read().unwrap().root;
 
     // CitC-style safety snapshot before mutating base/overlay if workspace is dirty.
-    let _ = take_auto_snapshot(shared, &ws, &format!("auto:pre-sync-{mode_str}"), false);
+    take_auto_snapshot(shared, &ws, &format!("auto:pre-sync-{mode_str}"), false)?;
 
     let mut merge_conflicts: Vec<ConflictEntry> = Vec::new();
     let rep = if mode_str == "merge" {
@@ -1292,7 +1292,7 @@ pub(crate) fn op_ws_reset(shared: &Shared, req: &Value) -> io::Result<Value> {
         (v.base, v.root)
     };
     check_attached_head(shared, &ws, old_head)?;
-    let _ = take_auto_snapshot(shared, &ws, &format!("auto:pre-reset-{mode}"), false);
+    take_auto_snapshot(shared, &ws, &format!("auto:pre-reset-{mode}"), false)?;
 
     let mut preserve = Vec::new();
     let mut new_staged = BTreeMap::new();
@@ -1401,7 +1401,7 @@ pub(crate) fn op_ws_status(shared: &Shared, req: &Value) -> io::Result<Value> {
     let entries = ws.status(&ctx, include_ignored)?;
     let (base, root, gen) = {
         let v = ws.view.read().unwrap();
-        (v.base, v.root, v.generation)
+        (v.base, v.root, v.visible_generation())
     };
     let staged: Vec<String> = ws.staged.read().unwrap().keys().cloned().collect();
     let conflicts = ws.list_conflicts();
@@ -3901,10 +3901,9 @@ pub(crate) fn op_ws_sparse(shared: &Shared, req: &Value) -> io::Result<Value> {
         }
         other => return Err(bad(format!("invalid sparse mode `{other}` (expected show|set|add|clear)"))),
     };
-    let prev_sparse = view.sparse.clone();
-    view.sparse = next.clone();
-    view.generation += 1;
     ws.save_sparse(next.as_ref())?;
+    let prev_sparse = std::mem::replace(&mut view.sparse, next.clone());
+    view.sparse_revision += 1;
 
     // Collect currently held FUSE nodes PLUS root tree entries and old/new sparse boundary names
     // so both positive and negative kernel dentries are invalidated immediately.
