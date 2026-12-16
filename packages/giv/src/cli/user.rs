@@ -977,29 +977,64 @@ pub(crate) fn cmd_rebase(args: &[String]) {
     }
 }
 
-pub(crate) fn cmd_clean(args: &[String]) {
-    let ctx = discover_ctx(args);
-    let ws = ctx.ws.clone().unwrap_or_else(|| die("workspace not detected"));
-    let mut force = has_flag(args, "-f") || has_flag(args, "--force");
-    let mut dry_run = has_flag(args, "-n") || has_flag(args, "--dry-run");
-    let mut dirs = has_flag(args, "-d");
-    let mut ignored = has_flag(args, "-x");
-    let mut only_ignored = has_flag(args, "-X");
-    for a in args {
-        if a.starts_with('-') && !a.starts_with("--") && a.len() > 2 {
-            for ch in a[1..].chars() {
-                match ch {
-                    'f' => force = true,
-                    'n' => dry_run = true,
-                    'd' => dirs = true,
-                    'x' => ignored = true,
-                    'X' => only_ignored = true,
-                    _ => {}
-                }
-            }
+// Do not let a filename after `--` enable force, change the source or
+// redirect an operation to a different workspace.
+fn worktree_args(args: &[String]) -> (&[String], Vec<&str>, &[String]) {
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let opts = &args[..end];
+    let mut local = Vec::new();
+    let mut it = opts.iter();
+    while let Some(a) = it.next() {
+        if super::GLOBAL_VALUE_FLAGS.contains(&a.as_str()) {
+            it.next().unwrap_or_else(|| die("missing global option value"));
+        } else if !super::GLOBAL_VALUE_FLAGS
+            .iter()
+            .any(|flag| a.starts_with(&format!("{flag}=")))
+        {
+            local.push(a.as_str());
         }
     }
-    let pos = positional(args, &["--control", "--ws", "--token"]);
+    (opts, local, args.get(end + 1..).unwrap_or_default())
+}
+
+fn worktree_paths<'a>(mut paths: Vec<&'a str>, tail: &'a [String]) -> Vec<&'a str> {
+    paths.extend(tail.iter().map(String::as_str));
+    if paths.iter().any(|p| p.is_empty() || p.starts_with('/')) {
+        die("expected a nonempty workspace-relative path");
+    }
+    paths
+}
+
+pub(crate) fn cmd_clean(args: &[String]) {
+    let (opts, local, tail) = worktree_args(args);
+    let ctx = discover_ctx(opts);
+    let ws = ctx.ws.clone().unwrap_or_else(|| die("workspace not detected"));
+    let (mut force, mut dry_run, mut dirs, mut ignored, mut only_ignored) = (false, false, false, false, false);
+    let mut paths = Vec::new();
+    for a in local {
+        match a {
+            "--force" => force = true,
+            "--dry-run" => dry_run = true,
+            "-" => die("use -- before a filename beginning with '-'"),
+            _ if a.starts_with('-') => {
+                for ch in a[1..].chars() {
+                    match ch {
+                        'f' => force = true,
+                        'n' => dry_run = true,
+                        'd' => dirs = true,
+                        'x' => ignored = true,
+                        'X' => only_ignored = true,
+                        _ => die("unsupported clean option"),
+                    }
+                }
+            }
+            _ => paths.push(a),
+        }
+    }
+    if ignored && only_ignored {
+        die("cannot combine -x and -X");
+    }
+    let pos = worktree_paths(paths, tail);
     let resp = rpc_call_ctx(
         &ctx,
         json!({
@@ -1018,12 +1053,28 @@ pub(crate) fn cmd_clean(args: &[String]) {
 }
 
 pub(crate) fn cmd_restore(args: &[String]) {
-    let ctx = discover_ctx(args);
+    let (opts, local, tail) = worktree_args(args);
+    let ctx = discover_ctx(opts);
     let ws = ctx.ws.clone().unwrap_or_else(|| die("workspace not detected"));
-    let staged = has_flag(args, "--staged") || has_flag(args, "-S") || has_flag(args, "-SW") || has_flag(args, "-WS");
-    let worktree = has_flag(args, "--worktree") || has_flag(args, "-W") || has_flag(args, "-SW") || has_flag(args, "-WS") || !staged;
-    let source = get_opt(args, "--source").or_else(|| get_opt(args, "-s"));
-    let pos = positional(args, &["--control", "--ws", "--token", "--source", "-s"]);
+    let (mut staged, mut worktree, mut source) = (false, false, None);
+    let mut paths = Vec::new();
+    let mut it = local.into_iter();
+    while let Some(a) = it.next() {
+        match a {
+            "-S" | "--staged" => staged = true,
+            "-W" | "--worktree" => worktree = true,
+            "-SW" | "-WS" => {
+                staged = true;
+                worktree = true;
+            }
+            "-s" | "--source" => source = Some(it.next().unwrap_or_else(|| die("missing restore source"))),
+            _ if a.starts_with("--source=") || a.starts_with("-s=") => source = Some(a.split_once('=').unwrap().1),
+            _ if a.starts_with('-') => die("unsupported restore option"),
+            _ => paths.push(a),
+        }
+    }
+    worktree |= !staged;
+    let pos = worktree_paths(paths, tail);
     if pos.is_empty() {
         die("usage: giv restore [--staged] [--worktree] [--source <rev>] <path...>");
     }

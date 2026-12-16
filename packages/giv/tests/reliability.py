@@ -486,6 +486,54 @@ def exercise(root, mount, control, shim, seed):
     git(w, "clean", "-f", "--exclude=keep")
     assert (w / "keep").read_text() == "keep" and not (w / "discard").exists()
 
+    w = ws("path-limits", "human=true", "branch=path-limits")
+    (w / "ordinary").write_text("working")
+    (w / "private").write_text("keep")
+    (w / "-f").write_text("filename")
+    before = git(w, "rev-parse", "HEAD")
+    for exe, cmd in (
+        (GIV, ("clean", "--", "-f")),
+        (GIV, ("clean", "-f", "--bad")),
+        (GIV, ("clean", "-f", "--", "")),
+        (GIV, ("restore", "--", "")),
+        (GIV, ("restore", "--bad", "ordinary")),
+        (shim, ("clean", "-fd", "--", "")),
+        (shim, ("clean", "-fd", "--", "/")),
+        (shim, ("add", "--", "")),
+        (shim, ("stash", "push", "--", "")),
+        (shim, ("commit", "-m", "bad", "--", "")),
+    ):
+        rejected(w, exe, *cmd)
+        assert (w / "ordinary").read_text() == "working"
+        assert (w / "private").read_text() == "keep"
+        assert (w / "-f").read_text() == "filename"
+    assert not git(w, "diff", "--cached")
+    assert git(w, "rev-parse", "HEAD") == before
+    run(w, GIV, "clean", "-f", "--", "-f")
+    assert not (w / "-f").exists()
+    (w / "src/protect").write_text("keep")
+    (w / "src/inside").write_text("discard")
+    git(w / "src", "clean", "-fd", "--", ":!protect")
+    assert not (w / "src/inside").exists()
+    assert (w / "src/protect").exists() and (w / "private").exists()
+    (w / "junk").mkdir()
+    (w / "junk/data").write_text("discard")
+    git(w, "clean", "-f", "--", "junk")
+    assert not (w / "junk").exists()
+
+    run(w, GIT, "init", "-q", "nested")
+    (w / "nested/work").write_text("independent")
+    (w / "linked").mkdir()
+    (w / "linked/.git").write_text("gitdir: ../nested/.git\n")
+    (w / "linked/local").write_text("other checkout")
+    git(w, "clean", "-fdx")
+    assert (w / "nested/.git/HEAD").is_file()
+    assert (w / "nested/work").read_text() == "independent"
+    assert (w / "linked/local").read_text() == "other checkout"
+    assert not (w / "private").exists()
+    git(w, "clean", "-ffd", "--", "nested")
+    assert not (w / "nested").exists() and (w / "linked/local").exists()
+
     w = ws("clean-links", "human=true")
     (w / "ordinary").write_bytes(b"saved")
     os.link(w / "ordinary", w / "junk")

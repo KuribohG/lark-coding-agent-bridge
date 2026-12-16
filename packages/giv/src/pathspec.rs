@@ -133,6 +133,10 @@ impl<'a> Paths<'a> {
         Ok(Self(patterns))
     }
 
+    pub fn has_positive(&self) -> bool {
+        self.0.iter().any(|p| !p.exclude)
+    }
+
     pub fn matches(&self, path: &str) -> bool {
         let mut positive = false;
         let mut matched = false;

@@ -1196,6 +1196,7 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
                 | "ws_rebase"
                 | "ws_revert"
                 | "ws_clean"
+                | "git_clean"
                 | "ws_resolve"
                 | "ws_stash_push"
                 | "ws_stash_apply"
@@ -1244,7 +1245,7 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
         "ws_cherry_pick" => ws_ops::op_ws_cherry_pick(shared, req),
         "ws_rebase" => ws_ops::op_ws_rebase(shared, req),
         "ws_revert" => ws_ops::op_ws_revert(shared, req),
-        "ws_clean" => ws_ops::op_ws_clean(shared, req),
+        "ws_clean" | "git_clean" => ws_ops::op_ws_clean(shared, req),
         "ws_resolve" => ws_ops::op_ws_resolve(shared, req),
         "ws_stash_push" => ws_ops::op_ws_stash_push(shared, req),
         "ws_stash_list" => ws_ops::op_ws_stash_list(shared, req),

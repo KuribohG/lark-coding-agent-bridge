@@ -862,6 +862,7 @@ pub struct CleanOpts {
     pub include_ignored: bool,
     pub only_ignored: bool,
     pub git_paths: bool,
+    pub nested_repos: bool,
     pub excludes: Vec<String>,
     pub prefix: String,
     pub paths: Vec<String>,
@@ -908,7 +909,31 @@ fn clean_workspace_inner(
 
     let mut removed_files: Vec<Vec<u8>> = Vec::new();
     let mut upper_dirs: Vec<Vec<u8>> = Vec::new();
-    for (path, is_dir) in view.uppers() {
+    let uppers = view.uppers();
+    // A nested checkout can have either a .git directory or a gitfile.
+    // Protect both, including ignored metadata, unless Git received -ff.
+    let mut protected = HashSet::new();
+    if !opts.nested_repos {
+        for (path, _) in &uppers {
+            let (dir, name) = split(path);
+            if name == b".git" {
+                protected.insert(if dir.is_empty() { path.clone() } else { dir.to_vec() });
+            }
+        }
+    }
+    let in_repo = |mut path: &[u8]| {
+        while !protected.is_empty() && !path.is_empty() {
+            if protected.contains(path) {
+                return true;
+            }
+            path = split(path).0;
+        }
+        false
+    };
+    for (path, is_dir) in uppers {
+        if in_repo(&path) {
+            continue;
+        }
         if is_dir {
             upper_dirs.push(path);
             continue;

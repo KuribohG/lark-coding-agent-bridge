@@ -1958,6 +1958,9 @@ pub(crate) fn op_ws_restore(shared: &Shared, req: &Value) -> io::Result<Value> {
     }
     if !git {
         for p in &mut paths {
+            if p.is_empty() || p.starts_with('/') {
+                return Err(bad("empty or absolute restore path"));
+            }
             *p = p.trim_matches('/').to_owned();
             if p == "." {
                 p.clear();
@@ -3808,7 +3811,14 @@ pub(crate) fn op_ws_clean(shared: &Shared, req: &Value) -> io::Result<Value> {
     let dirs = flag(req, "dirs");
     let include_ignored = flag(req, "ignored");
     let only_ignored = flag(req, "only_ignored");
-    let paths = str_list(req, "paths").unwrap_or_default();
+    let paths: Vec<String> = match req.get("paths") {
+        Some(value) => serde_json::from_value(value.clone()).map_err(|_| bad("invalid clean paths"))?,
+        None => Vec::new(),
+    };
+    let git_paths = opt_str(req, "op") == Some("git_clean") || flag(req, "git_clean");
+    if paths.iter().any(|p| p.is_empty() || p.starts_with('/')) {
+        return Err(bad("empty or absolute clean path"));
+    }
     if !dry_run && !force {
         return Err(bad(
             "refusing to clean untracked files without --force (-f) or --dry-run (-n)",
@@ -3818,7 +3828,7 @@ pub(crate) fn op_ws_clean(shared: &Shared, req: &Value) -> io::Result<Value> {
     let _commit_guard = ws.commit_lock.lock().unwrap();
     ws.check_recovery()?;
     if !dry_run {
-        let _ = take_auto_snapshot(shared, &ws, "auto:pre-clean", false);
+        take_auto_snapshot(shared, &ws, "auto:pre-clean", false)?;
     }
     let removed = setbase::clean_workspace(
         shared,
@@ -3829,7 +3839,8 @@ pub(crate) fn op_ws_clean(shared: &Shared, req: &Value) -> io::Result<Value> {
             include_ignored,
             only_ignored,
             paths,
-            git_paths: flag(req, "git_clean"),
+            git_paths,
+            nested_repos: git_paths && flag(req, "nested_repos"),
             excludes: str_list(req, "excludes").unwrap_or_default(),
             prefix: opt_str(req, "prefix").unwrap_or("").to_owned(),
         },

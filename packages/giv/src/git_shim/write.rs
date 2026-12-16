@@ -133,6 +133,9 @@ pub(super) fn handle_add(marker: &WorkspaceMarker, rel_prefix: &str, args: &[Str
     let mut paths = Vec::new();
     let mut after_dd = false;
     for a in args {
+        if a.is_empty() || a.starts_with('/') {
+            return invalid_option("empty or absolute path");
+        }
         if after_dd {
             paths.push(qualify_path(rel_prefix, a));
             continue;
@@ -225,6 +228,9 @@ pub(super) fn handle_commit(marker: &WorkspaceMarker, rel_prefix: &str, args: &[
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
+        if a.is_empty() || a.starts_with('/') {
+            return invalid_option("empty or absolute path");
+        }
         if after_dd {
             paths.push(qualify(rel_prefix, a));
             i += 1;
@@ -944,6 +950,9 @@ pub(super) fn handle_stash(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
             let mut i = 0;
             while i < rest.len() {
                 let a = rest[i].as_str();
+                if (after_dd || action != "save" || msg.is_some()) && (a.is_empty() || a.starts_with('/')) {
+                    return invalid_option("empty or absolute path");
+                }
                 if after_dd {
                     paths.push(qualify_path(rel_prefix, a));
                     i += 1;
@@ -1866,7 +1875,7 @@ pub(super) fn handle_revert(marker: &WorkspaceMarker, args: &[String]) -> i32 {
 }
 
 pub(super) fn handle_clean(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i32 {
-    let mut force = false;
+    let mut force = 0;
     let mut dry_run = false;
     let mut dirs = false;
     let mut ignored = false;
@@ -1877,16 +1886,16 @@ pub(super) fn handle_clean(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
     let mut excludes = Vec::new();
     let mut iter = args.iter();
     while let Some(a) = iter.next() {
+        if a.is_empty() || a.starts_with('/') {
+            return invalid_option("empty or absolute path");
+        }
         if after_dd {
             paths.push(qualify(rel_prefix, a));
             continue;
         }
-        if a.is_empty() || a.starts_with('/') {
-            return invalid_option("empty or absolute path");
-        }
         match a.as_str() {
             "--" => after_dd = true,
-            "-f" | "--force" => force = true,
+            "-f" | "--force" => force += 1,
             "-n" | "--dry-run" => dry_run = true,
             "-d" => dirs = true,
             "-e" | "--exclude" => {
@@ -1903,7 +1912,7 @@ pub(super) fn handle_clean(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
             _ if a.starts_with('-') && !a.starts_with("--") && a.len() > 2 => {
                 for ch in a[1..].chars() {
                     match ch {
-                        'f' => force = true,
+                        'f' => force += 1,
                         'n' => dry_run = true,
                         'd' => dirs = true,
                         'x' => ignored = true,
@@ -1917,28 +1926,36 @@ pub(super) fn handle_clean(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
             p => paths.push(qualify(rel_prefix, p)),
         }
     }
-    if paths.is_empty() && !rel_prefix.is_empty() {
-        paths.push(rel_prefix.to_owned());
+    // An explicit pathspec implies recursion. With only exclusions Git clean
+    // still limits the implicit positive selection to the current directory.
+    dirs |= !paths.is_empty();
+    for path in &mut paths {
+        if path.is_empty() {
+            *path = ".".to_owned();
+        }
+    }
+    if !rel_prefix.is_empty() && Paths::new(&paths).is_ok_and(|spec| !spec.has_positive()) {
+        paths.push(format!(":(literal){rel_prefix}"));
     }
     if ignored && only_ignored {
         return invalid_option("-x and -X");
     }
-    if !dry_run && !force {
+    if !dry_run && force == 0 {
         eprintln!("fatal: clean requires -f (--force) or -n (--dry-run)");
         return 128;
     }
     match call(
         marker,
         json!({
-            "op": "ws_clean",
+            "op": "git_clean",
             "name": marker.workspace,
-            "force": force,
+            "force": force > 0,
+            "nested_repos": force > 1,
             "dry_run": dry_run,
             "dirs": dirs,
             "ignored": ignored,
             "only_ignored": only_ignored,
             "excludes": excludes,
-            "git_clean": true,
             "prefix": rel_prefix,
             "paths": paths,
         }),
