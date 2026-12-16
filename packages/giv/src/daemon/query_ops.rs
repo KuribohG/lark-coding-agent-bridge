@@ -214,6 +214,15 @@ pub(crate) fn op_ls_files(shared: &Shared, req: &Value) -> io::Result<Value> {
                 crate::workspace::StagedEntry::Delete => {
                     out_set.remove(p);
                 }
+                crate::workspace::StagedEntry::Intent { .. } => {
+                    if !ignored_only && matches_prefix(p) {
+                        if stage {
+                            let empty = Oid::hash_git_object(ObjKind::Blob, b"");
+                            stages.insert(p.clone(), format!("{:06o} {empty} 0", se.kind().unwrap().git_mode()));
+                        }
+                        out_set.insert(p.clone());
+                    }
+                }
                 crate::workspace::StagedEntry::Set { oid, .. } => {
                     if let Some(ref rules) = ig {
                         if !rules.is_ignored(p, false) {
@@ -378,6 +387,7 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
         for (path, se) in &staged_map {
             let base_e = shared.store.lookup_path(&base_tree, path.as_bytes())?;
             match se {
+                crate::workspace::StagedEntry::Intent { .. } => continue,
                 crate::workspace::StagedEntry::Delete => {
                     if let Some(be) = base_e {
                         entries_map.insert(
@@ -422,6 +432,7 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
             let pb = st.path.as_bytes();
             let (idx_oid, idx_mode) = match staged_map.get(&st.path) {
                 Some(crate::workspace::StagedEntry::Delete) => continue,
+                Some(crate::workspace::StagedEntry::Intent { .. }) => (None, None),
                 Some(se @ crate::workspace::StagedEntry::Set { oid, .. }) => {
                     (Some(*oid), Some(se.kind().unwrap_or(EntryKind::File).git_mode()))
                 }
@@ -447,7 +458,13 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
             };
             entries_map.insert(
                 st.path,
-                ("M".into(), idx_oid, idx_mode, Some(kind.git_mode()), Some(bytes)),
+                (
+                    if idx_oid.is_none() { "A" } else { "M" }.into(),
+                    idx_oid,
+                    idx_mode,
+                    Some(kind.git_mode()),
+                    Some(bytes),
+                ),
             );
         }
     } else {
@@ -837,6 +854,17 @@ fn compile_log_regex(pat: &str, ignore_case: bool) -> io::Result<regex::Regex> {
         .map_err(|e| bad(format!("invalid regex `{pat}`: {e}")))
 }
 
+fn revision_tips(shared: &Shared, req: &Value, tip: Oid) -> io::Result<Vec<Oid>> {
+    let mut tips = vec![tip];
+    if let Some(extra) = req["extra_tips"].as_array() {
+        for spec in extra {
+            let rev = spec.as_str().ok_or_else(|| bad("invalid tip"))?;
+            tips.push(resolve_rev_spec(shared, opt_str(req, "workspace"), rev)?);
+        }
+    }
+    Ok(tips)
+}
+
 pub(crate) fn op_log(shared: &Shared, req: &Value) -> io::Result<Value> {
     let ws_name = opt_str(req, "workspace");
     let rev = opt_str(req, "rev").unwrap_or("HEAD");
@@ -926,16 +954,22 @@ pub(crate) fn op_log(shared: &Shared, req: &Value) -> io::Result<Value> {
         None => None,
     };
 
-    let filters = crate::pathspec::Paths::query(&path_filters, flag(req, "git_paths"))?;
+    let tips = revision_tips(shared, req, tip)?;
+    if limit == 0 {
+        return Ok(json!({ "commits": [] }));
+    }
+    let git = flag(req, "git_paths");
+    let filters = crate::pathspec::Paths::query(&path_filters, git)?;
     let indexable = path_filters
         .iter()
         .all(|p| !p.is_empty() && !p.contains([':', '*', '?', '[']));
     // Fast path via persistent path-inverted history index when filtering by paths (with optional --follow).
     if indexable
+        && (!git || follow)
+        && tips.len() == 1
         && !path_filters.is_empty()
         && diff_filter.is_none()
         && symmetric_other.is_none()
-        && !reverse
         && !first_parent
     {
         let fetch_cap = if has_meta_filter {
@@ -999,19 +1033,22 @@ pub(crate) fn op_log(shared: &Shared, req: &Value) -> io::Result<Value> {
                 break;
             }
         }
+        if reverse {
+            commits.reverse();
+        }
         return Ok(json!({ "commits": commits, "indexed": true }));
     }
 
-    let walk_cap = if path_filters.is_empty() && diff_filter.is_none() && !has_meta_filter && !reverse {
-        limit.saturating_add(skip)
+    let walk_cap = if diff_filter.is_some() {
+        usize::MAX
     } else {
-        (limit.saturating_add(skip)).saturating_mul(20).max(5000)
+        limit.saturating_add(skip)
     };
     let oids = if let Some(other_spec) = symmetric_other {
         // Symmetric difference `A...B`: commits reachable from either `A` or `B` but not both.
         let other_oid = resolve_rev_spec(shared, ws_name, other_spec)?;
-        let walk_a = merge::rev_walk(&shared.store, &tip, None, walk_cap.max(10_000))?;
-        let walk_b = merge::rev_walk(&shared.store, &other_oid, None, walk_cap.max(10_000))?;
+        let walk_a = merge::rev_walk(&shared.store, &tip, None, usize::MAX)?;
+        let walk_b = merge::rev_walk(&shared.store, &other_oid, None, usize::MAX)?;
         let set_a: HashSet<Oid> = walk_a.iter().copied().collect();
         let set_b: HashSet<Oid> = walk_b.iter().copied().collect();
         let mut sym: Vec<(i64, Oid)> = Vec::new();
@@ -1030,25 +1067,48 @@ pub(crate) fn op_log(shared: &Shared, req: &Value) -> io::Result<Value> {
         }
         sym.sort_by(|a, b| b.0.cmp(&a.0));
         sym.into_iter().map(|(_, o)| o).collect()
-    } else if first_parent {
-        let mut out = Vec::new();
-        let mut cur = Some(tip);
-        let mut stop_anc: HashSet<Oid> = HashSet::new();
-        if let Some(s) = stop_oid {
-            for a in merge::rev_walk(&shared.store, &s, None, 20_000)? {
-                stop_anc.insert(a);
-            }
-        }
-        while let Some(o) = cur {
-            if stop_anc.contains(&o) || out.len() >= walk_cap {
-                break;
-            }
-            out.push(o);
-            cur = shared.store.read_commit(&o).ok().and_then(|c| c.parents.first().copied());
-        }
-        out
     } else {
-        merge::rev_walk(&shared.store, &tip, stop_oid.as_ref(), walk_cap)?
+        merge::rev_walk_filtered(&shared.store, &tips, stop_oid.as_ref(), walk_cap, |oid, c| {
+            let meta_matches = matches_meta(c);
+            if first_parent {
+                c.parents.truncate(1);
+            }
+            if !path_filters.is_empty() {
+                // Git's default path history follows a TREESAME parent, even
+                // when the matching parent is not the first one of a merge.
+                if c.parents.len() <= 1
+                    && indexable
+                    && shared.path_index.commit_matches_paths(oid, &path_filters) == Some(false)
+                {
+                    return Ok(false);
+                }
+                for &parent in &c.parents {
+                    let tree = shared.store.commit_tree(&parent)?;
+                    let same = if indexable {
+                        let mut equal = true;
+                        for p in &path_filters {
+                            let path = p.trim_end_matches('/').as_bytes();
+                            let entry =
+                                |root: &Oid| shared.store.lookup_path(root, path).map(|e| e.map(|e| (e.oid, e.kind)));
+                            if entry(&tree)? != entry(&c.tree)? {
+                                equal = false;
+                                break;
+                            }
+                        }
+                        equal
+                    } else {
+                        !merge::diff_trees(&shared.store, Some(&tree), Some(&c.tree))?
+                            .iter()
+                            .any(|d| filters.matches(&d.path))
+                    };
+                    if same {
+                        c.parents = vec![parent];
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(meta_matches)
+        })?
     };
     let mut commits = Vec::new();
     let mut skipped = 0usize;
@@ -1072,6 +1132,17 @@ pub(crate) fn op_log(shared: &Shared, req: &Value) -> io::Result<Value> {
             };
             let mut diff = merge::diff_trees(&shared.store, parent_tree.as_ref(), Some(&c.tree))?;
             diff.retain(|d| filters.matches(&d.path));
+            if git && !first_parent && c.parents.len() > 1 {
+                // A combined merge diff only lists paths changed from every parent.
+                for parent in c.parents.iter().skip(1) {
+                    let tree = shared.store.commit_tree(parent)?;
+                    let changed: HashSet<_> = merge::diff_trees(&shared.store, Some(&tree), Some(&c.tree))?
+                        .into_iter()
+                        .map(|d| d.path)
+                        .collect();
+                    diff.retain(|d| changed.contains(&d.path));
+                }
+            }
             let moves = if flag(req, "renames") && (include_files || diff_filter.is_some()) {
                 pair_renames(&shared.store, &mut diff)?
             } else {
@@ -1109,15 +1180,12 @@ pub(crate) fn op_log(shared: &Shared, req: &Value) -> io::Result<Value> {
             "message": c.message,
             "files": files,
         }));
-        if !reverse && commits.len() >= limit {
+        if commits.len() >= limit {
             break;
         }
     }
     if reverse {
         commits.reverse();
-        if commits.len() > limit {
-            commits.truncate(limit);
-        }
     }
     Ok(json!({ "commits": commits }))
 }
@@ -1334,16 +1402,7 @@ pub(crate) fn op_rev_list(shared: &Shared, req: &Value) -> io::Result<Value> {
     };
     let merges = flag(req, "merges");
     let no_merges = flag(req, "no_merges");
-    let mut tips = vec![tip];
-    if let Some(extra) = req["extra_tips"].as_array() {
-        for spec in extra {
-            tips.push(resolve_rev_spec(
-                shared,
-                ws_name,
-                spec.as_str().ok_or_else(|| bad("invalid tip"))?,
-            )?);
-        }
-    }
+    let tips = revision_tips(shared, req, tip)?;
     let mut list = merge::rev_walk_many(
         &shared.store,
         &tips,

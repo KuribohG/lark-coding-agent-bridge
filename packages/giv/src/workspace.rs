@@ -1224,10 +1224,21 @@ pub struct WorkspaceMeta {
     pub token: Option<String>,
 }
 
+#[derive(Default)]
+pub(crate) struct StageOptions {
+    pub force: bool,
+    pub intent: bool,
+}
+
 /// Persisted content-addressed staging entry (`staged.json`), O(staged) with zero loose objects.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum StagedEntry {
+    // Listed in the index, but excluded from commits until a normal add.
+    Intent {
+        executable: bool,
+        symlink: bool,
+    },
     Set {
         oid: Oid,
         size: u64,
@@ -1242,10 +1253,9 @@ impl StagedEntry {
     pub fn kind(&self) -> Option<EntryKind> {
         match self {
             StagedEntry::Delete => None,
-            StagedEntry::Set {
-                executable,
-                symlink,
-                ..
+            StagedEntry::Intent { executable, symlink }
+            | StagedEntry::Set {
+                executable, symlink, ..
             } => Some(if *symlink {
                 EntryKind::Link
             } else if *executable {
@@ -2540,6 +2550,7 @@ impl Workspace {
                 let pb = rel.as_bytes();
                 let base_e = store.lookup_path(&view.root, pb)?;
                 let mut idx_ch = match se {
+                    StagedEntry::Intent { .. } => None,
                     StagedEntry::Delete => base_e.as_ref().map(|_| 'D'),
                     StagedEntry::Set { oid, .. } => {
                         let sk = se.kind().unwrap_or(EntryKind::File);
@@ -2555,7 +2566,9 @@ impl Workspace {
                 let (mut wt_ch, executable) = match view.find(ctx, pb)? {
                     None | Some(Found::GivMarker) | Some(Found::GivVirtual { .. }) | Some(Found::Upper { dir: true, .. }) => match se {
                         StagedEntry::Delete => (None, false),
-                        StagedEntry::Set { executable, .. } => (Some('D'), *executable),
+                        StagedEntry::Intent { executable, .. } | StagedEntry::Set { executable, .. } => {
+                            (Some('D'), *executable)
+                        }
                     },
                     Some(Found::Upper { dir: false, .. }) => {
                         let (real, _hold, meta) = self.inspect_upper(pb)?;
@@ -2569,6 +2582,7 @@ impl Workspace {
                                         (Some('?'), exec)
                                     }
                                 }
+                                StagedEntry::Intent { .. } => (Some('A'), exec),
                                 StagedEntry::Set { oid, size, .. } => {
                                     let sk = se.kind().unwrap_or(EntryKind::File);
                                     if meta.file_type().is_symlink() != (sk == EntryKind::Link) {
@@ -2594,6 +2608,7 @@ impl Workspace {
                                     (Some('?'), exec)
                                 }
                             }
+                            StagedEntry::Intent { .. } => (Some('A'), exec),
                             StagedEntry::Set { oid, .. } => {
                                 let sk = se.kind().unwrap_or(EntryKind::File);
                                 if (low.kind == EntryKind::Link) != (sk == EntryKind::Link) {
@@ -2674,7 +2689,7 @@ impl Workspace {
         update_only: bool,
         paths: &[String],
     ) -> io::Result<Vec<String>> {
-        self.stage_paths_in_tx_full(ctx, all, update_only, paths, false, true)
+        self.stage_paths_in_tx_opt(ctx, all, update_only, paths, true)
     }
 
     /// Like [`Self::stage_paths_in_tx`], with optional skip of intermediate slab sync & `staged.json`
@@ -2687,7 +2702,7 @@ impl Workspace {
         paths: &[String],
         persist: bool,
     ) -> io::Result<Vec<String>> {
-        self.stage_paths_in_tx_full(ctx, all, update_only, paths, false, persist)
+        self.stage_paths_in_tx_full(ctx, all, update_only, paths, StageOptions::default(), persist)
     }
 
     pub fn stage_paths_in_tx_full(
@@ -2696,9 +2711,10 @@ impl Workspace {
         all: bool,
         update_only: bool,
         paths: &[String],
-        force: bool,
+        options: StageOptions,
         persist: bool,
     ) -> io::Result<Vec<String>> {
+        let StageOptions { force, intent } = options;
         if self.readonly {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
         }
@@ -2785,6 +2801,23 @@ impl Workspace {
                 }
             }
             let base_e = store.lookup_path(&view.root, pb)?;
+            if intent {
+                if base_e.is_none()
+                    && !staged.contains_key(&rel)
+                    && matches!(view.find(ctx, pb)?, Some(Found::Upper { dir: false, .. }))
+                {
+                    let (_, _hold, meta) = self.inspect_upper(pb)?;
+                    staged.insert(
+                        rel.clone(),
+                        StagedEntry::Intent {
+                            executable: meta.is_file() && crate::sys::is_executable(&meta),
+                            symlink: meta.file_type().is_symlink(),
+                        },
+                    );
+                    touched.push(rel);
+                }
+                continue;
+            }
             match view.find(ctx, pb)? {
                 None | Some(Found::GivMarker) | Some(Found::GivVirtual { .. }) => {
                     if base_e.is_some() {
@@ -2962,6 +2995,16 @@ impl Workspace {
     /// Builds a staged `Snapshot` in-memory/slab without syncing the slab or publishing to `MetaStore` yet,
     /// so `op_ws_commit` can coalesce blob/tree/commit slab fsync and snapshot+change metadata fsync.
     pub fn build_snapshot_staged_in_tx(&self, ctx: &ReadCtx<'_>, label: Option<String>) -> io::Result<Snapshot> {
+        self.build_filtered_index(ctx, label, &[])
+    }
+
+    pub(crate) fn build_filtered_index(
+        &self,
+        ctx: &ReadCtx<'_>,
+        label: Option<String>,
+        paths: &[String],
+    ) -> io::Result<Snapshot> {
+        let filter = crate::pathspec::Paths::query(paths, false)?;
         self.check_writeback(false)?;
         let _gate = self.gate.read().unwrap();
         let view = self.view.read().unwrap();
@@ -2973,9 +3016,13 @@ impl Workspace {
         let mut changes = Vec::new();
         let mut patches = Vec::new();
         for (rel, se) in staged.iter() {
+            if !filter.matches(rel) {
+                continue;
+            }
             let pb = rel.as_bytes();
             let base_e = store.lookup_path(&base_tree, pb)?;
             match se {
+                StagedEntry::Intent { .. } => continue,
                 StagedEntry::Delete => {
                     if base_e.is_some() {
                         changes.push(SnapshotDelta::Delete { path: rel.clone() });
@@ -3192,7 +3239,7 @@ impl Workspace {
             let (real, _hold, meta) = self.inspect_upper(&up_path)?;
             let base_entry = store.lookup_path(&base_tree, &up_path)?;
             let tracked = base_entry.is_some();
-            if !tracked && ig.is_ignored(&rel, false) {
+            if !tracked && ig.is_ignored(&rel, false) && !self.staged.read().unwrap().contains_key(&rel) {
                 continue;
             }
             if meta.file_type().is_symlink() {

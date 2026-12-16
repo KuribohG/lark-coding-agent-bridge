@@ -291,6 +291,24 @@ pub fn run_git_shim(args: &[String]) -> ! {
     let allow_writes =
         !marker.readonly && (marker.human || env::var("GIV_GIT_SHIM_MODE").as_deref() == Ok("human"));
 
+    // Older daemons silently ignore new write options. Check before any local
+    // filesystem change, not after the mutating RPC has already run.
+    if allow_writes
+        && matches!(
+            sub,
+            "add" | "commit" | "clean" | "stash" | "mv" | "rm" | "merge" | "cherry-pick" | "rebase" | "revert" | "pull"
+        )
+    {
+        match call(&marker, serde_json::json!({ "op": "git_write_version" })) {
+            Ok(reply) if reply["version"] == 1 => {}
+            Ok(_) => block_write(sub, "upgrade givd together with the shim"),
+            Err(e) => {
+                eprintln!("fatal: cannot verify Git write support, upgrade givd together with the shim: {e}");
+                exit(128);
+            }
+        }
+    }
+
     let code = match sub {
         // Read-only commands (always enabled for both agents and humans)
         "rev-parse" => read::handle_rev_parse(&ws_root, &rel_prefix, &marker, rest),

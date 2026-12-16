@@ -122,6 +122,8 @@ pub struct StashEntry {
     pub base_commit: Oid,
     pub base_tree: Oid,
     pub snapshot_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_snapshot_id: Option<String>,
     pub message: String,
     pub created_at: i64,
 }
@@ -2012,6 +2014,7 @@ fn select_pruneable_snapshots(
     }
     for s in &st.stashes {
         pinned.insert(s.snapshot_id.clone());
+        pinned.extend(s.index_snapshot_id.iter().cloned());
     }
     let mut ranked: Vec<(String, i64)> = st
         .snapshots
@@ -2464,6 +2467,7 @@ mod tests {
                 base_commit: base_c,
                 base_tree: empty,
                 snapshot_id: snap.id.clone(),
+                index_snapshot_id: None,
                 message: "wip".into(),
                 created_at: 10,
             })

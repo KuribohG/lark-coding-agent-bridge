@@ -57,6 +57,152 @@ def exercise(root, mount, control, shim, seed):
     def commit(w, message="test"):
         run(w, GIV, "commit", "-m", message)
 
+    def rejected(w, *cmd):
+        result = run(w, *cmd, check=False)
+        assert result.returncode, (cmd, result)
+
+    # Previews and unrecognised options must never run the mutating code.
+    w = ws("previews", "human=true", "branch=previews")
+    original = git(w, "rev-parse", "HEAD")
+    (w / "ordinary").write_text("local")
+    git(w, "add", "--dry-run", "ordinary")
+    assert not git(w, "diff", "--cached")
+    git(w, "add", "ordinary")
+    staged = git(w, "diff", "--cached")
+    for option in ("--dry-run", "--porcelain"):
+        git(w, "commit", option, "-m", "preview")
+    git(w, "mv", "-n", "old", "moved")
+    git(w, "rm", "--dry-run", "old")
+    rejected(w, shim, "rm", "old", "missing")
+    rejected(w, shim, "commit", "--unsupported", "-m", "invalid")
+    rejected(w, shim, "reset", "--unsupported", "HEAD")
+    (w / "ordinary").write_text("working")
+    rejected(w, shim, "restore", "--unsupported", "ordinary")
+    rejected(w, shim, "rm", "--cached", "ordinary")
+    assert (w / "ordinary").read_text() == "working"
+    assert (w / "old").exists() and not (w / "moved").exists()
+    assert git(w, "rev-parse", "HEAD") == original
+    assert git(w, "diff", "--cached") == staged
+
+    agent = ws("preview-agent")
+    (agent / "ordinary").write_text("local")
+    for option in ("--dry-run", "--unsupported"):
+        rejected(agent, GIV, "commit", option, "-m", "invalid")
+        assert git(agent, "rev-parse", "HEAD") == original
+
+    (w / "private").write_text("only copy")
+    rejected(w, shim, "rm", "-f", "private")
+    rejected(w, shim, "commit", "-m", "invalid", "--", "private")
+    git(w, "stash", "push", "--keep-index")
+    assert (w / "private").read_text() == "only copy"
+    assert (w / "ordinary").read_text() == "local"
+    assert git(w, "diff", "--cached") == staged
+    git(w, "reset", "ordinary")
+    git(w, "restore", "ordinary")
+    git(w, "stash", "pop", "--index")
+    assert (w / "ordinary").read_text() == "working"
+    assert git(w, "diff", "--cached") == staged
+    git(w, "mv", "ordinary", "moved")
+    assert b"AM moved" in git(w, "status", "--porcelain")
+    git(w, "commit", "-m", "move")
+    assert git(w, "show", "HEAD:moved") == b"local"
+    assert (w / "moved").read_text() == "working"
+    git(w, "add", "-N", "private")
+    assert b" A private" in git(w, "status", "--porcelain")
+    assert not git(w, "diff", "--cached")
+    assert b"private" in git(w, "diff", "--name-only")
+
+    w = ws("removal", "human=true", "branch=removal")
+    (w / "docs/local.tmp").write_text("ignored")
+    (w / "docs/new").write_text("untracked")
+    git(w, "rm", "-r", "docs")
+    assert not (w / "docs/note").exists()
+    assert (w / "docs/local.tmp").read_text() == "ignored"
+    assert (w / "docs/new").read_text() == "untracked"
+    (w / "keep").write_text("keep")
+    git(w / "docs", "clean", "-f")
+    assert not (w / "docs/new").exists()
+    assert (w / "keep").read_text() == "keep"
+    (w / "discard").write_text("discard")
+    git(w, "clean", "-f", "--exclude=keep")
+    assert (w / "keep").read_text() == "keep" and not (w / "discard").exists()
+
+    # A failed index replacement must be observable and cannot silently remove
+    # the only working copy. Do this on an otherwise clean workspace.
+    w = ws("index-io", "human=true", "branch=index-io")
+    broken = root / "state/ws/index-io/staged.json"
+    broken.mkdir()
+    try:
+        rejected(w, shim, "rm", "ordinary")
+        rejected(w, shim, "mv", "ordinary", "renamed")
+        rejected(w, shim, "mv", "-f", "ordinary", "old")
+        assert (w / "old").read_bytes() == b"a\nb\nc\n"
+        assert (w / "ordinary").read_bytes() == b"contents\n"
+        assert not (w / "renamed").exists()
+        assert not git(w, "diff", "--cached")
+    finally:
+        broken.rmdir()
+
+    git(w, "mv", "-f", "ordinary", "old")
+    assert (w / "old").read_bytes() == b"contents\n"
+    assert not (w / "ordinary").exists()
+
+    left = ws("left", "human=true", "branch=left")
+    right = ws("right", "human=true", "branch=right")
+    for side, name in ((left, "left"), (right, "right")):
+        (side / name).write_text(name)
+        git(side, "add", name)
+        git(side, "commit", "-m", name)
+    rejected(left, shim, "branch", "-d", "right")
+    for i, action in enumerate([("merge", "--ff-only"), ("cherry-pick",), ("rebase",)]):
+        branch = f"collision{i}"
+        w = ws(branch, "human=true", f"branch={branch}")
+        (w / "left").write_text("private")
+        rejected(w, shim, *action, "left")
+        assert (w / "left").read_text() == "private"
+        assert git(w, "rev-parse", "HEAD") == git(w, "rev-parse", branch) == original
+
+    # Fail the workspace metadata install after the ref has committed. The
+    # durable intent must be enough to finish the switch on restart.
+    interrupted = ws("interrupted", "human=true", "branch=interrupted")
+    metadata = root / "state/ws/interrupted/meta.json"
+    backup = metadata.with_suffix(".saved")
+    metadata.rename(backup)
+    metadata.mkdir()
+    try:
+        result = run(interrupted, shim, "merge", "--ff-only", "right", check=False)
+        assert result.returncode and b"published" in result.stderr, result
+        assert git(interrupted, "rev-parse", "interrupted") == git(
+            right, "rev-parse", "HEAD"
+        )
+    finally:
+        metadata.rmdir()
+        backup.rename(metadata)
+
+    pair = [ws(f"fast{i}", "human=true", "branch=fast") for i in range(2)]
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        results = list(
+            pool.map(
+                lambda w, tip: run(w, shim, "merge", "--ff-only", tip, check=False),
+                pair,
+                ("left", "right"),
+            )
+        )
+    assert sum(r.returncode == 0 for r in results) == 1
+    loser = pair[next(i for i, r in enumerate(results) if r.returncode)]
+    assert git(loser, "rev-parse", "HEAD") == original
+    assert not (loser / "left").exists() and not (loser / "right").exists()
+
+    assert set(git(agent, "log", "--format=%s", "left", "right").splitlines()) == {
+        b"seed",
+        b"left",
+        b"right",
+    }
+    git(left, "merge", "-m", "join", "right")
+    assert git(agent, "log", "--reverse", "-1", "--format=%s", "left") == b"join\n"
+    assert git(agent, "log", "--format=%s", "left", "--", "right") == b"right\n"
+    assert not git(agent, "show", "--name-only", "--format=", "left")
+
     # Racing publications must leave the loser on its own base with both
     # its original staged blob and its subsequent unstaged edit intact.
     writers = [ws(f"writer{i}", "human=true", "branch=topic") for i in range(2)]
@@ -102,9 +248,15 @@ def exercise(root, mount, control, shim, seed):
     staged = git(w, "diff", "--cached")
     journal = root / "repo/meta/events.jsonl"
     saved = journal.with_suffix(".saved")
+    fast = ws("journal", "human=true", "branch=journal")
     journal.rename(saved)
     journal.mkdir()
     try:
+        rejected(fast, shim, "merge", "--ff-only", "right")
+        assert (
+            git(fast, "rev-parse", "HEAD") == git(fast, "rev-parse", "journal") == base
+        )
+        assert not (fast / "right").exists()
         assert run(w, GIV, "commit", "-a", "-m", "fail", check=False).returncode
         assert git(w, "rev-parse", "publish") == base
         assert git(w, "rev-parse", "HEAD") == base
@@ -370,6 +522,21 @@ def main():
                         assert daemon.poll() is None and time.monotonic() < deadline
                         time.sleep(0.02)
                     if restart:
+                        for name in (
+                            "journal",
+                            "collision0",
+                            "collision1",
+                            "collision2",
+                        ):
+                            w = mount / name
+                            assert (
+                                run(w, shim, "rev-parse", "HEAD").stdout
+                                == run(w, shim, "rev-parse", name).stdout
+                            )
+                        assert (mount / "collision0/left").read_text() == "private"
+                        assert not (mount / "journal/right").exists()
+                        assert (mount / "interrupted/right").read_text() == "right"
+                        assert not (root / "state/ws/interrupted/pending.json").exists()
                         w = mount / "paths"
                         rel = (root / "deep-name").read_text()
                         assert (w / rel).read_bytes() == b"pending\n"

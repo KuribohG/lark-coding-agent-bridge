@@ -832,7 +832,15 @@ fn open_all_workspaces(shared: &Arc<Shared>) -> io::Result<()> {
         let mode = opt_str(&req, "mode").and_then(SyncMode::parse).unwrap_or(SyncMode::Reset);
         if let (Some(base_s), Some(root_s)) = (opt_str(&req, "base"), opt_str(&req, "root")) {
             if let (Ok(base), Ok(root)) = (Oid::from_hex(base_s), Oid::from_hex(root_s)) {
-                let _ = setbase::set_base(shared, &ws, base, root, mode, true);
+                if let Some(branch) = opt_str(&req, "branch") {
+                    if shared.meta.get_ref(branch) != Some(base) {
+                        // The CAS never committed, or the branch has moved again.
+                        // Never install an unconfirmed target on restart.
+                        fs::remove_file(ws.dir.join("pending.json"))?;
+                        continue;
+                    }
+                }
+                setbase::set_base(shared, &ws, base, root, mode, true)?;
             }
         }
     }
@@ -1159,6 +1167,7 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
     }
     match op {
         // Workspace & human interactive operations
+        "git_write_version" => Ok(json!({ "version": 1 })),
         "ws_create" => ws_ops::op_ws_create(shared, req),
         "ws_clone" => ws_ops::op_ws_clone(shared, req),
         "ws_remove" => ws_ops::op_ws_remove(shared, req),

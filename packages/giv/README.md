@@ -113,6 +113,10 @@ git remote -v
 git push origin HEAD:refs/heads/feat-ec
 ```
 
+Upgrade the shim and daemon together before using Git writes. The shim checks daemon support before operations that depend on the new write semantics. Older daemons cannot interpret an index containing intent-to-add entries.
+
+In a human workspace, `git add --dry-run` and `git commit --dry-run` preview workspace status without staging or committing. Use `git stash push -u` to include untracked files and `git stash pop --index` to restore the staged versions recorded by this release. If a branch update reports that publication succeeded but installation failed, inspect the branch and workspace HEAD before retrying. Restarting the daemon can complete a pending installation while the branch still points at that commit.
+
 Environment overrides for human daemon paths:
 - `GIV_HOME` (default `$XDG_DATA_HOME/giv` or `~/.local/share/giv`): persistent slab repos, upper state, and `registry.json`.
 - `GIV_MOUNT_ROOT` (default `/tmp/giv-mnt-$UID`): FUSE3 mount root (local tmpfs/ext4/hf3fs; avoids Weka non-root FUSE restriction).
@@ -126,7 +130,7 @@ Environment overrides for human daemon paths:
 
 ### Agent commits and history checks
 
-Run `giv status`, review `giv diff`, then run `giv commit -m "message"`. This stages edits automatically. Worker sockets deny separate staging and synchronization. After a timeout or reconnect, inspect `git rev-parse HEAD`, `git log -1` and `giv status` before retrying a commit. A denied operation requires a different command.
+Run `giv status`, review `giv diff`, then run `giv commit -m "message"`. This stages edits automatically. `giv commit` rejects `--dry-run`. Use `giv status` and `giv diff` for a preview. Worker sockets deny separate staging and synchronization. After a timeout or reconnect, inspect `git rev-parse HEAD`, `git log -1` and `giv status` before retrying a commit. A denied operation requires a different command.
 
 A worker's detached HEAD advances independently of `main`. The workflow supplies `GIV_WORKSPACE_BASE` to workers and `GIV_LANDING_REF` when landing is configured. Precheck and train commands get a pinned `GIV_LANDING_BASE` even before the first result ref exists. Use the merge base with that commit for change checks. Treat an unresolved baseline as an error. The shim and daemon should be upgraded together. The shim rejects responses from older daemons for queries that require Git path filtering.
 

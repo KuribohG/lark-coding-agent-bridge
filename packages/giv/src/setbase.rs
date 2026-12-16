@@ -280,6 +280,61 @@ pub fn set_base(
     mode: SyncMode,
     redo: bool,
 ) -> io::Result<SyncOutcome> {
+    set_base_inner(shared, ws, to_commit, new_root, mode, redo, None)
+}
+
+/// A branch move is conditional on both the workspace preflight and the expected ref.
+pub(crate) struct Publication<'a> {
+    pub branch: &'a str,
+    pub expected: Oid,
+    pub kind: &'a str,
+    pub details: serde_json::Value,
+}
+
+pub(crate) fn publish_base(
+    shared: &Shared,
+    ws: &Workspace,
+    to_commit: Oid,
+    new_root: Oid,
+    publication: Option<Publication<'_>>,
+) -> io::Result<()> {
+    let mut published = false;
+    let outcome = set_base_inner(
+        shared,
+        ws,
+        to_commit,
+        new_root,
+        SyncMode::Keep,
+        false,
+        publication.map(|p| (p, &mut published)),
+    )
+    .map_err(|e| {
+        if published {
+            io::Error::other(format!(
+                "published {to_commit} but workspace installation failed: {e}. Inspect the branch before retrying"
+            ))
+        } else {
+            e
+        }
+    })?;
+    match outcome {
+        SyncOutcome::Done(_) => Ok(()),
+        SyncOutcome::Conflicts(paths) => Err(io::Error::other(format!(
+            "local files would be overwritten: {}",
+            paths.join(", ")
+        ))),
+    }
+}
+
+fn set_base_inner(
+    shared: &Shared,
+    ws: &Workspace,
+    to_commit: Oid,
+    new_root: Oid,
+    mode: SyncMode,
+    redo: bool,
+    publication: Option<(Publication<'_>, &mut bool)>,
+) -> io::Result<SyncOutcome> {
     if ws.readonly {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
     }
@@ -412,13 +467,25 @@ pub fn set_base(
         || (mode == SyncMode::Reset && had_whites);
 
     let pending = ws.dir.join("pending.json");
-    if needs_overlay_mutation {
-        write_whole(
-            &pending,
-            serde_json::json!({ "base": to_commit.to_hex(), "root": new_root.to_hex(), "mode": mode.name() })
-                .to_string()
-                .as_bytes(),
-        )?;
+    // Journal the intent before the CAS. Recovery must distinguish an unpublished
+    // intent from an interrupted installation, even for a lower-only switch.
+    let journal = needs_overlay_mutation || publication.is_some();
+    if journal {
+        let intent = serde_json::json!({
+            "base": to_commit.to_hex(), "root": new_root.to_hex(), "mode": mode.name(),
+            "branch": publication.as_ref().map(|(p, _)| p.branch),
+        });
+        write_whole(&pending, intent.to_string().as_bytes())?;
+    }
+    if let Some((p, published)) = publication {
+        if let Err(e) = shared
+            .meta
+            .set_ref_cas(p.branch, Some(p.expected), to_commit, &ws.name, p.kind, p.details)
+        {
+            fs::remove_file(&pending)?;
+            return Err(e);
+        }
+        *published = true;
     }
 
     let moved_at = SystemTime::now()
@@ -501,7 +568,7 @@ pub fn set_base(
     view.root = new_root;
     view.generation += 1;
     ws.save(&view)?;
-    if needs_overlay_mutation {
+    if journal || redo {
         let _ = fs::remove_file(&pending);
     }
 
@@ -636,6 +703,9 @@ pub struct CleanOpts {
     pub dirs: bool,
     pub include_ignored: bool,
     pub only_ignored: bool,
+    pub git_paths: bool,
+    pub excludes: Vec<String>,
+    pub prefix: String,
     pub paths: Vec<String>,
 }
 
@@ -654,7 +724,15 @@ pub fn clean_workspace(shared: &Shared, ws: &Workspace, opts: &CleanOpts) -> io:
     let ig = crate::ignore::IgnoreRules::load_view(&shared.store, &view, Some(&ws.upper_dir))?;
     let staged_keys: HashSet<String> = ws.staged.read().unwrap().keys().cloned().collect();
 
+    let git_filter = crate::pathspec::Paths::query(&opts.paths, opts.git_paths)?;
+    let mut excluded = crate::ignore::IgnoreRules::default();
+    for rule in &opts.excludes {
+        excluded.add_rules(&opts.prefix, rule);
+    }
     let matches_filter = |rel: &str| -> bool {
+        if opts.git_paths {
+            return git_filter.matches(rel);
+        }
         opts.paths.is_empty()
             || opts.paths.iter().any(|p| {
                 let c = p.trim_matches('/');
@@ -673,7 +751,7 @@ pub fn clean_workspace(shared: &Shared, ws: &Workspace, opts: &CleanOpts) -> io:
             continue;
         }
         let rel = String::from_utf8_lossy(&path);
-        if staged_keys.contains(rel.as_ref()) {
+        if staged_keys.contains(rel.as_ref()) || excluded.is_ignored(&rel, false) {
             continue;
         }
         let is_ign = ig.is_ignored(&rel, false);
@@ -709,6 +787,9 @@ pub fn clean_workspace(shared: &Shared, ws: &Workspace, opts: &CleanOpts) -> io:
                 continue;
             }
             let rel = String::from_utf8_lossy(dir);
+            if excluded.is_ignored(&rel, true) {
+                continue;
+            }
             let is_ign = ig.is_ignored(&rel, true);
             if opts.only_ignored {
                 if !is_ign {
@@ -769,6 +850,10 @@ pub fn clean_workspace(shared: &Shared, ws: &Workspace, opts: &CleanOpts) -> io:
 
     while let Some((_, level)) = emptied.pop_last() {
         for dir in level {
+            let rel = String::from_utf8_lossy(&dir);
+            if !matches_filter(&rel) || excluded.is_ignored(&rel, true) || rel == opts.prefix {
+                continue;
+            }
             if view.has_dir(&dir) && view.upper_is_empty(&dir) && ws.remove_dir(&dir).is_ok() {
                 view.remove_upper(&dir);
                 let above = split(&dir).0;

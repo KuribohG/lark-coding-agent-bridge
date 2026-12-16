@@ -809,7 +809,7 @@ fn parse_git_date(raw: &str) -> Option<i64> {
 }
 
 pub(super) fn handle_log(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i32 {
-    let mut limit = 100_000u64;
+    let mut limit = u64::MAX;
     let mut skip = 0u64;
     let mut oneline = false;
     let mut format: Option<String> = None;
@@ -828,7 +828,7 @@ pub(super) fn handle_log(marker: &WorkspaceMarker, rel_prefix: &str, args: &[Str
     let mut no_merges = false;
     let mut merges_only = false;
     let mut first_parent = false;
-    let mut rev = "HEAD".to_string();
+    let mut tips = Vec::new();
     let mut stop: Option<String> = None;
     let mut symmetric_other: Option<String> = None;
     let mut paths = Vec::new();
@@ -988,16 +988,19 @@ pub(super) fn handle_log(marker: &WorkspaceMarker, rel_prefix: &str, args: &[Str
             _ if a.starts_with("--diff-filter=") => diff_filter = Some(a["--diff-filter=".len()..].to_string()),
             _ if a.starts_with('-') => return unsupported(a),
             tok => {
+                if (stop.is_some() || symmetric_other.is_some()) && (tok.contains("..") || tok.starts_with('^')) {
+                    return unsupported("multiple negative revisions");
+                }
                 if let Some((a_rev, b_rev)) = tok.split_once("...") {
                     let left = if a_rev.is_empty() { "HEAD" } else { a_rev };
                     let right = if b_rev.is_empty() { "HEAD" } else { b_rev };
-                    rev = right.to_string();
+                    tips.push(right.to_string());
                     symmetric_other = Some(left.to_string());
                 } else if let Some((s, e)) = tok.split_once("..") {
                     if !s.is_empty() {
                         stop = Some(s.to_string());
                     }
-                    rev = if e.is_empty() { "HEAD".into() } else { e.to_string() };
+                    tips.push(if e.is_empty() { "HEAD".into() } else { e.to_string() });
                 } else if let Some(excluded) = tok.strip_prefix('^') {
                     stop = Some(excluded.to_string());
                 } else if paths.is_empty()
@@ -1007,7 +1010,7 @@ pub(super) fn handle_log(marker: &WorkspaceMarker, rel_prefix: &str, args: &[Str
                     )
                     .is_ok()
                 {
-                    rev = tok.to_string();
+                    tips.push(tok.to_string());
                 } else if args[i + 1..].iter().any(|a| a == "--") || !worktree_path_exists(marker, rel_prefix, tok) {
                     eprintln!("fatal: unknown revision {tok}");
                     return 128;
@@ -1022,6 +1025,9 @@ pub(super) fn handle_log(marker: &WorkspaceMarker, rel_prefix: &str, args: &[Str
         i += 1;
     }
 
+    if tips.len() > 1 && (symmetric_other.is_some() || follow) {
+        return unsupported("multiple tips with --follow or symmetric difference");
+    }
     if diff_filter
         .as_deref()
         .is_some_and(|f| f.chars().any(|c| !"ACDMRTUXBacdmrtuxb".contains(c)))
@@ -1034,7 +1040,8 @@ pub(super) fn handle_log(marker: &WorkspaceMarker, rel_prefix: &str, args: &[Str
         json!({
             "op": "log", "git_paths": true, "renames": renames,
             "workspace": marker.workspace,
-            "rev": rev,
+            "rev": tips.first().map(String::as_str).unwrap_or("HEAD"),
+            "extra_tips": tips.get(1..).unwrap_or_default(),
             "stop": stop,
             "symmetric_other": symmetric_other,
             "reverse": reverse,
@@ -1484,7 +1491,7 @@ pub(super) fn handle_merge_base(marker: &WorkspaceMarker, args: &[String]) -> i3
 pub(super) fn handle_rev_list(marker: &WorkspaceMarker, args: &[String]) -> i32 {
     let mut count_only = false;
     let mut reverse = false;
-    let mut limit = 100_000u64;
+    let mut limit = u64::MAX;
     let mut tips = Vec::new();
     let mut stop: Option<String> = None;
     let mut i = 0;

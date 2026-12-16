@@ -962,6 +962,26 @@ pub(crate) fn cmd_tap(args: &[String]) {
 }
 
 pub(crate) fn cmd_commit(args: &[String]) {
+    const VALUE_FLAGS: &[&str] = &["-m", "--message", "--author", "--parent"];
+    let mut iter = args.iter();
+    while let Some(a) = iter.next() {
+        if a == "--" {
+            break;
+        }
+        let (key, inline) = a.split_once('=').map_or((a.as_str(), false), |(k, _)| (k, true));
+        if VALUE_FLAGS.contains(&key) || super::GLOBAL_VALUE_FLAGS.contains(&key) {
+            if !inline && iter.next().is_none() {
+                die(format!("missing value for {key}"));
+            }
+        } else if a.starts_with('-')
+            && !matches!(
+                a.as_str(),
+                "--amend" | "--no-edit" | "-a" | "--all" | "--new" | "--allow-empty" | "--ignore-submodules"
+            )
+        {
+            die(format!("unsupported commit option: {a}"));
+        }
+    }
     let ctx = discover_ctx(args);
     let ws = ctx.ws.clone().unwrap_or_else(|| die("workspace not detected"));
     let amend = has_flag(args, "--amend");
@@ -1015,10 +1035,7 @@ pub(crate) fn cmd_commit(args: &[String]) {
             None
         }
     });
-    let paths = positional(
-        args,
-        &["--control", "--ws", "--token", "-m", "--message", "--author", "--parent"],
-    );
+    let paths = positional(args, VALUE_FLAGS);
     let resp = rpc_call_ctx(
         &ctx,
         json!({

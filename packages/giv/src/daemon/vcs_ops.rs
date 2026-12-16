@@ -615,6 +615,19 @@ pub(crate) fn op_ref_set(shared: &Shared, req: &Value) -> io::Result<Value> {
 pub(crate) fn op_ref_del(shared: &Shared, req: &Value) -> io::Result<Value> {
     let name = req_str(req, "name")?;
     let actor = opt_str(req, "actor").unwrap_or("admin");
+    if name.starts_with("refs/heads/") {
+        let table = shared.table.read().unwrap();
+        if let Some(ws) = table
+            .by_slot
+            .values()
+            .find(|ws| ws.target_ref.read().unwrap().as_deref() == Some(name))
+        {
+            return Err(bad(format!(
+                "cannot delete branch {name} used by workspace {}",
+                ws.name
+            )));
+        }
+    }
     let deleted = shared.meta.delete_ref(name, actor)?;
     Ok(json!({ "name": name, "deleted": deleted }))
 }

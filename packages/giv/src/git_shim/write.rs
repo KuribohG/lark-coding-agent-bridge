@@ -2,7 +2,8 @@
 //! or `GIV_GIT_SHIM_MODE=human`; never reachable from agent workspaces).
 
 use super::{call, detect_git_author, qualify_path, read_repo_config, WorkspaceMarker};
-use serde_json::{json, Value};
+use crate::pathspec::{qualify, Paths};
+use serde_json::json;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -94,9 +95,40 @@ pub fn edit_commit_message(
     Ok(msg)
 }
 
+fn invalid_option(a: &str) -> i32 {
+    eprintln!("error: unsupported or incomplete option: {a}");
+    129
+}
+
+// Return exact index paths, including staged additions and excluding staged deletions.
+// Resolve every pathspec before permitting any filesystem changes.
+fn tracked_paths(marker: &WorkspaceMarker, paths: &[String]) -> Result<Vec<String>, String> {
+    let result = call(
+        marker,
+        json!({
+            "op": "ls_files", "workspace": marker.workspace, "cached": true, "paths": paths, "git_paths": true,
+        }),
+    )?;
+    let files = result["files"].as_array().ok_or("missing index listing")?;
+    let specs = Paths::new(paths).map_err(|e| e.to_string())?;
+    if let Some(missing) = specs.unmatched(files) {
+        return Err(format!("pathspec '{missing}' did not match any files"));
+    }
+    files
+        .iter()
+        .map(|f| {
+            f.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "invalid index path".to_string())
+        })
+        .collect()
+}
+
 pub(super) fn handle_add(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i32 {
     let mut all = false;
     let mut update_only = false;
+    let mut intent = false;
+    let mut dry_run = false;
     let mut force = false;
     let mut paths = Vec::new();
     let mut after_dd = false;
@@ -108,9 +140,13 @@ pub(super) fn handle_add(marker: &WorkspaceMarker, rel_prefix: &str, args: &[Str
         match a.as_str() {
             "--" => after_dd = true,
             "-A" | "--all" => all = true,
+            "-n" | "--dry-run" => dry_run = true,
+            "-v" | "--verbose" => {}
             "-u" | "--update" => update_only = true,
+            "-N" | "--intent-to-add" => intent = true,
             "-f" | "--force" => force = true,
-            _ if a.starts_with('-') => {}
+            "-q" | "--quiet" => {}
+            _ if a.starts_with('-') => return invalid_option(a),
             p => {
                 let qp = qualify_path(rel_prefix, p);
                 if qp.is_empty() || qp == "." {
@@ -123,14 +159,21 @@ pub(super) fn handle_add(marker: &WorkspaceMarker, rel_prefix: &str, args: &[Str
             }
         }
     }
+    if !paths.is_empty() {
+        all = false;
+    }
     if !all && !update_only && paths.is_empty() {
         eprintln!("Nothing specified, nothing added.");
         return 0;
     }
 
+    if dry_run {
+        return super::read::handle_status(marker, "", &[vec!["--short".into(), "--".into()], paths].concat());
+    }
+
     // Auto-resolve any conflicted paths that the user explicitly `git add`s (matching standard Git workflow).
     if let Ok(st) = call(marker, json!({ "op": "ws_status", "name": marker.workspace })) {
-        if st["conflicts"].as_array().is_some_and(|a| !a.is_empty()) {
+        if !intent && st["conflicts"].as_array().is_some_and(|a| !a.is_empty()) {
             let res = call(
                 marker,
                 json!({
@@ -154,6 +197,7 @@ pub(super) fn handle_add(marker: &WorkspaceMarker, rel_prefix: &str, args: &[Str
             "name": marker.workspace,
             "all": all,
             "update": update_only,
+            "intent": intent,
             "force": force,
             "paths": paths,
         }),
@@ -168,6 +212,8 @@ pub(super) fn handle_add(marker: &WorkspaceMarker, rel_prefix: &str, args: &[Str
 
 pub(super) fn handle_commit(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i32 {
     let mut messages: Vec<String> = Vec::new();
+    let mut preview = false;
+    let mut format = Vec::new();
     let mut all = false;
     let mut amend = false;
     let mut no_edit = false;
@@ -180,11 +226,14 @@ pub(super) fn handle_commit(marker: &WorkspaceMarker, rel_prefix: &str, args: &[
     while i < args.len() {
         let a = args[i].as_str();
         if after_dd {
-            paths.push(qualify_path(rel_prefix, a));
+            paths.push(qualify(rel_prefix, a));
             i += 1;
             continue;
         }
         match a {
+            "-m" | "--message" | "-am" | "-F" | "--file" | "--author" if i + 1 == args.len() => {
+                return invalid_option(a);
+            }
             "--" => after_dd = true,
             "-m" | "--message" => {
                 if let Some(m) = args.get(i + 1) {
@@ -217,6 +266,13 @@ pub(super) fn handle_commit(marker: &WorkspaceMarker, rel_prefix: &str, args: &[
             _ if a.starts_with("-m") && a.len() > 2 => messages.push(a[2..].to_string()),
             _ if a.starts_with("--message=") => messages.push(a["--message=".len()..].to_string()),
             "-a" | "--all" => all = true,
+            "--dry-run" => preview = true,
+            "--porcelain" | "--porcelain=v1" | "--short" | "-z" | "--long" => {
+                preview = true;
+                if a != "--long" {
+                    format.push(a.to_owned());
+                }
+            }
             "-am" => {
                 all = true;
                 if let Some(m) = args.get(i + 1) {
@@ -227,7 +283,7 @@ pub(super) fn handle_commit(marker: &WorkspaceMarker, rel_prefix: &str, args: &[
             "--amend" => amend = true,
             "--no-edit" => no_edit = true,
             "--allow-empty" => allow_empty = true,
-            "-s" | "--signoff" | "--no-verify" | "-q" | "--quiet" => {}
+            "-s" | "--signoff" | "--no-verify" | "-n" => {}
             "--author" => {
                 if let Some(au) = args.get(i + 1) {
                     author = Some(au.clone());
@@ -235,12 +291,28 @@ pub(super) fn handle_commit(marker: &WorkspaceMarker, rel_prefix: &str, args: &[
                 }
             }
             _ if a.starts_with("--author=") => author = Some(a["--author=".len()..].to_string()),
-            _ if a.starts_with('-') => {}
-            p => paths.push(qualify_path(rel_prefix, p)),
+            "-q" | "--quiet" => {}
+            _ if a.starts_with('-') => return invalid_option(a),
+            p => paths.push(qualify(rel_prefix, p)),
         }
         i += 1;
     }
 
+    if preview {
+        format.push("--".into());
+        format.extend(paths);
+        return super::read::handle_status(marker, "", &format);
+    }
+    if !paths.is_empty() {
+        paths = match tracked_paths(marker, &paths) {
+            Ok(files) if !files.is_empty() => files,
+            Ok(_) => return 1,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
+            }
+        };
+    }
     let mut msg = if messages.is_empty() {
         None
     } else {
@@ -371,7 +443,8 @@ pub(super) fn handle_switch(marker: &WorkspaceMarker, args: &[String]) -> i32 {
             "-d" | "--detach" => detach = true,
             "-m" | "--merge" => mode = "merge",
             "-f" | "--force" | "--discard-changes" => mode = "reset",
-            _ if a.starts_with('-') => {}
+            "-q" | "--quiet" => {}
+            _ if a.starts_with('-') => return invalid_option(a),
             v => pos.push(v.to_string()),
         }
         i += 1;
@@ -471,6 +544,12 @@ pub(super) fn handle_switch(marker: &WorkspaceMarker, args: &[String]) -> i32 {
 pub(super) fn handle_checkout(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i32 {
     if let Some(dd) = args.iter().position(|a| a == "--") {
         let before = &args[..dd];
+        if let Some(arg) = before
+            .iter()
+            .find(|s| s.starts_with('-') && !matches!(s.as_str(), "-q" | "--quiet"))
+        {
+            return invalid_option(arg);
+        }
         let paths: Vec<String> = args[dd + 1..]
             .iter()
             .map(|p| qualify_path(rel_prefix, p))
@@ -529,18 +608,24 @@ pub(super) fn handle_restore(marker: &WorkspaceMarker, rel_prefix: &str, args: &
                 worktree = true;
             }
             "-s" | "--source" => {
-                if let Some(s) = args.get(i + 1) {
-                    source = Some(s.clone());
-                    i += 1;
-                }
+                let Some(s) = args.get(i + 1) else {
+                    return invalid_option(a);
+                };
+                source = Some(s.clone());
+                i += 1;
             }
             _ if a.starts_with("--source=") => source = Some(a["--source=".len()..].to_string()),
-            _ if a.starts_with('-') => {}
+            "-q" | "--quiet" => {}
+            _ if a.starts_with('-') => return invalid_option(a),
             p => paths.push(qualify_path(rel_prefix, p)),
         }
         i += 1;
     }
 
+    if paths.is_empty() {
+        eprintln!("fatal: you must specify paths to restore");
+        return 128;
+    }
     let do_worktree = worktree || !staged;
     match call(
         marker,
@@ -580,11 +665,14 @@ pub(super) fn handle_reset(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
             "--soft" => soft = true,
             "--mixed" => mixed = true,
             "-q" | "--quiet" => {}
-            _ if a.starts_with('-') => {}
+            _ if a.starts_with('-') => return invalid_option(a),
             v => pos.push(v.to_string()),
         }
     }
 
+    if (hard && soft) || (mixed && (hard || soft)) || ((hard || soft) && !paths.is_empty()) || pos.len() > 1 {
+        return invalid_option("incompatible reset arguments");
+    }
     if !paths.is_empty() {
         return match call(
             marker,
@@ -683,7 +771,8 @@ pub(super) fn handle_branch_write(marker: &WorkspaceMarker, args: &[String]) -> 
                 force = true;
             }
             "-f" | "--force" => force = true,
-            _ if a.starts_with('-') => {}
+            "-q" | "--quiet" => {}
+            _ if a.starts_with('-') => return invalid_option(a),
             v => pos.push(v.to_string()),
         }
     }
@@ -830,6 +919,7 @@ pub(super) fn handle_stash(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
         "push" | "save" => {
             let mut msg: Option<String> = None;
             let mut keep_index = false;
+            let mut include_untracked = false;
             let mut paths = Vec::new();
             let mut after_dd = false;
             let mut i = 0;
@@ -849,8 +939,9 @@ pub(super) fn handle_stash(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
                         }
                     }
                     "-k" | "--keep-index" => keep_index = true,
-                    "-u" | "--include-untracked" => {}
-                    _ if a.starts_with('-') => {}
+                    "-u" | "--include-untracked" => include_untracked = true,
+                    "-q" | "--quiet" => {}
+                    _ if a.starts_with('-') => return invalid_option(a),
                     v => {
                         if action == "save" && msg.is_none() {
                             msg = Some(v.to_string());
@@ -868,6 +959,7 @@ pub(super) fn handle_stash(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
                     "name": marker.workspace,
                     "message": msg,
                     "keep_index": keep_index,
+                    "tracked_only": !include_untracked,
                     "paths": paths,
                 }),
             ) {
@@ -909,6 +1001,12 @@ pub(super) fn handle_stash(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
             }
         },
         "pop" | "apply" => {
+            if let Some(arg) = rest
+                .iter()
+                .find(|s| s.starts_with('-') && !matches!(s.as_str(), "--index" | "--quiet" | "-q"))
+            {
+                return invalid_option(arg);
+            }
             let spec = rest.iter().find(|a| !a.starts_with('-')).map(String::as_str);
             match call(
                 marker,
@@ -917,6 +1015,7 @@ pub(super) fn handle_stash(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
                     "name": marker.workspace,
                     "stash": spec,
                     "pop": action == "pop",
+                    "restore_index": rest.iter().any(|s| s == "--index"),
                 }),
             ) {
                 Ok(v) => {
@@ -936,6 +1035,12 @@ pub(super) fn handle_stash(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
             }
         }
         "drop" => {
+            if let Some(arg) = rest
+                .iter()
+                .find(|s| s.starts_with('-') && !matches!(s.as_str(), "--quiet" | "-q"))
+            {
+                return invalid_option(arg);
+            }
             let spec = rest.iter().find(|a| !a.starts_with('-')).map(String::as_str);
             match call(
                 marker,
@@ -964,7 +1069,8 @@ pub(super) fn handle_cherry_pick(marker: &WorkspaceMarker, args: &[String]) -> i
             "-n" | "--no-commit" => no_commit = true,
             "--abort" => action = "abort",
             "--continue" => action = "continue",
-            _ if a.starts_with('-') => {}
+            "-q" | "--quiet" => {}
+            _ if a.starts_with('-') => return invalid_option(a),
             v => revs.push(v.to_string()),
         }
     }
@@ -1048,7 +1154,8 @@ pub(super) fn handle_merge(marker: &WorkspaceMarker, args: &[String]) -> i32 {
                 }
             }
             "--no-ff" | "--ff" | "--no-edit" => {}
-            _ if a.starts_with('-') => {}
+            "-q" | "--quiet" => {}
+            _ if a.starts_with('-') => return invalid_option(a),
             v => revs.push(v.to_string()),
         }
         i += 1;
@@ -1121,6 +1228,12 @@ pub(super) fn handle_merge(marker: &WorkspaceMarker, args: &[String]) -> i32 {
 }
 
 pub(super) fn handle_push(marker: &WorkspaceMarker, args: &[String]) -> i32 {
+    if let Some(arg) = args
+        .iter()
+        .find(|s| s.starts_with('-') && !matches!(s.as_str(), "-q" | "--quiet"))
+    {
+        return invalid_option(arg);
+    }
     let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
     let cfg = read_repo_config(marker);
     let base_git = cfg
@@ -1225,6 +1338,12 @@ pub(super) fn handle_push(marker: &WorkspaceMarker, args: &[String]) -> i32 {
 }
 
 pub(super) fn handle_fetch(marker: &WorkspaceMarker, args: &[String]) -> i32 {
+    if let Some(arg) = args
+        .iter()
+        .find(|s| s.starts_with('-') && !matches!(s.as_str(), "-q" | "--quiet"))
+    {
+        return invalid_option(arg);
+    }
     let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
     let cfg = read_repo_config(marker);
     let Some(base_git) = cfg
@@ -1271,6 +1390,12 @@ pub(super) fn handle_fetch(marker: &WorkspaceMarker, args: &[String]) -> i32 {
 }
 
 pub(super) fn handle_pull(marker: &WorkspaceMarker, args: &[String]) -> i32 {
+    if let Some(arg) = args
+        .iter()
+        .find(|s| s.starts_with('-') && !matches!(s.as_str(), "-q" | "--quiet"))
+    {
+        return invalid_option(arg);
+    }
     let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
     let cfg = read_repo_config(marker);
     let Some(base_git) = cfg
@@ -1306,89 +1431,108 @@ pub(super) fn handle_mv(
     marker: &WorkspaceMarker,
     args: &[String],
 ) -> i32 {
-    let mut force = false;
-    let mut pos: Vec<&String> = Vec::new();
-    let mut after_dd = false;
+    let (mut force, mut dry_run, mut after_dd) = (false, false, false);
+    let mut pos = Vec::new();
     for a in args {
-        if after_dd {
-            pos.push(a);
-            continue;
+        if a.is_empty() || a.starts_with('/') {
+            return invalid_option("empty or absolute path");
         }
         match a.as_str() {
-            "--" => after_dd = true,
-            "-f" | "--force" => force = true,
-            _ if a.starts_with('-') => {}
-            _ => pos.push(a),
+            "--" if !after_dd => after_dd = true,
+            "-f" | "--force" if !after_dd => force = true,
+            "-n" | "--dry-run" if !after_dd => dry_run = true,
+            "-v" | "--verbose" if !after_dd => {}
+            _ if !after_dd && a.starts_with('-') => return invalid_option(a),
+            _ => pos.push(qualify(rel_prefix, a)),
         }
     }
-    if pos.len() != 2 {
-        eprintln!("usage: git mv [-f] <source> <destination>");
+    if pos.len() != 2
+        || pos
+            .iter()
+            .any(|p| p.is_empty() || p.starts_with(':') || p.starts_with('/'))
+    {
+        eprintln!("usage: git mv [-fn] <source> <destination>");
         return 128;
     }
-    let src_rel = qualify_path(rel_prefix, pos[0]);
-    let dst_rel = qualify_path(rel_prefix, pos[1]);
-    let src = ws_root.join(&src_rel);
-    let dst = ws_root.join(&dst_rel);
-    if fs::symlink_metadata(&src).is_err() {
-        eprintln!("fatal: bad source, source={src_rel}, destination={dst_rel}");
+    let from = pos[0].trim_end_matches('/');
+    let src = ws_root.join(from);
+    let mut dst = ws_root.join(&pos[1]);
+    if dst.is_dir() {
+        dst.push(src.file_name().unwrap());
+    }
+    let to = dst.strip_prefix(ws_root).unwrap().to_string_lossy();
+    if src == dst
+        || fs::symlink_metadata(&src).is_err()
+        || [&src, &dst].into_iter().any(|p| {
+            p.ancestors()
+                .skip(1)
+                .take_while(|d| *d != ws_root)
+                .any(Path::is_symlink)
+        })
+    {
+        eprintln!("fatal: invalid rename: {from} -> {to}");
         return 128;
     }
-    // Verify source is tracked (present in HEAD or staged) — refuse moving untracked files like real Git.
-    let ls = call(
-        marker,
-        json!({ "op": "ls_files", "workspace": marker.workspace, "cached": true, "paths": [&src_rel] }),
-    );
-    let mut is_tracked = ls
-        .ok()
-        .and_then(|v| v["files"].as_array().map(|a| !a.is_empty()))
-        .unwrap_or(false);
-    if !is_tracked {
-        if let Ok(st) = call(marker, json!({ "op": "ws_status", "name": marker.workspace })) {
-            let prefix = format!("{src_rel}/");
-            is_tracked = st["staged"]
-                .as_array()
-                .is_some_and(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .any(|p| p == src_rel || p.starts_with(&prefix))
-                });
+    let existed = fs::symlink_metadata(&dst).is_ok();
+    if existed && !force {
+        eprintln!("fatal: destination exists: {to}");
+        return 128;
+    }
+    let paths = match tracked_paths(marker, &[format!(":(literal){from}")]) {
+        Ok(paths) if !paths.is_empty() => paths,
+        _ => {
+            eprintln!("fatal: source is not under version control: {from}");
+            return 128;
         }
-    }
-    if !is_tracked {
-        eprintln!("fatal: not under version control, source={src_rel}, destination={dst_rel}");
-        return 128;
-    }
-    let final_dst = if dst.is_dir() {
-        match src.file_name() {
-            Some(n) => dst.join(n),
-            None => dst,
-        }
-    } else {
-        dst
     };
-    if !force && fs::symlink_metadata(&final_dst).is_ok() {
-        eprintln!(
-            "fatal: destination exists, source={src_rel}, destination={}",
-            final_dst
-                .strip_prefix(ws_root)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| dst_rel.clone())
-        );
-        return 128;
+    if dry_run {
+        println!("Renaming {from} to {to}");
+        return 0;
     }
-    if let Err(e) = fs::rename(&src, &final_dst) {
+    // Keep an overwritten destination until the index is durable. A failed
+    // staging request can then restore both files with a second exchange.
+    #[cfg(target_os = "linux")]
+    let rename = |from: &str, to: &str| {
+        let flags = if existed {
+            libc::RENAME_EXCHANGE
+        } else {
+            libc::RENAME_NOREPLACE
+        };
+        crate::longpath::rename_rel(ws_root, None, from.as_bytes(), to.as_bytes(), flags)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let rename = |from: &str, to: &str| {
+        if existed {
+            return Err(std::io::Error::other("safe forced rename requires Linux"));
+        }
+        fs::rename(ws_root.join(from), ws_root.join(to))
+    };
+    if existed && (src.is_dir() || dst.is_dir()) {
+        return invalid_option("cannot overwrite directory");
+    }
+    if let Err(e) = rename(from, &to) {
         eprintln!("fatal: mv failed: {e}");
         return 128;
     }
-    // Stage both sides of the move (matches real `git mv`).
-    let final_rel = final_dst
-        .strip_prefix(ws_root)
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or(dst_rel);
-    let _ = call(
+    if let Err(e) = call(
         marker,
-        json!({ "op": "ws_stage", "name": marker.workspace, "paths": [src_rel, final_rel] }),
-    );
+        json!({
+            "op": "ws_stage", "name": marker.workspace, "paths": paths,
+            "rename_from": from, "rename_to": to,
+        }),
+    ) {
+        eprintln!("fatal: cannot stage rename: {e}");
+        if let Err(err) = rename(&to, from) {
+            eprintln!("fatal: cannot undo rename: {err}");
+        }
+        return 128;
+    }
+    if existed {
+        if let Err(e) = fs::remove_file(&src) {
+            eprintln!("fatal: rename staged but cannot remove overwritten file at {from}: {e}");
+            return 128;
+        }
+    }
     0
 }
 
@@ -1398,95 +1542,131 @@ pub(super) fn handle_rm(
     marker: &WorkspaceMarker,
     args: &[String],
 ) -> i32 {
-    let mut recursive = false;
-    let mut cached = false;
-    let mut force = false;
-    let mut pos: Vec<String> = Vec::new();
+    let (mut recursive, mut cached, mut force, mut dry_run) = (false, false, false, false);
+    let mut pos = Vec::new();
     let mut after_dd = false;
     for a in args {
-        if after_dd {
-            pos.push(qualify_path(rel_prefix, a));
-            continue;
+        if a.is_empty() || a.starts_with('/') {
+            return invalid_option("empty or absolute path");
         }
         match a.as_str() {
-            "--" => after_dd = true,
-            "-r" => recursive = true,
-            "-f" | "--force" => force = true,
-            "--cached" => cached = true,
-            _ if a.starts_with('-') && !a.starts_with("--") && a.len() > 2 => {
+            "--" if !after_dd => after_dd = true,
+            "--force" if !after_dd => force = true,
+            "--cached" if !after_dd => cached = true,
+            "--dry-run" if !after_dd => dry_run = true,
+            "--quiet" if !after_dd => {}
+            _ if !after_dd && a.starts_with('-') => {
                 for ch in a[1..].chars() {
                     match ch {
                         'r' => recursive = true,
                         'f' => force = true,
-                        _ => {}
+                        'n' => dry_run = true,
+                        'q' => {}
+                        _ => return invalid_option(a),
                     }
                 }
             }
-            _ if a.starts_with('-') => {}
-            p => pos.push(qualify_path(rel_prefix, p)),
+            _ => pos.push(qualify(rel_prefix, a)),
         }
     }
     if pos.is_empty() {
-        eprintln!("usage: git rm [-r] [-f] [--cached] <path...>");
+        eprintln!("usage: git rm [-rfn] [--cached] <path...>");
         return 128;
     }
-    if cached {
-        return match call(
-            marker,
-            json!({ "op": "ws_stage", "name": marker.workspace, "rm_cached": true, "paths": pos }),
-        ) {
-            Ok(_) => 0,
-            Err(e) => {
-                eprintln!("fatal: {e}");
-                128
-            }
-        };
-    }
-    // Without `-f`, refuse removing files with uncommitted local modifications (matching real Git).
-    if !force {
-        if let Ok(st) = call(marker, json!({ "op": "ws_status", "name": marker.workspace })) {
-            if let Some(entries) = st["entries"].as_array() {
-                let mut dirty: Vec<String> = Vec::new();
-                for e in entries {
-                    let Some(ep) = e["path"].as_str() else { continue };
-                    let matched = pos.iter().any(|p| {
-                        let c = p.trim_matches('/');
-                        ep == c || (recursive && ep.starts_with(&format!("{c}/")))
-                    });
-                    if matched {
-                        let kind = e["kind"].as_str().unwrap_or("");
-                        if matches!(kind, "modified" | "added") || e["staged"].as_bool() == Some(true) {
-                            dirty.push(ep.to_string());
-                        }
-                    }
-                }
-                if !dirty.is_empty() {
-                    eprintln!(
-                        "error: the following file(s) have local modifications:\n    {}\n(use --cached to keep the file, or -f to force removal)",
-                        dirty.join("\n    ")
-                    );
-                    return 1;
-                }
-            }
-        }
-    }
-    for p in &pos {
-        let full = ws_root.join(p);
-        let res = if full.is_dir() && recursive {
-            fs::remove_dir_all(&full)
-        } else {
-            fs::remove_file(&full)
-        };
-        if let Err(e) = res {
-            eprintln!("fatal: rm '{p}' failed: {e}");
+    let paths = match tracked_paths(marker, &pos) {
+        Ok(paths) => paths,
+        Err(e) => {
+            eprintln!("fatal: {e}");
             return 128;
         }
+    };
+    if paths.is_empty() {
+        eprintln!("fatal: no matching tracked files");
+        return 128;
     }
-    // Always stage deletions (matches real `git rm`).
-    let _ = call(
+    if !recursive
+        && pos.iter().any(|p| {
+            let dir = super::strip_pathspec_magic(p).trim_end_matches('/');
+            dir.is_empty() || paths.iter().any(|f| f.starts_with(&format!("{dir}/")))
+        })
+    {
+        eprintln!("fatal: refusing to remove a directory without -r");
+        return 128;
+    }
+    if !force {
+        let st = match call(marker, json!({ "op": "ws_status", "name": marker.workspace })) {
+            Ok(st) => st,
+            Err(e) => {
+                eprintln!("fatal: {e}");
+                return 128;
+            }
+        };
+        let Some(entries) = st["entries"].as_array() else {
+            eprintln!("fatal: missing workspace status");
+            return 128;
+        };
+        for e in entries {
+            let Some(path) = e["path"].as_str() else { continue };
+            if paths.binary_search_by(|f| f.as_str().cmp(path)).is_err() {
+                continue;
+            }
+            let staged = e["staged"] == true;
+            let modified = matches!(e["worktree_status"].as_str(), Some("M" | "T" | "U"));
+            let would_lose_changes = if cached { staged && modified } else { staged || modified };
+            if e["conflicted"] == true || would_lose_changes {
+                eprintln!("error: '{path}' has local modifications");
+                return 1;
+            }
+        }
+    }
+    if dry_run {
+        for p in paths {
+            println!("rm '{p}'");
+        }
+        return 0;
+    }
+    if !cached {
+        for p in &paths {
+            let file = ws_root.join(p);
+            if file
+                .ancestors()
+                .skip(1)
+                .take_while(|d| *d != ws_root)
+                .any(Path::is_symlink)
+                || fs::symlink_metadata(&file).is_ok_and(|m| m.is_dir())
+            {
+                eprintln!("fatal: cannot remove '{p}' through a changed directory");
+                return 128;
+            }
+        }
+    }
+    // Persist the complete index edit first. An index error must leave the worktree intact.
+    if let Err(e) = call(
         marker,
-        json!({ "op": "ws_stage", "name": marker.workspace, "paths": pos }),
-    );
+        json!({
+            "op": "ws_stage", "name": marker.workspace, "rm_cached": true, "paths": paths,
+        }),
+    ) {
+        eprintln!("fatal: {e}");
+        return 128;
+    }
+    if !cached {
+        for p in paths {
+            let file = ws_root.join(&p);
+            if let Err(e) = fs::remove_file(&file) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("fatal: rm '{p}' failed: {e}");
+                    return 128;
+                }
+            }
+            // Only prune directories that actually became empty.
+            for dir in file.ancestors().skip(1) {
+                if dir == ws_root || fs::remove_dir(dir).is_err() {
+                    break;
+                }
+            }
+        }
+    }
     0
 }
 
@@ -1512,7 +1692,8 @@ pub(super) fn handle_rebase(marker: &WorkspaceMarker, args: &[String]) -> i32 {
                 eprintln!("error: interactive rebase (`-i`) is not supported in giv; pass `<onto>` directly or use `--continue`/`--skip`/`--abort`");
                 return 2;
             }
-            _ if a.starts_with('-') => {}
+            "-q" | "--quiet" => {}
+            _ if a.starts_with('-') => return invalid_option(a),
             v => pos.push(v.to_string()),
         }
         i += 1;
@@ -1606,7 +1787,8 @@ pub(super) fn handle_revert(marker: &WorkspaceMarker, args: &[String]) -> i32 {
                 }
             }
             "--no-edit" | "--edit" => {}
-            _ if a.starts_with('-') => {}
+            "-q" | "--quiet" => {}
+            _ if a.starts_with('-') => return invalid_option(a),
             v => revs.push(v.to_string()),
         }
         i += 1;
@@ -1673,16 +1855,29 @@ pub(super) fn handle_clean(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
     let mut paths = Vec::new();
     let mut after_dd = false;
 
-    for a in args {
+    let mut excludes = Vec::new();
+    let mut iter = args.iter();
+    while let Some(a) = iter.next() {
         if after_dd {
-            paths.push(qualify_path(rel_prefix, a));
+            paths.push(qualify(rel_prefix, a));
             continue;
+        }
+        if a.is_empty() || a.starts_with('/') {
+            return invalid_option("empty or absolute path");
         }
         match a.as_str() {
             "--" => after_dd = true,
             "-f" | "--force" => force = true,
             "-n" | "--dry-run" => dry_run = true,
             "-d" => dirs = true,
+            "-e" | "--exclude" => {
+                let Some(rule) = iter.next() else {
+                    return invalid_option(a);
+                };
+                excludes.push(rule.clone());
+            }
+            _ if a.starts_with("--exclude=") => excludes.push(a["--exclude=".len()..].to_owned()),
+            _ if a.starts_with("-e") && a.len() > 2 => excludes.push(a[2..].to_owned()),
             "-x" => ignored = true,
             "-X" => only_ignored = true,
             "-q" | "--quiet" => {}
@@ -1694,13 +1889,20 @@ pub(super) fn handle_clean(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
                         'd' => dirs = true,
                         'x' => ignored = true,
                         'X' => only_ignored = true,
-                        _ => {}
+                        'q' => {}
+                        _ => return invalid_option(a),
                     }
                 }
             }
-            _ if a.starts_with('-') => {}
-            p => paths.push(qualify_path(rel_prefix, p)),
+            _ if a.starts_with('-') => return invalid_option(a),
+            p => paths.push(qualify(rel_prefix, p)),
         }
+    }
+    if paths.is_empty() && !rel_prefix.is_empty() {
+        paths.push(rel_prefix.to_owned());
+    }
+    if ignored && only_ignored {
+        return invalid_option("-x and -X");
     }
     if !dry_run && !force {
         eprintln!("fatal: clean requires -f (--force) or -n (--dry-run)");
@@ -1716,6 +1918,9 @@ pub(super) fn handle_clean(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
             "dirs": dirs,
             "ignored": ignored,
             "only_ignored": only_ignored,
+            "excludes": excludes,
+            "git_clean": true,
+            "prefix": rel_prefix,
             "paths": paths,
         }),
     ) {

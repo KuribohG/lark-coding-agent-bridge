@@ -2801,6 +2801,18 @@ pub fn rev_walk(store: &ObjectStore, tip: &Oid, stop: Option<&Oid>, limit: usize
 }
 
 pub fn rev_walk_many(store: &ObjectStore, tips: &[Oid], stop: Option<&Oid>, limit: usize) -> io::Result<Vec<Oid>> {
+    rev_walk_filtered(store, tips, stop, limit, |_, _| Ok(true))
+}
+
+/// Filter before counting towards the limit. Path history can simplify merges
+/// by choosing a single parent to traverse without changing the stored commit.
+pub(crate) fn rev_walk_filtered(
+    store: &ObjectStore,
+    tips: &[Oid],
+    stop: Option<&Oid>,
+    limit: usize,
+    mut select: impl FnMut(&Oid, &mut crate::store::CommitObj) -> io::Result<bool>,
+) -> io::Result<Vec<Oid>> {
     const INTERESTING: u8 = 1;
     const UNINTERESTING: u8 = 2;
 
@@ -2841,13 +2853,13 @@ pub fn rev_walk_many(store: &ObjectStore, tips: &[Oid], stop: Option<&Oid>, limi
     while let Some((_, cur)) = heap.pop() {
         let f = flags.get(&cur).copied().unwrap_or(0);
         let is_unint = (f & UNINTERESTING) != 0;
+        let mut c = store.read_commit(&cur)?;
         if !is_unint {
             interesting_queued = interesting_queued.saturating_sub(1);
-            if emitted.insert(cur) {
+            if emitted.insert(cur) && select(&cur, &mut c)? {
                 out.push(cur);
             }
         }
-        let c = store.read_commit(&cur)?;
         let prop = if is_unint { UNINTERESTING } else { INTERESTING };
         for p in c.parents {
             let old = flags.get(&p).copied().unwrap_or(0);

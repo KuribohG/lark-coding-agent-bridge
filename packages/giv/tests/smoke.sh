@@ -584,6 +584,13 @@ assert_eq "$LOOSE_PACKONLY" "0" "objects_only export must create 0 loose objects
 ok "in-process graft + ref_set/ref_del + objects_only single packfile export (0 loose objects) verified"
 
 echo "=== 17. Automatic background maintenance loop (GC, snapshot cap, manifest bump) ==="
+# Establish the baseline before enabling GC. On busy hosts the first tick
+# can otherwise prune the fixtures before we get to measure them.
+for i in 1 2 3; do
+  echo "auto-gc-$i" > "$TMP/mnt/wg1/autogc.txt"
+  (cd "$TMP/mnt/wg1" && "$GIV" snap --label "auto-$i" >/dev/null)
+done
+SNAPS_BEFORE="$(python3 -S -c 'import sys,json; print(json.load(sys.stdin)["meta"]["snapshots"])' <<<"$("$GIV" ctl --control "$TMP/givd.sock" stat)")"
 "$GIV" ctl --control "$TMP/givd.sock" shutdown >/dev/null 2>&1 || true
 wait "$DAEMON_PID" 2>/dev/null || true
 DAEMON_PID=""
@@ -598,11 +605,6 @@ for _ in $(seq 1 100); do
   fi
   sleep 0.05
 done
-for i in 1 2 3; do
-  echo "auto-gc-$i" > "$TMP/mnt/wg1/autogc.txt"
-  (cd "$TMP/mnt/wg1" && "$GIV" snap --label "auto-$i" >/dev/null)
-done
-SNAPS_BEFORE="$(python3 -S -c 'import sys,json; print(json.load(sys.stdin)["meta"]["snapshots"])' <<<"$("$GIV" ctl --control "$TMP/givd.sock" stat)")"
 sleep 2.2
 ST_AUTO="$("$GIV" ctl --control "$TMP/givd.sock" stat)"
 python3 -S -c '
