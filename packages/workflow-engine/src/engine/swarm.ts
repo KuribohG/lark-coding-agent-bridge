@@ -12,7 +12,7 @@ import { changeMember, memberBusy, rejoinSwarm } from './swarm-lifecycle';
 import { canResume, canRevive, coordinates, hasWakeups, inRunningSwarm } from './swarm-member';
 import { indexQueues, openQueue, unfinishedWork, workFlow, workStatus, type WorkAuthority } from './work-queue';
 import { MEMBER_NAME, queueControl, queueName } from './work-routing';
-import type { Immutable, SwarmMember, WorkerExecution, WorkerExecutionPolicy, WorkerExecutionSelection, WorkflowData, WorkflowSwarm, WorkflowView, WorkflowWorkItem } from './types';
+import type { Immutable, MemberView, SwarmView, WorkerExecution, WorkerExecutionPolicy, WorkerExecutionSelection, WorkflowData, WorkflowSwarm, WorkflowView, WorkflowWorkItem } from './types';
 
 /**
  * A swarm: members that work on one task for as long as it takes. There are two parts to play. A lead turns the goal
@@ -27,8 +27,6 @@ import type { Immutable, SwarmMember, WorkerExecution, WorkerExecutionPolicy, Wo
  */
 
 const RESERVED = ['all', 'main', 'script', 'system'];
-export type SwarmView = Immutable<WorkflowSwarm>;
-export type MemberView = Immutable<SwarmMember>;
 export type ItemView = Immutable<WorkflowWorkItem>;
 
 /** Whether the member plans work for others: it is the lead of its swarm or leads queues in it. This does not change while the member lives. */

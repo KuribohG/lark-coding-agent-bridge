@@ -1,11 +1,11 @@
 import { workflowDigest } from './digest';
 import { availableMessages } from './durable-agents';
 import { taskById } from './kernel-state';
-import { chainAbove, plannedBy, type ItemView, type MemberView, type SwarmView } from './swarm';
+import { chainAbove, plannedBy, type ItemView } from './swarm';
 import { MEMBER_BUSY, memberBusy } from './swarm-lifecycle';
 import { coordinates, hasWakeups, nextTurnKind } from './swarm-member';
 import { toldSince } from './todos';
-import type { AgentView, TaskView, WorkflowSwarm, WorkflowView } from './types';
+import type { AgentView, MemberView, SwarmView, TaskView, WorkflowSwarm, WorkflowView } from './types';
 import { indexQueues, itemsByKey, keptFor, type QueueStanding, submittedWork, unfinishedWork, workItem } from './work-queue';
 import { queueControl } from './work-routing';
 

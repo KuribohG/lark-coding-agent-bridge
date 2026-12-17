@@ -4,7 +4,7 @@ import { checkpoint, receiveMessages, scheduleMemberTurn } from './durable-agent
 import { callCount, readArtifact } from './kernel-state';
 import { emit, readText } from './kernel-store';
 import { openingPrompt, turnBrief, type BriefFacts } from './swarm-brief';
-import { plansQueue, queueLead, takesTurns, turnCount, type MemberView } from './swarm';
+import { plansQueue, queueLead, takesTurns, turnCount } from './swarm';
 import { failMember, MEMBER_BUSY, settleMembers } from './swarm-lifecycle';
 import { canResume, coordinates } from './swarm-member';
 import { idleOutcome, keptClaim, planTurns, reserve, running, survey, wantedWorktrees, type Survey, type Turn } from './swarm-schedule';
@@ -12,7 +12,7 @@ import { situations } from './swarm-situations';
 import { clearTodos, deferredOf, reconcileTodos, type Situation, todosOf } from './todos';
 import { answersShown } from './turn-mail';
 import { workFlow, workItem } from './work-queue';
-import type { NativeIdKind, WorkflowView, WorktreeStanding } from './types';
+import type { MemberView, NativeIdKind, WorkflowView, WorktreeStanding } from './types';
 
 /** The results one turn of a lead is handed; what is left over waits for its next turn, which it also wakes. */
 const RESULTS_PER_TURN = 48;

@@ -1,9 +1,8 @@
 import { memberCursor } from './durable-agents';
 import { callCount, taskById } from './kernel-state';
 import { emit } from './kernel-store';
-import type { MemberView, SwarmView } from './swarm';
 import { canRevive, hasWakeups, inRunningSwarm } from './swarm-member';
-import type { AgentView, TaskView, WorkflowTask, WorkflowView, WorktreeStanding } from './types';
+import type { AgentView, MemberView, SwarmView, TaskView, WorkflowTask, WorkflowView, WorktreeStanding } from './types';
 import { queueControl } from './work-routing';
 
 /**

@@ -763,6 +763,8 @@ export type WorkflowView = Immutable<WorkflowData>;
 export type TaskView = Immutable<StoredTask>;
 export type ArtifactView = Immutable<StoredArtifact>;
 export type AgentView = Immutable<DurableAgent>;
+export type SwarmView = Immutable<WorkflowSwarm>;
+export type MemberView = Immutable<SwarmMember>;
 
 export type WorkflowCaller =
   | { scopeId: string; kind: 'main'; allowStart?: boolean; workflowId?: string }

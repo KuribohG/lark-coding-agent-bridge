@@ -1,8 +1,8 @@
 import { BOARD_ANNOUNCE_TOPIC, BOARD_NOTICED_TOPIC } from './limits';
-import { answersFor, leadsAbove, quoted, superior, type ItemView, type MemberView, type SwarmView } from './swarm';
+import { answersFor, leadsAbove, quoted, superior, type ItemView } from './swarm';
 import { coordinates } from './swarm-member';
 import type { Situation } from './todos';
-import type { Immutable, WorkflowTodo, WorkflowView } from './types';
+import type { Immutable, MemberView, SwarmView, WorkflowTodo, WorkflowView } from './types';
 
 /**
  * What a swarm member is told: the rules of its part once, in its first turn, and a brief at the start of every turn.

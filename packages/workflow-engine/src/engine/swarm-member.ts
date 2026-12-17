@@ -1,7 +1,4 @@
-import type { Immutable, SwarmMember, SwarmRole, WorkflowSwarm } from './types';
-
-type Swarm = Immutable<WorkflowSwarm>;
-type Member = Immutable<SwarmMember>;
+import type { MemberView as Member, SwarmRole, SwarmView as Swarm } from './types';
 
 export function inRunningSwarm(swarm: Swarm, member: Member, runId: string | undefined): boolean {
   return swarm.status === 'running' && swarm.runId === runId && !swarm.finish && !member.stopped && !member.cleaned;
