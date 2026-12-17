@@ -26,7 +26,7 @@ describe('a member across scheduling, delivery and status', () => {
     const taskId = state.tasks[1]!.taskId;
     expect(memberInbox(state, 'dev')).toMatchObject({ status: 'busy', hasWakeups: false });
     expect(takesTurns(state, 'dev')).toBe(true);
-    expect(consumes(state, 'dev', 'q')).toBe(false);
+    expect(consumes(state, 'dev', 'q')).toBe(true);
     store.transact(() => {
       emit(state, { type: 'task_interrupted', taskId, error: 'pause' });
       emit(state, { type: 'script_replayed', runId: 'again', counted: false });
@@ -35,7 +35,7 @@ describe('a member across scheduling, delivery and status', () => {
     });
     expect(memberInbox(state, 'dev')).toMatchObject({ status: 'idle', hasWakeups: false });
     expect(takesTurns(state, 'dev')).toBe(true);
-    expect(consumes(state, 'dev', 'q')).toBe(false);
+    expect(consumes(state, 'dev', 'q')).toBe(true);
     const summary = swarmSummary(state, crew);
     expect(summary).toMatchObject({ queues: { q: { idle: 1, idleWithBudget: 0 } } });
     expect(summary).not.toHaveProperty('members.0.wakeBlocked');

@@ -13,10 +13,10 @@ describe('demand after each dispatch', () => {
     expect(state.swarms![0]!.members.slice(0, 2).every(worker => worker.lastWake !== undefined)).toBe(true);
   });
 
-  it('does not share a queue demand counter between surveys built in the same pass', () => {
+  it('reserves a shared queue item once across surveys in a pass', () => {
     const { pump } = setup([swarm('a', [member('one', { queue: 'default' })]),
       swarm('b', [member('two', { queue: 'default' })])], [item('only')]);
-    expect(pump().turns).toEqual(['one', 'two']);
+    expect(pump().turns).toEqual(['one']);
     expect(pump().changed).toBe(false);
   });
 

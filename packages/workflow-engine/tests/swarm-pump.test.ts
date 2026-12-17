@@ -34,7 +34,7 @@ describe('a swarm scheduling pass', () => {
     expect(pump()).toMatchObject({ changed: false, turns: ['owner', 'first'] });
   });
 
-  it('keeps pending resource reservations local to a survey while claimed resources block every queue', () => {
+  it('shares speculative resource reservations across surveys and honors active claims', () => {
     const { state, pump } = setup([
       swarm('a', [member('a-worker', { queue: 'a' })]),
       swarm('b', [member('b-worker', { queue: 'b' })]),
@@ -45,8 +45,8 @@ describe('a swarm scheduling pass', () => {
       item('pending-b', { queue: 'b', resources: ['shared'] }),
       item('blocked', { queue: 'c', resources: ['locked'] }),
     ]);
-    expect(pump()).toMatchObject({ changed: true, turns: ['a-worker', 'b-worker'] });
-    expect(state.swarms!.map(entry => entry.turns.map(turn => turn.member))).toEqual([['a-worker'], ['b-worker'], []]);
+    expect(pump()).toMatchObject({ changed: true, turns: ['a-worker'] });
+    expect(state.swarms!.map(entry => entry.turns.map(turn => turn.member))).toEqual([['a-worker'], [], []]);
     expect(state.swarms![2]).toMatchObject({ status: 'running' });
   });
 

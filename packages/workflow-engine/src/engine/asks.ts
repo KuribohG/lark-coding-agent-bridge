@@ -161,7 +161,9 @@ export function askSituations(state: WorkflowView, now: number): Situation[] {
       : { en: `Ask ${asked.seq} from ${asker} to ${to} has had no answer for ${age} min (${to} ${how}): "${asked.excerpt}"`,
         act: `answer in its place with answer({ask: ${asked.seq}, text}), or ${wake ?? `have ${to} answer (tell_worker reaches it in its turn)`}.` };
     return { subject, kind: 'ask' as const, chain, since: asked.at, within: asked.within, ...text, ...(holder === to ? {} : { first }),
-      awaitingReplay: rejoining.has(to) || rejoining.has(holder),
+      // Suppress a premature escalation only until the current holder's answer is due.
+      awaitingReplay: (rejoining.has(to) || rejoining.has(holder))
+        && now - (todo?.told.at(-1)?.at ?? asked.at) < Math.max(asked.within, ASK_DEFAULT_MINUTES * 60_000),
       zh: to === 'main' ? `${from} 请你答复（第 ${asked.seq} 帖，它等 ${minutes(asked.within)} 分钟）：${(postBySeq(state, asked.seq)?.text ?? asked.excerpt).slice(0, 450)}。用 answer({ask:${asked.seq},text}) 答复，它被唤醒并收到。`
         : `第 ${asked.seq} 帖请求（${from === 'main' ? '你' : from} 问 ${to}）已 ${age} 分钟未答复，${to} ${howZh}：「${asked.excerpt.slice(0, 120)}」。可以代答（answer），${wake ? '用 staff_swarm 提高 maxTurns' : '用 tell_worker 催被问的成员'}，或用 resolve_post 结掉不再需要的。` };
   });

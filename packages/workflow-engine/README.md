@@ -38,11 +38,23 @@ With `WORKFLOW_ENGINE_VERIFY=1`, which the test configuration sets, every commit
 
 ### Swarm scheduling
 
-`swarm-schedule.ts` owns candidate selection and queue demand. Each survey keeps its own demand counters; claimed resource locks and pending-item reservations still belong to queue selection. `planTurns()` returns a local selector, not a saved plan: `next(member)` reads live member/task state after every dispatch. `accepted(turn)` consumes demand at the existing dispatch event boundary and identifies queue message turns. An assigned item is work even when it does not consume a shared slot; retries still consume demand when applicable, and carried claims do not.
+`swarm-schedule.ts` builds one demand index per pass across all running swarms. A consumer on its way to a claim reserves one offer, preferring its assigned work. Items sharing any reserved resource drop out of the other queues for this pass. These reservations only limit speculative starts. `claim_work` checks the current queue and grants the item atomically. A claim attempt clears the wake fingerprint even if it finds nothing or takes a newer item. An unchanged offer that the member ignored does not repeatedly wake it.
 
-`swarm-pump.ts` owns dispatch, events and workflow limits. It receives read-only turn facts and a deferred wake fingerprint, not a mutable queue offer. Event order remains receive, schedule, results seen, demand/message-turn marking, turn scheduled, call recorded. A caught scheduling failure may leave a receipt; it does not consume a successful dispatch's slot or new-turn budget. Later event failures retain the store's transaction semantics.
+`swarm-pump.ts` settles prior turns before dispatch. It visits members in roster order, rereading live state after each dispatch. Fresh turns and retries share worker and worktree limits. A retry keeps the original role and reuses any call already recorded in this run. After dispatch, the scheduler checks whether an idle queue can progress through another consumer, a resource release, a gate or a chain of dependencies. It then asks for worktrees in the remaining demand, prioritizing leads within each swarm.
 
-Worktree preparation is a second selection after ready members dispatch. `wanted(woken)` rechecks live eligibility, excludes successful dispatches, and reserves remaining demand even for candidates whose trees are ready or whose turns carry a claim or retry. It cannot reuse the first scan or the higher-level `accepted` rule. Ordering remains roster order for dispatch, then leads before workers within each swarm for preparation. Keep candidate activity, emitted changes, successful dispatches, occupied workspaces and new-turn budget separate; admission also has its own running-worker limits. `tests/swarm-pump.test.ts` and `tests/swarm-selection.test.ts` exercise these distinctions with an in-memory journal and simulated dispatch.
+### Swarm fault tests
+
+Run these commands in `packages/workflow-engine` with the workspace dependencies installed.
+
+```sh
+pnpm exec vitest run tests/swarm-chaos.test.ts
+SWARM_CHAOS_SEED=81 pnpm exec vitest run tests/swarm-chaos.test.ts
+SWARM_CHAOS_RUNS=1024 pnpm exec vitest run tests/swarm-chaos.test.ts
+```
+
+A seeded trace drives the scheduler and the in-memory journal with simulated workers and a logical clock. Three swarms share resources and worktrees. Each step checks call and concurrency limits, claim generations, ownership, mutual exclusion, dependency order and completed items against an independent ledger. Test mode checks journal replay on commit. A failure reports the seed and the operations leading up to it.
+
+For transient faults, the first 40 steps allow crashes, restarts, lease expiry, releases, duplicate results and messages. Workers then cooperate and all nine items must complete within 180 total steps. Separate cases keep injecting failures or returning without doing work. They require bounded retries, release of claims, no false success, and a diagnostic or a to-do for the lead. Cancellation must also reject late results. These tests simulate worker events. Process termination and filesystem recovery are covered separately by the host tests.
 
 ### Archive search
 

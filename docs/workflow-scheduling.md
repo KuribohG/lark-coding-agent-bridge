@@ -6,7 +6,7 @@ Scripts can route different kinds of work to separate groups of consumers, wait 
 
 `enqueueWork` accepts `queue`, `priority` and `dependsOn`. Queue names are case-sensitive identifiers of 1–64 letters, digits, underscores or hyphens, starting with a letter; `parent`, `constructor` and `prototype` are reserved. Work keys remain unique across the entire workflow.
 
-`dependsOn` contains existing work **keys**, not item IDs. Enqueue prerequisites first. Dependencies can cross queues and require successful completion; failed or cancelled prerequisites leave the dependent item unclaimable, and a swarm that goes idle with such items fails with a diagnostic. Repair/retry the prerequisite and explicitly replay. The immutable, backward-only dependency graph cannot contain cycles. Results of dependencies remain available through `work_status({itemId})`; dependency completion does not implicitly copy results into an item's immutable input.
+`dependsOn` contains existing work **keys**, not item IDs. Enqueue prerequisites first. Dependencies can cross queues and require successful completion; failed or cancelled prerequisites leave the dependent item unclaimable, and a swarm that goes idle with such items fails with a diagnostic. Repair/retry the prerequisite and explicitly replay. Updates to dependencies are checked for cycles. Results of dependencies remain available through `work_status({itemId})`; dependency completion does not implicitly copy results into an item's immutable input.
 
 Members that consume different queues have their own roles and worker bindings. A member consumes exactly one queue, and its claims are restricted to it. Within a queue, priority ranges from -100 to 100 (default 0); higher values run first, with FIFO ties. Priority does not preempt an active claim.
 
@@ -27,7 +27,7 @@ return await swarm('Implement the queued changes and verify each one independent
 ]});
 ```
 
-Queue closure is per name. `workStatus({queue:'review'})` selects one queue; omitting `queue` returns the aggregate ledger. Chat accepts `/workflow close review` and `/workflow enqueue` with the new fields. Limits (256 work items, 512 claims, 2 MB queue state, root task/concurrency budgets) are shared, not multiplied per queue. There are at most 16 queues including `default`, 16 pools and 32 distinct members; each pool has 1–16 members. Pool bindings remain immutable on replay, and pool members cannot also receive ordinary script-driven `agent()` or mailbox turns.
+Queue closure is per name. `workStatus({queue:'review'})` selects one queue; omitting `queue` returns the aggregate ledger. Chat accepts `/workflow close review` and `/workflow enqueue` with the new fields. All queues share the workflow limits of 4,096 work items, 8,192 claims and 64 MB of queue state. A workflow can have 16 queues including `default`, 8 swarms and 2,048 distinct durable members across swarms and discussions. Each swarm can have up to 512 live members, including its lead. Member bindings survive replay. A swarm member cannot also be used for script-driven `agent()` or mailbox turns.
 
 ## Durable event selection
 

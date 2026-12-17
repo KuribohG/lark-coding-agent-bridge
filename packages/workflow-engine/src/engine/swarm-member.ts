@@ -1,8 +1,25 @@
-import { taskById } from './kernel-state';
+import { callCount, scriptCall, taskById } from './kernel-state';
 import type { MemberView as Member, SwarmRole, SwarmView as Swarm, TaskView, WorkflowTask, WorkflowView } from './types';
 
 /** Occupancy outlives retirement: an in-flight turn still holds its worker slot and worktree. */
 export const MEMBER_BUSY: ReadonlySet<WorkflowTask['status']> = new Set(['queued', 'starting', 'running', 'cancelling', 'waiting_workflow']);
+
+// Replaying a previous run records a call again. A same-run retry already owns its call.
+export function admission(state: WorkflowView) {
+  const busy = state.tasks.filter(task => MEMBER_BUSY.has(task.status));
+  const workspaces = new Set(busy.map(task => task.workspaceId));
+  let slots = state.definition.maxConcurrentWorkers - busy.length;
+  return {
+    full: () => slots <= 0,
+    occupied: (member: Member) => Boolean(member.workspace && workspaces.has(member.workspace)),
+    recorded: (task?: TaskView) => Boolean(task && scriptCall(state, { taskId: task.taskId })),
+    atLimit: () => callCount(state) >= state.script!.maxCalls,
+    take(member: Member) {
+      if (member.workspace) workspaces.add(member.workspace);
+      slots--;
+    },
+  };
+}
 
 export function memberBusy(state: WorkflowView, member: Member): boolean {
   const task = taskById(state, member.taskId);

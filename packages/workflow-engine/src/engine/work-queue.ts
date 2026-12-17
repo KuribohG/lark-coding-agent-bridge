@@ -1182,8 +1182,9 @@ export function mutateWork(state: WorkflowView, task: TaskView, attemptId: strin
       }
     }
     response = claim ? { claimId: claim.id, generation: claim.generation } : null;
-    if (!claim && subscribed) {
-      // Another queue may have won the resource after dispatch. An empty claim is not a stalled turn.
+    if (subscribed) {
+      // The member tried to take work. The offer can change between dispatch and claim:
+      // taking a different item (or finding none) does not mean it ignored the original one.
       const swarm = state.swarms!.find(item => item.members.some(consumer => consumer.name === member))!;
       if (swarm.members.find(consumer => consumer.name === member)!.lastWake !== undefined) emit(state, { type: 'swarm_member_wake_cleared', swarmId: swarm.id, member: member! });
     }

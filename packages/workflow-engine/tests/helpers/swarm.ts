@@ -18,7 +18,7 @@ const stores: WorkflowStore[] = [];
 afterEach(() => { for (const store of stores.splice(0)) store.close(); });
 
 /** Run a single scheduler pass at a time, with real event application but without starting workers. */
-export function setup(swarms: WorkflowSwarm[], items: WorkflowWorkItem[] = [], maxConcurrentWorkers = 8) {
+export function setup(swarms: WorkflowSwarm[], items: WorkflowWorkItem[] = [], maxConcurrentWorkers = 8, maxCalls = 8) {
   const store = new WorkflowStore(':memory:', () => 1_000);
   stores.push(store);
   const state = store.transact(() => store.create({
@@ -27,7 +27,7 @@ export function setup(swarms: WorkflowSwarm[], items: WorkflowWorkItem[] = [], m
     definition: { ...SCRIPT_DEFINITION, maxConcurrentWorkers }, definitionDigest: 'digest', goal: 'goal',
     stateVersion: 0, status: 'active', createdAt: 1, deadlineAt: 100_000, sessions: [], tasks: [], artifacts: [], events: [],
     script: { name: 'test', sourceRef: 'artifact:source', args: null, defaults: { agentKind: 'codex' },
-      runId: 'run', revision: 0, status: 'running', maxCalls: 8, calls: [], logs: [] },
+      runId: 'run', revision: 0, status: 'running', maxCalls, calls: [], logs: [] },
     swarms, workQueue: { items, claims: [], operations: [] },
   }));
   const pump = (waiting: string[] = [], budget = Infinity, nativeIdKind: () => 'threadId' = () => 'threadId') => {

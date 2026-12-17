@@ -1,4 +1,5 @@
-import { hasWakeups, inRunningSwarm } from './swarm-member';
+import { taskById } from './kernel-state';
+import { canTakeTurn, inRunningSwarm, memberState } from './swarm-member';
 import type { WorkflowView } from './types';
 
 type Routing = Pick<WorkflowView, 'workQueue' | 'swarms'>;
@@ -23,13 +24,13 @@ export function memberQueue(state: Pick<WorkflowView, 'swarms'>, name?: string):
 
 /**
  * Whether the member can still take work from the queue: it consumes that queue in a swarm of the current run that is
- * running, it has not stopped, and it can be woken again (the swarm's lead always, another member while it has
- * wake-ups left).
+ * running, and it has a current or retriable turn, or can still be woken for a new one.
  */
-export function consumes(state: Pick<WorkflowView, 'swarms' | 'script'>, name: string, queue: string): boolean {
+export function consumes(state: WorkflowView, name: string, queue: string): boolean {
   for (const swarm of state.swarms ?? []) {
     const member = swarm.members.find(item => item.name === name);
-    if (member) return member.queue === queue && inRunningSwarm(swarm, member, state.script?.runId) && hasWakeups(swarm, member);
+    if (member) return member.queue === queue && inRunningSwarm(swarm, member, state.script?.runId)
+      && canTakeTurn(memberState(swarm, member, taskById(state, member.taskId)));
   }
   return false;
 }

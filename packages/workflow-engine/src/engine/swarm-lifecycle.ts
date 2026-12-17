@@ -1,7 +1,7 @@
 import { memberCursor } from './durable-agents';
 import { callCount, taskById } from './kernel-state';
 import { emit } from './kernel-store';
-import { canRevive, cleanedMessage, hasWakeups, inRunningSwarm, isStaffed, MEMBER_BUSY, memberBusy, memberState, revivalError } from './swarm-member';
+import { admission, canRevive, cleanedMessage, hasWakeups, inRunningSwarm, isStaffed, MEMBER_BUSY, memberBusy, memberState, revivalError } from './swarm-member';
 import type { AgentView, MemberView, SwarmView, TaskView, WorkflowView, WorktreeStanding } from './types';
 import { queueControl } from './work-routing';
 
@@ -25,10 +25,18 @@ function revive(state: WorkflowView, swarm: SwarmView, member: MemberView, sourc
   if (source !== 'replay') {
     if (task && MEMBER_BUSY.has(task.status)) throw new Error(`Member ${member.name} is still stopping; try again shortly`);
     if (task && task.status !== 'result_ready') {
-      record(state, { type: 'task_requeued', taskId: task.taskId, runId: state.script!.runId });
-      // An earlier replay carried only completed calls. A later explicit revival must restore the missing link.
-      if (source === 'staff' && !state.script!.calls.some(call => call.taskId === task.taskId)) {
-        record(state, { type: 'script_call_recorded', call: { key: task.scriptKey!, taskId: task.taskId, cached: false } });
+      const capacity = admission(state);
+      const recorded = capacity.recorded(task);
+      if (!recorded && capacity.atLimit()) throw new Error('Script agent call limit reached');
+      // Keep the original turn pending until both its worker slot and its worktree are free.
+      if (capacity.full() || capacity.occupied(member)) {
+        // Reuse the journal's retry list, including other deferred turns. An extra field on
+        // swarm_member_revived would be lost when the previous engine rebuilds from events.
+        const retryPending = swarm.members.filter(other => other.retryPending || other.name === member.name).map(other => other.name);
+        record(state, { type: 'swarm_rebound', swarmId: swarm.id, runId: swarm.runId, retryPending });
+      } else {
+        record(state, { type: 'task_requeued', taskId: task.taskId, runId: state.script!.runId });
+        if (!recorded) record(state, { type: 'script_call_recorded', call: { key: task.scriptKey!, taskId: task.taskId, cached: false } });
       }
     }
   }
