@@ -83,6 +83,38 @@ const oneMember = `const ws = await createWorkspace({key:"w0"});
   return await swarm("Claim and finish the queued work", {key:"crew", maxTurns:4, members:[{name:"w0", queue:"default", workspace: ws.id}]});`;
 
 describe('a swarm whose worktrees are still being written', () => {
+  it('separates managing a landing queue from submitting a worktree and explains a failed precheck on demand', async () => {
+    const h = await harness();
+    const checks = JSON.stringify([{ argv: [process.execPath, '-e', 'process.exit(0)'] }]);
+    const precheck = JSON.stringify([{ argv: [process.execPath, '-e', 'process.exit(1)'] }]);
+    await h.run(`await configureLanding({key:"land", checks:${checks}, precheck:${precheck}});
+      const ws = await createWorkspace({key:"work"});
+      await enqueueWork({key:"item", title:"Build", input:1});
+      return await swarm("Build", {key:"crew",lead:{name:"lead"},members:[{name:"ql",leads:["default"]},{name:"dev",workspace:ws.id}]});`);
+    await h.until(() => expect(h.specs).toHaveLength(3));
+    for (const name of ['lead', 'ql']) {
+      const prompt = h.started(name)[0]!.systemPrompt;
+      expect(prompt).toContain('expedite_work(');
+      expect(prompt).toContain('withdraw_work(');
+      expect(prompt).not.toContain('submit_work(');
+      expect(prompt).not.toContain('Landing branch:');
+    }
+    const dev = h.started('dev')[0]!;
+    expect(dev.systemPrompt).toContain('submit_work({result?,waitSeconds?})');
+    expect(dev.systemPrompt).not.toContain('If targetCommit fails by itself');
+    const grant = await callWorkflow('claim_work', {}, dev.env);
+    expect(grant).not.toHaveProperty('hint');
+    const cwd = dev.workspace!.path;
+    await writeFile(join(cwd, 'fix'), 'change\n');
+    await git(cwd, 'add', 'fix');
+    await git(cwd, '-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-m', 'item');
+    const submit = () => callWorkflow('submit_work', { operationId: 'submit' }, dev.env);
+    const report = await submit();
+    expect(report).toMatchObject({ status: 'check_failed', hint: expect.stringContaining('If targetCommit fails by itself') });
+    expect(await submit()).toEqual(report);
+    expect(h.state().workQueue!.items[0]!.status).toBe('claimed');
+  }, 30_000);
+
   it('starts with the members whose worktrees are ready and wakes each other member when its own is', async () => {
     const h = await harness();
     // The files of every worktree but the first to be written are held back.
@@ -96,6 +128,8 @@ describe('a swarm whose worktrees are still being written', () => {
     await h.until(() => expect(h.specs).toHaveLength(1));
     await h.settle();
     expect(h.specs.map(spec => spec.memberKey)).toEqual(['w0']);
+    expect(h.specs[0]!.systemPrompt).toContain('Managed worktree:');
+    expect(h.specs[0]!.systemPrompt).not.toContain('Landing code:');
     expect(h.state().swarms![0]).toMatchObject({ status: 'running' });
     expect(h.state().swarms![0]!.members.map(member => member.stopped)).toEqual([undefined, undefined, undefined]);
     // The work goes to who can do it: a member that has not been woken has claimed nothing.

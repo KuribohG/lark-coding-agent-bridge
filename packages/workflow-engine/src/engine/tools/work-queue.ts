@@ -6,11 +6,11 @@ import { MAIN_MEMBER, assigned, closeWorkQueue, completeSubmission, enqueueFromM
 import { taskAgent } from '../durable-agents';
 import { queueName } from '../work-routing';
 import { boundedInteger, scriptText } from '../script-contract';
-import { plansWork, takesTurns, workAuthority } from '../swarm';
+import { memberSwarm, plansWork, takesTurns, workAuthority } from '../swarm';
 import { memberOperation } from './members';
 import type { ToolArgs, WorkflowTool, WorkflowToolPlugin } from './types';
 import type { KernelContext } from '../kernel-context';
-import type { TaskView, WorkflowView } from '../types';
+import type { TaskView, WorkflowView, WorkLandingReturn } from '../types';
 import { versioned } from './versioned';
 
 function operationInput(args: ToolArgs): ToolArgs {
@@ -19,6 +19,15 @@ function operationInput(args: ToolArgs): ToolArgs {
 
 /** How long claim_work waits for the worktree to be moved to where the item starts; the lease of the claim runs meanwhile. */
 const POSITION_WAIT_MS = 60_000;
+
+/** Add advice to the caller's view only. The journal keeps the original claim and landing report. */
+function withLandingHint<T extends object>(value: T, status: string | undefined): T {
+  return status && Object.hasOwn(LANDING_HINTS, status) ? { ...value, hint: LANDING_HINTS[status as keyof typeof LANDING_HINTS] } : value;
+}
+
+function usesLandingHints(state: WorkflowView, task: TaskView): boolean {
+  return memberSwarm(state, taskAgent(state, task)?.key)?.promptVersion === 2;
+}
 
 /**
  * Claims the member's next item and, where the workflow lands work, puts its worktree where that item starts: on the
@@ -37,11 +46,14 @@ const claimWork: WorkflowTool = {
       const taken = bound((state, task) => {
         active(ctx, state);
         const held = heldWork(state, task);
-        const response = mutateWork(state, task, caller.attemptId, 'claim_work', named, ctx.now()) as { item?: { landing?: { commits?: unknown } } } | null;
+        const response = mutateWork(state, task, caller.attemptId, 'claim_work', named, ctx.now()) as { item?: { landing?: WorkLandingReturn } } | null;
         // An item the member was at already is where its worktree is.
         const place = !held && response && task.workspaceId && ctx.host.position && !state.script?.readOnly && !task.readOnly
           ? { workspace: task.workspaceId, state: ctx.store.workspaceView(state) } : undefined;
-        return { response, place };
+        const back = response?.item?.landing;
+        const grant = response && back && task.workspaceId && !state.script?.readOnly && !task.readOnly && usesLandingHints(state, task)
+          ? withLandingHint(response, back.last ?? back.status) : response;
+        return { response: grant, place };
       });
       if (!taken.place || !taken.response) return taken.response;
       const commits = taken.response.item?.landing?.commits;
@@ -154,7 +166,7 @@ const submitWork: WorkflowTool = {
           claim ??= at && { claimId: at.claimId, generation: at.generation };
           if (claim) holdClaim(state, task, caller.attemptId, claim, ctx.now(), LAND_LEASE_MS);
           else if (args.result !== undefined) throw new Error('result belongs to a work item; you hold none, so these commits get an item of their own');
-          return { workspace: task.workspaceId, state: ctx.store.workspaceView(state) };
+          return { workspace: task.workspaceId, state: ctx.store.workspaceView(state), hints: usesLandingHints(state, task) };
         });
         if ('prior' in start) return { prior: start.prior };
         // The claim the engine holds once the queue has the commits. Until then a claim is the member's, and the
@@ -218,8 +230,12 @@ const submitWork: WorkflowTool = {
             return;
           }
           // The commits never joined the queue. A worktree with nothing to land completes the item it was submitted for.
-          try { answerWith(rest.status === 'landed' && claim ? { ...rest, item: bound((state, task) => mutateWork(state, task, caller.attemptId, 'complete_work', { operationId, ...claim, result }, ctx.now())) } : rest); }
-          catch (error) { failWith(error); }
+          try {
+            const reply = rest.status === 'landed' && claim
+              ? { ...rest, item: bound((state, task) => mutateWork(state, task, caller.attemptId, 'complete_work', { operationId, ...claim, result }, ctx.now())) }
+              : rest;
+            answerWith(start.hints ? withLandingHint(reply, rest.status) : reply);
+          } catch (error) { failWith(error); }
         })();
         const begun: Submission = { operationId, attemptId: caller.attemptId, since: Date.now(), answer, settled: false, read: false };
         const settle = () => { begun.settled = true; };
@@ -433,7 +449,7 @@ const EXPEDITE_REFUSED = 'Commits are put at the head of the landing queue by th
  * What a member is told about the queue, in the order it meets it: taking an item, doing it, landing it and what to
  * do when a landing is turned back; then adding, finding and changing items, and what a repeated call does.
  */
-const MEMBER_INSTRUCTIONS = [
+const CLAIM_INSTRUCTIONS = [
   'Work queue. Work comes as items; you hold one at a time, and the progress you save on an item outlives your turn.',
   'Taking an item: claim_work({leaseMs?,queue?}) claims one item atomically and returns {claimId,generation,leaseUntil,item}, or null when there is none for you: then end the turn and do not wait for work. '
     + 'A swarm member that consumes a queue claims from that queue only and omits queue; any other member claims from "default" unless it names one. '
@@ -447,6 +463,13 @@ const MEMBER_INSTRUCTIONS = [
     + 'item.writeOverlaps lists the unfinished items that expect to change the same paths with nothing to order them (member says who holds one): ask that member who changes what before you start. '
     + 'item.neededBy lists the items that wait on yours and are handed out when you complete it: when yours is a check and it did not pass, end it with fail_work and say why, not with complete_work. '
     + 'Losing a claim does not undo what you changed outside the workflow: check what has already happened and make a repeat harmless.',
+].join('\n');
+
+const PLANNER_CLAIMS = 'Plan and review the work of your queues. Leave new claims to the members doing that work. '
+  + 'If you already hold an item, read its progress and use its claimId and generation with checkpoint_work, complete_work, fail_work or release_claim. '
+  + 'A failed check must use fail_work so work that depends on it stays blocked.';
+
+const SUBMIT_INSTRUCTIONS = [
   'Landing code: when you run in a managed worktree and your system prompt names a Landing branch, deliver code with submit_work({result?,waitSeconds?}): it submits the commits of your worktree for the item you hold, and needs no argument. '
     + 'Commit first, and put the key of the item in the commit message: a problem later found in that code is then reported with your item as its origin and comes back to you. '
     + 'submit_work stacks your commits on the tip of the landing branch and, when the workflow has a precheck, runs it on them in your worktree. What fails there is answered at once, as described below, and the item stays yours. '
@@ -464,6 +487,23 @@ const MEMBER_INSTRUCTIONS = [
     + 'Only submit_work advances the landing branch: never commit, update-ref or push to it, and never switch your worktree to it (git checkout or git switch with its name). '
     + 'It is the queue\'s branch: the queue moves it whether or not a worktree is on it, and detaches the HEAD of one it finds there. Read it with git log, git show or git checkout --detach <branch>. '
     + 'The queue checks in a worktree of its own (a train-… directory that git worktree list shows): never run a command in it, not even git status, which locks its index and stops the landing for everyone.',
+].join('\n');
+
+// The original prompt includes every outcome. New swarms get the relevant advice with the actual report.
+const LANDING_HINTS = {
+  conflict: '{status:"conflict",targetCommit,detail}: your commits conflict with what has landed. Rebase onto targetCommit, resolve the conflict and submit again. '
+    + 'Do not merge by hand a file that a command generates (a registry, a manifest, an index): take its version from targetCommit, run the command again and commit what it writes. '
+    + 'A detail that is a Git lock error such as index.lock is not a conflict in the content: check that no other git process is running and submit again.',
+  check_failed: '{status:"check_failed",targetCommit,commands,reason?}: a check failed on your commits on top of targetCommit: the precheck in your worktree, which now holds them there, or the checks of the queue. Repair, commit and submit again. '
+    + 'If the failure looks unrelated to your change, note your commit (git rev-parse HEAD), check out targetCommit, run the same command and return to your commit. '
+    + 'If targetCommit fails by itself the landing branch is broken: do not repair the changes of other members, and do not change a test, a check or an expected output to get past it. '
+    + 'Look for a report of it with search_work; if there is none, add one with enqueue_work (the failing command and its output). Keep your commits and submit once the repair has landed.',
+  rejected: '{status:"rejected",files,reason}: you changed paths this workflow does not let you change. Remove those changes (deletions and renames too) and submit again; do not work around it.',
+  halted: '{status:"halted",reason}: the landing branch was changed outside the queue and landing is paused; the main agent has been told. Keep your commits and try again at your next turn. '
+    + 'Commits that were already in the queue wait there and need nothing from you.',
+};
+
+const FULL_RECOVERY = [
   'When the queue turns your commits back you are told, and the item is yours again: claim_work hands it to you before other work, with item.landing = {status,reason?,commits,report}, and puts those commits back into your worktree. '
     + 'Repair what status and report say as described below, commit and submit again. '
     + 'status "lost" or "failed" says the queue did not get to check them (the bridge restarted, or the queue gave up for a reason of its own): submit them again as they are. '
@@ -471,16 +511,14 @@ const MEMBER_INSTRUCTIONS = [
     + 'An item of another member that carries item.landing is taken up the same way: claim_work puts that member\'s commits into your worktree.',
   'What turns a landing back. submit_work answers it at once when it happens in your worktree: the claim stays yours and the worktree holds your commits, so repair and submit again, '
     + 'or use release_claim or fail_work when you cannot. From the queue it comes later, in item.landing. '
-    + '{status:"conflict",targetCommit,detail}: your commits conflict with what has landed. Rebase onto targetCommit, resolve the conflict and submit again. '
-    + 'Do not merge by hand a file that a command generates (a registry, a manifest, an index): take its version from targetCommit, run the command again and commit what it writes. '
-    + 'A detail that is a Git lock error such as index.lock is not a conflict in the content: check that no other git process is running and submit again. '
-    + '{status:"check_failed",targetCommit,commands,reason?}: a check failed on your commits on top of targetCommit: the precheck in your worktree, which now holds them there, or the checks of the queue. Repair, commit and submit again. '
-    + 'If the failure looks unrelated to your change, note your commit (git rev-parse HEAD), check out targetCommit, run the same command and return to your commit. '
-    + 'If targetCommit fails by itself the landing branch is broken: do not repair the changes of other members, and do not change a test, a check or an expected output to get past it. '
-    + 'Look for a report of it with search_work; if there is none, add one with enqueue_work (the failing command and its output). Keep your commits and submit once the repair has landed. '
-    + '{status:"rejected",files,reason}: you changed paths this workflow does not let you change. Remove those changes (deletions and renames too) and submit again; do not work around it. '
-    + '{status:"halted",reason}: the landing branch was changed outside the queue and landing is paused; the main agent has been told. Keep your commits and try again at your next turn. '
-    + 'Commits that were already in the queue wait there and need nothing from you.',
+    + Object.values(LANDING_HINTS).join(' '),
+].join('\n');
+
+const RECOVERY = 'If submit_work turns your changes back, the claim stays yours. Check the report and hint, repair and resubmit, or release_claim or fail_work if you cannot. '
+  + 'If the queue returns an item later, claim_work restores its commits. Read item.landing and the hint before changing them. '
+  + 'For lost or failed submissions retry the original commits. For withdrawn submissions address the reason first.';
+
+const QUEUE_INSTRUCTIONS = [
   'Adding work: whoever sees work that the goal needs and no item covers adds it, a worker as much as a lead, in the turn it is seen. Nobody has to allow it, and what is only said in a result, a note or an answer is not work until it is an item. '
     + 'enqueue_work({key,title,input,origin?,assignee?,queue?,priority?,dependsOn?,resources?,writes?,maxAttempts?}) adds it: '
     + 'a part split off an item that is too large, a problem you found, a step nobody planned, or the next batch when the queue is empty and the goal is not met. '
@@ -496,8 +534,14 @@ const MEMBER_INSTRUCTIONS = [
   'Finding work: work_status({itemId or key}) reads one item in full; work_status({queue?,offset?,limit?}) pages through items (16 by default, 64 at most). '
     + 'search_work({query,queue?,status?,limit?}) searches every item, finished ones too: query is up to 8 words separated by spaces, matched as substrings without regard to case in key, title, input, result and error, all of which must occur. '
     + 'Hits in key or title come first, then the most recently changed; it returns limit hits (10 by default, 30 at most) with itemId, status, doneBy and a snippet.',
+].join('\n');
+
+const OWN_ITEMS = [
   'Changing work you added: while nobody has claimed it, update_work({operationId,key or itemId,title?,input?,writes?,resources?}) amends what an item of yours asks for, cancel: true with reason withdraws it, '
     + 'and supersededBy: key replaces it by that item, so that what waited on it waits on that one. Everything else about an item is changed by whoever plans its queue.',
+].join('\n');
+
+const REPEATS = [
   'Repeats and restarts: an operationId is unique within the current attempt of your turn, and repeating a call with the same content returns its first answer. In a new attempt, after a turn was cut short, you may claim again; a claimId and generation that expired can no longer be submitted. '
     + 'A turn that a bridge restart interrupted keeps its claim: go on with the same claimId and generation (the claim in your work queue context) instead of claiming again. After claim_work returned null, ask again with a new operationId.',
 ].join('\n');
@@ -514,8 +558,9 @@ const LEAD_INSTRUCTIONS = 'Changing items: you plan the queues you lead (the lea
   + 'and settle_work({operationId,key or itemId,result}) declares it met, with what was established as result; the items that named it are then handed out by themselves, and the answer lists them. '
   + 'settle_work likewise ends the wait for an unclaimed item whose work was done some other way. An item on hold with nothing else in its way, one that waits on an item that was cancelled or failed, '
   + 'a gate nobody has declared met and an item that keeps coming back without progress are to-dos of whoever planned them. '
-  + 'retry_work({operationId,key or itemId,additionalAttempts?}) gives a failed item more attempts (1 by default, 8 at most) and returns it to the queue. '
-  + 'withdraw_work({key or itemId,reason}) takes the commits of an item out of the landing queue before they land, when you know that they break the checks or slow them down for everyone: '
+  + 'retry_work({operationId,key or itemId,additionalAttempts?}) gives a failed item more attempts (1 by default, 8 at most) and returns it to the queue.';
+
+const MANAGE_LANDING = 'withdraw_work({key or itemId,reason}) takes the commits of an item out of the landing queue before they land, when you know that they break the checks or slow them down for everyone: '
   + 'a train that carries them stops its check and runs again without them, and the item returns to the member that submitted it, with your reason in item.landing.\n'
   + 'expedite_work({key or itemId,reason}) puts the commits of an item at the head of the landing queue, once their member has submitted them (yours as well). It is for a repair the landing itself waits for: '
   + 'the landing branch fails the checks or everyone\'s precheck by itself, or a check is broken, so that behind the other submissions the repair would land after the ones it is to unblock. '
@@ -526,8 +571,14 @@ const LEAD_INSTRUCTIONS = 'Changing items: you plan the queues you lead (the lea
 /** Durable work queues: the main agent produces and inspects items; persistent members claim and finish them. */
 export const workQueueTools: WorkflowToolPlugin = {
   id: 'work-queue',
-  memberInstructions: MEMBER_INSTRUCTIONS,
-  leadInstructions: LEAD_INSTRUCTIONS,
+  memberInstructions: ({ role, landing }) => [
+    role === 'member' || landing === 'full' ? CLAIM_INSTRUCTIONS : PLANNER_CLAIMS,
+    ...(landing === 'full' ? [SUBMIT_INSTRUCTIONS, FULL_RECOVERY] : landing === 'submit' ? [SUBMIT_INSTRUCTIONS, RECOVERY] : []),
+    QUEUE_INSTRUCTIONS,
+    ...(role === 'member' || landing === 'full' ? [OWN_ITEMS] : []),
+    REPEATS,
+  ].join('\n'),
+  leadInstructions: ({ landing }) => landing === 'none' ? LEAD_INSTRUCTIONS : LEAD_INSTRUCTIONS + ' ' + MANAGE_LANDING,
   tools: [
     {
       name: 'enqueue_work',

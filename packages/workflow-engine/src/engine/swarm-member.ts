@@ -1,4 +1,4 @@
-import type { Immutable, SwarmMember, WorkflowSwarm } from './types';
+import type { Immutable, SwarmMember, SwarmRole, WorkflowSwarm } from './types';
 
 type Swarm = Immutable<WorkflowSwarm>;
 type Member = Immutable<SwarmMember>;
@@ -7,9 +7,13 @@ export function inRunningSwarm(swarm: Swarm, member: Member, runId: string | und
   return swarm.status === 'running' && swarm.runId === runId && !swarm.finish && !member.stopped;
 }
 
+export function roleOf(swarm: Swarm, member: Member): SwarmRole {
+  return member.name === swarm.lead ? 'lead' : member.leads?.length ? 'queueLead' : 'member';
+}
+
 /** Both kinds of lead coordinate for the lifetime of the swarm. */
 export function coordinates(swarm: Swarm, member: Member): boolean {
-  return member.name === swarm.lead || Boolean(member.leads?.length);
+  return roleOf(swarm, member) !== 'member';
 }
 
 /** Budget for a fresh wake-up, including a new assignment reserved for this member. */

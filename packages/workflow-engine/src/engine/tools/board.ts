@@ -80,7 +80,7 @@ export const boardTools: WorkflowToolPlugin = {
 /** Management of a running swarm by its lead. */
 export const swarmTools: WorkflowToolPlugin = {
   id: 'swarm',
-  leadInstructions: [
+  swarmLeadInstructions: [
     'The next two operations are for the lead of a swarm; from any other member they are refused.',
     'staff_swarm({operationId,add?,like?,workspace?,queue?,role?,brief?,move?,revive?,replace?,retire?,cleanup?,maxTurns?}) changes who works in your swarm. add is an array of new member names (1–40 letters, digits, _ . or -). '
       + 'A new member takes the harness, model, role and queue of the member like names (by default the first member that is not a lead); a lead cannot choose another harness or model, so ask the main agent to add the member when one is needed. '

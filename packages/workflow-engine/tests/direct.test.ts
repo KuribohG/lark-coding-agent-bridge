@@ -144,6 +144,9 @@ describe('a lead talking to the members it leads', () => {
     expect(w1.received[1]).toContain('ql, the lead of your queue, sent this');
     await expect(h.as('ql', 'tell_worker', { target: 'o1', text: 'x' })).rejects.toThrow('does not work under you');
     await expect(h.as('ql', 'tell_worker', { target: 'lead', text: 'x' })).rejects.toThrow('does not work under you');
+    await expect(h.as('ql', 'staff_swarm', { add: ['extra'] })).rejects.toThrow('Only the lead of a swarm can manage it');
+    await expect(h.as('ql', 'swarm_finish', { result: 'done' })).rejects.toThrow('Only the lead of a swarm can manage it');
+    await expect(h.as('w1', 'submit_work', {})).rejects.toThrow('requires a member that runs in a managed worktree');
     await expect(h.as('w1', 'tell_worker', { target: 'o1', text: 'x' })).rejects.toThrow('for the lead of a running swarm and the leads of its queues');
     await expect(h.as('lead', 'tell_worker', { target: 'lead', text: 'x' })).rejects.toThrow('another member');
     await expect(h.as('lead', 'tell_worker', { target: 'nobody', text: 'x' })).rejects.toThrow('Unknown member');

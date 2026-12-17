@@ -1,5 +1,5 @@
 import type { KernelContext } from '../kernel-context';
-import type { TaskView, WorkflowCaller, WorkflowRoot, WorkflowView } from '../types';
+import type { SwarmRole, TaskView, WorkflowCaller, WorkflowRoot, WorkflowView } from '../types';
 
 export type ScriptState = WorkflowView & { script: NonNullable<WorkflowView['script']> };
 export type ToolArgs = Record<string, unknown>;
@@ -67,6 +67,12 @@ export interface WorkflowTool {
   worker?: WorkerTool;
 }
 
+/** 'full' preserves the original instructions for sessions created before role-specific prompts. */
+export interface MemberPrompt {
+  role: SwarmRole;
+  landing: 'none' | 'manage' | 'submit' | 'full';
+}
+
 /**
  * A group of related workflow tools with the instructions that teach models to use them. Agents only learn a tool
  * from these texts, so a tool's behaviour and its description live in the same plugin.
@@ -75,12 +81,14 @@ export interface WorkflowToolPlugin {
   id: string;
   tools: readonly WorkflowTool[];
   /** Paragraph for persistent members, in plugin order. */
-  memberInstructions?: string;
+  memberInstructions?: string | ((prompt: MemberPrompt) => string);
   /**
    * Paragraph for the members that plan work for others, the lead of a swarm and the leads of its queues, on the
    * operations only they may call. It follows the plugin's paragraph for all members.
    */
-  leadInstructions?: string;
+  leadInstructions?: string | ((prompt: MemberPrompt) => string);
+  /** Operations reserved for the lead of the whole swarm. */
+  swarmLeadInstructions?: string;
   /** Paragraph for workers that may start child workflows. */
   nestedInstructions?: string;
 }

@@ -4,6 +4,7 @@ import { IDLE_DEFER_MINUTES } from '../todos';
 import { BUILTIN_WORKFLOW_TOOLS } from './registry';
 import { BOARD_POSTING, WORK_ITEM_FIELDS, WORKFLOW_ADVANCED_SCRIPT_GUIDE, WORKFLOW_SCHEDULING_INSTRUCTIONS } from './script-guide';
 import type { WorkflowTask } from '../types';
+import type { MemberPrompt } from './types';
 
 const tools = BUILTIN_WORKFLOW_TOOLS;
 
@@ -116,14 +117,15 @@ const MEMBER_CLOSING = `Your next turn is scheduled for you, by the script or by
 
 const ONE_OFF_INSTRUCTIONS = `You are a sub-agent of a scripted workflow that the bridge manages. Do only the task you are given, within what the original request authorizes. Do not send messages on your own${SPAWNING}. Return the result as your final answer, in the language of the task. A role prompt does not change what you are permitted to do.`;
 
-const WORKFLOW_MEMBER_INSTRUCTIONS = [MEMBER_PREAMBLE, ...tools.memberInstructions(), MEMBER_CLOSING].join('\n');
-/** For the members that plan work for others: the operations only they may call are told to them alone. */
-const WORKFLOW_LEAD_INSTRUCTIONS = [MEMBER_PREAMBLE, ...tools.memberInstructions(true), MEMBER_CLOSING].join('\n');
+const memberInstructions = (prompt: MemberPrompt) => [MEMBER_PREAMBLE, ...tools.memberInstructions(prompt), MEMBER_CLOSING].join('\n');
+const WORKFLOW_MEMBER_INSTRUCTIONS = memberInstructions({ role: 'member', landing: 'full' });
+const WORKFLOW_LEAD_INSTRUCTIONS = memberInstructions({ role: 'lead', landing: 'full' });
 const NESTED_WORKFLOW_INSTRUCTIONS = tools.nestedInstructions().join('\n');
 
 /** Only WorkflowRuntime calls this. Ordinary agent entries never receive this capability or binding. */
-export function workflowWorkerInstructions(task: WorkflowTask, plans = false): string {
-  const base = !task.agentId ? ONE_OFF_INSTRUCTIONS : plans ? WORKFLOW_LEAD_INSTRUCTIONS : WORKFLOW_MEMBER_INSTRUCTIONS;
+export function workflowWorkerInstructions(task: WorkflowTask, prompt: boolean | MemberPrompt = false): string {
+  const base = !task.agentId ? ONE_OFF_INSTRUCTIONS : typeof prompt === 'object' ? memberInstructions(prompt)
+    : prompt ? WORKFLOW_LEAD_INSTRUCTIONS : WORKFLOW_MEMBER_INSTRUCTIONS;
   if (!task.workflowTool) return base;
   // A worker that was given the child workflow tool delegates through it.
   return base.replace(SPAWNING, '') + '\n\n' + NESTED_WORKFLOW_INSTRUCTIONS;

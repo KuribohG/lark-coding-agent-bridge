@@ -1489,9 +1489,17 @@ describe('swarm', () => {
     const prompt = (member: string) => h.prompts(member)[0]!;
     // What only a member that plans work may call is in the system prompt of the leads, and of nobody else.
     const system = (member: string) => h.specs.find(spec => spec.prompt.includes(`You are member "${member}"`))!.systemPrompt!;
-    const planning = ['staff_swarm({operationId', 'tell_worker({operationId', 'retry_work({operationId', 'set_status({operationId', 'settle_work({operationId', 'swarm_finish({operationId'];
+    const planning = ['tell_worker({operationId', 'retry_work({operationId', 'set_status({operationId', 'settle_work({operationId'];
     for (const name of ['lead', 'ql']) for (const text of planning) expect(system(name), name + ' ' + text).toContain(text);
     for (const text of planning) expect(system('w1'), text).not.toContain(text);
+    for (const text of ['staff_swarm({operationId', 'swarm_finish({operationId']) {
+      expect(system('lead')).toContain(text);
+      for (const name of ['ql', 'w1']) expect(system(name)).not.toContain(text);
+    }
+    for (const name of ['lead', 'ql', 'w1']) {
+      expect(system(name)).not.toContain('Landing code:');
+      expect(system(name)).not.toContain('expedite_work(');
+    }
     for (const text of ['claim_work({leaseMs?', 'ask({operationId', 'defer_todo({operationId', 'pass_todo({operationId']) expect(system('w1'), text).toContain(text);
     for (const name of ['lead', 'ql', 'w1']) for (const text of ['post_board', 'set_charter', 'task_status']) expect(system(name), name + ' ' + text).not.toContain(text);
 

@@ -258,6 +258,9 @@ export interface SwarmMember {
   itemsDone?: number;
   itemsFailed?: number;
 }
+
+export type SwarmRole = 'member' | 'queueLead' | 'lead';
+
 /**
  * A group of persistent members that coordinate on the board. The kernel schedules their turns: every member runs
  * once, then again whenever a post names it. An optional lead may add and retire members and decides when to finish;
@@ -265,6 +268,8 @@ export interface SwarmMember {
  */
 export interface WorkflowSwarm {
   id: string;
+  /** Absent on existing swarms, which keep the full member and lead prompts across replay. */
+  promptVersion?: 2;
   key: string;
   digest: string;
   runId: string;
@@ -771,6 +776,8 @@ export interface WorkflowWorkerRequest {
   task: WorkflowTask;
   /** The member plans work for others (the lead of a swarm or of a queue), so it is also told the operations only such a member may call. */
   plans?: boolean;
+  /** Only new swarms select instructions by role. This has no bearing on tool authorization. */
+  swarmRole?: SwarmRole;
   /** The directories the script lets the workflow's workers write besides their working directory. */
   writes?: readonly string[];
   session: WorkerSession;

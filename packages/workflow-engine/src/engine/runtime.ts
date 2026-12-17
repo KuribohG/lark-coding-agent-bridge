@@ -434,7 +434,13 @@ export class WorkflowRuntime {
       await this.workspacePolicy(workflow.root, pinned);
       workspace = await manager!.binding(workflow.root, workflow.workflowId, task.workspaceId, signal);
     }
-    const landing = workspace?.kind === 'task' ? manager!.landing(workflow.workflowId) : undefined;
+    // Leads can manage submissions from their queues even when they have no worktree of their own.
+    const landing = workspace?.kind === 'task' ? manager!.landing(workflow.workflowId)
+      : request.swarmRole && request.plans ? this.knownWorkspaces()?.landing(workflow.workflowId) : undefined;
+    const canSubmit = workspace?.kind === 'task' && landing && !workflow.readOnly && !task.readOnly;
+    const instructions = workflowWorkerInstructions(task, request.swarmRole
+      ? { role: request.swarmRole, landing: canSubmit ? 'submit' : landing && request.plans ? 'manage' : 'none' }
+      : request.plans);
     let lease: string | undefined;
     let run: WorkerRun | undefined;
     // Host tools answer through this process, so a worker that uses them cannot outlive it.
@@ -511,8 +517,8 @@ export class WorkflowRuntime {
             }
           },
           ...(workspace ? { workspace: { id: workspace.id, path: workspace.path, rootDigest: workspace.rootDigest } } : {}),
-          systemPrompt: (hostTools ? hostToolInstructions(workflowWorkerInstructions(task, request.plans)) : workflowWorkerInstructions(task, request.plans))
-            + (workspace ? workspaceInstructions(workspace, landing?.targetRef) : '')
+          systemPrompt: (hostTools ? hostToolInstructions(instructions) : instructions)
+            + (workspace ? workspaceInstructions(workspace, canSubmit ? landing.targetRef : undefined) : '')
             + (scratchPath ? `\nScratch directory: ${scratchPath} (your TMPDIR). It is yours alone and is deleted when your work in this workflow ends: keep temporary files, build outputs and caches there instead of /tmp or other shared locations, and put anything others must read somewhere else.` : ''),
           ...(resume ? { resume } : {}),
           ...(hostKey ? { host: { key: hostKey, attach } } : {}),

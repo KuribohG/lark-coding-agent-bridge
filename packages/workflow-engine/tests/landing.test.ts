@@ -2739,6 +2739,8 @@ describe('claim, fix and land through the runtime', () => {
         await spec.validateBeforeRun();
         const cwd = spec.workspace!.path;
         expect(spec.systemPrompt).toContain('Landing branch: bridge-workflow/');
+        expect(spec.systemPrompt).toContain('submit_work({result?,waitSeconds?})');
+        expect(spec.systemPrompt).not.toContain('What turns a landing back');
         // A clone has refs of its own, so switching to a branch there holds nothing of the source.
         expect(spec.systemPrompt.includes('Do not switch this worktree to that branch (git checkout or git switch bridge-workflow/')).toBe(isolation !== 'clone');
         expect(spec.systemPrompt).toContain('Submit each item as soon as its own check passes');
@@ -2760,8 +2762,9 @@ describe('claim, fix and land through the runtime', () => {
             for (;;) {
               await writeFile(join(cwd, 'fixed.txt'), (await readFile(join(cwd, 'fixed.txt'), 'utf8').catch(() => '')) + grant.item.key + '\n');
               await git(cwd, 'add', '.'); await git(cwd, '-c', 'user.name=Fixer', '-c', 'user.email=fixer@localhost', 'commit', '-m', grant.item.key);
-              const report = await callWorkflow('submit_work', { result: { fixed: grant.item.key } }, spec.env) as { status: string; targetCommit: string };
+              const report = await callWorkflow('submit_work', { result: { fixed: grant.item.key } }, spec.env) as { status: string; targetCommit: string; hint?: string };
               if (report.status === 'submitted') break;
+              if (report.status === 'conflict') expect(report.hint).toContain('Rebase onto targetCommit');
               rejected.push(report.status);
               await git(cwd, 'reset', '--hard', report.targetCommit);
             }
@@ -2951,12 +2954,13 @@ describe('claim, fix and land through the runtime', () => {
         /** One turn of a fixer: claim, fix, hand the fix to the queue and claim again, until there is nothing to claim. */
         const work = (async () => {
           for (;;) {
-            const grant = await callWorkflow('claim_work', {}, spec.env) as { claimId: string; generation: number; worktree?: string; worktreeNote?: string; item: { key: string; landing?: { status: string; commits: string } } } | null;
+            const grant = await callWorkflow('claim_work', {}, spec.env) as { claimId: string; generation: number; worktree?: string; worktreeNote?: string; hint?: string; item: { key: string; landing?: { status: string; commits: string } } } | null;
             if (!grant) return;
             const { key, landing } = grant.item;
             if (landing) {
               // The queue turned this fix back: claim_work has put its commits into the worktree, to be repaired there.
               returned.push({ key, status: landing.status });
+              expect(grant.hint).toContain('If targetCommit fails by itself');
               expect(grant.worktree, grant.worktreeNote).toBe('commits');
               expect(await git(cwd, 'rev-parse', 'HEAD')).toBe(landing.commits.split('..')[1]);
               await git(cwd, 'rm', '-q', 'broken.txt'); await commit(`${key}: repair`);

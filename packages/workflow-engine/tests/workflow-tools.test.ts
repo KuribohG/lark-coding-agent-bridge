@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { WORKFLOW_GUIDE, WORKFLOW_MESSAGE_INSTRUCTIONS, WORKFLOW_TOOL_INSTRUCTIONS, WORKFLOW_WAKE_INSTRUCTIONS, workflowWorkerInstructions } from '../src/engine/tools/instructions';
+import { hostToolInstructions, WORKFLOW_GUIDE, WORKFLOW_MESSAGE_INSTRUCTIONS, WORKFLOW_TOOL_INSTRUCTIONS, WORKFLOW_WAKE_INSTRUCTIONS, workflowWorkerInstructions } from '../src/engine/tools/instructions';
 import { BUILTIN_WORKFLOW_TOOLS, WorkflowToolRegistry } from '../src/engine/tools/registry';
 import type { WorkflowTask } from '../src/engine/types';
 
@@ -35,6 +35,32 @@ describe('workflow tool plugins', () => {
     const order = ['Taking an item:', 'Doing it:', 'Landing code:', 'When the queue turns your commits back', 'What turns a landing back', 'Adding work:', 'Finding work:', 'Changing work you added:', 'Repeats and restarts:'].map(text => member.indexOf(text));
     expect(order.every((at, index) => at > (order[index - 1] ?? -1))).toBe(true);
     for (const text of ['origin is the key of the item whose delivered result the new item is about', 'put the key of the item in the commit message']) expect(member, text).toContain(text);
+  });
+
+  it.each(['member', 'queueLead', 'lead'] as const)('keeps the available tools discoverable for a %s in both transports', role => {
+    for (const landing of ['none', 'manage', 'submit'] as const) {
+      if (role === 'member' && landing === 'manage') continue;
+      const task = { agentId: 'dev', workflowTool: true } as WorkflowTask;
+      const text = workflowWorkerInstructions(task, { role, landing });
+      expect(text.length).toBeLessThan(workflowWorkerInstructions(task, role !== 'member').length);
+      // Input references tell the worker how to call read_artifact. The other tools come from the plugins.
+      const omitted = ['read_artifact'];
+      if (role !== 'lead') omitted.push('staff_swarm', 'swarm_finish');
+      if (role === 'member') omitted.push('set_status', 'tell_worker', 'settle_work', 'retry_work', 'expedite_work');
+      if (landing !== 'submit') omitted.push('submit_work');
+      if (landing === 'none') omitted.push('withdraw_work', 'expedite_work');
+      const host = hostToolInstructions(text);
+      expect(host).not.toContain('AGENT_WORKFLOW_CLI');
+      for (const prompt of [text, host]) {
+        for (const name of BUILTIN_WORKFLOW_TOOLS.workerNames()) {
+          if (!omitted.includes(name)) expect(prompt, landing + ' ' + name).toContain(name);
+        }
+        expect(prompt.includes('Landing code:')).toBe(landing === 'submit');
+        expect(prompt).not.toContain('What turns a landing back');
+        expect(prompt).toContain('Do not read the call credentials');
+      }
+      expect(workflowWorkerInstructions({ agentId: 'dev' } as WorkflowTask, { role, landing })).not.toContain('run_workflow');
+    }
   });
 
   it('tells the starting turn how to write a script and leaves the less common script functions to the guide', () => {

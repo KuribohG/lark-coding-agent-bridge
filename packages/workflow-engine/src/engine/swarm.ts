@@ -252,7 +252,7 @@ export function bindSwarm(state: WorkflowView, spec: ReturnType<typeof parseSwar
     if (spec.members.some(member => nameTaken(state, member.name))) throw new Error('Swarm requires dedicated member names not already used in this workflow');
     for (const member of spec.members) for (const name of [...(member.queue ? [member.queue] : []), ...member.leads ?? []]) openQueue(state, name);
     const brief = postToBoard(state, { author: 'script' }, { text: `Swarm "${spec.key}" task:\n` + (spec.task.length > 3800 ? spec.task.slice(0, 3800) + '…[truncated]' : spec.task) }, now);
-    const created: WorkflowSwarm = { id: randomUUID(), key: spec.key, digest, runId, task: spec.task, maxTurns: spec.maxTurns, status: 'running',
+    const created: WorkflowSwarm = { id: randomUUID(), key: spec.key, digest, runId, promptVersion: 2, task: spec.task, maxTurns: spec.maxTurns, status: 'running',
       firstPost: brief.seq, turns: [], ...(spec.lead ? { lead: spec.lead } : {}),
       members: spec.members.map((member, index) => ({ name: member.name, execution: executions[index]!, turns: 0,
         ...(member.role !== undefined ? { role: member.role } : {}), ...(member.workflowTool ? { workflowTool: true } : {}), ...(member.workspace ? { workspace: member.workspace } : {}), ...(member.queue ? { queue: member.queue } : {}),

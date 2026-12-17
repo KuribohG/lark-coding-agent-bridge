@@ -7,7 +7,7 @@ import { memberContextTools } from './members';
 import { nestedWorkflowTools } from './nested-workflow';
 import { steeringTools } from './steering';
 import { todoTools } from './todos';
-import type { MainTool, WorkerTool, WorkflowToolPlugin } from './types';
+import type { MainTool, MemberPrompt, WorkerTool, WorkflowToolPlugin } from './types';
 import { workQueueTools } from './work-queue';
 
 /** Operations of earlier builds, and what does their work now: a session that still knows one is told. */
@@ -64,9 +64,18 @@ export class WorkflowToolRegistry {
     return [...this.mainTools].map(([name, tool]) => named.includes(name) ? name : tool.doc).join('；');
   }
 
-  /** What persistent members are told, plugin by plugin; with `plans`, also what only the members that plan work are. */
-  memberInstructions(plans = false): string[] {
-    return this.plugins.flatMap(plugin => [...(plugin.memberInstructions ? [plugin.memberInstructions] : []), ...(plans && plugin.leadInstructions ? [plugin.leadInstructions] : [])]);
+  /** Keep plugin order, including where a lead's extra instructions follow the common ones. */
+  memberInstructions(prompt: MemberPrompt): string[] {
+    const lines: string[] = [];
+    const add = (section: WorkflowToolPlugin['memberInstructions']) => {
+      if (section) lines.push(typeof section === 'function' ? section(prompt) : section);
+    };
+    for (const plugin of this.plugins) {
+      add(plugin.memberInstructions);
+      if (prompt.role !== 'member') add(plugin.leadInstructions);
+      if (prompt.role === 'lead') add(plugin.swarmLeadInstructions);
+    }
+    return lines;
   }
 
   nestedInstructions(): string[] {
