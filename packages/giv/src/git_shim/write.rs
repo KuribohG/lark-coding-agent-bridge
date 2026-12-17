@@ -1,7 +1,7 @@
 //! Human-mode mutating `git` shim handlers (ONLY active when `marker.human == true`
 //! or `GIV_GIT_SHIM_MODE=human`; never reachable from agent workspaces).
 
-use super::{call, detect_git_author, read_repo_config, WorkspaceMarker};
+use super::{call, call_io, detect_git_author, read_repo_config, WorkspaceMarker};
 use crate::pathspec::{qualify, Paths};
 use serde_json::json;
 use std::env;
@@ -633,7 +633,7 @@ pub(super) fn handle_restore(marker: &WorkspaceMarker, rel_prefix: &str, args: &
         return 128;
     }
     let do_worktree = worktree || !staged;
-    match call(
+    match call_io(
         marker,
         json!({
             "op": "git_restore",
@@ -645,10 +645,7 @@ pub(super) fn handle_restore(marker: &WorkspaceMarker, rel_prefix: &str, args: &
         }),
     ) {
         Ok(_) => 0,
-        Err(e) => {
-            eprintln!("error: {e}");
-            1
-        }
+        Err(e) => reference_failure(e),
     }
 }
 
@@ -1056,6 +1053,43 @@ pub(super) fn handle_branch_write(marker: &WorkspaceMarker, args: &[String]) -> 
     0
 }
 
+fn reference_failure(error: std::io::Error) -> i32 {
+    eprintln!("error: {error}");
+    if crate::daemon::is_reference_error(&error) {
+        128
+    } else {
+        1
+    }
+}
+
+fn stash_selection(args: &[String], allow_index: bool) -> Result<(Option<&str>, bool), i32> {
+    let mut spec = None;
+    let mut restore_index = false;
+    let mut after_dd = false;
+    for arg in args {
+        if !after_dd {
+            match arg.as_str() {
+                "--" => {
+                    after_dd = true;
+                    continue;
+                }
+                "-q" | "--quiet" => continue,
+                "--index" if allow_index => {
+                    restore_index = true;
+                    continue;
+                }
+                _ if arg.starts_with('-') => return Err(invalid_option(arg)),
+                _ => {}
+            }
+        }
+        if spec.replace(arg.as_str()).is_some() {
+            eprintln!("fatal: too many revisions specified for stash");
+            return Err(128);
+        }
+    }
+    Ok((spec, restore_index))
+}
+
 pub(super) fn handle_stash(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i32 {
     let sub = args.first().map(String::as_str).unwrap_or("push");
     let (action, rest) = match sub {
@@ -1177,21 +1211,18 @@ pub(super) fn handle_stash(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
             }
         },
         "pop" | "apply" => {
-            if let Some(arg) = rest
-                .iter()
-                .find(|s| s.starts_with('-') && !matches!(s.as_str(), "--index" | "--quiet" | "-q"))
-            {
-                return invalid_option(arg);
-            }
-            let spec = rest.iter().find(|a| !a.starts_with('-')).map(String::as_str);
-            match call(
+            let (spec, restore_index) = match stash_selection(rest, true) {
+                Ok(selection) => selection,
+                Err(code) => return code,
+            };
+            match call_io(
                 marker,
                 json!({
                     "op": "ws_stash_apply",
                     "name": marker.workspace,
                     "stash": spec,
                     "pop": action == "pop",
-                    "restore_index": rest.iter().any(|s| s == "--index"),
+                    "restore_index": restore_index,
                 }),
             ) {
                 Ok(v) => {
@@ -1225,21 +1256,15 @@ pub(super) fn handle_stash(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
                     }
                     0
                 }
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    1
-                }
+                Err(e) => reference_failure(e),
             }
         }
         "drop" => {
-            if let Some(arg) = rest
-                .iter()
-                .find(|s| s.starts_with('-') && !matches!(s.as_str(), "--quiet" | "-q"))
-            {
-                return invalid_option(arg);
-            }
-            let spec = rest.iter().find(|a| !a.starts_with('-')).map(String::as_str);
-            match call(
+            let (spec, _) = match stash_selection(rest, false) {
+                Ok(selection) => selection,
+                Err(code) => return code,
+            };
+            match call_io(
                 marker,
                 json!({ "op": "ws_stash_drop", "name": marker.workspace, "stash": spec }),
             ) {
@@ -1247,10 +1272,7 @@ pub(super) fn handle_stash(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
                     println!("Dropped {}", v["stash"]["id"].as_str().unwrap_or("stash"));
                     0
                 }
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    1
-                }
+                Err(e) => reference_failure(e),
             }
         }
         _ => 1,

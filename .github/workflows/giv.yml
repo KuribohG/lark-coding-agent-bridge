@@ -174,6 +174,7 @@ jobs:
               run_logged "index-objects-$profile-$wb" env GIV="$CARGO_TARGET_DIR/$profile/giv" timeout 180s python3 tests/index_objects.py --artifact-dir "$RUNNER_TEMP/giv-logs/index-objects-$profile-$wb"
               run_logged "stash-index-$profile-$wb" env GIV="$CARGO_TARGET_DIR/$profile/giv" timeout 180s python3 tests/stash_index.py --artifact-dir "$RUNNER_TEMP/giv-logs/stash-index-$profile-$wb"
               run_logged "git-edge-$profile-$wb" env GIV="$CARGO_TARGET_DIR/$profile/giv" timeout 240s python3 tests/git_edge_contracts.py --artifact-dir "$RUNNER_TEMP/giv-logs/git-edge-$profile-$wb"
+              run_logged "git-refusal-$profile-$wb" env GIV="$CARGO_TARGET_DIR/$profile/giv" timeout 240s python3 tests/git_refusal_contracts.py --artifact-dir "$RUNNER_TEMP/giv-logs/git-refusal-$profile-$wb"
             done
             run_logged "stash-index-recovery-$wb" timeout 180s python3 tests/stash_index_recovery.py --repeats "$repeats" --artifact-dir "$RUNNER_TEMP/giv-logs/stash-index-recovery-$wb"
             run_logged "model-$wb" timeout 1200s python3 tests/state_model.py --depth 2 --steps "$steps" --seeds "${seeds[@]}" --failure-file "$RUNNER_TEMP/giv-logs/model-$wb-failure.json"

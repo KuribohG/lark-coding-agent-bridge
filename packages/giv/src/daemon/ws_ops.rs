@@ -1995,7 +1995,11 @@ pub(crate) fn op_ws_restore(shared: &Shared, req: &Value) -> io::Result<Value> {
     let mut plan = OverlayPlan::start(&ws);
     let source_tree = match source {
         None | Some("HEAD" | "@") => None,
-        Some(spec) => Some(shared.store.commit_tree(&resolve_rev_spec(shared, Some(name), spec)?)?),
+        Some(spec) => Some(
+            resolve_rev_spec(shared, Some(name), spec)
+                .and_then(|oid| shared.store.commit_tree(&oid))
+                .map_err(super::reference_error)?,
+        ),
     };
     let view = ws.view.read().unwrap();
     let head = restore_tree(shared, &view, view.root, &paths)?;
@@ -3115,7 +3119,7 @@ pub(crate) fn op_ws_stash_apply(shared: &Shared, req: &Value) -> io::Result<Valu
     let entry = shared
         .meta
         .resolve_stash(spec, Some(name))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "stash not found"))?;
+        .ok_or_else(|| super::reference_error(io::Error::new(io::ErrorKind::NotFound, "stash not found")))?;
     let snap = shared
         .meta
         .get_snapshot(&entry.snapshot_id)
@@ -3374,7 +3378,7 @@ pub(crate) fn op_ws_stash_drop(shared: &Shared, req: &Value) -> io::Result<Value
     let entry = shared
         .meta
         .resolve_stash(spec, ws)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "stash not found"))?;
+        .ok_or_else(|| super::reference_error(io::Error::new(io::ErrorKind::NotFound, "stash not found")))?;
     let dropped = shared.meta.drop_stash(&entry.id)?;
     Ok(json!({ "dropped": dropped, "stash": entry }))
 }

@@ -1086,7 +1086,13 @@ fn serve_conn(
                             }
                             v
                         }
-                        Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                        Err(e) => {
+                            let mut response = json!({ "ok": false, "error": e.to_string() });
+                            if super::is_reference_error(&e) {
+                                response["error_code"] = json!("invalid_reference");
+                            }
+                            response
+                        }
                     }
                 }
             }

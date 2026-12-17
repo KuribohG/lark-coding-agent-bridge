@@ -417,15 +417,21 @@ pub(super) fn block_write(sub: &str, hint: &str) -> ! {
     exit(2);
 }
 
-pub(super) fn call(marker: &WorkspaceMarker, mut req: Value) -> Result<Value, String> {
+pub(super) fn call(marker: &WorkspaceMarker, req: Value) -> Result<Value, String> {
+    call_io(marker, req).map_err(|e| e.to_string())
+}
+
+pub(super) fn call_io(marker: &WorkspaceMarker, mut req: Value) -> std::io::Result<Value> {
     if let Some(ref tok) = marker.token {
         if let Some(obj) = req.as_object_mut() {
             obj.insert("token".into(), Value::String(tok.clone()));
         }
     }
-    let answer = rpc_call(Path::new(&marker.socket), &req).map_err(|e| e.to_string())?;
+    let answer = rpc_call(Path::new(&marker.socket), &req)?;
     if req["git_paths"] == true && answer["git_query_version"] != 2 {
-        return Err("givd lacks Git query support. Upgrade the daemon together with the shim".into());
+        return Err(std::io::Error::other(
+            "givd lacks Git query support. Upgrade the daemon together with the shim",
+        ));
     }
     Ok(answer)
 }
