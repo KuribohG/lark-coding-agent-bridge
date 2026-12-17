@@ -3,7 +3,7 @@ import { taskById } from './kernel-state';
 import { canTakeTurn, coordinates, hasWakeups, isStaffed, memberBusy, memberState, type MemberState } from './swarm-member';
 import { toldSince } from './todos';
 import type { AgentView, MemberView, SwarmView, TaskView, WorkflowView } from './types';
-import { AGE_AFTER, awaitingClaim, indexQueues, itemsByKey, keptFor, needsHandoff, offerDigest, waitingAge, type QueueStanding, type ItemView } from './work-selection';
+import { AGE_AFTER, awaitingClaim, deferHandoff, handoffRank, indexQueues, itemsByKey, keptFor, needsHandoff, offerDigest, waitingAge, type QueueStanding, type ItemView } from './work-selection';
 
 /** The swarms of the current run that are running. */
 export const running = (state: WorkflowView) => state.status === 'active' && state.script?.status === 'running'
@@ -18,14 +18,17 @@ interface Offer {
   readonly unreserved: number;
   readonly kept: ReadonlyMap<string, ReadonlySet<ItemView>>;
   standing(): QueueStanding;
+  sharedFor(member: MemberView): number;
   wake(member: MemberView): string;
   next(member: MemberView, task?: TaskView): ItemView | undefined;
   reserve(member: MemberView, task?: TaskView): void;
 }
 
-function firstOffer(pool: ReadonlySet<ItemView> | undefined, task?: TaskView): ItemView | undefined {
+function firstOffer(state: WorkflowView, member: MemberView, pool: ReadonlySet<ItemView> | undefined, task?: TaskView): ItemView | undefined {
   if (!pool) return;
-  for (const item of pool) if (!task?.workAttempt?.handedOff.includes(item.id)) return item;
+  for (const item of pool) {
+    if (!task?.workAttempt?.handedOff.includes(item.id) && !deferHandoff(state, item, member.name)) return item;
+  }
 }
 
 /** How one running swarm stands in this pass: who is in a turn, and what each queue has to offer. Reads only. */
@@ -61,11 +64,16 @@ function offers(state: WorkflowView, queues: readonly string[]) {
     const { items, available, standing } = queue(name);
     const kept = new Map<string, Set<ItemView>>();
     const shared = new Set<ItemView>();
+    const returned = new Map<string, ItemView[]>();
     const holders = available.map(item => {
       const to = keptFor(state, item);
       const pool = to ? kept.get(to) ?? new Set<ItemView>() : shared;
       if (to) kept.set(to, pool);
       pool.add(item);
+      if (needsHandoff(item)) for (const name of item.handoffOrder ?? []) {
+        const list = returned.get(name);
+        if (list) list.push(item); else returned.set(name, [item]);
+      }
       // Each resource appears at most once per queue in this snapshot.
       for (const resource of item.resources) {
         let entries = conflicts.get(resource);
@@ -80,14 +88,21 @@ function offers(state: WorkflowView, queues: readonly string[]) {
       claimable: available.length, kept, standing,
       get claimed() { return items.filter(item => item.status === 'claimed').length; },
       get slots() { return shared.size; },
+      sharedFor(member) {
+        let count = shared.size;
+        for (const item of returned.get(member.name) ?? []) {
+          if (shared.has(item) && deferHandoff(state, item, member.name)) count--;
+        }
+        return count;
+      },
       get unreserved() {
         let count = shared.size;
         for (const pool of kept.values()) count += pool.size;
         return count;
       },
       next(member, task) {
-        const own = firstOffer(kept.get(member.name), task);
-        const first = firstOffer(shared, task);
+        const own = firstOffer(state, member, kept.get(member.name), task);
+        const first = firstOffer(state, member, shared, task);
         if (!own || !first) return own ?? first;
         return waitingAge(state, first) > waitingAge(state, own) ? first : own;
       },
@@ -102,12 +117,15 @@ function offers(state: WorkflowView, queues: readonly string[]) {
       },
       wake(member) {
         const own = kept.has(member.name) ? member.name : '';
-        let digest = digests.get(own);
-        if (digest === undefined) {
-          const offered = available.filter((_, index) => !holders[index] || holders[index] === own);
-          digest = offerDigest(offered);
-          digests.set(own, digest);
-        }
+        // Handoffs change eligibility as peers enter or leave a turn, even
+        // when the queue itself is unchanged. Only stable offers share a digest.
+        const stable = !returned.has(member.name);
+        const cached = stable && digests.get(own);
+        if (cached) return cached;
+        const offered = available.filter((item, index) => (!holders[index] || holders[index] === own)
+          && (stable || !deferHandoff(state, item, member.name)));
+        const digest = offerDigest(offered);
+        if (stable) digests.set(own, digest);
         return digest;
       },
     });
@@ -149,7 +167,7 @@ function survey(state: WorkflowView, swarm: SwarmView, now: number, work: Survey
   const queues = consumerQueues(swarm);
   const hasWork = (member: MemberView) => {
     const found = member.queue ? work.get(member.queue) : undefined;
-    return Boolean(found && (found.slots > 0 || found.kept.get(member.name)?.size) && member.lastWake !== found.wake(member));
+    return Boolean(found && found.next(member) && (!member.lastWake || member.lastWake !== found.wake(member)));
   };
   const stirring = (member: MemberView) => {
     const current = activity(member);
@@ -168,12 +186,12 @@ function survey(state: WorkflowView, swarm: SwarmView, now: number, work: Survey
 export function dispatchOrder(state: WorkflowView, surveys: readonly Survey[]) {
   // Mail and planning can monopolize the last slot without ever advancing the grant clock.
   const due = (state.workQueue?.turnsWithoutClaim ?? 0) >= AGE_AFTER;
-  // Handoffs rotate by the most recent actual grant. Lifetime turn counts penalize
-  // a healthy worker that completed many unrelated items earlier in the run.
-  type Rank = { age: number; due: boolean; rank: number; lastGrant: number };
+  // Rotate per item first. Use the most recent actual grant to break ties
+  // among peers that have not yet tried this item, even across swarms.
+  type Rank = { age: number; due: boolean; rank: number; returned: number; lastGrant: number };
   const compare = (a?: Rank, b?: Rank) => (b?.age ?? 0) - (a?.age ?? 0)
     || Number(Boolean(b?.due)) - Number(Boolean(a?.due)) || (b?.rank ?? 0) - (a?.rank ?? 0)
-    || (a?.lastGrant ?? 0) - (b?.lastGrant ?? 0);
+    || (a?.returned ?? 0) - (b?.returned ?? 0) || (a?.lastGrant ?? 0) - (b?.lastGrant ?? 0);
   const ranked = surveys.map(found => {
     const members = found.swarm.members.map(member => {
       const item = member.queue ? found.work.get(member.queue)?.next(member) : undefined;
@@ -181,11 +199,12 @@ export function dispatchOrder(state: WorkflowView, surveys: readonly Survey[]) {
       const handoff = item && needsHandoff(item) && item.handedBack?.by !== member.name;
       if (item && (age || handoff || due) && !found.waiting.has(member.name)
         && !found.busy(member) && canTakeTurn(found.activity(member)) && found.hasWork(member)) {
-        return { member, age, due, rank: handoff ? 1 : 0, lastGrant: handoff ? found.agents.get(member.name)?.lastGrant ?? 0 : 0 };
+        return { member, age, due, rank: handoff ? 1 : 0, returned: handoff ? handoffRank(item, member.name) : 0,
+          lastGrant: handoff ? found.agents.get(member.name)?.lastGrant ?? 0 : 0 };
       }
       // A handoff must not repeatedly take the last slot from its planner.
       const review = found.swarm.results?.length && coordinates(found.swarm, member);
-      return { member, age: 0, due: false, rank: review ? 2 : 0, lastGrant: 0 };
+      return { member, age: 0, due: false, rank: review ? 2 : 0, returned: 0, lastGrant: 0 };
     });
     members.sort(compare);
     return { found, members: members.map(entry => entry.member), first: members[0] };

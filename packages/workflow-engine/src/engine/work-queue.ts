@@ -634,7 +634,7 @@ export function workStatus(state: WorkflowView, args: Record<string, unknown> = 
     const item = itemOf(state, args);
     if (name !== undefined && (item.queue ?? 'default') !== name) throw new Error('Work item belongs to another queue');
     const waits = item.status === 'pending' || item.status === 'failed' ? waitsOn(state, item) : [];
-    return { ...item, digest: undefined, claim: state.workQueue?.claims.find(claim => claim.id === item.claimId), ...(waits.length ? { waitsOn: waits } : {}),
+    return { ...item, digest: undefined, handoffOrder: undefined, claim: state.workQueue?.claims.find(claim => claim.id === item.claimId), ...(waits.length ? { waitsOn: waits } : {}),
       ...(item.status === 'completed' ? {} : keysShown(dependents(state, item.key).map(other => other.key), 'neededBy', 'moreNeededBy')), ...writeOverlaps(state, item) };
   }
   const { items, standing } = indexQueues(state).queue(name);

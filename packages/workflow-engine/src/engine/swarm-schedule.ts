@@ -116,9 +116,12 @@ export function planTurns(state: WorkflowView, found: Survey, now: number) {
     if (!due) return;
     const queue = member.queue ? found.work.get(member.queue) : undefined;
     const own = queue?.kept.get(member.name)?.size ?? 0;
-    return { member, agent, retry, opening, timed, receive, carried, own,
-      ...(queue && !carried ? { wake: () => queue.wake(member) } : {}),
-      claimable: own + (queue?.slots ?? 0), results: owed.get(member.name) ?? [] };
+    // Record a wake only for work offered to this member. A peer can
+    // finish without claiming and leave the queue snapshot untouched.
+    const claimable = own + (queue?.sharedFor(member) ?? 0);
+    return { member, agent, retry, opening, timed, receive, carried, own, claimable,
+      ...(queue && claimable && !carried ? { wake: () => queue.wake(member) } : {}),
+      results: owed.get(member.name) ?? [] };
   }
 
   function reserve({ member }: Turn): void {

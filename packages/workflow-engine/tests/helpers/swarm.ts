@@ -14,13 +14,14 @@ export const item = (key: string, options: Partial<WorkflowWorkItem> = {}): Work
   progress: { version: 0, state: null }, createdAt: 1, updatedAt: 1, ...options,
 });
 
-const stores: WorkflowStore[] = [];
-afterEach(() => { for (const store of stores.splice(0)) store.close(); });
+const stores = new Set<WorkflowStore>();
+afterEach(() => { for (const store of stores) store.close(); stores.clear(); });
 
 /** Run a single scheduler pass at a time, with real event application but without starting workers. */
 export function setup(swarms: WorkflowSwarm[], items: WorkflowWorkItem[] = [], maxConcurrentWorkers = 8, maxCalls = 8) {
   const store = new WorkflowStore(':memory:', () => 1_000);
-  stores.push(store);
+  stores.add(store);
+  const close = () => { stores.delete(store); store.close(); };
   const state = store.transact(() => store.create({
     workflowId: 'workflow', root: { scopeId: 'scope', profile: 'default', agentKind: 'codex', cwdRealpath: '/workspace',
       policyFingerprint: 'p', catalogBinding: 'root', modelSettings: {} },
@@ -36,5 +37,5 @@ export function setup(swarms: WorkflowSwarm[], items: WorkflowWorkItem[] = [], m
       id => waiting.includes(id) ? 'preparing' : 'ready', ids => { wanted = ids; }));
     return { changed, wanted, turns: state.swarms!.flatMap(s => s.turns.map(turn => turn.member)) };
   };
-  return { store, state, pump };
+  return { store, state, pump, close };
 }

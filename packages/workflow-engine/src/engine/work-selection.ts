@@ -73,6 +73,29 @@ export function needsHandoff(item: ItemView): boolean {
   return Boolean(item.handedBack && (item.handedBack.failed || (item.idleClaims ?? 0) >= SPIN_CLAIMS));
 }
 
+/** Untried consumers first, then the least recent to hand this particular job back. */
+export function handoffRank(item: ItemView, member: string): number {
+  return (item.handoffOrder?.indexOf(member) ?? -1) + 1;
+}
+
+/**
+ * Dispatch order alone cannot control the order of claim requests. Yield to a
+ * better placed peer only while it has a live consumer turn. A lone worker can retry.
+ */
+export function deferHandoff(state: WorkflowView, item: ItemView, member: string | undefined): boolean {
+  if (!member || !needsHandoff(item)) return false;
+  const rank = handoffRank(item, member);
+  if (!rank) return false;
+  for (const group of state.swarms ?? []) for (const peer of group.members) {
+    if (peer.name === member || peer.queue !== (item.queue ?? 'default') || !inRunningSwarm(group, peer, state.script?.runId)) continue;
+    const task = taskById(state, peer.taskId);
+    if (task && (task.status === 'queued' || task.status === 'starting' || task.status === 'running')
+      && !task.consumerMessageTurn && !task.workAttempt?.handedOff.includes(item.id)
+      && handoffRank(item, peer.name) < rank) return true;
+  }
+  return false;
+}
+
 export function offerDigest(offered: readonly ItemView[]): string {
   return workflowDigest(offered.map(item => ({ id: item.id, generation: item.generation, revision: item.revision ?? 0 })));
 }
@@ -161,7 +184,7 @@ export function nextWork(state: WorkflowView, caller: TaskView, name: string, me
   const excluded = caller.workAttempt?.handedOff;
   const open = queue(name, excluded?.length ? new Set(excluded) : undefined).available.filter(item => {
     const kept = keptFor(state, item);
-    return !kept || kept === member;
+    return (!kept || kept === member) && !deferHandoff(state, item, member);
   });
   if (!member || !open.length) return open[0];
   const rank = (item: ItemView) => (item.handedBack?.by === member && item.handedBack.attempt === attemptId ? 2 : 0) + (item.assignee === member ? 0 : 1);
@@ -193,7 +216,8 @@ export function nextWork(state: WorkflowView, caller: TaskView, name: string, me
     }
     // Offers are sorted by age. The same queue may have hundreds of peers.
     if (!offered[0] || waitingAge(state, offered[0]) <= age) continue;
-    const eligible = (item: ItemView) => !task?.workAttempt?.handedOff.includes(item.id) && (item.assignee === peer.name || !keptFor(state, item));
+    const eligible = (item: ItemView) => !task?.workAttempt?.handedOff.includes(item.id)
+      && !deferHandoff(state, item, peer.name) && (item.assignee === peer.name || !keptFor(state, item));
     if (!offered.some(item => waitingAge(state, item) > age && eligible(item)
       && (blocks || item.resources.some(key => next.resources.includes(key))))) continue;
     // A dispatched peer already owns its slot. Only a competing resource can delay its claim.

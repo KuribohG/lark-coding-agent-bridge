@@ -9,7 +9,7 @@ type Grant = { claimId: string; generation: number; item: { key: string } };
 
 /** Control worker turns while the real scheduler and claim operations share the same host readiness. */
 export function harness(groups: WorkflowSwarm[], items: WorkflowWorkItem[] = [], capacity = 8, maxCalls = 32) {
-  const { store, state, pump: dispatch } = setup(groups, items, capacity, maxCalls);
+  const { store, state, close, pump: dispatch } = setup(groups, items, capacity, maxCalls);
   let waiting: string[] = [], budget = Infinity, operation = 0;
   const pump = (...args: Parameters<typeof dispatch>) => {
     [waiting = [], budget = Infinity] = args;
@@ -47,5 +47,5 @@ export function harness(groups: WorkflowSwarm[], items: WorkflowWorkItem[] = [],
     emit(state, { type: 'script_started' });
     for (const group of state.swarms!) rejoinSwarm(state, group);
   });
-  return { state, pump, queued, start, finish, take, claim, complete, replay, staff, tx };
+  return { state, close, pump, queued, start, finish, take, claim, complete, replay, staff, tx };
 }

@@ -445,6 +445,8 @@ export interface WorkflowWorkItem {
    * The last return guides dispatch. Each live attempt remembers its own handoffs separately.
    */
   handedBack?: { by: string; attempt: string; failed?: boolean };
+  /** Workers that handed this item back, least recent first. One entry per member, independent of receipt archival. */
+  handoffOrder?: string[];
   /** Number of grants across the workflow when this item most recently entered the queue. */
   waitingSince?: number;
   /** How often the item was amended since it was added (title, input, writes, resources). */
