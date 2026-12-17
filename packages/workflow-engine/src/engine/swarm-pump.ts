@@ -1,10 +1,11 @@
 import { openAsksOf } from './asks';
 import { boardNews } from './board';
 import { checkpoint, receiveMessages, scheduleMemberTurn } from './durable-agents';
-import { callCount, readArtifact, taskById } from './kernel-state';
+import { callCount, readArtifact } from './kernel-state';
 import { emit, readText } from './kernel-store';
 import { openingPrompt, turnBrief, type BriefFacts } from './swarm-brief';
-import { MEMBER_BUSY as BUSY, plansQueue, queueLead, takesTurns, turnCount, type MemberView, type SwarmView } from './swarm';
+import { plansQueue, queueLead, takesTurns, turnCount, type MemberView } from './swarm';
+import { failMember, MEMBER_BUSY, settleMembers } from './swarm-lifecycle';
 import { canResume, coordinates } from './swarm-member';
 import { idleOutcome, keptClaim, planTurns, reserve, running, survey, wantedWorktrees, type Survey, type Turn } from './swarm-schedule';
 import { situations } from './swarm-situations';
@@ -13,28 +14,8 @@ import { answersShown } from './turn-mail';
 import { workFlow, workItem } from './work-queue';
 import type { NativeIdKind, WorkflowView, WorktreeStanding } from './types';
 
-/** Failed turns the engine retries in the member's own session before the member stops and someone has to revive it. */
-const AUTO_REVIVES = 1;
 /** The results one turn of a lead is handed; what is left over waits for its next turn, which it also wakes. */
 const RESULTS_PER_TURN = 48;
-
-/**
- * The members that cannot take a turn yet because the files of their worktree are still being written. A member is
- * added as soon as its worktree is recorded, so a swarm starts with the worktrees that are ready instead of waiting
- * for the last one. A member whose worktree could not be written stops as failed, like one whose turn failed; reviving
- * it has the worktree written again.
- */
-function unready(state: WorkflowView, swarm: SwarmView, worktree: (workspaceId: string) => WorktreeStanding): Set<string> {
-  const waiting = new Set<string>();
-  for (const member of swarm.members) {
-    const task = taskById(state, member.taskId);
-    if (member.stopped || !member.workspace || task && BUSY.has(task.status)) continue;
-    const standing = worktree(member.workspace);
-    if (standing === 'preparing') waiting.add(member.name);
-    else if (standing !== 'ready') emit(state, { type: 'swarm_member_stopped', swarmId: swarm.id, member: member.name, reason: 'failed', detail: ('its worktree could not be prepared: ' + standing.failed).slice(0, 500) });
-  }
-  return waiting;
-}
 
 /** Schedules the turns of every running swarm, keeps the to-dos in step and settles the swarms with nothing left to do. Returns whether anything changed. */
 export function pumpSwarms(state: WorkflowView, nativeIdKind: (agentKind: string) => NativeIdKind, now: number, additionalTurnsAllowed = Infinity,
@@ -47,10 +28,8 @@ export function pumpSwarms(state: WorkflowView, nativeIdKind: (agentKind: string
   const surveys: Survey[] = [];
   for (const swarm of running(state)) {
     try {
-      const stopped = swarm.members.filter(member => member.stopped).length;
-      const waiting = worktree ? unready(state, swarm, worktree) : undefined;
-      changed = swarm.members.filter(member => member.stopped).length !== stopped || changed;
-      changed = settleTurns(state, swarm) || changed;
+      const { waiting, changed: settled } = settleMembers(state, swarm, worktree);
+      changed = settled || changed;
       let found = survey(state, swarm, now, waiting);
       if (passUp(state, found, now)) { changed = true; found = survey(state, swarm, now, waiting); }
       surveys.push(found);
@@ -74,29 +53,6 @@ export function pumpSwarms(state: WorkflowView, nativeIdKind: (agentKind: string
   for (const found of surveys) changed = schedule(state, found, holds, nativeIdKind, now, budget, wanted) || changed;
   // Told on every pass, so the order follows the work as it is enqueued, claimed and finished.
   if (worktree && surveys.some(found => found.swarm.members.some(member => member.workspace))) first?.(wanted);
-  return changed;
-}
-
-/**
- * A turn that ended without a result during this run is a failure; turns cut short by a pause are retried instead. A
- * failed turn runs once more in the member's session, as staff_swarm's revive would have it, before the member stops:
- * nobody watches a large swarm closely enough to revive each member that hit a passing fault. That a member has
- * stopped is a situation (`member`), which whoever can replace it answers for. A turn that failed because its session
- * could not go on does not come here: its member was put in a new session when the turn ended (`sessionRenewal`).
- */
-function settleTurns(state: WorkflowView, swarm: SwarmView): boolean {
-  let changed = false;
-  for (const member of swarm.members) {
-    const task = taskById(state, member.taskId);
-    if (member.stopped || member.retryPending || !task || BUSY.has(task.status) || task.status === 'result_ready') continue;
-    changed = true;
-    if (task.status === 'failed' && !swarm.finish && (member.autoRevived ?? 0) < AUTO_REVIVES) {
-      emit(state, { type: 'task_requeued', taskId: task.taskId, runId: state.script!.runId });
-      emit(state, { type: 'swarm_member_revived', swarmId: swarm.id, member: member.name, auto: true });
-      continue;
-    }
-    emit(state, { type: 'swarm_member_stopped', swarmId: swarm.id, member: member.name, reason: 'failed', detail: (task.error ?? `turn is ${task.status}`).slice(0, 500) });
-  }
   return changed;
 }
 
@@ -177,8 +133,7 @@ function dispatch(state: WorkflowView, found: Survey, holds: ReadonlyMap<string,
     if (receive) receiveMessages(state, member.name, key + '/inbox');
     ({ task } = scheduleMemberTurn(state, call, member.execution, nativeIdKind(member.execution.agentKind)));
   } catch (error) {
-    emit(state, { type: 'swarm_member_stopped', swarmId: swarm.id, member: member.name, reason: 'failed',
-      detail: ('cannot be scheduled: ' + (error instanceof Error ? error.message : String(error))).slice(0, 500) });
+    failMember(state, swarm, member, 'cannot be scheduled: ' + (error instanceof Error ? error.message : String(error)));
     return false;
   }
   if (shown?.results.length) emit(state, { type: 'swarm_results_seen', swarmId: swarm.id, items: shown.results.map(entry => entry.item.id) });
@@ -203,7 +158,7 @@ function schedule(state: WorkflowView, found: Survey, holds: ReadonlyMap<string,
       emit(state, { type: 'swarm_results_seen', swarmId: swarm.id, items: dropped });
       changed = true;
     }
-    const occupied = state.tasks.filter(task => BUSY.has(task.status));
+    const occupied = state.tasks.filter(task => MEMBER_BUSY.has(task.status));
     const workspaces = new Set(occupied.map(task => task.workspaceId));
     let slots = state.definition.maxConcurrentWorkers - occupied.length;
     const woken = new Set<string>();

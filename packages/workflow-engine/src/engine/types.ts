@@ -210,7 +210,7 @@ export interface SwarmMember {
   execution: WorkerExecution;
   workflowTool?: boolean;
   workspace?: string;
-  /** Its managed worktree was cleaned up after the member was retired; it cannot be revived. */
+  /** Its managed worktree was cleaned after failure or retirement. The member cannot be revived. */
   cleaned?: boolean;
   /** Added by the lead while the swarm was running, with the brief it gave. */
   added?: boolean;

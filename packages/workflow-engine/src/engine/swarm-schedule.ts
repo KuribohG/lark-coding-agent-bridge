@@ -1,8 +1,9 @@
 import { workflowDigest } from './digest';
 import { availableMessages } from './durable-agents';
 import { taskById } from './kernel-state';
-import { chainAbove, MEMBER_BUSY, memberBusy, plannedBy, type ItemView, type MemberView, type SwarmView } from './swarm';
-import { coordinates, hasWakeups } from './swarm-member';
+import { chainAbove, plannedBy, type ItemView, type MemberView, type SwarmView } from './swarm';
+import { MEMBER_BUSY, memberBusy } from './swarm-lifecycle';
+import { coordinates, hasWakeups, nextTurnKind } from './swarm-member';
 import { toldSince } from './todos';
 import type { AgentView, TaskView, WorkflowSwarm, WorkflowView } from './types';
 import { indexQueues, itemsByKey, keptFor, type QueueStanding, submittedWork, unfinishedWork, workItem } from './work-queue';
@@ -179,7 +180,7 @@ export interface Turn {
 
 /** A timer or mail can coincide with work and results. Deliver all of them together, except on an exact retry. */
 export function planTurns(state: WorkflowView, found: Survey, now: number) {
-  const { swarm, agents, busy, unread, turnsLeft, hasWork } = found;
+  const { swarm, agents, busy, unread, hasWork } = found;
   const { owed, dropped } = routeResults(state, swarm);
   const live = swarm.members.filter(member => !member.stopped);
   function gathered(member: MemberView): boolean {
@@ -191,18 +192,18 @@ export function planTurns(state: WorkflowView, found: Survey, now: number) {
   }
 
   function next(member: MemberView): Turn | undefined {
-    if (swarm.finish || member.stopped || busy(member)) return;
-    const opening = !member.taskId;
-    const fresh = opening && !member.takeover;
-    if (!member.retryPending && !fresh && !turnsLeft(member)) return;
-    const retry = member.retryPending ? taskById(state, member.taskId) : undefined;
+    const kind = nextTurnKind(swarm, member);
+    if (!kind || busy(member)) return;
+    const fresh = kind === 'first';
+    const opening = fresh || kind === 'takeover';
+    const retry = kind === 'retry' ? taskById(state, member.taskId) : undefined;
     const agent = agents.get(member.name);
     const timed = !retry && !fresh && member.wakeAt !== undefined && member.wakeAt <= now;
     const receive = !retry && !fresh && unread(member);
     // A new session can resume a claim from the old session without consuming new queue demand.
     const carried = Boolean(member.takeover && keptClaim(state, agent?.agentId));
     const starts = opening && (coordinates(swarm, member) || !member.queue || carried);
-    const due = member.retryPending || starts || timed || receive || hasWork(member)
+    const due = kind === 'retry' || starts || timed || receive || hasWork(member)
       || toldSince(state, member.name, member.briefedAt ?? 0, now) || !fresh && gathered(member);
     if (!due) return;
     const queue = member.queue ? found.work.get(member.queue) : undefined;

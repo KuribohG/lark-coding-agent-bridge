@@ -1,18 +1,18 @@
 import { randomUUID } from 'node:crypto';
 import { postToBoard, readBoard } from './board';
 import { workflowDigest } from './digest';
-import { memberCursor } from './durable-agents';
 import { evolve } from './evolve';
-import { boardTotal, BUSY as TASK_BUSY, callCount, readArtifact, requireState, taskById } from './kernel-state';
+import { boardTotal, BUSY as TASK_BUSY, readArtifact, requireState, taskById } from './kernel-state';
 import { emit } from './kernel-store';
 import type { KernelContext } from './kernel-context';
 import { BOARD_ANNOUNCE_TOPIC, MAX_CONCURRENT_WORKERS, SWARM_DECLARED_MEMBERS, SWARM_MAX_LIVE_MEMBERS, SWARM_MAX_MEMBERS, SWARM_MAX_TURNS, WAKE_MAX_MINUTES } from './limits';
 import { inheritedWorkerExecution, workerSelection } from './execution';
 import { boundedInteger, parseScriptAgentCall, scriptText } from './script-contract';
-import { canResume, coordinates, hasWakeups, inRunningSwarm } from './swarm-member';
+import { changeMember, memberBusy, rejoinSwarm } from './swarm-lifecycle';
+import { canResume, canRevive, coordinates, hasWakeups, inRunningSwarm } from './swarm-member';
 import { indexQueues, openQueue, unfinishedWork, workFlow, workStatus, type WorkAuthority } from './work-queue';
 import { MEMBER_NAME, queueControl, queueName } from './work-routing';
-import type { Immutable, SwarmMember, WorkerExecution, WorkerExecutionPolicy, WorkerExecutionSelection, WorkflowData, WorkflowSwarm, WorkflowTask, WorkflowView, WorkflowWorkItem } from './types';
+import type { Immutable, SwarmMember, WorkerExecution, WorkerExecutionPolicy, WorkerExecutionSelection, WorkflowData, WorkflowSwarm, WorkflowView, WorkflowWorkItem } from './types';
 
 /**
  * A swarm: members that work on one task for as long as it takes. There are two parts to play. A lead turns the goal
@@ -21,12 +21,11 @@ import type { Immutable, SwarmMember, WorkerExecution, WorkerExecutionPolicy, Wo
  * of its queue, the leads that one answers to, the lead of the swarm and the main agent, in that order (`leadsAbove`):
  * a lead names the lead it answers to (`under`), so the leads form a tree of whatever depth the work needs.
  *
- * This file holds who the members are and how the staff changes. swarm-schedule.ts decides who is due a turn,
- * swarm-situations.ts derives to-dos, swarm-pump.ts applies decisions, and swarm-brief.ts renders the prompts.
+ * This file defines the roster and staffing operations. swarm-lifecycle.ts handles failures, retries and session
+ * changes. swarm-schedule.ts decides who is due a turn. swarm-situations.ts derives to-dos, swarm-pump.ts
+ * applies decisions, and swarm-brief.ts renders the prompts.
  */
 
-export const MEMBER_BUSY = new Set<WorkflowTask['status']>(['queued', 'starting', 'running', 'cancelling', 'waiting_workflow']);
-const BUSY = MEMBER_BUSY;
 const RESERVED = ['all', 'main', 'script', 'system'];
 export type SwarmView = Immutable<WorkflowSwarm>;
 export type MemberView = Immutable<SwarmMember>;
@@ -174,11 +173,6 @@ export function plansQueue(swarm: SwarmView, member: MemberView, queue: string):
   return Boolean(own && member.leads?.length && chainAbove(swarm, own).includes(member));
 }
 
-export function memberBusy(state: WorkflowView, member: MemberView): boolean {
-  const task = taskById(state, member.taskId);
-  return Boolean(task && BUSY.has(task.status));
-}
-
 interface Availability {
   status: 'busy' | 'idle' | 'max_turns';
   hasInbox: boolean;
@@ -243,41 +237,22 @@ export function assertRoomFor(swarm: Pick<SwarmView, 'members'>, names: readonly
 export function bindSwarm(state: WorkflowView, spec: ReturnType<typeof parseSwarm>, executions: WorkerExecution[], now: number): void {
   const digest = workflowDigest({ spec, executions });
   const runId = state.script!.runId;
-  let swarm = state.swarms?.find(item => item.key === spec.key);
+  const swarm = state.swarms?.find(item => item.key === spec.key);
   if (swarm) {
     if (swarm.digest !== digest) throw new Error('Swarm definition changed; its key, task and member bindings are immutable across replay');
     if (swarm.runId === runId) throw new Error('Duplicate swarm call');
-  } else {
-    if ((state.swarms?.length ?? 0) >= 8) throw new Error('Swarm limit reached');
-    if (spec.members.some(member => nameTaken(state, member.name))) throw new Error('Swarm requires dedicated member names not already used in this workflow');
-    for (const member of spec.members) for (const name of [...(member.queue ? [member.queue] : []), ...member.leads ?? []]) openQueue(state, name);
-    const brief = postToBoard(state, { author: 'script' }, { text: `Swarm "${spec.key}" task:\n` + (spec.task.length > 3800 ? spec.task.slice(0, 3800) + '…[truncated]' : spec.task) }, now);
-    const created: WorkflowSwarm = { id: randomUUID(), key: spec.key, digest, runId, promptVersion: 2, task: spec.task, maxTurns: spec.maxTurns, status: 'running',
-      firstPost: brief.seq, turns: [], ...(spec.lead ? { lead: spec.lead } : {}),
-      members: spec.members.map((member, index) => ({ name: member.name, execution: executions[index]!, turns: 0,
-        ...(member.role !== undefined ? { role: member.role } : {}), ...(member.workflowTool ? { workflowTool: true } : {}), ...(member.workspace ? { workspace: member.workspace } : {}), ...(member.queue ? { queue: member.queue } : {}),
-        ...(member.leads ? { leads: member.leads } : {}), ...(member.under ? { under: member.under } : {}) })) };
-    emit(state, { type: 'swarm_created', swarm: created });
-    return;
+    return rejoinSwarm(state, swarm);
   }
-  // Rebuild each member's committed turn chain without running its completed turns again.
-  const completed = swarm.turns.filter(turn => taskById(state, turn.taskId)?.status === 'result_ready');
-  // Archived turns all completed; they count as calls of this run without being listed in it.
-  const archivedCalls = swarm.archivedTurns ?? 0;
-  if (callCount(state) + completed.length + archivedCalls > state.script!.maxCalls) throw new Error('Script agent call limit reached');
-  for (const turn of completed) emit(state, { type: 'script_call_recorded', call: { key: turn.key, taskId: turn.taskId, cached: true } });
-  // A swarm that failed is what an explicit replay is for: it runs again from its records. Its failed members
-  // retry their turn like the ones a pause cut short, and the queues the script closed once the swarm had returned
-  // take new work again. A swarm that finished or went quiet keeps its result.
-  const reopened = swarm.status === 'done' && swarm.stop === 'failed' && !swarm.finish;
-  if (reopened) {
-    for (const member of swarm.members) if (member.stopped === 'failed') emit(state, { type: 'swarm_member_revived', swarmId: swarm.id, member: member.name });
-    for (const name of new Set(swarm.members.flatMap(member => member.queue ? [member.queue] : []))) {
-      if (queueControl(state, name)?.closedAt !== undefined) emit(state, { type: 'work_queue_reopened', name });
-    }
-  }
-  const retryPending = swarm.members.filter(member => !member.stopped && member.taskId && taskById(state, member.taskId)?.status !== 'result_ready').map(member => member.name);
-  emit(state, { type: 'swarm_rebound', swarmId: swarm.id, runId, retryPending, ...(archivedCalls ? { archivedCalls } : {}), ...(reopened ? { reopened } : {}) });
+  if ((state.swarms?.length ?? 0) >= 8) throw new Error('Swarm limit reached');
+  if (spec.members.some(member => nameTaken(state, member.name))) throw new Error('Swarm requires dedicated member names not already used in this workflow');
+  for (const member of spec.members) for (const name of [...(member.queue ? [member.queue] : []), ...member.leads ?? []]) openQueue(state, name);
+  const brief = postToBoard(state, { author: 'script' }, { text: `Swarm "${spec.key}" task:\n` + (spec.task.length > 3800 ? spec.task.slice(0, 3800) + '…[truncated]' : spec.task) }, now);
+  const created: WorkflowSwarm = { id: randomUUID(), key: spec.key, digest, runId, promptVersion: 2, task: spec.task, maxTurns: spec.maxTurns, status: 'running',
+    firstPost: brief.seq, turns: [], ...(spec.lead ? { lead: spec.lead } : {}),
+    members: spec.members.map((member, index) => ({ name: member.name, execution: executions[index]!, turns: 0,
+      ...(member.role !== undefined ? { role: member.role } : {}), ...(member.workflowTool ? { workflowTool: true } : {}), ...(member.workspace ? { workspace: member.workspace } : {}), ...(member.queue ? { queue: member.queue } : {}),
+      ...(member.leads ? { leads: member.leads } : {}), ...(member.under ? { under: member.under } : {}) })) };
+  emit(state, { type: 'swarm_created', swarm: created });
 }
 
 /** Turns the swarm has scheduled, archived ones included. */
@@ -488,27 +463,10 @@ export function staffSwarm(state: WorkflowView, plan: Staffing, lead: string | u
     result.maxTurns = maxTurns;
   }
   if (input.revive !== undefined) {
-    const failed = swarm.members.filter(member => member.stopped === 'failed');
-    const names = input.revive === 'failed' ? failed.map(member => member.name)
+    const names = input.revive === 'failed' ? swarm.members.filter(canRevive).map(member => member.name)
       : Array.isArray(input.revive) ? input.revive.map(name => scriptText(name, 'member name', 100)) : undefined;
     if (!names) throw new Error('revive is "failed" or an array of member names');
-    for (const name of names) {
-      const member = swarm.members.find(item => item.name === name);
-      if (!member) throw new Error('Unknown swarm member: ' + name);
-      if (member.stopped !== 'failed') throw new Error(`Member ${name} has not failed`);
-      // Cleaning a member gives up its worktree for good; a replacement starts from the workflow's checkout.
-      if (member.cleaned) throw new Error(`Member ${name}'s worktree was cleaned; add a replacement instead`);
-      const task = taskById(state, member.taskId);
-      if (task && BUSY.has(task.status)) throw new Error(`Member ${name} is still stopping; try again shortly`);
-      // Its last turn runs again in the same native session, as it would after a replay.
-      if (task && task.status !== 'result_ready') {
-        record(state, { type: 'task_requeued', taskId: task.taskId, runId: state.script!.runId });
-        // A turn that failed before a replay is not among the calls the swarm carried into this run. Left out, the
-        // member's history would end one turn short of the turn it finishes, and it could not be woken again.
-        if (!state.script!.calls.some(call => call.taskId === task.taskId)) record(state, { type: 'script_call_recorded', call: { key: task.scriptKey!, taskId: task.taskId, cached: false } });
-      }
-      record(state, { type: 'swarm_member_revived', swarmId: swarm.id, member: name });
-    }
+    for (const name of names) changeMember(state, swarm, name, { kind: 'revive' }, preview);
     result.revived = names;
   }
   if (input.replace !== undefined) {
@@ -519,35 +477,13 @@ export function staffSwarm(state: WorkflowView, plan: Staffing, lead: string | u
     const names = input.replace.map(name => scriptText(name, 'member name', 100));
     if (new Set(names).size !== names.length) throw new Error('Member names must be unique');
     const brief = input.brief === undefined ? undefined : scriptText(input.brief, 'member brief', 4000);
-    for (const name of names) {
-      const member = swarm.members.find(item => item.name === name);
-      if (!member) throw new Error('Unknown swarm member: ' + name);
-      if (member.cleaned) throw new Error(`Member ${name}'s worktree was cleaned; add a replacement instead`);
-      const agent = state.agents?.find(item => item.key === name);
-      if (!agent) throw new Error(`Member ${name} has not had a turn yet, so it has no session to replace`);
-      const turn = taskById(state, agent.activeTurnId);
-      if (turn && BUSY.has(turn.status)) throw new Error(`Member ${name} is in a turn; its session is replaced once the turn has ended`);
-      // The process of that turn may still be writing to the member's worktree.
-      if (turn?.status === 'unknown') throw new Error(`Whether the last turn of member ${name} has ended is not known; its session is replaced once that is settled`);
-      if (turn?.status === 'waiting_input') throw new Error(`Member ${name} waits for the answer to a question it asked; answer it, or cancel the turn, before its session is replaced`);
-      if (!hasWakeups(swarm, member)) throw new Error(`Member ${name} has no wake-ups left (maxTurns is ${swarm.maxTurns}), so a new session would never start; raise maxTurns in the same call`);
-      // The turn it leaves unfinished is not part of what the member did: its history ends with the turn before it,
-      // which is also where a replay, which carries only finished turns, would have it end.
-      const cursor = preview ? undefined : memberCursor(state, agent, agent.activeTurnId);
-      record(state, { type: 'swarm_member_replaced', swarmId: swarm.id, member: name, ...(lead !== undefined ? { by: lead } : {}), ...(brief !== undefined ? { brief } : {}), ...(cursor ? { cursor } : {}) });
-    }
+    for (const name of names) changeMember(state, swarm, name, { kind: 'replace', by: lead, brief }, preview);
     result.replaced = names;
   }
   if (input.retire !== undefined) {
     if (!Array.isArray(input.retire) || !input.retire.length) throw new Error('retire is an array of member names');
     const names = input.retire.map(name => scriptText(name, 'member name', 100));
-    for (const name of names) {
-      const member = swarm.members.find(item => item.name === name);
-      if (!member) throw new Error('Unknown swarm member: ' + name);
-      if (name === swarm.lead) throw new Error('The lead cannot be retired; it ends the swarm with swarm_finish');
-      // The turn it is running finishes; it is not woken again. A member that failed is given up, and nobody is asked about it any more.
-      if (member.stopped !== 'retired') record(state, { type: 'swarm_member_stopped', swarmId: swarm.id, member: name, reason: 'retired' });
-    }
+    for (const name of names) changeMember(state, swarm, name, { kind: 'retire' }, preview);
     result.retired = names;
   }
   if (input.move !== undefined) {
@@ -637,31 +573,6 @@ export function staffSwarm(state: WorkflowView, plan: Staffing, lead: string | u
     if (chosen) result.execution = { agentKind: binding.agentKind, ...binding.modelSettings };
   }
   return result;
-}
-
-/** New sessions in a row the engine gives a member by itself; the count starts again when the member finishes a turn. */
-const SESSION_RENEWALS = 1;
-
-/**
- * For a member turn that failed because its session cannot go on (it is full, or the model refuses its transcript):
- * how the engine puts the member in a new session, as staff_swarm's replace would, when it may. Every further turn in
- * that session would fail the same way, so retrying it there only moves the failure to whoever answers for the member.
- * Not when the session that failed is one the engine gave the member and no turn has finished in it: what fills a new
- * session at once would fill the next one, and the member stops as failed for someone to look at.
- */
-export function sessionRenewal(state: WorkflowView, taskId: string): ((failed: string) => void) | undefined {
-  const swarm = state.status === 'active' && state.script?.status === 'running'
-    ? state.swarms?.find(found => found.status === 'running' && found.runId === state.script!.runId && found.members.some(member => member.taskId === taskId)) : undefined;
-  const member = swarm?.members.find(item => item.taskId === taskId);
-  const agent = member && state.agents?.find(item => item.key === member.name);
-  if (!swarm || !member || !agent || swarm.finish || member.stopped || member.cleaned || (member.renewed ?? 0) >= SESSION_RENEWALS) return undefined;
-  // The first turn of the new session is a wake-up; a member that has none left would never start it.
-  if (!hasWakeups(swarm, member)) return undefined;
-  return failed => {
-    // As in staff_swarm's replace: the member's history ends with the turn before the one it leaves unfinished.
-    const cursor = memberCursor(state, agent, agent.activeTurnId);
-    emit(state, { type: 'swarm_member_replaced', swarmId: swarm.id, member: member.name, failed, ...(cursor ? { cursor } : {}) });
-  };
 }
 
 /**

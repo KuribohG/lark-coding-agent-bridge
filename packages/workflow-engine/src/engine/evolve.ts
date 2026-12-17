@@ -317,16 +317,13 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       const member = found.members.find(item => item.name === event.member)!;
       member.taskId = event.taskId; member.retryPending = undefined; member.lastWake = event.wake;
       if (event.timer) { member.wakeAt = undefined; member.wakeNote = undefined; }
-      // The prompt of a new turn told the member of its move and of what waits on it; a retried turn runs the prompt it had.
-      // The first turn of a new session is a wake-up of the member like any other; only the turn a member starts with is not.
-      const again = Boolean(member.takeover);
-      if (!event.retry) { member.movedFrom = undefined; member.takeover = undefined; if (event.at !== undefined) member.briefedAt = event.at; }
-      if (!event.retry) {
-        found.turns.push({ key: event.key, member: event.member, taskId: event.taskId });
-        if (!event.opening || again) member.turns++;
-        // A turn after the first of a session follows a finished one: the session the engine gave the member holds.
-        if (!event.opening) member.renewed = undefined;
-      }
+      // A retry reuses the original prompt, call key and wake-up. Only a new brief consumes pending changes.
+      if (event.retry) return;
+      if (!event.opening || member.takeover) member.turns++;
+      if (!event.opening) member.renewed = undefined;
+      member.movedFrom = undefined; member.takeover = undefined;
+      if (event.at !== undefined) member.briefedAt = event.at;
+      found.turns.push({ key: event.key, member: event.member, taskId: event.taskId });
       return;
     }
     case 'swarm_member_wake_cleared': swarm(state, event.swarmId).members.find(item => item.name === event.member)!.lastWake = undefined; return;

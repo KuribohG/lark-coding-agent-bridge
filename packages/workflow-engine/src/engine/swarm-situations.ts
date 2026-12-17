@@ -97,11 +97,13 @@ function stopped({ swarm }: Survey): Array<Situation & { swarm: string }> {
     const what = member.name === swarm.lead ? ' (the lead)' : member.leads?.length ? ` (lead of ${quoted(member.leads)})` : member.queue ? ` of queue "${member.queue}"` : '';
     return { swarm: swarm.id, subject: `member:${swarm.id}:${member.name}`, kind: 'member' as const, chain: lead && lead !== member ? [lead.name, 'main'] : ['main'],
       en: `Member "${member.name}"${what} failed and has stopped: ${brief(member.detail, 300)}. An item it had claimed is back in its queue.`
-        + (member.renewed ? ' The engine had already given it a new session, which failed before it finished a turn: look at what fills or breaks a session at once before you replace it again.' : ''),
-      act: `staff_swarm({revive: ["${member.name}"]}) lets it retry its last turn in the session it had, replace gives it a new session under its name when the session is what fails, add brings another member, and retire gives it up when the work does not need it.`,
-      zh: `swarm "${swarm.key}" 的成员 ${member.name}${member.name === swarm.lead ? '（lead）' : ''} 失败并已停止（已自动重试一次）：${brief(member.detail, 200)}。`
-        + (member.renewed ? '引擎已自动给它换过一次新会话，新会话没完成一轮就又失败；再 replace 之前先查清是什么一上来就撑满或弄坏会话。' : '')
-        + 'staff_swarm 的 revive 让它在原会话重试，replace 给它换新会话（原会话本身有问题时），add 补人，retire 表示不再需要它。' };
+        + (!member.cleaned && member.renewed ? ' The engine had already given it a new session, which failed before it finished a turn: look at what fills or breaks a session at once before you replace it again.' : ''),
+      act: member.cleaned ? 'The worktree was cleaned. Use staff_swarm to add a replacement under a new name if the work is still needed.'
+        : `staff_swarm({revive: ["${member.name}"]}) lets it retry its last turn in the session it had, replace gives it a new session under its name when the session is what fails, add brings another member, and retire gives it up when the work does not need it.`,
+      zh: `swarm "${swarm.key}" 的成员 ${member.name}${member.name === swarm.lead ? '（lead）' : ''} 失败并已停止${member.cleaned ? '' : '（已自动重试一次）'}：${brief(member.detail, 200)}。`
+        + (!member.cleaned && member.renewed ? '引擎已自动给它换过一次新会话，新会话没完成一轮就又失败；再 replace 之前先查清是什么一上来就撑满或弄坏会话。' : '')
+        + (member.cleaned ? '工作区已清理。如仍需人手，用 staff_swarm 的 add 以新名字补人。'
+          : 'staff_swarm 的 revive 让它在原会话重试，replace 给它换新会话（原会话本身有问题时），add 补人，retire 表示不再需要它。') };
   });
 }
 
