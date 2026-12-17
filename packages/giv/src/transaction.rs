@@ -33,6 +33,25 @@ pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
         .map_err(|e| io::Error::new(e.kind(), format!("cannot sync directory {}: {e}", dir.display())))
 }
 
+// Sync each newly created ancestor before acknowledging a child stored in it.
+pub(crate) fn ensure_dir(dir: &Path) -> io::Result<()> {
+    if !dir.is_dir() {
+        if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            ensure_dir(parent)?;
+        }
+        match fs::create_dir(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => {}
+            Err(e) => return Err(e),
+        }
+    }
+    sync_dir(dir)?;
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        sync_dir(parent)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn write_record(path: &Path, data: &[u8]) -> io::Result<()> {
     replace_file(path, data, None)?;
     if let Some(dir) = path.parent() {

@@ -104,12 +104,18 @@ pub fn write_whole(path: &Path, data: &[u8]) -> io::Result<()> {
 
 // The caller orders the parent directory sync with its other writes.
 pub(crate) fn replace_file(path: &Path, data: &[u8], mode: Option<u32>) -> io::Result<()> {
-    let tmp = path.with_file_name(format!(
-        ".giv-tmp-w-{}-{}",
-        std::process::id(),
-        TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut f = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp)?;
+    let (tmp, mut f) = loop {
+        let tmp = path.with_file_name(format!(
+            ".giv-tmp-w-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        match OpenOptions::new().create_new(true).write(true).open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
     let install = || -> io::Result<()> {
         f.write_all(data)?;
         if let Some(mode) = mode {
@@ -1105,6 +1111,13 @@ impl Nodes {
         true
     }
 
+    pub(crate) fn has_other_alias(&self, path: &[u8]) -> bool {
+        self.by_path
+            .get(path)
+            .and_then(|id| self.aliases.get(id))
+            .is_some_and(|paths| paths.iter().any(|p| p.as_slice() != path))
+    }
+
     pub fn peek(&self, path: &[u8]) -> Option<u64> {
         if path.is_empty() {
             return Some(self.root_id());
@@ -1780,6 +1793,56 @@ pub(crate) fn read_optional_json<T: serde::de::DeserializeOwned>(dir: &Path, nam
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IndexWritePhase {
+    BeforeReplacement,
+    AfterReplacement,
+}
+
+#[derive(Debug)]
+struct IndexPersistError {
+    error: io::Error,
+    phase: IndexWritePhase,
+}
+
+impl IndexPersistError {
+    fn before(error: io::Error) -> Self {
+        Self {
+            error,
+            phase: IndexWritePhase::BeforeReplacement,
+        }
+    }
+
+    fn after(error: io::Error) -> Self {
+        Self {
+            error,
+            phase: IndexWritePhase::AfterReplacement,
+        }
+    }
+
+    fn after_replacement(&self) -> bool {
+        self.phase == IndexWritePhase::AfterReplacement
+    }
+}
+
+impl std::fmt::Display for IndexPersistError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for IndexPersistError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+impl From<IndexPersistError> for io::Error {
+    fn from(error: IndexPersistError) -> Self {
+        error.error
+    }
+}
+
 impl Workspace {
     pub fn write_blocked(&self) -> bool {
         self.readonly || self.gone.load(Ordering::Relaxed) || self.recovery_required.load(Ordering::Acquire)
@@ -1866,7 +1929,7 @@ impl Workspace {
             recovery_required: AtomicBool::new(false),
         };
         if persist {
-            if let Err(e) = ws.save(&ws.view.read().unwrap()) {
+            if let Err(e) = ws.save(&ws.view.read().unwrap()).and_then(|()| ws.sync_state()) {
                 let _ = fs::remove_dir_all(&ws.dir);
                 return Err(e);
             }
@@ -2016,7 +2079,7 @@ impl Workspace {
             recovery_required: AtomicBool::new(false),
         };
         if generated_token {
-            let _ = ws.save(&ws.view.read().unwrap());
+            ws.save(&ws.view.read().unwrap())?;
         }
         Ok(ws)
     }
@@ -2094,6 +2157,27 @@ impl Workspace {
         self.upper_dir.join(format!(".giv-tmp-orphan-{id:x}"))
     }
 
+    // Unlink and clean share the same open-inode contract. Do not change aliases
+    // before the backing operation succeeds, and retain an orphan for open fds.
+    #[cfg(unix)]
+    pub(crate) fn unlink_upper_file(&self, view: &mut View, path: &[u8]) -> io::Result<Option<u64>> {
+        self.check_upper_dir(view, split(path).0)?;
+        let upper = self.upper_fd();
+        let mut nodes = self.nodes.lock().unwrap();
+        let id = nodes.peek(path);
+        if nodes.has_other_alias(path) {
+            longpath::unlink(&self.upper_dir, upper.raw(), path)?;
+            nodes.unlink_alias(path);
+        } else if let Some(id) = id {
+            longpath::rename_rel(&self.upper_dir, upper.raw(), path, &self.orphan_rel(id), 0)?;
+            nodes.orphan(path, Orphan::File(Arc::new(self.orphan_path(id))));
+        } else {
+            longpath::unlink(&self.upper_dir, upper.raw(), path)?;
+        }
+        view.remove_upper(path);
+        Ok(id)
+    }
+
     pub fn modified(&self, path: &[u8]) -> u64 {
         self.times
             .read()
@@ -2162,7 +2246,6 @@ impl Workspace {
         if !self.persist {
             return Ok(());
         }
-        make_dir(&self.dir, true)?;
         let meta = WorkspaceMeta {
             name: self.name.clone(),
             base,
@@ -2177,6 +2260,51 @@ impl Workspace {
         };
         let bytes = serde_json::to_vec(&meta).map_err(io::Error::other)?;
         self.write_state_record(&self.dir.join("meta.json"), &bytes)
+    }
+
+    // Opening successfully is a durability boundary too: a preceding process
+    // may have stopped after rename but before its parent-directory fsync.
+    pub(crate) fn sync_state(&self) -> io::Result<()> {
+        if !self.persist {
+            return Ok(());
+        }
+        for name in ["meta.json", "staged.json", "conflicts.json", "sparse.json", "white.log"] {
+            match fs::File::open(self.dir.join(name)) {
+                Ok(file) => file.sync_all()?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound && name != "meta.json" => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if !self.readonly {
+            crate::transaction::sync_dir(&self.upper_dir)?;
+        }
+        crate::transaction::sync_dir(&self.dir)?;
+        if let Some(parent) = self.dir.parent() {
+            crate::transaction::sync_dir(parent)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn cleanup_state_temps(&self) -> io::Result<()> {
+        let mut removed = false;
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(suffix) = name.to_str().and_then(|n| n.strip_prefix(".giv-tmp-w-")) else {
+                continue;
+            };
+            let Some((pid, seq)) = suffix.split_once('-') else {
+                continue;
+            };
+            if pid.parse::<u32>().is_ok() && seq.parse::<u64>().is_ok() && entry.file_type()?.is_file() {
+                fs::remove_file(entry.path())?;
+                removed = true;
+            }
+        }
+        if removed {
+            crate::transaction::sync_dir(&self.dir)?;
+        }
+        Ok(())
     }
 
     // Once the journal is visible a failed sync must stop installation.
@@ -2447,19 +2575,73 @@ impl Workspace {
         self.persist_index(&self.staged.read().unwrap())
     }
 
-    pub(crate) fn persist_index(&self, staged: &BTreeMap<String, StagedEntry>) -> io::Result<()> {
+    fn fence_index_error(&self, mut error: IndexPersistError) -> IndexPersistError {
+        if error.after_replacement() {
+            self.recovery_required.store(true, Ordering::Release);
+            error.error = io::Error::new(
+                error.error.kind(),
+                format!(
+                    "{}; workspace index is visible but not confirmed durable, restart givd before writing",
+                    error.error
+                ),
+            );
+        }
+        error
+    }
+
+    fn persist_index_inner(&self, staged: &BTreeMap<String, StagedEntry>) -> Result<(), IndexPersistError> {
         if !self.persist || self.readonly {
             return Ok(());
         }
         let path = self.dir.join("staged.json");
+        #[cfg(unix)]
+        if self.recovery_required.load(Ordering::Acquire) {
+            if staged.is_empty() {
+                return match fs::remove_file(&path) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                    result => result.map_err(IndexPersistError::before),
+                };
+            }
+            let bytes = serde_json::to_vec(staged).map_err(|e| IndexPersistError::before(io::Error::other(e)))?;
+            return crate::transaction::write_record(&path, &bytes).map_err(IndexPersistError::before);
+        }
         if staged.is_empty() {
             return match fs::remove_file(&path) {
+                Ok(()) => crate::transaction::sync_dir(&self.dir)
+                    .map_err(|e| self.fence_index_error(IndexPersistError::after(e))),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                result => result,
+                Err(e) => Err(IndexPersistError::before(e)),
             };
         }
-        let bytes = serde_json::to_vec(staged).map_err(io::Error::other)?;
-        self.write_state_record(&path, &bytes)
+        let bytes = serde_json::to_vec(staged).map_err(|e| IndexPersistError::before(io::Error::other(e)))?;
+        replace_file(&path, &bytes, None).map_err(IndexPersistError::before)?;
+        crate::transaction::sync_dir(&self.dir).map_err(|e| self.fence_index_error(IndexPersistError::after(e)))
+    }
+
+    pub(crate) fn persist_index(&self, staged: &BTreeMap<String, StagedEntry>) -> io::Result<()> {
+        self.persist_index_inner(staged).map_err(io::Error::from)
+    }
+
+    // The caller holds the staged write lock. If rename/unlink succeeded but
+    // its directory sync failed, adopt the visible index before fencing and
+    // returning the error so live state cannot lag the persisted state.
+    pub(crate) fn persist_index_update(
+        &self,
+        current: &mut BTreeMap<String, StagedEntry>,
+        next: BTreeMap<String, StagedEntry>,
+    ) -> io::Result<()> {
+        match self.persist_index_inner(&next) {
+            Ok(()) => {
+                *current = next;
+                Ok(())
+            }
+            Err(error) => {
+                if error.after_replacement() {
+                    *current = next;
+                }
+                Err(error.into())
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -3554,8 +3736,7 @@ impl Workspace {
                 ));
             }
         }
-        self.persist_index(&staged)?;
-        *index = staged;
+        self.persist_index_update(&mut index, staged)?;
         Ok(removed)
     }
 
@@ -3575,16 +3756,15 @@ impl Workspace {
     /// Builds a staged `Snapshot` in-memory/slab without syncing the slab or publishing to `MetaStore` yet,
     /// so `op_ws_commit` can coalesce blob/tree/commit slab fsync and snapshot+change metadata fsync.
     pub fn build_snapshot_staged_in_tx(&self, ctx: &ReadCtx<'_>, label: Option<String>) -> io::Result<Snapshot> {
-        self.build_filtered_index(ctx, label, &[])
+        self.build_filtered_index(ctx, label, &crate::pathspec::Paths::query(&[], false)?)
     }
 
     pub(crate) fn build_filtered_index(
         &self,
         ctx: &ReadCtx<'_>,
         label: Option<String>,
-        paths: &[String],
+        filter: &crate::pathspec::Paths<'_>,
     ) -> io::Result<Snapshot> {
-        let filter = crate::pathspec::Paths::query(paths, false)?;
         self.check_writeback(false)?;
         let _gate = self.gate.read().unwrap();
         let view = self.view.read().unwrap();

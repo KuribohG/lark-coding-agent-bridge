@@ -1106,6 +1106,12 @@ pub(crate) fn op_ws_sync(shared: &Shared, req: &Value) -> io::Result<Value> {
         .or_else(|| opt_str(req, "branch"))
         .map(normalize_branch_ref);
 
+    if let Some(branch) = &new_target_ref {
+        if shared.meta.get_ref(branch).is_none() {
+            return Err(bad(format!("cannot attach to missing branch {branch}")));
+        }
+    }
+
     let (to_commit, new_root) = if let Some(sid) = opt_str(req, "snapshot") {
         let mut snap_opt = shared.meta.get_snapshot(sid);
         if snap_opt.is_none() && shared.daemon_readonly {
@@ -1817,8 +1823,7 @@ pub(crate) fn op_ws_stage(shared: &Shared, req: &Value) -> io::Result<Value> {
             }
             next.insert(format!("{to}{suffix}"), entry);
         }
-        ws.persist_index(&next)?;
-        *index = next;
+        ws.persist_index_update(&mut index, next)?;
         paths
     } else if rm_cached {
         ws.stage_delete_cached(&ctx, &paths)?
@@ -1837,8 +1842,8 @@ pub(crate) fn op_ws_stage(shared: &Shared, req: &Value) -> io::Result<Value> {
         if let Some(index) = result.index {
             if result.resolved.is_empty() {
                 shared.store.sync_slab()?;
-                ws.persist_index(&index)?;
-                *ws.staged.write().unwrap() = index;
+                let mut current = ws.staged.write().unwrap();
+                ws.persist_index_update(&mut current, index)?;
             } else {
                 // Git add also resolves conflicts. Never expose one side of
                 // that update without a recovery record for the other.
@@ -1864,6 +1869,7 @@ pub(crate) fn op_ws_unstage(shared: &Shared, req: &Value) -> io::Result<Value> {
     let name = req_str(req, "name")?;
     let all = flag(req, "all");
     let paths = str_list(req, "paths").unwrap_or_default();
+    let filter = crate::pathspec::Paths::query(&paths, flag(req, "git_paths"))?;
     let ws = find_ws(shared, name)?;
     let _commit_guard = ws.commit_lock.lock().unwrap();
     ws.check_recovery()?;
@@ -1879,10 +1885,7 @@ pub(crate) fn op_ws_unstage(shared: &Shared, req: &Value) -> io::Result<Value> {
         } else {
             let mut restored = Vec::new();
             staged.retain(|s, _| {
-                let selected = paths.iter().any(|p| {
-                    let c = p.trim_matches('/');
-                    c.is_empty() || c == "." || s == c || s.starts_with(&format!("{c}/"))
-                });
+                let selected = filter.matches(s);
                 if selected {
                     restored.push(s.clone());
                 }
@@ -1892,8 +1895,7 @@ pub(crate) fn op_ws_unstage(shared: &Shared, req: &Value) -> io::Result<Value> {
                 StagedEntry::reconcile_files(&shared.store, &root, &mut staged, restored.iter().map(String::as_str))?;
             }
         }
-        ws.persist_index(&staged)?;
-        *index = staged;
+        ws.persist_index_update(&mut index, staged)?;
     }
     let remaining: Vec<String> = ws.staged.read().unwrap().keys().cloned().collect();
     Ok(json!({ "staged": remaining }))
@@ -2737,32 +2739,53 @@ pub(crate) fn op_ws_stash_push(shared: &Shared, req: &Value) -> io::Result<Value
     let _tx = shared.store.begin_write_tx();
     let ctx = shared.read_ctx();
     let selected = paths.as_deref().unwrap_or_default();
-    let filter = crate::pathspec::Paths::query(selected, false)?;
-    if ws
-        .staged
-        .read()
-        .unwrap()
+    let filter = crate::pathspec::Paths::query(selected, opt_str(req, "op") == Some("git_stash_push"))?;
+    let staged = ws.staged.read().unwrap().clone();
+    if staged
         .iter()
         .any(|(p, se)| filter.matches(p) && matches!(se, StagedEntry::Intent { .. }))
     {
         return Err(bad("cannot stash intent-to-add entries; stage or unstage them first"));
     }
-    let tracked;
-    let work_paths = if flag(req, "tracked_only") {
-        tracked = ws
-            .status(&ctx, false)?
+    let status = ws.status(&ctx, false)?;
+    if opt_str(req, "op") == Some("git_stash_push") && paths.is_some() {
+        let root = ws.view.read().unwrap().root;
+        let mut files = Vec::new();
+        shared.store.list_files(&root, b"", &mut files)?;
+        let mut known: BTreeSet<String> = files
             .into_iter()
-            .filter(|e| e.kind != StatusKind::Untracked && filter.matches(&e.path))
-            .map(|e| e.path)
-            .collect::<Vec<_>>();
-        Some(SnapshotPaths::TrackedChanges(
-            tracked.iter().map(String::as_str).collect(),
-        ))
-    } else {
-        paths.as_deref().map(SnapshotPaths::Prefixes)
-    };
+            .map(|(path, _)| String::from_utf8_lossy(&path).into_owned())
+            .collect();
+        for (path, entry) in &staged {
+            if matches!(entry, StagedEntry::Delete) {
+                known.remove(path);
+            } else {
+                known.insert(path.clone());
+            }
+        }
+        if !flag(req, "tracked_only") {
+            known.extend(status.iter().filter(|e| !e.ignored).map(|e| e.path.clone()));
+        }
+        if let Some(missing) = filter.unmatched_names(known.iter().map(String::as_str)) {
+            if !flag(req, "tracked_only") && !known.iter().any(|path| filter.matches(path)) {
+                return Ok(json!({ "stashed": false, "message": "no local changes to save" }));
+            }
+            return Err(bad(format!(
+                "pathspec '{missing}' did not match any files known to git"
+            )));
+        }
+    }
+    // Expand once in the daemon. The epoch captured above prevents a FUSE
+    // edit between this selection and publication from changing its meaning.
+    let selected_work: HashSet<&str> = status
+        .iter()
+        .filter(|e| !e.ignored && (!flag(req, "tracked_only") || e.kind != StatusKind::Untracked))
+        .filter(|e| filter.matches(&e.path))
+        .map(|e| e.path.as_str())
+        .collect();
+    let work_paths = Some(SnapshotPaths::TrackedChanges(selected_work));
     let snap = ws.build_snapshot_filtered_in_tx(&ctx, Some(format!("stash: {message}")), true, work_paths, true)?;
-    let index = ws.build_filtered_index(&ctx, Some(format!("stash index: {message}")), selected)?;
+    let index = ws.build_filtered_index(&ctx, Some(format!("stash index: {message}")), &filter)?;
     if snap.changes.is_empty() && index.changes.is_empty() {
         return Ok(json!({
             "stashed": false,

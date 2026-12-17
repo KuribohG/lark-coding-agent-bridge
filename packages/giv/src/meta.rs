@@ -729,6 +729,14 @@ impl MetaStore {
         if meta.config().base_git_dir != base {
             return Err(io::Error::other("repository configuration changed during open, retry"));
         }
+        store.sync_slab()?;
+        crate::transaction::ensure_dir(&repo_dir.join("meta"))?;
+        crate::transaction::ensure_dir(repo_dir)?;
+        match fs::File::open(repo_dir.join("config.json")) {
+            Ok(file) => file.sync_all()?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
         Ok((store, meta))
     }
 
