@@ -179,6 +179,8 @@ With a workspace selected, `stash apply`, `pop` and `drop` resolve the default e
 
 For a whole-workspace `git stash push --keep-index` with every file staged for deletion, the shim follows Git 2.56. It leaves HEAD's files in the worktree and index. The stash still records the deletions for `git stash pop --index`.
 
+If a staged addition is a file but the saved worktree contains a directory at the same path, use `git stash pop --index` to restore both versions. A plain pop stops before applying edits and keeps the stash. You can also use `git stash apply` to restore only the working copy and retain the stash.
+
 After an interrupted or failed `stash pop`, inspect `git stash list`, the index and the worktree before retrying. A clean pop removes the selected stash by ID after applying the edits. Conflicts keep the stash. Use `git ls-files -s` to inspect the full index or `git ls-files -u` for just the conflict stages. If restoring untracked files from `stash push -u` would overwrite local files, those files are preserved and the stash is kept. Other edits may already have been applied. Retrying by position can apply a different entry.
 
 When `rebase --continue` or `rebase --skip` installs a resolved or skipped commit, its progress is saved with the index cleanup. After a restart, inspect HEAD and local edits. If the rebase is still in progress with no unresolved conflicts, use `git rebase --continue` to finish the remaining work. Before downgrading, follow [the backup instructions](#upgrading-persistent-workspaces) and restore a matched pre-upgrade repo and state directory.

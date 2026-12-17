@@ -300,6 +300,30 @@ def index_paths(repo):
         assert repo.git(w, "ls-files") == b"f/a\nf/b"
         assert (f / "a").read_text() == "a" and (f / "b").read_text() == "b"
         repo.git(w, "commit", "-m", "directory")
+        # The index can hold a file while the worktree holds a directory.
+        # Replay both sides without resurrecting the file over its children.
+        (f / "a").unlink()
+        (f / "b").unlink()
+        f.rmdir()
+        f.write_text("staged file")
+        repo.git(w, "add", "-A")
+        staged = repo.git(w, "ls-files", "-s")
+        f.unlink()
+        f.mkdir()
+        (f / "a").write_text("changed")
+        (f / "new").write_text("only copy")
+        repo.git(w, "stash", "push", "-u")
+        error = run(w, repo.shim, "stash", "pop", check=False)
+        assert error.returncode and b"--index" in error.stderr, error
+        assert (f / "a").read_text() == "a" and repo.git(w, "stash", "list")
+        interrupt(repo, w, "meta.json", repo.shim, "stash", "pop", "--index")
+    with mounted(repo.root):
+        assert not repo.git(w, "stash", "list")
+        assert repo.git(w, "ls-files", "-s") == staged
+        assert (f / "a").read_text() == "changed" and not (f / "b").exists()
+        assert (f / "new").read_text() == "only copy"
+        (f / "new").unlink()
+        repo.git(w, "reset", "--hard", "HEAD")
         (f / "a").unlink()
         (f / "b").unlink()
         f.rmdir()

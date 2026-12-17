@@ -3011,12 +3011,26 @@ pub(crate) fn op_ws_stash_apply(shared: &Shared, req: &Value) -> io::Result<Valu
         .into_iter()
         .map(|d| d.path)
         .collect();
+    let mut index_only_files = HashSet::new();
     for (path, value) in &saved_index {
         let base = lookup(&entry.base_tree, path)?;
-        // Git keeps a staged addition in the stash even when the file was
-        // subsequently removed from the worktree.
-        if base.is_none() && matches!(value, StagedEntry::Set { .. }) && lookup(&stash_tree, path)?.is_none() {
-            paths.insert(path.clone());
+        if base.is_none() && matches!(value, StagedEntry::Set { .. }) {
+            // A missing addition can be recovered from the saved index. A
+            // directory at that name already has its own worktree contents.
+            match shared.store.lookup_path(&stash_tree, path.as_bytes())? {
+                None => {
+                    paths.insert(path.clone());
+                }
+                Some(e) if e.kind.is_dir() => {
+                    if pop && !restore_index {
+                        return Err(bad(format!(
+                            "staged file {path} is a directory in the saved worktree; use stash pop --index"
+                        )));
+                    }
+                    index_only_files.insert(path.as_str());
+                }
+                Some(_) => {}
+            }
         }
         if restore_index {
             if staged.get(path).is_some_and(|current| current != value) || base != lookup(&head_root, path)? {
@@ -3051,7 +3065,14 @@ pub(crate) fn op_ws_stash_apply(shared: &Shared, req: &Value) -> io::Result<Valu
             }
         }
         if theirs.is_some() {
-            if entry.include_untracked && matches!(saved, Some(StagedEntry::Delete)) {
+            // A staged parent file implicitly deletes its tracked children.
+            // Those children belong only to the saved worktree.
+            if entry.include_untracked
+                && matches!(saved, Some(StagedEntry::Delete))
+                && !path
+                    .match_indices('/')
+                    .any(|(end, _)| index_only_files.contains(&path[..end]))
+            {
                 // A replacement was saved both as a tracked change and as
                 // untracked content. Git applies the tracked copy but keeps
                 // the stash when the second checkout would overwrite it.
