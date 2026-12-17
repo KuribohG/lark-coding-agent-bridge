@@ -12,7 +12,7 @@ use crate::meta::{
 };
 use crate::oid::Oid;
 use crate::setbase::{self, CherryPickState, Operation, OverlayOp, OverlayPlan, RebaseState, SyncMode, SyncOutcome};
-use crate::store::{CommitObj, EntryKind};
+use crate::store::{CommitObj, EntryKind, TreePatch};
 use crate::workspace::{ConflictEntry, SnapshotPaths, StagedEntry, StatusKind, Workspace};
 use fuser::INodeNo;
 use serde_json::{json, Value};
@@ -432,7 +432,58 @@ fn copy_file_cow(src: &std::path::Path, dst: &std::path::Path) -> io::Result<boo
     if let Ok(mtime) = src_md.modified() {
         let _ = dst_f.set_modified(mtime);
     }
+    dst_f.sync_all()?;
     Ok(reflinked)
+}
+
+// Only complete workspaces enter ws/. Unacknowledged publication may survive
+// a crash, but it must always be reopenable and reference an existing branch.
+fn publish_workspace(shared: &Shared, mut ws: Workspace, final_dir: PathBuf) -> io::Result<Arc<Workspace>> {
+    let physical = ws.persist || !ws.readonly;
+    if physical {
+        ws.sync_state()?;
+        let source = ws.dir.strip_prefix(&shared.state).map_err(io::Error::other)?;
+        let target = final_dir.strip_prefix(&shared.state).map_err(io::Error::other)?;
+        crate::longpath::rename_rel(
+            &shared.state,
+            None,
+            source.as_os_str().as_bytes(),
+            target.as_os_str().as_bytes(),
+            libc::RENAME_NOREPLACE,
+        )?;
+    }
+    ws.dir = final_dir;
+    ws.upper_dir = ws.dir.join("upper");
+    let durable = || -> io::Result<()> {
+        if physical {
+            // The unpublished workspace was fully synced before rename and
+            // has no writers. Only the moved directory and its two parents
+            // changed; do not rescan and resync unchanged contents here.
+            crate::transaction::sync_dir(&ws.dir)?;
+            crate::transaction::sync_dir(ws.dir.parent().unwrap())?;
+            crate::transaction::sync_dir(&shared.state.join(super::SCRATCH_ROOT))?;
+        }
+        Ok(())
+    };
+    let result = durable();
+    if result.is_err() {
+        // Keep visible publication registered and fenced, including its branch
+        // attachment. Neither a retry nor ref deletion may reuse it before recovery.
+        ws.recovery_required.store(true, Ordering::Release);
+    }
+    let ws = Arc::new(ws);
+    {
+        let mut tbl = shared.table.write().unwrap();
+        tbl.by_name.insert(ws.name.clone(), ws.slot);
+        tbl.by_token.insert(ws.token.clone(), ws.slot);
+        tbl.by_slot.insert(ws.slot, ws.clone());
+    }
+    shared.changed_list();
+    if let Some(n) = shared.notifier.get() {
+        let _ = n.inval_entry(INodeNo(1), OsStr::new(&ws.name));
+    }
+    result?;
+    Ok(ws)
 }
 
 pub(crate) fn op_ws_create(shared: &Arc<Shared>, req: &Value) -> io::Result<Value> {
@@ -551,10 +602,10 @@ pub(crate) fn op_ws_create(shared: &Arc<Shared>, req: &Value) -> io::Result<Valu
 
     let token = crate::workspace::generate_token(name, slot);
     let marker = shared.marker_json(name, readonly, human, &token);
-    let ws = Arc::new(Workspace::create(
+    let ws = Workspace::create(
         name.to_string(),
         slot,
-        ws_dir,
+        shared.state.join(super::SCRATCH_ROOT).join(format!(".create-{slot}")),
         base,
         root,
         readonly,
@@ -566,14 +617,17 @@ pub(crate) fn op_ws_create(shared: &Arc<Shared>, req: &Value) -> io::Result<Valu
         token,
         marker,
         shared.paths.clone(),
-    )?);
+    )?;
     let initialize = || -> io::Result<()> {
         if let Some(ref sp) = initial_sparse {
             ws.view.write().unwrap().sparse = Some(sp.clone());
             ws.save_sparse(Some(sp))?;
         }
         if let Some(ref tr) = target_ref {
-            if !readonly && !shared.daemon_readonly && shared.meta.get_ref(tr).is_none() {
+            if shared.meta.get_ref(tr).is_none() {
+                if readonly || shared.daemon_readonly {
+                    return Err(bad(format!("missing branch: {tr}")));
+                }
                 shared.meta.create_ref(tr, base, name, json!({ "workspace": name }))?;
             }
         }
@@ -585,25 +639,9 @@ pub(crate) fn op_ws_create(shared: &Arc<Shared>, req: &Value) -> io::Result<Valu
         }
         return Err(e);
     }
+    let ws = publish_workspace(shared, ws, ws_dir)?;
     if flag(req, "trace_reads") {
         ws.enable_trace(true, true);
-    }
-
-    {
-        let mut tbl = shared.table.write().unwrap();
-        if tbl.by_name.contains_key(name) {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("workspace `{name}` already exists"),
-            ));
-        }
-        tbl.by_name.insert(name.to_string(), slot);
-        tbl.by_token.insert(ws.token.clone(), slot);
-        tbl.by_slot.insert(slot, ws.clone());
-    }
-    shared.changed_list();
-    if let Some(n) = shared.notifier.get() {
-        let _ = n.inval_entry(INodeNo(1), OsStr::new(name));
     }
 
     Ok(json!({
@@ -721,10 +759,10 @@ pub(crate) fn op_ws_clone(shared: &Arc<Shared>, req: &Value) -> io::Result<Value
 
     if let Some((base, root, snap_id)) = readonly_snap {
         let sparse = src_ws.view.read().unwrap().sparse.clone();
-        let ws = Arc::new(Workspace::create(
+        let ws = Workspace::create(
             dst_name.to_string(),
             slot,
-            ws_dir,
+            shared.state.join(super::SCRATCH_ROOT).join(format!(".clone-{slot}")),
             base,
             root,
             true,
@@ -736,21 +774,12 @@ pub(crate) fn op_ws_clone(shared: &Arc<Shared>, req: &Value) -> io::Result<Value
             token,
             marker,
             shared.paths.clone(),
-        )?);
+        )?;
         if let Some(ref sp) = sparse {
             ws.view.write().unwrap().sparse = Some(sp.clone());
             ws.save_sparse(Some(sp))?;
         }
-        {
-            let mut tbl = shared.table.write().unwrap();
-            tbl.by_name.insert(dst_name.to_string(), slot);
-            tbl.by_token.insert(ws.token.clone(), slot);
-            tbl.by_slot.insert(slot, ws.clone());
-        }
-        shared.changed_list();
-        if let Some(n) = shared.notifier.get() {
-            let _ = n.inval_entry(INodeNo(1), OsStr::new(dst_name));
-        }
+        publish_workspace(shared, ws, ws_dir)?;
         return Ok(json!({
             "name": dst_name,
             "cloned_from": src_name,
@@ -796,7 +825,7 @@ pub(crate) fn op_ws_clone(shared: &Arc<Shared>, req: &Value) -> io::Result<Value
 
     // A crash during population must never publish a partial persistent clone.
     let temporary = format!("{}/.clone-{slot}", super::SCRATCH_ROOT);
-    let mut dst_ws = Workspace::create(
+    let dst_ws = Workspace::create(
         dst_name.to_string(),
         slot,
         shared.state.join(&temporary),
@@ -907,7 +936,8 @@ pub(crate) fn op_ws_clone(shared: &Arc<Shared>, req: &Value) -> io::Result<Value
         // Set restrictive modes only after all descendants have been populated.
         for (rel, mode) in dir_modes.into_iter().rev() {
             let (real, _parent) = dst_ws.upper_path(rel)?;
-            fs::set_permissions(real, fs::Permissions::from_mode(mode))?;
+            fs::set_permissions(&real, fs::Permissions::from_mode(mode))?;
+            crate::transaction::sync_dir(&real)?;
         }
         for w in &whites {
             dst_view.add_white(w);
@@ -915,6 +945,7 @@ pub(crate) fn op_ws_clone(shared: &Arc<Shared>, req: &Value) -> io::Result<Value
         if !whites.is_empty() {
             dst_ws.rewrite_whites(&dst_view)?;
         }
+        dst_ws.inventory_from_view(&dst_view)?;
         drop(dst_view);
 
         if !staged.is_empty() {
@@ -931,19 +962,7 @@ pub(crate) fn op_ws_clone(shared: &Arc<Shared>, req: &Value) -> io::Result<Value
         Ok((copied_files, reflinked_files))
     };
 
-    let finish = || -> io::Result<(usize, usize)> {
-        let counts = populate()?;
-        let final_name = ws_dir.strip_prefix(&shared.state).map_err(io::Error::other)?;
-        crate::longpath::rename_rel(
-            &shared.state,
-            None,
-            temporary.as_bytes(),
-            final_name.as_os_str().as_bytes(),
-            libc::RENAME_NOREPLACE,
-        )?;
-        Ok(counts)
-    };
-    let result = finish();
+    let result = populate();
     drop(_src_gate);
     drop(_commit);
     let (copied_files, reflinked_files) = match result {
@@ -955,36 +974,17 @@ pub(crate) fn op_ws_clone(shared: &Arc<Shared>, req: &Value) -> io::Result<Value
             return Err(e);
         }
     };
-    dst_ws.upper_dir = ws_dir.join("upper");
-    dst_ws.dir = ws_dir;
-    let dst_ws = Arc::new(dst_ws);
     if let Some(ref tr) = target_ref {
         if !shared.daemon_readonly && shared.meta.get_ref(tr).is_none() {
-            if let Err(e) = shared.meta.create_ref(
+            shared.meta.create_ref(
                 tr,
                 base,
                 dst_name,
                 json!({ "workspace": dst_name, "cloned_from": src_name }),
-            ) {
-                let scratch = shared.state.join(&temporary);
-                fs::rename(&dst_ws.dir, &scratch)?;
-                let _ = super::remove_disposable(&scratch);
-                return Err(e);
-            }
+            )?;
         }
     }
-
-    {
-        // The pending name reservation remains held through publication.
-        let mut tbl = shared.table.write().unwrap();
-        tbl.by_name.insert(dst_name.to_string(), slot);
-        tbl.by_token.insert(dst_ws.token.clone(), slot);
-        tbl.by_slot.insert(slot, dst_ws.clone());
-    }
-    shared.changed_list();
-    if let Some(n) = shared.notifier.get() {
-        let _ = n.inval_entry(INodeNo(1), OsStr::new(dst_name));
-    }
+    publish_workspace(shared, dst_ws, ws_dir)?;
 
     Ok(json!({
         "name": dst_name,
@@ -1105,6 +1105,12 @@ pub(crate) fn op_ws_sync(shared: &Shared, req: &Value) -> io::Result<Value> {
     let new_target_ref = opt_str(req, "target_ref")
         .or_else(|| opt_str(req, "branch"))
         .map(normalize_branch_ref);
+
+    if let Some(branch) = &new_target_ref {
+        if shared.meta.get_ref(branch).is_none() {
+            return Err(bad(format!("cannot attach to missing branch {branch}")));
+        }
+    }
 
     let (to_commit, new_root) = if let Some(sid) = opt_str(req, "snapshot") {
         let mut snap_opt = shared.meta.get_snapshot(sid);
@@ -1817,8 +1823,7 @@ pub(crate) fn op_ws_stage(shared: &Shared, req: &Value) -> io::Result<Value> {
             }
             next.insert(format!("{to}{suffix}"), entry);
         }
-        ws.persist_index(&next)?;
-        *index = next;
+        ws.persist_index_update(&mut index, next)?;
         paths
     } else if rm_cached {
         ws.stage_delete_cached(&ctx, &paths)?
@@ -1837,8 +1842,8 @@ pub(crate) fn op_ws_stage(shared: &Shared, req: &Value) -> io::Result<Value> {
         if let Some(index) = result.index {
             if result.resolved.is_empty() {
                 shared.store.sync_slab()?;
-                ws.persist_index(&index)?;
-                *ws.staged.write().unwrap() = index;
+                let mut current = ws.staged.write().unwrap();
+                ws.persist_index_update(&mut current, index)?;
             } else {
                 // Git add also resolves conflicts. Never expose one side of
                 // that update without a recovery record for the other.
@@ -1864,6 +1869,7 @@ pub(crate) fn op_ws_unstage(shared: &Shared, req: &Value) -> io::Result<Value> {
     let name = req_str(req, "name")?;
     let all = flag(req, "all");
     let paths = str_list(req, "paths").unwrap_or_default();
+    let filter = crate::pathspec::Paths::query(&paths, flag(req, "git_paths"))?;
     let ws = find_ws(shared, name)?;
     let _commit_guard = ws.commit_lock.lock().unwrap();
     ws.check_recovery()?;
@@ -1879,10 +1885,7 @@ pub(crate) fn op_ws_unstage(shared: &Shared, req: &Value) -> io::Result<Value> {
         } else {
             let mut restored = Vec::new();
             staged.retain(|s, _| {
-                let selected = paths.iter().any(|p| {
-                    let c = p.trim_matches('/');
-                    c.is_empty() || c == "." || s == c || s.starts_with(&format!("{c}/"))
-                });
+                let selected = filter.matches(s);
                 if selected {
                     restored.push(s.clone());
                 }
@@ -1892,8 +1895,7 @@ pub(crate) fn op_ws_unstage(shared: &Shared, req: &Value) -> io::Result<Value> {
                 StagedEntry::reconcile_files(&shared.store, &root, &mut staged, restored.iter().map(String::as_str))?;
             }
         }
-        ws.persist_index(&staged)?;
-        *index = staged;
+        ws.persist_index_update(&mut index, staged)?;
     }
     let remaining: Vec<String> = ws.staged.read().unwrap().keys().cloned().collect();
     Ok(json!({ "staged": remaining }))
@@ -1993,7 +1995,11 @@ pub(crate) fn op_ws_restore(shared: &Shared, req: &Value) -> io::Result<Value> {
     let mut plan = OverlayPlan::start(&ws);
     let source_tree = match source {
         None | Some("HEAD" | "@") => None,
-        Some(spec) => Some(shared.store.commit_tree(&resolve_rev_spec(shared, Some(name), spec)?)?),
+        Some(spec) => Some(
+            resolve_rev_spec(shared, Some(name), spec)
+                .and_then(|oid| shared.store.commit_tree(&oid))
+                .map_err(super::reference_error)?,
+        ),
     };
     let view = ws.view.read().unwrap();
     let head = restore_tree(shared, &view, view.root, &paths)?;
@@ -2737,33 +2743,68 @@ pub(crate) fn op_ws_stash_push(shared: &Shared, req: &Value) -> io::Result<Value
     let _tx = shared.store.begin_write_tx();
     let ctx = shared.read_ctx();
     let selected = paths.as_deref().unwrap_or_default();
-    let filter = crate::pathspec::Paths::query(selected, false)?;
-    if ws
-        .staged
-        .read()
-        .unwrap()
-        .iter()
-        .any(|(p, se)| filter.matches(p) && matches!(se, StagedEntry::Intent { .. }))
-    {
-        return Err(bad("cannot stash intent-to-add entries; stage or unstage them first"));
-    }
-    let tracked;
-    let work_paths = if flag(req, "tracked_only") {
-        tracked = ws
-            .status(&ctx, false)?
+    let filter = crate::pathspec::Paths::query(selected, opt_str(req, "op") == Some("git_stash_push"))?;
+    let staged = ws.staged.read().unwrap().clone();
+    let status = ws.status(&ctx, false)?;
+    if opt_str(req, "op") == Some("git_stash_push") && paths.is_some() {
+        let root = ws.view.read().unwrap().root;
+        let mut files = Vec::new();
+        shared.store.list_files(&root, b"", &mut files)?;
+        let mut known: BTreeSet<String> = files
             .into_iter()
-            .filter(|e| e.kind != StatusKind::Untracked && filter.matches(&e.path))
-            .map(|e| e.path)
-            .collect::<Vec<_>>();
-        Some(SnapshotPaths::TrackedChanges(
-            tracked.iter().map(String::as_str).collect(),
-        ))
-    } else {
-        paths.as_deref().map(SnapshotPaths::Prefixes)
-    };
-    let snap = ws.build_snapshot_filtered_in_tx(&ctx, Some(format!("stash: {message}")), true, work_paths, true)?;
-    let index = ws.build_filtered_index(&ctx, Some(format!("stash index: {message}")), selected)?;
-    if snap.changes.is_empty() && index.changes.is_empty() {
+            .map(|(path, _)| String::from_utf8_lossy(&path).into_owned())
+            .collect();
+        for (path, entry) in &staged {
+            if matches!(entry, StagedEntry::Delete) {
+                known.remove(path);
+            } else {
+                known.insert(path.clone());
+            }
+        }
+        if !flag(req, "tracked_only") {
+            known.extend(status.iter().filter(|e| !e.ignored).map(|e| e.path.clone()));
+        }
+        if let Some(missing) = filter.unmatched_names(known.iter().map(String::as_str)) {
+            if !flag(req, "tracked_only") && !known.iter().any(|path| filter.matches(path)) {
+                return Ok(json!({ "stashed": false, "message": "no local changes to save" }));
+            }
+            return Err(bad(format!(
+                "pathspec '{missing}' did not match any files known to git"
+            )));
+        }
+    }
+    // Expand once in the daemon. The epoch captured above prevents a FUSE
+    // edit between this selection and publication from changing its meaning.
+    let selected_work: HashSet<&str> = status
+        .iter()
+        .filter(|e| !e.ignored && (!flag(req, "tracked_only") || e.kind != StatusKind::Untracked))
+        .filter(|e| filter.matches(&e.path))
+        .map(|e| e.path.as_str())
+        .collect();
+    if selected_work.is_empty() {
+        return Ok(json!({ "stashed": false, "message": "no local changes to save" }));
+    }
+    // A live intent-to-add cannot be represented in the complete saved
+    // index, even outside the pathspec. A deleted intent has no bytes to
+    // save and is omitted from that tree, as in Git's temporary index.
+    let mut missing_intents = BTreeSet::new();
+    {
+        let _gate = ws.gate.read().unwrap();
+        let view = ws.view.read().unwrap();
+        for (path, se) in &staged {
+            if matches!(se, StagedEntry::Intent { .. }) {
+                if view.find(&ctx, path.as_bytes())?.is_some() {
+                    return Err(bad("cannot stash intent-to-add entries; stage or unstage them first"));
+                }
+                missing_intents.insert(path.clone());
+            }
+        }
+    }
+    let empty_patch = paths.is_some() && selected_work.iter().all(|p| missing_intents.contains(*p));
+    let work_paths = Some(SnapshotPaths::TrackedChanges(selected_work));
+    let mut snap = ws.build_snapshot_filtered_in_tx(&ctx, Some(format!("stash: {message}")), true, work_paths, true)?;
+    let index = ws.build_snapshot_staged_in_tx(&ctx, Some(format!("stash index: {message}")))?;
+    if snap.changes.is_empty() && !staged.keys().any(|p| filter.matches(p)) {
         return Ok(json!({
             "stashed": false,
             "message": "no local changes to save",
@@ -2777,19 +2818,6 @@ pub(crate) fn op_ws_stash_push(shared: &Shared, req: &Value) -> io::Result<Value
         && !(paths.is_none()
             && flag(req, "skip_empty_index")
             && index.tree_oid == Some(Oid::hash_git_object(crate::oid::ObjKind::Tree, b"")));
-    let index = (!index.changes.is_empty()).then_some(index);
-    let entry = StashEntry {
-        id: String::new(),
-        workspace: name.to_string(),
-        base_commit: snap.base_commit,
-        base_tree: snap.base_tree,
-        snapshot_id: snap.id.clone(),
-        index_snapshot_id: index.as_ref().map(|s| s.id.clone()),
-        include_untracked: !flag(req, "tracked_only"),
-        message,
-        created_at: now_unix(),
-    };
-
     let mut staged = ws.staged.read().unwrap().clone();
     let mut changed_paths: BTreeSet<String> = snap
         .changes
@@ -2808,18 +2836,115 @@ pub(crate) fn op_ws_stash_push(shared: &Shared, req: &Value) -> io::Result<Value
                 kind: se.kind().unwrap(),
                 data: *oid,
             },
-            Some(StagedEntry::Intent { .. }) => return Err(bad("cannot stash intent-to-add entries")),
+            Some(StagedEntry::Intent { .. }) => OverlayOp::Delete { path },
             Some(StagedEntry::Delete) => OverlayOp::Delete { path },
             None => OverlayOp::RevertToLower { path },
         };
         plan.files.push(op);
-        if !keep_index {
+        if !keep_index || missing_intents.contains(p) {
             staged.remove(p);
         }
     }
-    if !keep_index {
+    if !keep_index || missing_intents.iter().any(|p| filter.matches(p)) {
         plan.index = Some(staged);
     }
+    // Overlay the selected captured paths onto the full index, in that
+    // order: an excluded staged parent must not hide a selected child.
+    let selected_tree = snap.tree_oid.expect("computed stash tree");
+    let mut index_worktree_parents = Vec::new();
+    if index.changes.iter().any(|d| {
+        let (SnapshotDelta::Set { path, .. } | SnapshotDelta::Delete { path }) = d;
+        !filter.matches(path)
+    }) {
+        for (path, value) in &*ws.staged.read().unwrap() {
+            if !filter.matches(path)
+                && matches!(value, StagedEntry::Set { .. })
+                && shared
+                    .store
+                    .lookup_path(&selected_tree, path.as_bytes())?
+                    .is_some_and(|e| e.kind.is_dir())
+                && changed_paths.iter().any(|p| p.starts_with(&format!("{path}/")))
+            {
+                // Git keeps this tracked parent in its worktree tree and
+                // the selected descendants in a separate untracked tree.
+                // Our saved index retains the parent bytes; remember that
+                // overlay when applying the captured descendants later.
+                index_worktree_parents.push(path.clone());
+            }
+        }
+        let mut patches = Vec::new();
+        for path in &changed_paths {
+            patches.push(match shared.store.lookup_path(&selected_tree, path.as_bytes())? {
+                Some(e) => TreePatch::Set {
+                    path: path.as_bytes().to_vec(),
+                    kind: e.kind,
+                    oid: e.oid,
+                    size: e.size,
+                },
+                None => TreePatch::Delete {
+                    path: path.as_bytes().to_vec(),
+                },
+            });
+        }
+        let tree = shared
+            .store
+            .patch_tree(index.tree_oid.expect("computed index tree"), &patches)?;
+        snap.changes = merge::diff_trees(&shared.store, Some(&snap.base_tree), Some(&tree))?
+            .into_iter()
+            .map(|d| -> io::Result<SnapshotDelta> {
+                Ok(match d.new_oid {
+                    Some(oid) => SnapshotDelta::Set {
+                        path: d.path,
+                        executable: d.new_mode == Some(0o100755),
+                        symlink: d.new_mode == Some(0o120000),
+                        oid,
+                        size: shared.store.object_header(&oid)?.1,
+                    },
+                    None => SnapshotDelta::Delete { path: d.path },
+                })
+            })
+            .collect::<io::Result<_>>()?;
+        snap.tree_oid = Some(tree);
+        snap.id.clear();
+        crate::meta::MetaStore::assign_snapshot_id(&mut snap);
+    }
+    for path in &index_worktree_parents {
+        let pb = path.as_bytes().to_vec();
+        // A selected child implicitly removes the conflicting index parent.
+        // Prune only an empty directory, preserving all unselected children.
+        plan.files.push(OverlayOp::PruneEmptyDir { path: pb.clone() });
+        plan.files.push(OverlayOp::Delete { path: pb });
+        let head = shared
+            .store
+            .lookup_path(&snap.base_tree, path.as_bytes())?
+            .filter(|e| !e.kind.is_dir())
+            .map(|e| (e.kind, e.oid));
+        let cleanup_index = plan.index.get_or_insert_with(|| ws.staged.read().unwrap().clone());
+        stage_choice(shared, cleanup_index, path, head, None)?;
+    }
+    let keep_index_error = if flag(req, "keep_index") && paths.is_some() {
+        let mut files = Vec::new();
+        shared
+            .store
+            .list_files(&index.tree_oid.expect("computed index tree"), b"", &mut files)?;
+        let known: Vec<_> = files.iter().map(|(path, _)| String::from_utf8_lossy(path)).collect();
+        filter.unmatched_names(known.iter().map(|path| path.as_ref()))
+    } else {
+        None
+    };
+    let index = (!index.changes.is_empty()).then_some(index);
+    let entry = StashEntry {
+        id: String::new(),
+        workspace: name.to_string(),
+        base_commit: snap.base_commit,
+        base_tree: snap.base_tree,
+        snapshot_id: snap.id.clone(),
+        index_snapshot_id: index.as_ref().map(|s| s.id.clone()),
+        index_worktree_parents,
+        include_untracked: !flag(req, "tracked_only"),
+        message,
+        created_at: now_unix(),
+    };
     let mut snapshots = vec![snap];
     snapshots.extend(index);
     let mut stash = None;
@@ -2837,6 +2962,8 @@ pub(crate) fn op_ws_stash_push(shared: &Shared, req: &Value) -> io::Result<Value
         "stashed": true,
         "stash": stash,
         "changed_files": changed_paths,
+        "keep_index_error": keep_index_error,
+        "empty_patch": empty_patch,
         "ms": ms(started),
     }))
 }
@@ -2939,13 +3066,15 @@ fn split_stash_types(
     Ok(true)
 }
 
-fn saved_stash_index(shared: &Shared, entry: &StashEntry) -> io::Result<BTreeMap<String, StagedEntry>> {
+fn saved_stash_index(shared: &Shared, entry: &StashEntry) -> io::Result<(Oid, BTreeMap<String, StagedEntry>)> {
     let mut saved_index = BTreeMap::new();
+    let mut tree = entry.base_tree;
     if let Some(id) = &entry.index_snapshot_id {
         let index = shared
             .meta
             .get_snapshot(id)
             .ok_or_else(|| bad("missing stash index snapshot"))?;
+        tree = ensure_snapshot_tree(shared, &index)?;
         for delta in index.changes {
             let (path, value) = match delta {
                 SnapshotDelta::Set {
@@ -2968,7 +3097,7 @@ fn saved_stash_index(shared: &Shared, entry: &StashEntry) -> io::Result<BTreeMap
             saved_index.insert(path, value);
         }
     }
-    Ok(saved_index)
+    Ok((tree, saved_index))
 }
 
 pub(crate) fn op_ws_stash_apply(shared: &Shared, req: &Value) -> io::Result<Value> {
@@ -2990,7 +3119,7 @@ pub(crate) fn op_ws_stash_apply(shared: &Shared, req: &Value) -> io::Result<Valu
     let entry = shared
         .meta
         .resolve_stash(spec, Some(name))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "stash not found"))?;
+        .ok_or_else(|| super::reference_error(io::Error::new(io::ErrorKind::NotFound, "stash not found")))?;
     let snap = shared
         .meta
         .get_snapshot(&entry.snapshot_id)
@@ -2998,8 +3127,8 @@ pub(crate) fn op_ws_stash_apply(shared: &Shared, req: &Value) -> io::Result<Valu
     let stash_tree = ensure_snapshot_tree(shared, &snap)?;
     let head_root = ws.view.read().unwrap().root;
 
+    let (saved_index_tree, saved_index) = saved_stash_index(shared, &entry)?;
     let _tx = shared.store.begin_write_tx();
-    let saved_index = saved_stash_index(shared, &entry)?;
     let lookup = |root: &Oid, path: &str| {
         shared
             .store
@@ -3008,10 +3137,20 @@ pub(crate) fn op_ws_stash_apply(shared: &Shared, req: &Value) -> io::Result<Valu
     };
     let restore_index = flag(req, "restore_index");
     let mut staged = ws.staged.read().unwrap().clone();
+    let current_index_tree = ws
+        .build_snapshot_staged_in_tx(&shared.read_ctx(), None)?
+        .tree_oid
+        .expect("computed current index tree");
+    let apply_index = if restore_index && !saved_index.is_empty() {
+        current_index_tree != saved_index_tree
+    } else {
+        false
+    };
     let mut paths: BTreeSet<_> = merge::diff_trees(&shared.store, Some(&entry.base_tree), Some(&stash_tree))?
         .into_iter()
         .map(|d| d.path)
         .collect();
+    paths.extend(entry.index_worktree_parents.iter().cloned());
     let mut index_only_files = HashSet::new();
     for (path, value) in &saved_index {
         let base = lookup(&entry.base_tree, path)?;
@@ -3022,7 +3161,7 @@ pub(crate) fn op_ws_stash_apply(shared: &Shared, req: &Value) -> io::Result<Valu
                 None => {
                     paths.insert(path.clone());
                 }
-                Some(e) if e.kind.is_dir() => {
+                Some(e) if e.kind.is_dir() && !entry.index_worktree_parents.contains(path) => {
                     if pop && !restore_index {
                         return Err(bad(format!(
                             "staged file {path} is a directory in the saved worktree; use stash pop --index"
@@ -3033,11 +3172,47 @@ pub(crate) fn op_ws_stash_apply(shared: &Shared, req: &Value) -> io::Result<Valu
                 Some(_) => {}
             }
         }
-        if restore_index {
-            if staged.get(path).is_some_and(|current| current != value) || base != lookup(&head_root, path)? {
-                return Err(bad(format!("cannot restore stash index over changes to {path}")));
+        if apply_index {
+            let current = match staged.get(path) {
+                Some(se @ StagedEntry::Set { oid, .. }) => Some((se.kind().unwrap(), *oid)),
+                Some(StagedEntry::Delete | StagedEntry::Intent { .. }) => None,
+                None => lookup(&head_root, path)?,
+            };
+            if current == base {
+                staged.insert(path.clone(), value.clone());
+                continue;
             }
-            staged.insert(path.clone(), value.clone());
+            let patched = match (base, current, value) {
+                (Some((base_kind, base_oid)), Some((current_kind, current_oid)), StagedEntry::Set { oid, .. })
+                    if matches!(base_kind, EntryKind::File | EntryKind::Exec)
+                        && matches!(current_kind, EntryKind::File | EntryKind::Exec)
+                        && matches!(value.kind(), Some(EntryKind::File | EntryKind::Exec)) =>
+                {
+                    let saved_kind = value.kind().unwrap();
+                    let kind = if saved_kind == base_kind {
+                        current_kind
+                    } else {
+                        saved_kind
+                    };
+                    merge::apply_index_patch(
+                        &shared.store.blob(&base_oid)?,
+                        &shared.store.blob(oid)?,
+                        &shared.store.blob(&current_oid)?,
+                    )
+                    .map(|bytes| shared.store.write_blob(&bytes).map(|oid| (kind, oid)))
+                    .transpose()?
+                }
+                _ => None,
+            };
+            let Some(wanted) = patched else {
+                // Validate every hunk before publication. An individual
+                // matching entry is not an already-applied index tree.
+                return Ok(json!({
+                    "applied": false, "popped": false, "stash": entry,
+                    "index_conflicts": [path], "conflicts": [], "ms": ms(started),
+                }));
+            };
+            stage_choice(shared, &mut staged, path, lookup(&head_root, path)?, Some(wanted))?;
         }
     }
 
@@ -3046,9 +3221,25 @@ pub(crate) fn op_ws_stash_apply(shared: &Shared, req: &Value) -> io::Result<Valu
     let mut merged = Vec::new();
     let mut untracked_collisions = Vec::new();
     for path in &paths {
+        if entry
+            .index_worktree_parents
+            .iter()
+            .any(|p| path.starts_with(&format!("{p}/")))
+        {
+            untracked_collisions.push(path.clone());
+            continue;
+        }
         let pb = path.as_bytes();
         let base = read_tree_blob(shared, Some(&entry.base_tree), pb)?;
         let mut theirs = read_tree_blob(shared, Some(&stash_tree), pb)?;
+        if entry.index_worktree_parents.contains(path) {
+            let se @ StagedEntry::Set { oid, .. } =
+                saved_index.get(path).ok_or_else(|| bad("missing saved index parent"))?
+            else {
+                return Err(bad("invalid saved index parent"));
+            };
+            theirs = Some((se.kind().unwrap(), *oid, shared.store.blob(oid)?.to_vec()));
+        }
         let ours = read_live_ws_bytes(shared, &ws, &head_root, pb)?.map(|(k, b)| (k, None, b));
         let saved = saved_index.get(path);
         let tracked = base.is_some() || saved.is_some();
@@ -3083,8 +3274,41 @@ pub(crate) fn op_ws_stash_apply(shared: &Shared, req: &Value) -> io::Result<Valu
                 continue;
             }
         }
-        let (op, ce) =
-            resolve_3way_path_to_overlay(shared, path, base, ours, theirs, "Updated upstream", "Stashed changes")?;
+        // Git merges the saved worktree with the current index. Unstaged
+        // edits are not a merge input: preserve them when the index result
+        // is unchanged, and refuse before publication if checkout needs them.
+        let indexed = read_tree_blob(shared, Some(&current_index_tree), pb)?;
+        let merge_ours = if tracked {
+            indexed.as_ref().map(|(k, id, bytes)| (*k, Some(*id), bytes.clone()))
+        } else {
+            ours.clone()
+        };
+        let (op, ce) = resolve_3way_path_to_overlay(
+            shared,
+            path,
+            base,
+            merge_ours,
+            theirs,
+            "Updated upstream",
+            "Stashed changes",
+        )?;
+        if tracked && !entry.index_worktree_parents.contains(path) {
+            let original = indexed.as_ref().map(|(k, _, b)| (*k, b.as_slice()));
+            let live = ours.as_ref().map(|(k, _, b)| (*k, b.as_slice()));
+            let wanted = match &op {
+                OverlayOp::Write { kind, data, .. } => Some((*kind, data.as_slice())),
+                _ => None,
+            };
+            if ce.is_none() && wanted == original {
+                continue;
+            }
+            if live != original {
+                return Ok(json!({
+                    "applied": false, "popped": false, "stash": entry,
+                    "local_changes": [path], "conflicts": [], "ms": ms(started),
+                }));
+            }
+        }
         if let Some(c) = ce {
             if !split_stash_types(shared, &ws, &paths, &mut plan, &mut conflicts, &c)? {
                 plan.add(&shared.store, op)?;
@@ -3131,10 +3355,11 @@ pub(crate) fn op_ws_stash_apply(shared: &Shared, req: &Value) -> io::Result<Valu
     }
     plan.publish(shared, &ws, None, None)?;
     if !untracked_collisions.is_empty() {
-        return Err(bad(format!(
-            "could not restore untracked files from stash: {}. Stash kept; inspect the worktree",
-            untracked_collisions.join(", ")
-        )));
+        return Ok(json!({
+            "applied": false, "popped": false, "stash": entry,
+            "untracked_conflicts": untracked_collisions, "conflicts": conflict_entries,
+            "ms": ms(started),
+        }));
     }
 
     Ok(json!({
@@ -3153,7 +3378,7 @@ pub(crate) fn op_ws_stash_drop(shared: &Shared, req: &Value) -> io::Result<Value
     let entry = shared
         .meta
         .resolve_stash(spec, ws)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "stash not found"))?;
+        .ok_or_else(|| super::reference_error(io::Error::new(io::ErrorKind::NotFound, "stash not found")))?;
     let dropped = shared.meta.drop_stash(&entry.id)?;
     Ok(json!({ "dropped": dropped, "stash": entry }))
 }

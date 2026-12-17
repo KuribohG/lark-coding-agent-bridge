@@ -1,7 +1,7 @@
 //! Human-mode mutating `git` shim handlers (ONLY active when `marker.human == true`
 //! or `GIV_GIT_SHIM_MODE=human`; never reachable from agent workspaces).
 
-use super::{call, detect_git_author, qualify_path, read_repo_config, WorkspaceMarker};
+use super::{call, call_io, detect_git_author, read_repo_config, WorkspaceMarker};
 use crate::pathspec::{qualify, Paths};
 use serde_json::json;
 use std::env;
@@ -193,8 +193,8 @@ pub(super) fn handle_add(marker: &WorkspaceMarker, rel_prefix: &str, args: &[Str
         }
         Ok(_) => 0,
         Err(e) => {
-            eprintln!("error: {e}");
-            1
+            eprintln!("fatal: {e}");
+            128
         }
     }
 }
@@ -633,7 +633,7 @@ pub(super) fn handle_restore(marker: &WorkspaceMarker, rel_prefix: &str, args: &
         return 128;
     }
     let do_worktree = worktree || !staged;
-    match call(
+    match call_io(
         marker,
         json!({
             "op": "git_restore",
@@ -645,11 +645,64 @@ pub(super) fn handle_restore(marker: &WorkspaceMarker, rel_prefix: &str, args: &
         }),
     ) {
         Ok(_) => 0,
-        Err(e) => {
-            eprintln!("error: {e}");
-            1
+        Err(e) => reference_failure(e),
+    }
+}
+
+fn reset_pathspec_syntax(arg: &str) -> bool {
+    arg.starts_with(':') || arg.contains(['*', '?', '[', '\\'])
+}
+
+// `git reset <token>` treats <token> as a path only when it does not also
+// resolve as a revision. Check the index and worktree without requiring a new
+// daemon query protocol; the daemon may return an unfiltered listing.
+fn reset_path_matches(marker: &WorkspaceMarker, rel_prefix: &str, arg: &str) -> Result<bool, String> {
+    let qualified = qualify(rel_prefix, arg);
+    if qualified == ":(outside-workspace)" {
+        return Ok(false);
+    }
+    let literal = super::strip_pathspec_magic(&qualified);
+    if !qualified.starts_with(':') && !literal.contains(['*', '?', '[', '\\']) {
+        let root = Path::new(&marker.mount).join(&marker.workspace);
+        if fs::symlink_metadata(root.join(literal)).is_ok() {
+            return Ok(true);
         }
     }
+    let query = vec![qualified];
+    let specs = Paths::new(&query).map_err(|e| e.to_string())?;
+    let response = call(
+        marker,
+        json!({
+            "op": "ls_files",
+            "workspace": marker.workspace,
+            "cached": true,
+            "paths": query.clone(),
+        }),
+    )
+    .map_err(|e| e.to_string())?;
+    let files = response["files"]
+        .as_array()
+        .ok_or_else(|| "missing index listing".to_string())?;
+    Ok(files.iter().filter_map(|f| f.as_str()).any(|path| specs.matches(path)))
+}
+
+fn reset_revision_exists(marker: &WorkspaceMarker, arg: &str) -> bool {
+    call(
+        marker,
+        json!({ "op": "resolve_rev", "workspace": marker.workspace, "rev": arg }),
+    )
+    .is_ok()
+}
+
+fn reset_ambiguous(arg: &str, both: bool) -> i32 {
+    if both {
+        eprintln!("fatal: ambiguous argument '{arg}': both revision and filename");
+        eprintln!("Use '--' to separate paths from revisions, like this:");
+        eprintln!("'git <command> [<revision>...] -- [<file>...]'");
+    } else {
+        eprintln!("fatal: ambiguous argument '{arg}': unknown revision or path not in the working tree.");
+    }
+    128
 }
 
 pub(super) fn handle_reset(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i32 {
@@ -659,6 +712,7 @@ pub(super) fn handle_reset(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
     let mut pos = Vec::new();
     let mut paths = Vec::new();
     let mut after_dd = false;
+    let mut saw_dd = false;
 
     for a in args {
         if after_dd {
@@ -669,7 +723,10 @@ pub(super) fn handle_reset(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
             continue;
         }
         match a.as_str() {
-            "--" => after_dd = true,
+            "--" => {
+                after_dd = true;
+                saw_dd = true;
+            }
             "--hard" => hard = true,
             "--soft" => soft = true,
             "--mixed" => mixed = true,
@@ -679,27 +736,58 @@ pub(super) fn handle_reset(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
         }
     }
 
-    if (hard && soft) || (mixed && (hard || soft)) || ((hard || soft) && !paths.is_empty()) || pos.len() > 1 {
+    if (hard && soft) || (mixed && (hard || soft)) {
         return invalid_option("incompatible reset arguments");
     }
-    if !paths.is_empty() {
-        return match call(
-            marker,
-            json!({
-                "op": "git_restore", "name": marker.workspace, "source": pos.first(),
-                "staged": true, "worktree": false, "reset_paths": true, "paths": paths,
-            }),
-        ) {
-            Ok(_) => 0,
-            Err(e) => {
-                eprintln!("fatal: {e}");
-                128
-            }
-        };
-    }
+    let reset_mode = if hard {
+        "hard"
+    } else if soft {
+        "soft"
+    } else {
+        "mixed"
+    };
 
-    // `git reset` with no args -> unstage all (matching Git's default `git reset --mixed HEAD`).
-    if !hard && !soft && pos.is_empty() {
+    if saw_dd {
+        if pos.len() > 1 {
+            return invalid_option("incompatible reset arguments");
+        }
+        if !paths.is_empty() {
+            if hard || soft {
+                eprintln!("fatal: Cannot do {reset_mode} reset with paths.");
+                return 128;
+            }
+            return match call(
+                marker,
+                json!({
+                    "op": "git_restore",
+                    "name": marker.workspace,
+                    "source": pos.first(),
+                    "staged": true,
+                    "worktree": false,
+                    "reset_paths": true,
+                    "paths": paths,
+                }),
+            ) {
+                Ok(_) => 0,
+                Err(e) => {
+                    eprintln!("fatal: {e}");
+                    128
+                }
+            };
+        }
+        if pos.is_empty() && !hard && !soft && !mixed {
+            return match call(
+                marker,
+                json!({ "op": "ws_unstage", "name": marker.workspace, "all": true }),
+            ) {
+                Ok(_) => 0,
+                Err(e) => {
+                    eprintln!("fatal: {e}");
+                    128
+                }
+            };
+        }
+    } else if pos.is_empty() && !hard && !soft && !mixed {
         return match call(
             marker,
             json!({ "op": "ws_unstage", "name": marker.workspace, "all": true }),
@@ -712,20 +800,69 @@ pub(super) fn handle_reset(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
         };
     }
 
-    // Check if single arg is a path rather than a rev (e.g. `git reset file.txt`).
-    if !hard && !soft && !mixed && pos.len() == 1 {
-        if call(
-            marker,
-            json!({ "op": "resolve_rev", "workspace": marker.workspace, "rev": pos[0] }),
-        )
-        .is_err()
-        {
+    if !saw_dd && !pos.is_empty() {
+        let first = pos[0].as_str();
+        let path_syntax = reset_pathspec_syntax(first);
+        let rev = !path_syntax && reset_revision_exists(marker, first);
+        let path = if path_syntax {
+            true
+        } else {
+            match reset_path_matches(marker, rel_prefix, first) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("fatal: {e}");
+                    return 128;
+                }
+            }
+        };
+        if !path_syntax && rev && path {
+            return reset_ambiguous(first, true);
+        }
+        if hard || soft {
+            if path || pos.len() > 1 {
+                eprintln!("fatal: Cannot do {reset_mode} reset with paths.");
+                return 128;
+            }
+            if !rev {
+                return reset_ambiguous(first, false);
+            }
+        } else if rev && !path {
+            if pos.len() > 1 {
+                let target_paths = pos[1..]
+                    .iter()
+                    .map(|path| qualify(rel_prefix, path))
+                    .collect::<Vec<_>>();
+                return match call(
+                    marker,
+                    json!({
+                        "op": "git_restore",
+                        "name": marker.workspace,
+                        "source": first,
+                        "staged": true,
+                        "worktree": false,
+                        "reset_paths": true,
+                        "paths": target_paths,
+                    }),
+                ) {
+                    Ok(_) => 0,
+                    Err(e) => {
+                        eprintln!("fatal: {e}");
+                        128
+                    }
+                };
+            }
+        } else if path {
+            let target_paths = pos.iter().map(|path| qualify(rel_prefix, path)).collect::<Vec<_>>();
             return match call(
                 marker,
                 json!({
-                    "op": "ws_unstage",
+                    "op": "git_restore",
                     "name": marker.workspace,
-                    "paths": [qualify_path(rel_prefix, &pos[0])],
+                    "source": null,
+                    "staged": true,
+                    "worktree": false,
+                    "reset_paths": true,
+                    "paths": target_paths,
                 }),
             ) {
                 Ok(_) => 0,
@@ -734,17 +871,12 @@ pub(super) fn handle_reset(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
                     128
                 }
             };
+        } else {
+            return reset_ambiguous(first, false);
         }
     }
 
     let target = pos.first().map(String::as_str).unwrap_or("HEAD");
-    let reset_mode = if hard {
-        "hard"
-    } else if soft {
-        "soft"
-    } else {
-        "mixed"
-    };
     let resp = match call(
         marker,
         json!({
@@ -921,11 +1053,56 @@ pub(super) fn handle_branch_write(marker: &WorkspaceMarker, args: &[String]) -> 
     0
 }
 
+fn reference_failure(error: std::io::Error) -> i32 {
+    eprintln!("error: {error}");
+    if crate::daemon::is_reference_error(&error) {
+        128
+    } else {
+        1
+    }
+}
+
+fn stash_selection(args: &[String], allow_index: bool) -> Result<(Option<&str>, bool), i32> {
+    let mut spec = None;
+    let mut restore_index = false;
+    let mut after_dd = false;
+    for arg in args {
+        if !after_dd {
+            match arg.as_str() {
+                "--" => {
+                    after_dd = true;
+                    continue;
+                }
+                "-q" | "--quiet" => continue,
+                "--index" if allow_index => {
+                    restore_index = true;
+                    continue;
+                }
+                _ if arg.starts_with('-') => return Err(invalid_option(arg)),
+                _ => {}
+            }
+        }
+        if spec.replace(arg.as_str()).is_some() {
+            eprintln!("fatal: too many revisions specified for stash");
+            return Err(128);
+        }
+    }
+    Ok((spec, restore_index))
+}
+
 pub(super) fn handle_stash(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i32 {
     let sub = args.first().map(String::as_str).unwrap_or("push");
     let (action, rest) = match sub {
-        "push" | "save" | "list" | "pop" | "apply" | "drop" => (sub, &args[1..]),
-        _ => ("push", args),
+        "push" | "save" | "list" | "pop" | "apply" | "drop" => (sub, args.get(1..).unwrap_or_default()),
+        _ if sub.is_empty() || sub.starts_with('-') => ("push", args),
+        "show" | "clear" | "create" | "store" | "branch" => {
+            eprintln!("error: git stash {sub} is not supported in a giv workspace; no changes were made");
+            return 2;
+        }
+        _ => {
+            eprintln!("fatal: subcommand wasn't specified; 'push' can't be assumed due to unexpected token '{sub}'");
+            return 128;
+        }
     };
     match action {
         "push" | "save" => {
@@ -941,7 +1118,7 @@ pub(super) fn handle_stash(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
                     return invalid_option("empty or absolute path");
                 }
                 if after_dd {
-                    paths.push(qualify_path(rel_prefix, a));
+                    paths.push(qualify(rel_prefix, a));
                     i += 1;
                     continue;
                 }
@@ -961,7 +1138,7 @@ pub(super) fn handle_stash(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
                         if action == "save" && msg.is_none() {
                             msg = Some(v.to_string());
                         } else {
-                            paths.push(qualify_path(rel_prefix, v));
+                            paths.push(qualify(rel_prefix, v));
                         }
                     }
                 }
@@ -970,7 +1147,7 @@ pub(super) fn handle_stash(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
             match call(
                 marker,
                 json!({
-                    "op": "ws_stash_push",
+                    "op": "git_stash_push",
                     "name": marker.workspace,
                     "message": msg,
                     "keep_index": keep_index,
@@ -989,11 +1166,28 @@ pub(super) fn handle_stash(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
                     } else {
                         println!("No local changes to save");
                     }
+                    if v["empty_patch"].as_bool() == Some(true) {
+                        eprintln!("error: No valid patches in input; stash retained");
+                        return 128;
+                    }
+                    if let Some(path) = v["keep_index_error"].as_str() {
+                        eprintln!(
+                            "error: pathspec '{path}' did not match any files in the saved index; stash retained"
+                        );
+                        return 128;
+                    }
                     0
                 }
                 Err(e) => {
                     eprintln!("error: {e}");
-                    1
+                    // Git's implicit push returns 1; explicit push/save returns 128.
+                    if matches!(args.first().map(String::as_str), Some("push" | "save"))
+                        && e.starts_with("cannot stash intent-to-add entries")
+                    {
+                        128
+                    } else {
+                        1
+                    }
                 }
             }
         }
@@ -1017,24 +1211,42 @@ pub(super) fn handle_stash(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
             }
         },
         "pop" | "apply" => {
-            if let Some(arg) = rest
-                .iter()
-                .find(|s| s.starts_with('-') && !matches!(s.as_str(), "--index" | "--quiet" | "-q"))
-            {
-                return invalid_option(arg);
-            }
-            let spec = rest.iter().find(|a| !a.starts_with('-')).map(String::as_str);
-            match call(
+            let (spec, restore_index) = match stash_selection(rest, true) {
+                Ok(selection) => selection,
+                Err(code) => return code,
+            };
+            match call_io(
                 marker,
                 json!({
                     "op": "ws_stash_apply",
                     "name": marker.workspace,
                     "stash": spec,
                     "pop": action == "pop",
-                    "restore_index": rest.iter().any(|s| s == "--index"),
+                    "restore_index": restore_index,
                 }),
             ) {
                 Ok(v) => {
+                    if v["untracked_conflicts"]
+                        .as_array()
+                        .is_some_and(|paths| !paths.is_empty())
+                    {
+                        eprintln!(
+                            "error: could not restore untracked files from stash: {}. Stash kept.",
+                            v["untracked_conflicts"]
+                        );
+                        return 128;
+                    }
+                    if v["index_conflicts"].as_array().is_some_and(|paths| !paths.is_empty()) {
+                        eprintln!("error: conflicts in index. Try without --index. Stash kept.");
+                        return 128;
+                    }
+                    if v["local_changes"].as_array().is_some_and(|paths| !paths.is_empty()) {
+                        eprintln!(
+                            "error: local changes would be overwritten: {}. Stash kept.",
+                            v["local_changes"]
+                        );
+                        return 128;
+                    }
                     if v["applied"].as_bool() != Some(true) {
                         eprintln!("CONFLICT applying stash: {}", v["conflicts"]);
                         return 1;
@@ -1044,21 +1256,15 @@ pub(super) fn handle_stash(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
                     }
                     0
                 }
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    1
-                }
+                Err(e) => reference_failure(e),
             }
         }
         "drop" => {
-            if let Some(arg) = rest
-                .iter()
-                .find(|s| s.starts_with('-') && !matches!(s.as_str(), "--quiet" | "-q"))
-            {
-                return invalid_option(arg);
-            }
-            let spec = rest.iter().find(|a| !a.starts_with('-')).map(String::as_str);
-            match call(
+            let (spec, _) = match stash_selection(rest, false) {
+                Ok(selection) => selection,
+                Err(code) => return code,
+            };
+            match call_io(
                 marker,
                 json!({ "op": "ws_stash_drop", "name": marker.workspace, "stash": spec }),
             ) {
@@ -1066,10 +1272,7 @@ pub(super) fn handle_stash(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
                     println!("Dropped {}", v["stash"]["id"].as_str().unwrap_or("stash"));
                     0
                 }
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    1
-                }
+                Err(e) => reference_failure(e),
             }
         }
         _ => 1,

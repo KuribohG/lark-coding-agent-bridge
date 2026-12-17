@@ -673,9 +673,9 @@ pub fn detect_renames(
     let mut deletes: Vec<&TreeDiffEntry> = Vec::new();
     let mut adds: Vec<&TreeDiffEntry> = Vec::new();
     for e in entries {
-        if e.status == "D" && is_regular_mode(e.old_mode) && e.old_oid.is_some() {
+        if e.status == "D" && e.old_mode.is_some() && e.old_oid.is_some() {
             deletes.push(e);
-        } else if e.status == "A" && is_regular_mode(e.new_mode) && e.new_oid.is_some() {
+        } else if e.status == "A" && e.new_mode.is_some() && e.new_oid.is_some() {
             adds.push(e);
         }
     }
@@ -688,13 +688,16 @@ pub fn detect_renames(
     let mut out = Vec::new();
 
     // Pass 1: O(N) exact OID matches (zero blob reads), preferring matching basename first.
-    let mut del_by_oid: HashMap<Oid, Vec<usize>> = HashMap::new();
+    let mut del_by_oid: HashMap<(Oid, u32), Vec<usize>> = HashMap::new();
     for (i, d) in deletes.iter().enumerate() {
-        del_by_oid.entry(d.old_oid.unwrap()).or_default().push(i);
+        del_by_oid
+            .entry((d.old_oid.unwrap(), d.old_mode.unwrap() & 0o170000))
+            .or_default()
+            .push(i);
     }
     for (j, a) in adds.iter().enumerate() {
         let a_oid = a.new_oid.unwrap();
-        let Some(cands) = del_by_oid.get(&a_oid) else {
+        let Some(cands) = del_by_oid.get(&(a_oid, a.new_mode.unwrap() & 0o170000)) else {
             continue;
         };
         let a_base = path_basename(&a.path);
@@ -725,8 +728,16 @@ pub fn detect_renames(
     // Pass 2: bounded content similarity matching for modified renames.
     const SIM_LIMIT: usize = 256;
     const MAX_SIM_BLOB: usize = 1 << 20;
-    let rem_dels: Vec<usize> = (0..deletes.len()).filter(|&i| !used_del[i]).take(SIM_LIMIT).collect();
-    let rem_adds: Vec<usize> = (0..adds.len()).filter(|&j| !used_add[j]).take(SIM_LIMIT).collect();
+    // Git only scores regular-file content. Links and gitlinks can be exact
+    // renames, but similar target bytes do not imply a rename.
+    let rem_dels: Vec<usize> = (0..deletes.len())
+        .filter(|&i| !used_del[i] && is_regular_mode(deletes[i].old_mode))
+        .take(SIM_LIMIT)
+        .collect();
+    let rem_adds: Vec<usize> = (0..adds.len())
+        .filter(|&j| !used_add[j] && is_regular_mode(adds[j].new_mode))
+        .take(SIM_LIMIT)
+        .collect();
     if rem_dels.is_empty() || rem_adds.is_empty() {
         return Ok(out);
     }
@@ -2145,6 +2156,70 @@ fn diff_hunks<'a>(base: &[&'a [u8]], other: &[&'a [u8]]) -> Vec<EditHunk<'a>> {
     hunks
 }
 
+/// Apply the saved index delta with intact, unambiguous three-line context.
+/// Unlike a three-way merge, an already-applied hunk or changed context fails.
+/// Ambiguous placement and binary changes are deliberately refused before the
+/// stash transaction can publish anything.
+pub(crate) fn apply_index_patch(base: &[u8], saved: &[u8], current: &[u8]) -> Option<Vec<u8>> {
+    if current == base {
+        return Some(saved.to_vec());
+    }
+    if saved == base {
+        return Some(current.to_vec());
+    }
+    if is_binary(base) || is_binary(saved) {
+        return None;
+    }
+    let a = split_lines(base);
+    let b = split_lines(saved);
+    let c = split_lines(current);
+    let hunks = diff_hunks(&a, &b);
+    let mut out = Vec::new();
+    let mut cursor = 0;
+    let mut i = 0;
+    while i < hunks.len() {
+        let start = i;
+        while i + 1 < hunks.len() && hunks[i + 1].a_start <= hunks[i].a_end + 6 {
+            i += 1;
+        }
+        let from = hunks[start].a_start.saturating_sub(3);
+        let to = (hunks[i].a_end + 3).min(a.len());
+        let old = &a[from..to];
+        if old.is_empty() || old.len() > c.len() {
+            return None;
+        }
+        let mut positions = (cursor..=c.len() - old.len()).filter(|&pos| {
+            (from != 0 || pos == 0) && (to != a.len() || pos + old.len() == c.len()) && c[pos..pos + old.len()] == *old
+        });
+        let pos = positions.next()?;
+        if positions.next().is_some() {
+            return None;
+        }
+        for line in &c[cursor..pos] {
+            out.extend_from_slice(line);
+        }
+        let mut source = from;
+        for hunk in &hunks[start..=i] {
+            for line in &a[source..hunk.a_start] {
+                out.extend_from_slice(line);
+            }
+            for line in &hunk.b_lines {
+                out.extend_from_slice(line);
+            }
+            source = hunk.a_end;
+        }
+        for line in &a[source..to] {
+            out.extend_from_slice(line);
+        }
+        cursor = pos + old.len();
+        i += 1;
+    }
+    for line in &c[cursor..] {
+        out.extend_from_slice(line);
+    }
+    Some(out)
+}
+
 /// Clean 3-way line-level merge (succeeds iff hunks are non-overlapping or identical).
 fn merge_blobs_3way(base: &[u8], ours: &[u8], theirs: &[u8]) -> BlobMerge {
     if ours == theirs {
@@ -3262,6 +3337,25 @@ pub fn describe_commit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn index_patch_preserves_new_head_and_refuses_uncertain_context() {
+        let base = (0..40).map(|i| format!("line {i}\n")).collect::<String>();
+        let saved = base.replace("line 8\n", "saved\n").replace("line 24\n", "second\n");
+        let current = format!("prefix\n{}", base.replace("line 36\n", "upstream\n"));
+        let expected = format!("prefix\n{}", saved.replace("line 36\n", "upstream\n"));
+        assert_eq!(
+            apply_index_patch(base.as_bytes(), saved.as_bytes(), current.as_bytes()),
+            Some(expected.into_bytes())
+        );
+        assert!(apply_index_patch(base.as_bytes(), saved.as_bytes(), saved.as_bytes()).is_none());
+        let changed_context = current.replace("line 10\n", "local context\n");
+        assert!(apply_index_patch(base.as_bytes(), saved.as_bytes(), changed_context.as_bytes()).is_none());
+        let repeated = format!("{current}{current}");
+        assert!(apply_index_patch(base.as_bytes(), saved.as_bytes(), repeated.as_bytes()).is_none());
+        assert!(apply_index_patch(b"a\0b", b"a\0saved", b"a\0local").is_none());
+        assert_eq!(apply_index_patch(b"a\nb", b"a\nnew", b"a\nb"), Some(b"a\nnew".to_vec()));
+    }
 
     #[test]
     fn clean_non_overlapping_3way_merge_and_conflict_detection() {

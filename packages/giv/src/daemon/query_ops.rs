@@ -381,7 +381,9 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
         None => (ws_root, false),
     };
 
-    if staged_only && base_tree == ws_root && staged_map.is_empty() {
+    let conflicts = ws.list_conflicts();
+    let conflict_paths: HashMap<_, _> = conflicts.iter().map(|c| (c.path.as_str(), c)).collect();
+    if staged_only && base_tree == ws_root && staged_map.is_empty() && conflicts.is_empty() {
         return Ok(json!({ "changed": false, "entries": [], "text": "" }));
     }
 
@@ -401,7 +403,10 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
     if staged_only {
         // Diff `base_tree` (rev_a or HEAD) against content-addressed staged index snapshots.
         for (path, se) in &staged_map {
-            let base_e = shared.store.lookup_path(&base_tree, path.as_bytes())?;
+            let base_e = shared
+                .store
+                .lookup_path(&base_tree, path.as_bytes())?
+                .filter(|e| !e.kind.is_dir());
             match se {
                 crate::workspace::StagedEntry::Intent { .. } | crate::workspace::StagedEntry::Delete => {
                     if let Some(be) = base_e {
@@ -445,16 +450,21 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
                 continue;
             }
             let pb = st.path.as_bytes();
-            let (idx_oid, idx_mode) = match staged_map.get(&st.path) {
-                Some(crate::workspace::StagedEntry::Delete) => continue,
-                Some(crate::workspace::StagedEntry::Intent { .. }) => (None, None),
-                Some(se @ crate::workspace::StagedEntry::Set { oid, .. }) => {
-                    (Some(*oid), Some(se.kind().unwrap_or(EntryKind::File).git_mode()))
+            let conflict = conflict_paths.get(st.path.as_str());
+            let (idx_oid, idx_mode) = if let Some(c) = conflict {
+                (c.ours, c.ours.map(|_| c.modes[1].unwrap_or(0o100644)))
+            } else {
+                match staged_map.get(&st.path) {
+                    Some(crate::workspace::StagedEntry::Delete) => continue,
+                    Some(crate::workspace::StagedEntry::Intent { .. }) => (None, None),
+                    Some(se @ crate::workspace::StagedEntry::Set { oid, .. }) => {
+                        (Some(*oid), Some(se.kind().unwrap_or(EntryKind::File).git_mode()))
+                    }
+                    None => match shared.store.lookup_path(&ws_root, pb)? {
+                        Some(be) => (Some(be.oid), Some(be.kind.git_mode())),
+                        None => continue,
+                    },
                 }
-                None => match shared.store.lookup_path(&ws_root, pb)? {
-                    Some(be) => (Some(be.oid), Some(be.kind.git_mode())),
-                    None => continue,
-                },
             };
             if wt_ch == 'D' {
                 entries_map.insert(st.path, ("D".into(), idx_oid, idx_mode, None, None));
@@ -474,7 +484,12 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
             entries_map.insert(
                 st.path,
                 (
-                    if idx_oid.is_none() { "A" } else { "M" }.into(),
+                    if idx_oid.is_none() && conflict.is_none() {
+                        "A"
+                    } else {
+                        "M"
+                    }
+                    .into(),
                     idx_oid,
                     idx_mode,
                     Some(kind.git_mode()),
@@ -491,7 +506,7 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
             }
             let is_untracked = st.index_status == Some('?') && st.worktree_status == Some('?');
             let pb = st.path.as_bytes();
-            let base_e = shared.store.lookup_path(&base_tree, pb)?;
+            let base_e = shared.store.lookup_path(&base_tree, pb)?.filter(|e| !e.kind.is_dir());
             if is_untracked && !rev_a_is_snap && base_e.is_none() {
                 continue;
             }
@@ -547,20 +562,35 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
                 }
             }
         }
+        let new_oid = if staged_only && new_mode.is_some() {
+            match staged_map.get(&path) {
+                Some(crate::workspace::StagedEntry::Set { oid, .. }) => Some(*oid),
+                _ => shared
+                    .store
+                    .lookup_path(&ws_root, path.as_bytes())?
+                    .map(|entry| entry.oid),
+            }
+        } else {
+            None
+        };
         diff_entries.push(merge::TreeDiffEntry {
             path: path.clone(),
             status,
             old_oid,
-            new_oid: None,
+            new_oid,
             old_mode,
             new_mode,
         });
         override_new.insert(path, new_bytes);
     }
 
-    if filter.contains('U') {
-        for conflict in ws.list_conflicts().into_iter().filter(|c| matches_path(&c.path)) {
-            diff_entries.retain(|e| e.path != conflict.path);
+    // Conflicts live outside the stage-zero map. They are index changes even
+    // without an explicit U filter, and must replace any ordinary path delta.
+    if staged_only || rev_a.is_none() {
+        for conflict in conflicts.into_iter().filter(|c| matches_path(&c.path)) {
+            if staged_only {
+                diff_entries.retain(|e| e.path != conflict.path);
+            }
             diff_entries.push(merge::TreeDiffEntry {
                 path: conflict.path,
                 status: "U".into(),
@@ -571,6 +601,11 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
             });
         }
     }
+    diff_entries.sort_by(|a, b| {
+        a.path
+            .cmp(&b.path)
+            .then_with(|| (a.status != "U").cmp(&(b.status != "U")))
+    });
     git_diff_response(
         &shared.store,
         diff_entries,
@@ -606,7 +641,11 @@ fn format_diff_shortstat(rows: &[(String, usize, usize)]) -> String {
     format_diff_summary_line(rows.len(), tot_ins, tot_del)
 }
 
-fn format_diff_stat(rows: &[(String, usize, usize)], binaries: &HashMap<String, (usize, usize)>) -> String {
+fn format_diff_stat(
+    rows: &[(String, usize, usize)],
+    binaries: &HashMap<String, (usize, usize)>,
+    unmerged: &HashSet<usize>,
+) -> String {
     if rows.is_empty() {
         return String::new();
     }
@@ -618,7 +657,11 @@ fn format_diff_stat(rows: &[(String, usize, usize)], binaries: &HashMap<String, 
     let mut out = String::new();
     let mut tot_ins = 0usize;
     let mut tot_del = 0usize;
-    for (path, ins, del) in rows {
+    for (row, (path, ins, del)) in rows.iter().enumerate() {
+        if unmerged.contains(&row) {
+            out.push_str(&format!(" {path:<max_path$} | Unmerged\n"));
+            continue;
+        }
         if let Some((before, after)) = binaries.get(path) {
             out.push_str(&format!(" {path:<max_path$} | Bin {before} -> {after} bytes\n"));
             continue;
@@ -654,7 +697,11 @@ fn format_diff_stat(rows: &[(String, usize, usize)], binaries: &HashMap<String, 
             out.push_str(&format!(" {path:<max_path$} | {chg:>count_w$} {bar}\n"));
         }
     }
-    out.push_str(&format_diff_summary_line(rows.len(), tot_ins, tot_del));
+    if rows.len() == unmerged.len() {
+        out.push_str(" 0 files changed\n");
+    } else {
+        out.push_str(&format_diff_summary_line(rows.len() - unmerged.len(), tot_ins, tot_del));
+    }
     out
 }
 
@@ -703,6 +750,13 @@ fn git_diff_response(
     renames: bool,
     context: usize,
 ) -> io::Result<Value> {
+    for entry in &mut entries {
+        if entry.status == "M"
+            && matches!((entry.old_mode, entry.new_mode), (Some(a), Some(b)) if a & 0o170000 != b & 0o170000)
+        {
+            entry.status = "T".into();
+        }
+    }
     let moves = if renames && mode != "check" {
         pair_renames(store, &mut entries)?
     } else {
@@ -726,10 +780,30 @@ fn render_diff(
     let mut items = Vec::with_capacity(entries.len());
     let mut stat_rows: Vec<(String, usize, usize)> = Vec::new();
     let mut binaries = HashMap::new();
+    let mut unmerged = HashSet::new();
 
     for e in entries {
         let rename = moves.get(&e.path);
         items.push(json!({ "status": e.status, "path": e.path,"old_path":rename.map(|r|&r.old_path) }));
+        if e.status == "U" {
+            match mode {
+                "summary" | "check" => continue,
+                "stat" | "shortstat" => {
+                    unmerged.insert(stat_rows.len());
+                    stat_rows.push((e.path.clone(), 0, 0));
+                    continue;
+                }
+                "numstat" => {
+                    text.push_str(&format!("0\t0\t{}\n", e.path));
+                    continue;
+                }
+                "raw" | "raw_z" | "name_only" | "name_status" => {}
+                _ => {
+                    text.push_str(&format!("* Unmerged path {}\n", e.path));
+                    continue;
+                }
+            }
+        }
         match mode {
             "raw" | "raw_z" => {
                 let (sep, end) = if mode == "raw_z" { ('\0', '\0') } else { ('\t', '\n') };
@@ -844,9 +918,17 @@ fn render_diff(
         }
     }
     if mode == "stat" {
-        text = format_diff_stat(&stat_rows, &binaries);
+        text = format_diff_stat(&stat_rows, &binaries, &unmerged);
     } else if mode == "shortstat" {
+        stat_rows = stat_rows
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, row)| (!unmerged.contains(&i)).then_some(row))
+            .collect();
         text = format_diff_shortstat(&stat_rows);
+        if stat_rows.is_empty() && !unmerged.is_empty() {
+            text = " 0 files changed\n".into();
+        }
     }
 
     Ok(json!({
@@ -1277,11 +1359,71 @@ pub(crate) fn op_show_path(shared: &Shared, req: &Value) -> io::Result<Value> {
     }))
 }
 
+// Index object names must never fall back to HEAD. A conflict has stages
+// 1..3 but no stage zero; an intent-to-add names the empty blob.
+fn index_object_oid(shared: &Shared, ws: &crate::workspace::Workspace, spec: &str) -> io::Result<Oid> {
+    let tail = spec.strip_prefix(':').ok_or_else(|| bad("invalid index object"))?;
+    let (stage, path) = match tail.split_once(':') {
+        Some((s @ ("0" | "1" | "2" | "3"), path)) => (s.as_bytes()[0] - b'0', path),
+        _ => (0, tail),
+    };
+    let missing = || io::Error::new(io::ErrorKind::NotFound, format!("index entry not found: {spec}"));
+    if let Some(c) = ws.list_conflicts().into_iter().find(|c| c.path == path) {
+        return match stage {
+            1 => c.base,
+            2 => c.ours,
+            3 => c.theirs,
+            _ => None,
+        }
+        .ok_or_else(missing);
+    }
+    if stage != 0 || path.is_empty() || path.ends_with('/') {
+        return Err(missing());
+    }
+    let staged = ws.staged.read().unwrap();
+    if let Some(entry) = staged.get(path) {
+        return match entry {
+            crate::workspace::StagedEntry::Set { oid, .. } => Ok(*oid),
+            crate::workspace::StagedEntry::Intent { .. } => Ok(Oid::hash_git_object(ObjKind::Blob, b"")),
+            crate::workspace::StagedEntry::Delete => Err(missing()),
+        };
+    }
+    if path.match_indices('/').any(|(end, _)| {
+        matches!(
+            staged.get(&path[..end]),
+            Some(crate::workspace::StagedEntry::Set { .. } | crate::workspace::StagedEntry::Intent { .. })
+        )
+    }) {
+        return Err(missing());
+    }
+    let root = ws.view.read().unwrap().root;
+    shared
+        .store
+        .lookup_path(&root, path.as_bytes())?
+        .filter(|entry| !entry.kind.is_dir())
+        .map(|entry| entry.oid)
+        .ok_or_else(missing)
+}
+
 pub(crate) fn op_cat_file(shared: &Shared, req: &Value) -> io::Result<Value> {
     let ws_name = opt_str(req, "workspace");
     let spec = req_str(req, "spec")?;
     let include_data = flag(req, "data");
-    let oid = if let Some((rev, path)) = spec.split_once(':') {
+    let index_ws = if spec.starts_with(':') {
+        Some(find_ws(
+            shared,
+            ws_name.ok_or_else(|| bad("index object requires a workspace"))?,
+        )?)
+    } else {
+        None
+    };
+    // Hold the index stable through the read, and prevent GC from collecting
+    // a staged blob. Follow the mutation lock order: workspace, then GC gate.
+    let _commit_guard = index_ws.as_ref().map(|ws| ws.commit_lock.lock().unwrap());
+    let _tx = index_ws.as_ref().map(|_| shared.store.begin_write_tx());
+    let oid = if let Some(ws) = &index_ws {
+        index_object_oid(shared, ws, spec)?
+    } else if let Some((rev, path)) = spec.split_once(':') {
         let base = resolve_rev_spec(shared, ws_name, if rev.is_empty() { "HEAD" } else { rev })?;
         let tree = if shared.store.object_header(&base)?.0 == ObjKind::Tree {
             base
@@ -1301,6 +1443,10 @@ pub(crate) fn op_cat_file(shared: &Shared, req: &Value) -> io::Result<Value> {
     } else {
         resolve_rev_spec(shared, ws_name, spec)?
     };
+    if oid == Oid::hash_git_object(ObjKind::Blob, b"") {
+        return Ok(json!({ "oid": oid, "kind": "blob", "size": 0,
+                          "data_hex": include_data.then_some("") }));
+    }
     let (kind, size) = shared.store.object_header(&oid)?;
     let data_hex = if include_data {
         let (_, raw) = shared.store.read_raw(&oid)?;
@@ -1532,12 +1678,13 @@ mod tests {
         let out = format_diff_stat(
             &[("a.rs".into(), 3, 1), ("src/longer_file.rs".into(), 2, 0)],
             &HashMap::new(),
+            &HashSet::new(),
         );
         assert!(out.contains(" a.rs               | 4 +++-\n"), "{out}");
         assert!(out.contains(" src/longer_file.rs | 2 ++\n"), "{out}");
         assert!(out.contains(" 2 files changed, 5 insertions(+), 1 deletion(-)\n"), "{out}");
 
-        let large = format_diff_stat(&[("big.rs".into(), 400, 100)], &HashMap::new());
+        let large = format_diff_stat(&[("big.rs".into(), 400, 100)], &HashMap::new(), &HashSet::new());
         assert!(large.contains(" big.rs | 500 "), "{large}");
         assert!(large.contains('+'));
         assert!(large.contains('-'));

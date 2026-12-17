@@ -570,7 +570,7 @@ def exercise(root, mount, control, shim, seed):
         blocked.chmod(0o555)
         try:
             rejected(w, shim, "clean", "-fd")
-            assert not (w / "before").exists()
+            assert (w / "before").read_text() == "removed first"
             assert (blocked / "file").read_text() == "keep"
             assert b"denied/file" in git(w, "status", "--porcelain", "-uall")
         finally:

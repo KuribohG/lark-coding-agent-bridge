@@ -44,7 +44,7 @@ def competing_writer(root, repo):
 
 
 @contextmanager
-def mounted(root):
+def mounted(root, env=None):
     mount, ctl = root / "mount", root / "ctl"
     # SIGXFSZ would terminate the child instead of returning EFBIG on a
     # short append. Inherit the ignored disposition for this child only.
@@ -65,6 +65,7 @@ def mounted(root):
                 mount,
             ],
             restore_signals=False,
+            env=env,
         )
     finally:
         signal.signal(signal.SIGXFSZ, previous)

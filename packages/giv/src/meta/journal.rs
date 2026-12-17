@@ -2,7 +2,6 @@
 //! A read-only peer may observe any prefix of the writer's append.
 
 use super::{apply_event, unique_suffix, MetaEvent, OpRecord, Receipt, State};
-use crate::store::sync_dir;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, Write};
@@ -47,6 +46,11 @@ impl Cursor {
             .append(true)
             .open(path)?;
         let current = self.check(path, &file)?;
+        if self.ino == 0 {
+            if let Some(parent) = path.parent() {
+                crate::transaction::sync_dir(parent)?;
+            }
+        }
         append_with_rollback(&mut file, current.offset, |f| {
             f.write_all(bytes)?;
             f.sync_data()
@@ -102,7 +106,7 @@ impl Cursor {
             crate::sys::atomic_replace(&temp, path)?;
             *self = next;
             if let Some(dir) = path.parent() {
-                sync_dir(dir);
+                crate::transaction::sync_dir(dir)?;
             }
             Ok(())
         };

@@ -78,9 +78,10 @@ impl<'a> Preflight<'a> {
             for op in &overlay.files {
                 plan.sync_whites |= matches!(op, OverlayOp::Delete { .. });
                 let path = match op {
-                    OverlayOp::Write { path, .. } | OverlayOp::Delete { path } | OverlayOp::RevertToLower { path } => {
-                        path
-                    }
+                    OverlayOp::Write { path, .. }
+                    | OverlayOp::Delete { path }
+                    | OverlayOp::RevertToLower { path }
+                    | OverlayOp::PruneEmptyDir { path } => path,
                 };
                 plan.include_parents(path);
             }
@@ -98,7 +99,16 @@ impl<'a> Preflight<'a> {
 // Plan rmdir before publishing or unlinking anything. A parent can only
 // disappear if every direct child is also being removed. Reverse byte order
 // visits children before parents, including newly emptied ancestors.
-fn plan_prunes(view: &View, dropped: &[(Vec<u8>, bool)], mut candidates: BTreeMap<Vec<u8>, usize>) -> Vec<Vec<u8>> {
+fn plan_prunes(view: &View, dropped: &[(Vec<u8>, bool)], candidates: BTreeMap<Vec<u8>, usize>) -> Vec<Vec<u8>> {
+    plan_prunes_if(view, dropped, candidates, |_| true)
+}
+
+pub(super) fn plan_prunes_if(
+    view: &View,
+    dropped: &[(Vec<u8>, bool)],
+    mut candidates: BTreeMap<Vec<u8>, usize>,
+    allowed: impl Fn(&[u8]) -> bool,
+) -> Vec<Vec<u8>> {
     fn removing(counts: &mut BTreeMap<Vec<u8>, usize>, path: &[u8]) {
         let parent = split(path).0;
         if !parent.is_empty() {
@@ -110,7 +120,7 @@ fn plan_prunes(view: &View, dropped: &[(Vec<u8>, bool)], mut candidates: BTreeMa
     }
     let mut prunes = Vec::new();
     while let Some((dir, removed)) = candidates.pop_last() {
-        if view.upper_child_count(&dir) == removed {
+        if allowed(&dir) && view.upper_child_count(&dir) == removed {
             removing(&mut candidates, &dir);
             prunes.push(dir);
         }
@@ -161,7 +171,9 @@ impl FilePlan {
             self.preserved = index.install(shared, ws, view, keep_edits)?;
         }
         for (path, still) in &self.dropped {
-            crate::longpath::unlink(&ws.upper_dir, ws.upper_fd().raw(), path)?;
+            ws.remove_upper_recorded(path, || {
+                crate::longpath::unlink(&ws.upper_dir, ws.upper_fd().raw(), path)
+            })?;
             view.remove_upper(path);
             ws.nodes.lock().unwrap().unlink_alias(path);
             touched_files.push(natural(path));

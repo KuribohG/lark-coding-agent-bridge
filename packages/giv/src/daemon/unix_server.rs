@@ -393,6 +393,8 @@ pub(crate) fn lock_state(state: &Path) -> io::Result<fs::File> {
 }
 
 pub(crate) const SCRATCH_ROOT: &str = ".giv-scratch-v1";
+const SCRATCH_MARKER: &str = ".giv-scratch";
+const SCRATCH_VERSION: &[u8] = b"v1\n";
 
 // Only for private scratch and retired workspaces. A copied read-only
 // directory must not prevent the next daemon from opening unrelated workspaces.
@@ -418,17 +420,65 @@ pub(crate) fn remove_disposable(dir: &Path) -> io::Result<()> {
     fs::remove_dir_all(dir)
 }
 
-fn prepare_scratch(state: &Path) -> io::Result<()> {
+fn sync_scratch_path(path: &Path, is_dir: bool) -> io::Result<()> {
+    if is_dir {
+        crate::transaction::sync_dir(path)
+    } else {
+        fs::File::open(path)?.sync_all()
+    }
+}
+
+fn unrecognized_scratch(scratch: &Path) -> io::Error {
+    bad(format!("unrecognized scratch directory {}", scratch.display()))
+}
+
+fn create_scratch(state: &Path, scratch: &Path, sync: &mut dyn FnMut(&Path, bool) -> io::Result<()>) -> io::Result<()> {
+    let temporary = state.join(format!(".giv-scratch-init-{}", crate::meta::unique_suffix()));
+    fs::create_dir(&temporary)?;
+    let outcome = (|| -> io::Result<()> {
+        let marker = temporary.join(SCRATCH_MARKER);
+        {
+            let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&marker)?;
+            file.write_all(SCRATCH_VERSION)?;
+        }
+        sync(&marker, false)?;
+        sync(&temporary, true)?;
+        fs::rename(&temporary, scratch)?;
+        sync(state, true)
+    })();
+    if outcome.is_err() && temporary.symlink_metadata().is_ok() {
+        // Only discard our exact unpublished staging directory. If the
+        // rename happened before the parent sync failed, keep the complete
+        // final directory for the next startup to validate and sync.
+        let _ = fs::remove_file(temporary.join(SCRATCH_MARKER));
+        let _ = fs::remove_dir(&temporary);
+    }
+    outcome
+}
+
+fn prepare_scratch_with(state: &Path, sync: &mut dyn FnMut(&Path, bool) -> io::Result<()>) -> io::Result<()> {
     // Old versions mixed scratch and persistent workspaces in state/ws.
     // Only reclaim the private scratch namespace created by this version.
     let scratch = state.join(SCRATCH_ROOT);
-    let marker = scratch.join(".giv-scratch");
-    match fs::create_dir(&scratch) {
-        Ok(()) => fs::write(&marker, b"v1\n")?,
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            if !scratch.symlink_metadata()?.is_dir() || fs::read(&marker)? != b"v1\n" {
-                return Err(bad(format!("unrecognized scratch directory {}", scratch.display())));
+    let marker = scratch.join(SCRATCH_MARKER);
+    match scratch.symlink_metadata() {
+        Ok(meta) => {
+            if !meta.file_type().is_dir() {
+                return Err(unrecognized_scratch(&scratch));
             }
+            let marker_meta = match marker.symlink_metadata() {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(unrecognized_scratch(&scratch)),
+                Err(error) => return Err(error),
+            };
+            if !marker_meta.file_type().is_file() || fs::read(&marker)? != SCRATCH_VERSION {
+                return Err(unrecognized_scratch(&scratch));
+            }
+            // Startup may be the first observer after a power cut. Confirm
+            // the complete marker path before exposing scratch workspaces.
+            sync(&marker, false)?;
+            sync(&scratch, true)?;
+            sync(state, true)?;
             for item in fs::read_dir(&scratch)? {
                 let item = item?;
                 if item.file_type()?.is_dir() {
@@ -436,9 +486,15 @@ fn prepare_scratch(state: &Path) -> io::Result<()> {
                 }
             }
         }
-        Err(e) => return Err(e),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => create_scratch(state, &scratch, sync)?,
+        Err(error) => return Err(error),
     }
     Ok(())
+}
+
+fn prepare_scratch(state: &Path) -> io::Result<()> {
+    let mut sync = sync_scratch_path;
+    prepare_scratch_with(state, &mut sync)
 }
 
 pub(crate) fn validate_ws_name(name: &str) -> io::Result<()> {
@@ -483,7 +539,7 @@ pub fn run_daemon(
 ) -> io::Result<()> {
     let _lock = lock_start(&control)?;
     let repo_dir = fs::canonicalize(&repo_dir)?;
-    make_dir(&state_dir, true)?;
+    crate::transaction::ensure_dir(&state_dir)?;
     let state_dir = fs::canonicalize(&state_dir)?;
     let _state_lock = lock_state(&state_dir)?;
     let mountpoint = canonicalize_mountpoint(&mountpoint)?;
@@ -843,7 +899,7 @@ fn accept_loop(
 
 fn open_all_workspaces(shared: &Arc<Shared>) -> io::Result<()> {
     let ws_root = shared.state.join("ws");
-    make_dir(&ws_root, true)?;
+    crate::transaction::ensure_dir(&ws_root)?;
     let mut dirs = Vec::new();
     for e in fs::read_dir(&ws_root)? {
         let e = e?;
@@ -894,6 +950,10 @@ fn open_all_workspaces(shared: &Arc<Shared>) -> io::Result<()> {
     })?;
     for (ws, intent) in pending.into_inner().unwrap() {
         setbase::recover_base(shared, &ws, intent)?;
+    }
+    for ws in shared.table.read().unwrap().by_slot.values() {
+        ws.sync_state()?;
+        ws.cleanup_state_temps()?;
     }
     log::info!("reopened {count} workspaces in {:.1} ms", ms(started));
     Ok(())
@@ -1026,7 +1086,13 @@ fn serve_conn(
                             }
                             v
                         }
-                        Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                        Err(e) => {
+                            let mut response = json!({ "ok": false, "error": e.to_string() });
+                            if super::is_reference_error(&e) {
+                                response["error_code"] = json!("invalid_reference");
+                            }
+                            response
+                        }
                     }
                 }
             }
@@ -1193,6 +1259,7 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
             | "git_clean"
             | "ws_resolve"
             | "ws_stash_push"
+            | "git_stash_push"
             | "ws_stash_apply"
             | "ws_stash_drop"
             | "ws_rewind"
@@ -1223,8 +1290,11 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
     // then stash, or ref then workspace. Take this before any per-workspace locks.
     let publishes = writes_repo || matches!(op, "ws_create" | "ws_clone" | "ws_remove" | "ws_sync" | "snap_mount");
     let publication =
-        (publishes && !matches!(op, "compact" | "ref_rename")).then(|| shared.publication.read().unwrap());
-    if publication.as_ref().is_some_and(|guard| guard.rename_pending) {
+        (publishes && !matches!(op, "compact" | "ref_rename" | "ref_del")).then(|| shared.publication.read().unwrap());
+    let deletion = (op == "ref_del").then(|| shared.publication.write().unwrap());
+    if publication.as_ref().is_some_and(|guard| guard.rename_pending)
+        || deletion.as_ref().is_some_and(|guard| guard.rename_pending)
+    {
         return Err(io::Error::other(
             "branch rename incomplete; restart givd before writing",
         ));
@@ -1251,7 +1321,7 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
         "ws_revert" => ws_ops::op_ws_revert(shared, req),
         "ws_clean" | "git_clean" => ws_ops::op_ws_clean(shared, req),
         "ws_resolve" => ws_ops::op_ws_resolve(shared, req),
-        "ws_stash_push" => ws_ops::op_ws_stash_push(shared, req),
+        "ws_stash_push" | "git_stash_push" => ws_ops::op_ws_stash_push(shared, req),
         "ws_stash_list" => ws_ops::op_ws_stash_list(shared, req),
         "ws_stash_apply" => ws_ops::op_ws_stash_apply(shared, req),
         "ws_stash_drop" => ws_ops::op_ws_stash_drop(shared, req),
@@ -1533,4 +1603,172 @@ pub fn hex_encode(bytes: &[u8]) -> String {
         s.push(HEX[(b & 0x0f) as usize] as char);
     }
     s
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    struct StateDir(PathBuf);
+
+    impl StateDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("giv-scratch-{label}-{}", crate::meta::unique_suffix()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for StateDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn injected() -> io::Result<()> {
+        Err(io::Error::other("injected sync failure"))
+    }
+
+    #[test]
+    fn scratch_creation_publishes_only_after_file_and_directory_sync() {
+        let state = StateDir::new("create");
+        let scratch = state.path().join(SCRATCH_ROOT);
+        let marker = scratch.join(SCRATCH_MARKER);
+        let first = {
+            let mut calls = Vec::new();
+            let mut sync = |path: &Path, is_dir: bool| {
+                calls.push((path.to_path_buf(), is_dir));
+                sync_scratch_path(path, is_dir)
+            };
+            prepare_scratch_with(state.path(), &mut sync).unwrap();
+            calls
+        };
+
+        assert_eq!(fs::read(&marker).unwrap(), SCRATCH_VERSION);
+        assert_eq!(first.len(), 3);
+        assert!(!first[0].1 && first[0].0.ends_with(SCRATCH_MARKER));
+        assert!(first[1].1 && first[1].0.starts_with(state.path()));
+        assert_eq!(first[2], (state.path().to_path_buf(), true));
+        assert_eq!(fs::read_dir(state.path()).unwrap().count(), 1);
+
+        let second = {
+            let mut calls = Vec::new();
+            let mut sync = |path: &Path, is_dir: bool| {
+                calls.push((path.to_path_buf(), is_dir));
+                sync_scratch_path(path, is_dir)
+            };
+            prepare_scratch_with(state.path(), &mut sync).unwrap();
+            calls
+        };
+        assert_eq!(
+            second,
+            vec![(marker, false), (scratch, true), (state.path().to_path_buf(), true)]
+        );
+    }
+
+    #[test]
+    fn failed_initial_sync_never_publishes_a_partial_scratch() {
+        for fail_marker in [true, false] {
+            let state = StateDir::new(if fail_marker { "fail-marker" } else { "fail-dir" });
+            let scratch = state.path().join(SCRATCH_ROOT);
+            let mut sync = |path: &Path, is_dir: bool| {
+                let failed = if fail_marker {
+                    !is_dir && path.ends_with(SCRATCH_MARKER)
+                } else {
+                    is_dir && path != state.path()
+                };
+                if failed {
+                    injected()
+                } else {
+                    sync_scratch_path(path, is_dir)
+                }
+            };
+
+            assert!(prepare_scratch_with(state.path(), &mut sync).is_err());
+            assert!(!scratch.exists());
+            assert_eq!(fs::read_dir(state.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn parent_sync_failure_keeps_the_complete_scratch_for_restart() {
+        let state = StateDir::new("parent");
+        let scratch = state.path().join(SCRATCH_ROOT);
+        let marker = scratch.join(SCRATCH_MARKER);
+        let mut failed = false;
+        let mut sync = |path: &Path, is_dir: bool| {
+            if is_dir && path == state.path() && scratch.exists() {
+                failed = true;
+                injected()
+            } else {
+                sync_scratch_path(path, is_dir)
+            }
+        };
+
+        assert!(prepare_scratch_with(state.path(), &mut sync).is_err());
+        assert!(failed);
+        assert_eq!(fs::read(&marker).unwrap(), SCRATCH_VERSION);
+
+        prepare_scratch(state.path()).unwrap();
+        assert_eq!(fs::read(&marker).unwrap(), SCRATCH_VERSION);
+    }
+
+    #[test]
+    fn existing_scratch_must_sync_before_cleanup_or_service() {
+        for target in ["marker", "scratch", "state"] {
+            let state = StateDir::new(target);
+            let scratch = state.path().join(SCRATCH_ROOT);
+            let marker = scratch.join(SCRATCH_MARKER);
+            prepare_scratch(state.path()).unwrap();
+            let stale = scratch.join(".removed-stale");
+            fs::create_dir(&stale).unwrap();
+            fs::write(stale.join("payload"), b"stale").unwrap();
+            let mut sync = |path: &Path, is_dir: bool| {
+                let selected = match target {
+                    "marker" => path == marker,
+                    "scratch" => path == scratch,
+                    "state" => path == state.path(),
+                    _ => unreachable!(),
+                };
+                if selected {
+                    injected()
+                } else {
+                    sync_scratch_path(path, is_dir)
+                }
+            };
+
+            assert!(prepare_scratch_with(state.path(), &mut sync).is_err());
+            assert_eq!(fs::read(&marker).unwrap(), SCRATCH_VERSION);
+            assert_eq!(fs::read(stale.join("payload")).unwrap(), b"stale");
+
+            prepare_scratch(state.path()).unwrap();
+            assert!(!stale.exists());
+        }
+    }
+
+    #[test]
+    fn unknown_scratch_marker_is_rejected_without_changes() {
+        for contents in [None, Some(&b""[..]), Some(&b"user-data\n"[..])] {
+            let state = StateDir::new("unknown");
+            let scratch = state.path().join(SCRATCH_ROOT);
+            let marker = scratch.join(SCRATCH_MARKER);
+            let sentinel = scratch.join("keep");
+            fs::create_dir(&scratch).unwrap();
+            fs::write(&sentinel, b"do not remove").unwrap();
+            if let Some(contents) = contents {
+                fs::write(&marker, contents).unwrap();
+            }
+            let marker_before = fs::read(&marker).ok();
+
+            let error = prepare_scratch(state.path()).unwrap_err();
+            assert!(error.to_string().contains("unrecognized scratch directory"));
+            assert_eq!(fs::read(&sentinel).unwrap(), b"do not remove");
+            assert_eq!(fs::read(&marker).ok(), marker_before);
+        }
+    }
 }

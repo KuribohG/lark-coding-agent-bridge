@@ -3,15 +3,20 @@
 import json
 import os
 from pathlib import Path
+import signal
 import tempfile
 
 from overlay_checks import compact, interrupt
 from transactions import GIV, Repo, mounted, run
 
 
-def fail_sync(repo, path, syscall):
+def fail_sync(repo, path, syscall, fault="EIO"):
     # Limit the fault to this child and this one backing path. A daemon
     # that misses the fault must not stay mounted after the test times out.
+    if fault not in ("EIO", "SIGKILL"):
+        raise ValueError(fault)
+    target = path.resolve()
+    injection = "error=EIO" if fault == "EIO" else "signal=SIGKILL"
     try:
         result = run(
             repo.root,
@@ -19,12 +24,13 @@ def fail_sync(repo, path, syscall):
             "--kill-on-exit",
             "-f",
             "-qq",
+            "-yy",
             "-P",
-            path.resolve(),
+            target,
             "-e",
             "trace=" + syscall,
             "-e",
-            f"inject={syscall}:error=EIO:when=1",
+            f"inject={syscall}:{injection}:when=1",
             GIV,
             "daemon",
             "--repo",
@@ -36,18 +42,36 @@ def fail_sync(repo, path, syscall):
             repo.mount,
             check=False,
         )
-        assert (
-            result.returncode
-            and b"EIO" in result.stderr
-            and b"INJECTED" in result.stderr
-        ), result
+        print(
+            f"fault={fault} syscall={syscall} target={target} exit={result.returncode}\n"
+            + result.stderr.decode(errors="replace"),
+            flush=True,
+        )
+        calls = [
+            line
+            for line in result.stderr.splitlines()
+            if (syscall + "(").encode() in line
+            and ("<" + str(target) + ">").encode() in line
+        ]
+        if fault == "EIO":
+            assert result.returncode and any(
+                b"EIO" in line and b"INJECTED" in line for line in calls
+            ), result
+        else:
+            # strace cannot print INJECTED when SIGKILL prevents syscall exit.
+            assert (
+                result.returncode == -signal.SIGKILL
+                and b"+++ killed by SIGKILL +++" in result.stderr
+                and any(line.endswith(b"= ?") for line in calls)
+            ), result
         assert not repo.mount.is_mount()
     finally:
         if repo.mount.is_mount():
             run(repo.root, "fusermount3", "-uz", repo.mount)
 
 
-def exercise(repo, action):
+def exercise(repo, action, *, repeats=1, kill=False):
+    assert repeats > 0
     with mounted(repo.root):
         w = repo.create("retry", "topic")
         state = repo.state / w.name
@@ -87,6 +111,8 @@ def exercise(repo, action):
             finally:
                 folder.chmod(0o755)
         interrupt(repo, w, "meta.json", *cmd)
+        published = repo.git(w, "rev-parse", "topic")
+        assert (published == head) == (action == "reset")
 
     pending = state / "pending.json"
     meta = state / "meta.json"
@@ -97,13 +123,22 @@ def exercise(repo, action):
     else:
         # A new scan cannot discover this unlink from the remaining files.
         assert not (backing / "tracked").exists()
+    hits = 0
     for path, syscall in faults:
-        compact(repo)
-        fail_sync(repo, path, syscall)
-        assert before == (pending.read_bytes(), meta.read_bytes())
+        for fault in ("EIO", "SIGKILL") if kill else ("EIO",):
+            for attempt in range(repeats):
+                print(
+                    f"recovery action={action} fault={fault} attempt={attempt + 1}/{repeats}",
+                    flush=True,
+                )
+                compact(repo)
+                fail_sync(repo, path, syscall, fault)
+                hits += 1
+                assert before == (pending.read_bytes(), meta.read_bytes())
     with mounted(repo.root):
         assert not pending.exists() and not (state / "prepared.json").exists()
         tip = repo.git(w, "rev-parse", "HEAD")
+        assert tip == published
         assert repo.git(w, "rev-parse", "topic") == tip
         if action == "reset":
             assert tip == head
@@ -120,9 +155,15 @@ def exercise(repo, action):
         (w / "resumed").write_text(action)
         repo.git(w, "add", "resumed")
         repo.git(w, "commit", "-m", "resumed")
+        resumed = repo.git(w, "rev-parse", "HEAD")
+        assert repo.git(w, "rev-parse", "HEAD^") == published
     with mounted(repo.root):
+        assert repo.git(w, "rev-parse", "HEAD") == resumed
+        assert repo.git(w, "rev-parse", "topic") == resumed
+        assert repo.git(w, "rev-parse", "HEAD^") == published
         assert repo.git(w, "show", "HEAD:resumed") == action.encode()
-    print(f"Recovery passed action={action} injected={len(faults)}", flush=True)
+    print(f"Recovery passed action={action} injected={hits}", flush=True)
+    return hits
 
 
 if __name__ == "__main__":

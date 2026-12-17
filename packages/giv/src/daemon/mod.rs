@@ -75,6 +75,26 @@ pub fn run_daemon(
     ))
 }
 
+// Preserve reference resolution failures across RPC without classifying error text.
+#[derive(Debug)]
+struct ReferenceError(String);
+
+impl std::fmt::Display for ReferenceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for ReferenceError {}
+
+pub(crate) fn reference_error(error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), ReferenceError(error.to_string()))
+}
+
+pub(crate) fn is_reference_error(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<ReferenceError>())
+}
+
 /// Sends one JSON request to a running `givd` over the platform control channel
 /// (Unix domain socket on Unix; token-authenticated loopback TCP descriptor file on Windows).
 pub fn rpc_call(control: &Path, req: &Value) -> io::Result<Value> {
@@ -108,7 +128,12 @@ pub fn rpc_call(control: &Path, req: &Value) -> io::Result<Value> {
     let val: Value = serde_json::from_str(&line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     if val.get("ok").and_then(Value::as_bool) != Some(true) {
         let msg = val.get("error").and_then(Value::as_str).unwrap_or("unknown givd error");
-        return Err(io::Error::other(msg.to_string()));
+        let error = io::Error::other(msg.to_string());
+        return Err(if val["error_code"] == "invalid_reference" {
+            reference_error(error)
+        } else {
+            error
+        });
     }
     Ok(val)
 }
