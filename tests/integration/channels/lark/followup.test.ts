@@ -25,6 +25,8 @@ vi.mock('@larksuite/channel', async (original) => ({
 import { startChannel } from '../../../../src/channels/lark';
 import { FixedExecutionController } from '../../../helpers/fixed-execution';
 
+// Run preparation includes the real debounce timer and profile I/O on the Windows runner.
+const runWait = { timeout: process.platform === 'win32' ? 10_000 : 2_500 };
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => {
   vi.restoreAllMocks();
@@ -39,7 +41,7 @@ describe.each(['codex', 'claude'] as const)('in-flight %s IM delivery', agentKin
     await h.message('additional context', { messageId: 'supplement' });
     expect(h.agent.options).toHaveLength(0);
     expect(h.channel.sent).toHaveLength(0);
-    await vi.waitFor(() => expect(h.agent.options).toHaveLength(1), { timeout: 2500 });
+    await vi.waitFor(() => expect(h.agent.options).toHaveLength(1), runWait);
     expect(h.agent.options[0]!.prompt).toContain('original task');
     expect(h.agent.options[0]!.prompt).toContain('additional context');
     expect(h.agent.supplements).toHaveLength(0);
@@ -52,7 +54,7 @@ describe.each(['codex', 'claude'] as const)('in-flight %s IM delivery', agentKin
     const prepare = vi.spyOn(h.agent, 'prepareRun').mockImplementationOnce(async opts => { await gate; return preparedRun({}, () => h.agent.run(opts)); });
     try {
       await h.message('original task', { messageId: 'original' });
-      await vi.waitFor(() => expect(prepare).toHaveBeenCalled(), { timeout: 2500 });
+      await vi.waitFor(() => expect(prepare).toHaveBeenCalled(), runWait);
       await h.message('queued context', { messageId: 'supplement' });
       expect(h.agent.options).toHaveLength(0);
       expect(h.channel.sent.at(-1)).toMatchObject({
@@ -60,10 +62,10 @@ describe.each(['codex', 'claude'] as const)('in-flight %s IM delivery', agentKin
         options: { replyTo: 'supplement', replyInThread: true },
       });
       release();
-      await vi.waitFor(() => expect(h.agent.options).toHaveLength(1), { timeout: 2500 });
+      await vi.waitFor(() => expect(h.agent.options).toHaveLength(1), runWait);
       expect(h.agent.options[0]!.prompt).not.toContain('queued context');
       h.agent.finish(0);
-      await vi.waitFor(() => expect(h.agent.options).toHaveLength(2), { timeout: 2500 });
+      await vi.waitFor(() => expect(h.agent.options).toHaveLength(2), runWait);
       expect(h.agent.options[1]!.prompt).toContain('queued context');
       expect(h.agent.supplements).toHaveLength(0);
       await h.message('/stop');
@@ -74,7 +76,7 @@ describe.each(['codex', 'claude'] as const)('in-flight %s IM delivery', agentKin
   it('delivers ordinary text to the existing turn with scoped acknowledgement', async () => {
     const h = await harness(agentKind);
     await h.message('original task');
-    await vi.waitFor(() => expect(h.agent.options).toHaveLength(1), { timeout: 2500 });
+    await vi.waitFor(() => expect(h.agent.options).toHaveLength(1), runWait);
     await h.message('focus on hg02', { messageId: 'supplement' });
     expect(h.agent.options).toHaveLength(1);
     expect(h.agent.stops).toHaveLength(0);
@@ -88,7 +90,7 @@ describe.each(['codex', 'claude'] as const)('in-flight %s IM delivery', agentKin
   it('steers an image supplement into the active turn and keeps files queued', async () => {
     const h = await harness(agentKind);
     await h.message('original task');
-    await vi.waitFor(() => expect(h.agent.options).toHaveLength(1), { timeout: 2500 });
+    await vi.waitFor(() => expect(h.agent.options).toHaveLength(1), runWait);
     await h.message('看看这张图', {
       messageId: 'image-supplement',
       resources: [{ type: 'image', fileKey: 'img-1' }] as never,
@@ -115,7 +117,7 @@ describe.each(['codex', 'claude'] as const)('in-flight %s IM delivery', agentKin
   it('keeps authorization and mention gates ahead of in-flight delivery', async () => {
     const h = await harness(agentKind);
     await h.message('original');
-    await vi.waitFor(() => expect(h.agent.options).toHaveLength(1), { timeout: 2500 });
+    await vi.waitFor(() => expect(h.agent.options).toHaveLength(1), runWait);
     h.controls.profileConfig.access.allowedChats = [];
     await h.message('untrusted', { senderId: 'outsider' });
     await h.message('unmentioned', { mentionedBot: false });
@@ -124,7 +126,7 @@ describe.each(['codex', 'claude'] as const)('in-flight %s IM delivery', agentKin
   it('cancels queued text before stop acknowledgement and never auto-resumes it', async () => {
     const h = await harness(agentKind); h.agent.supportsSteer = false;
     await h.message('original');
-    await vi.waitFor(() => expect(h.agent.options).toHaveLength(1), { timeout: 2500 });
+    await vi.waitFor(() => expect(h.agent.options).toHaveLength(1), runWait);
     await h.message('queued');
     expect(JSON.stringify(h.channel.sent.at(-1))).toContain('已排队');
     await h.message('/stop');
@@ -138,7 +140,7 @@ describe.each(['codex', 'claude'] as const)('in-flight %s IM delivery', agentKin
     const gate = new Promise<void>(resolve => { release = resolve; });
     const prepare = vi.spyOn(h.agent, 'prepareRun').mockImplementation(async opts => { await gate; return preparedRun({}, () => h.agent.run(opts)); });
     await h.message('original');
-    await vi.waitFor(() => expect(prepare).toHaveBeenCalled(), { timeout: 2500 });
+    await vi.waitFor(() => expect(prepare).toHaveBeenCalled(), runWait);
     await h.message('/stop'); release();
     await new Promise(resolve => setTimeout(resolve, 800));
     expect(h.agent.options).toHaveLength(0);
@@ -149,7 +151,7 @@ describe.each(['codex', 'claude'] as const)('in-flight %s IM delivery', agentKin
     const gate = new Promise<void>(resolve => { release = resolve; });
     const prepare = vi.spyOn(h.agent, 'prepareRun').mockImplementation(async opts => { await gate; return preparedRun({}, () => h.agent.run(opts)); });
     await h.message('original');
-    await vi.waitFor(() => expect(prepare).toHaveBeenCalled(), { timeout: 2500 });
+    await vi.waitFor(() => expect(prepare).toHaveBeenCalled(), runWait);
     await h.message('/new'); release();
     await new Promise(resolve => setTimeout(resolve, 800));
     expect(h.agent.options).toHaveLength(0);
@@ -169,7 +171,7 @@ describe('workflow command routing', () => {
     await h.message('用 Workflow 分析这个问题', { messageId: 'ordinary-before' });
     await h.message(`/workflow ${operation} analyze this task`, { messageId: 'command' });
     await h.message('普通后续问题', { messageId: 'ordinary-after' });
-    await vi.waitFor(() => expect(h.agent.options).toHaveLength(1), { timeout: 2500 });
+    await vi.waitFor(() => expect(h.agent.options).toHaveLength(1), runWait);
     const ordinary = h.agent.options[0]!;
     expect(ordinary.env?.AGENT_WORKFLOW_TOKEN).toBeUndefined();
     expect(ordinary.prompt).not.toContain('工作流工具通过 shell');
@@ -179,7 +181,7 @@ describe('workflow command routing', () => {
     await expect(callWorkflow('run_script', { allowStart: true }, ordinary.env ?? {})).rejects.toThrow('bridge-managed workflow');
     await expect(callWorkflow('run_workflow', { workflowTool: true }, ordinary.env ?? {})).rejects.toThrow('bridge-managed workflow');
     h.agent.finish(0);
-    await vi.waitFor(() => expect(h.agent.options).toHaveLength(2), { timeout: 2500 });
+    await vi.waitFor(() => expect(h.agent.options).toHaveLength(2), runWait);
     const command = h.agent.options[1]!;
     expect(command.env?.AGENT_WORKFLOW_TOKEN).toBeTruthy();
     expect(command.prompt).toContain('analyze this task');
@@ -187,7 +189,7 @@ describe('workflow command routing', () => {
     await expect(callWorkflow('run_script', { operationId: 'explicit-command', goal: 'analyze this task',
       script: 'return 1;', plan: 'Return one.' }, command.env)).resolves.toMatchObject({ status: 'active' });
     h.agent.finish(1);
-    await vi.waitFor(() => expect(h.agent.options).toHaveLength(3), { timeout: 2500 });
+    await vi.waitFor(() => expect(h.agent.options).toHaveLength(3), runWait);
     expect(h.agent.options[2]!.prompt).toContain('普通后续问题');
     // Once the topic has a workflow, an ordinary turn may inspect and steer it, with the short instructions only.
     const followup = h.agent.options[2]!;

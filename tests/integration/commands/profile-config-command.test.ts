@@ -447,7 +447,7 @@ async function waitForRoot(
   await vi.waitFor(async () => {
     lastRoot = await readRoot(rootDir);
     expect(predicate(lastRoot)).toBe(true);
-  }, { timeout: 5000 });
+  }, { timeout: process.platform === 'win32' ? 15_000 : 5_000 });
   return lastRoot;
 }
 

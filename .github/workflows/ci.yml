@@ -19,7 +19,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
+        # Hosted arm64 jobs on dev have repeatedly expired before acquiring a runner.
+        # Keep Apple Silicon coverage on pull requests and other branches.
+        os:
+          - ${{ github.ref == 'refs/heads/dev' && 'macos-26-intel' || 'macos-latest' }}
+          - ubuntu-latest
+          - windows-latest
         node: [22]
         # better-sqlite3 ships no Node 20 prebuilds, so Node 20 compiles it
         # from source; keep it on Linux only to cover the engines range.
