@@ -297,7 +297,7 @@ export class ScriptApi {
         const state = requireState(store.state(scopeId, workflowId));
         if (!active(state)) throw new Error('Script run is inactive');
         const key = check(state);
-        bindSwarm(state, spec, executions, ctx.now());
+        bindSwarm(state, spec, executions, ctx.now(), ctx.cleaningWorkspaces);
         record(state, key);
         return { swarm: key };
       }, 'script:' + runId);

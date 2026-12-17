@@ -4,6 +4,7 @@ import { workerSelection } from './execution';
 import { scriptArgs, scriptText, SCRIPT_MAX_REVISIONS } from './script-contract';
 import { acknowledge, addArtifact, BUSY, sameRoot } from './kernel-state';
 import { emit } from './kernel-store';
+import { recoverCleanups } from './swarm-workspaces';
 import type { KernelContext } from './kernel-context';
 import type { WorkflowState, WorkflowView } from './types';
 
@@ -26,6 +27,7 @@ export class RestartRecovery {
     const resuming = new Set(store.list().filter(state => !state.parent && (resumable(state) || state.status === 'interrupted' && state.restart?.resume))
       .map(state => state.workflowId));
     for (const state of store.list()) store.transact(() => {
+      recoverCleanups(this.ctx, state);
       const governed = Boolean(this.ctx.host.executionLedger);
       // The replay runs the interrupted turns again, each by the member that had it: its claim waits for it.
       const keep = !governed && resuming.has(state.parent?.rootWorkflowId ?? state.workflowId) && ['active', 'interrupted'].includes(state.status);

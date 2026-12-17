@@ -586,6 +586,15 @@ export class WorkflowWorkspaces {
 
   /** Has `listener` called when a worktree no creation waited for is ready or has failed. */
   watch(listener: () => void): void { this.watchers.add(listener); }
+
+  /** A durable receipt for the controller, even if it stopped before recording the member event. */
+  removed(root: WorkflowRoot, workflowId: string, id: string): boolean {
+    const row = this.db.prepare("SELECT data FROM workspace_records WHERE id=? AND workflow=? AND kind='workspace'").get(id, workflowId) as { data: string } | undefined;
+    if (!row) return false;
+    const ws = JSON.parse(row.data) as WorkspaceBinding;
+    return ws.status === 'removed' && ws.rootDigest === workflowDigest(root);
+  }
+
   /**
    * How a worktree stands for a member that is bound to it and has yet to work in it: its files are there, they are
    * being written, or they could not be written. A failure is told once, to whoever stops the member for it; asked

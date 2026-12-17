@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { callWorkflow, stopReasonOf, WorkflowRuntime, type WorkerRunner, type WorkerRunSpec, type WorkflowRoot, type WorkflowStopReason } from '../src';
+import { WorkflowWorkspaces } from '../src/engine/workspaces';
 import { workspaceCommand } from '../src/engine/workspace-process';
 import type { WorkspaceBinding } from '../src/engine/workspace-types';
 import { gate, writes } from './helpers/held-git';
@@ -39,7 +40,8 @@ function standingRunner() {
   return { runner, specs };
 }
 
-async function harness(authorizeWorkspace: () => Promise<void> = async () => {}) {
+async function harness() {
+  const authorizeWorkspace = vi.fn(async () => {});
   const dir = await mkdtemp(join(tmpdir(), 'swarm-worktrees-'));
   cleanup.push(() => rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
   const repo = join(dir, 'repo'); await mkdir(repo);
@@ -62,6 +64,15 @@ async function harness(authorizeWorkspace: () => Promise<void> = async () => {})
   };
   return {
     ...fake, held, dir, repo, state, main,
+    /** Pause exactly one host operation so another request can change the swarm before it returns. */
+    holdWorkspace(error?: Error) {
+      let resume!: () => void;
+      const released = new Promise<void>(resolve => { resume = resolve; });
+      const started = new Promise<void>(resolve => {
+        authorizeWorkspace.mockImplementationOnce(async () => { resolve(); await released; if (error) throw error; });
+      });
+      return { started, resume };
+    },
     until: (check: () => void | Promise<void>, timeout = 10_000) => vi.waitFor(async () => { await runtime.tick(); await check(); }, { timeout, interval: 20 }),
     /** Lets the scheduler pass a few times, for what must not happen. */
     async settle() { for (let pass = 0; pass < 5; pass++) { await runtime.tick(); await new Promise(done => setTimeout(done, 30)); } },
@@ -185,20 +196,16 @@ describe('a swarm whose worktrees are still being written', () => {
   }, 30_000);
 
   it('keeps cleanup scoped to the members retired when the staffing request began', async () => {
-    let block = false;
-    let resume!: () => void;
-    const h = await harness(async () => {
-      if (block) { block = false; await new Promise<void>(resolve => { resume = resolve; }); }
-    });
+    const h = await harness();
     await h.run(oneMember);
     await h.until(() => expect(h.started('w0')).toHaveLength(1));
     const add = { workspace: true, like: 'w0', queue: 'other' };
     await h.main('staff_swarm', { ...add, add: ['first', 'later'] });
     await h.until(() => expect(h.worktrees().filter(ws => ws.status === 'ready')).toHaveLength(3));
     await h.main('staff_swarm', { retire: ['first'] });
-    block = true;
+    const { started, resume } = h.holdWorkspace();
     const change = h.main('staff_swarm', { ...add, add: ['next'], cleanup: 'retired' });
-    await h.until(() => expect(resume).toBeTypeOf('function'));
+    await started;
     try { await h.main('staff_swarm', { retire: ['later'] }); } finally { resume(); }
     expect(await change).toMatchObject({ cleaned: ['first'], added: ['next'] });
     expect(h.member('first').cleaned).toBe(true);
@@ -206,6 +213,126 @@ describe('a swarm whose worktrees are still being written', () => {
     const later = h.worktrees().find(ws => ws.id === h.member('later').workspace)!;
     expect(later.status).toBe('ready');
     expect(await exists(join(later.path, '.git'))).toBe(true);
+  }, 30_000);
+
+  it('records each completed cleanup when a sibling fails, and retries only what is left', async () => {
+    const h = await harness();
+    await h.run(oneMember);
+    await h.until(() => expect(h.started('w0')).toHaveLength(1));
+    await h.main('staff_swarm', { add: ['first', 'second'], workspace: true, like: 'w0', queue: 'other' });
+    await h.until(() => expect(h.worktrees().filter(ws => ws.status === 'ready')).toHaveLength(3));
+    await h.main('staff_swarm', { retire: ['first', 'second'] });
+    const first = h.worktrees().find(ws => ws.id === h.member('first').workspace)!;
+    const second = h.worktrees().find(ws => ws.id === h.member('second').workspace)!;
+    h.held.fail(args => args.includes('unlock') && args.includes(second.path));
+    const request = { cleanup: ['first', 'second'], operationId: randomUUID(), maxTurns: 9 };
+    await expect(h.main('staff_swarm', request)).rejects.toThrow('Cannot unlock worktree');
+    await h.until(() => expect(h.worktrees().find(ws => ws.id === first.id)?.status).toBe('removed'));
+    expect(h.member('first').cleaned).toBe(true);
+    expect(h.member('second').workspace).toBe(second.id);
+    expect(h.state().swarms![0]!.maxTurns).toBe(4);
+    expect(await exists(first.path)).toBe(false);
+    expect(await exists(join(second.path, '.git'))).toBe(true);
+
+    h.held.fail(() => false);
+    const result = await h.main('staff_swarm', request);
+    expect(result).toMatchObject({ cleaned: ['second'], maxTurns: 9 });
+    expect(await h.main('staff_swarm', request)).toEqual(result);
+    expect(h.member('second').cleaned).toBe(true);
+    expect(h.held.ran.filter(args => args.includes('remove') && args.includes(first.path))).toHaveLength(1);
+  }, 30_000);
+
+  it('honors a durable removal even if the host fails before acknowledging it', async () => {
+    const h = await harness();
+    await h.run(oneMember);
+    await h.until(() => expect(h.started('w0')).toHaveLength(1));
+    await h.main('staff_swarm', { add: ['gone'], like: 'w0', queue: 'other', workspace: true });
+    await h.until(() => expect(h.worktrees().filter(ws => ws.status === 'ready')).toHaveLength(2));
+    await h.main('staff_swarm', { retire: ['gone'] });
+    const perform = WorkflowWorkspaces.prototype.perform;
+    const host = vi.spyOn(WorkflowWorkspaces.prototype, 'perform').mockImplementationOnce(async function (this: WorkflowWorkspaces, ctx, input) {
+      await perform.call(this, ctx, input);
+      throw new Error('lost acknowledgement');
+    });
+    try {
+      await expect(h.main('staff_swarm', { cleanup: ['gone'] })).rejects.toThrow('lost acknowledgement');
+    } finally { host.mockRestore(); }
+    expect(h.member('gone').cleaned).toBe(true);
+    expect(await h.main('staff_swarm', { cleanup: ['gone'] })).toMatchObject({ cleaned: [] });
+  }, 30_000);
+
+  it('keeps a completed removal when a concurrent addition invalidates the final staffing change', async () => {
+    const h = await harness();
+    await h.run(oneMember);
+    await h.until(() => expect(h.started('w0')).toHaveLength(1));
+    await h.main('staff_swarm', { add: ['gone'], like: 'w0', queue: 'other', workspace: true });
+    await h.until(() => expect(h.worktrees().filter(ws => ws.status === 'ready')).toHaveLength(2));
+    await h.main('staff_swarm', { retire: ['gone'] });
+    const { started, resume } = h.holdWorkspace();
+    const change = expect(h.main('staff_swarm', { cleanup: ['gone'], add: ['next'], queue: 'other', maxTurns: 9 }))
+      .rejects.toThrow('Member name is already used');
+    await started;
+    try { await h.main('staff_swarm', { add: ['next'], queue: 'other' }); } finally { resume(); }
+    await change;
+    expect(h.member('gone').cleaned).toBe(true);
+    expect(h.state().swarms![0]!.maxTurns).toBe(4);
+    expect(h.worktrees().filter(ws => ws.status === 'removed')).toHaveLength(1);
+  }, 30_000);
+
+  it('holds a failed member during cleanup and releases it if the host refuses removal', async () => {
+    const h = await harness();
+    await h.run(oneMember);
+    await h.until(() => expect(h.started('w0')).toHaveLength(1));
+    h.held.fail(args => args.includes('read-tree'));
+    await h.main('staff_swarm', { add: ['failed'], like: 'w0', workspace: true });
+    await h.until(() => expect(h.member('failed').stopped).toBe('failed'));
+    h.held.fail(() => false);
+    const { started, resume } = h.holdWorkspace(new Error('removal refused'));
+    const removal = expect(h.main('staff_swarm', { cleanup: ['failed'] })).rejects.toThrow('removal refused');
+    await started;
+    try {
+      for (const action of ['revive', 'replace', 'cleanup']) {
+        await expect(h.main('staff_swarm', { [action]: ['failed'] })).rejects.toThrow('worktree is being cleaned');
+      }
+      await expect(h.main('staff_swarm', { cleanup: ['failed'], add: ['unused'], like: 'w0', workspace: true }))
+        .rejects.toThrow('worktree is being cleaned');
+      expect(h.worktrees()).toHaveLength(2);
+      expect(h.member('failed').stopped).toBe('failed');
+    } finally { resume(); }
+    await removal;
+    expect(h.member('failed').cleaned).toBeFalsy();
+    await h.main('staff_swarm', { revive: ['failed'] });
+    await h.until(() => expect(h.started('failed')).toHaveLength(1));
+  }, 30_000);
+
+  it('recovers a confirmed removal across a restart without touching other retired worktrees', async () => {
+    const h = await harness();
+    await h.run(oneMember);
+    await h.until(() => expect(h.started('w0')).toHaveLength(1));
+    await h.main('staff_swarm', { add: ['gone', 'kept'], workspace: true, like: 'w0', queue: 'other' });
+    await h.until(() => expect(h.worktrees().filter(ws => ws.status === 'ready')).toHaveLength(3));
+    await h.main('staff_swarm', { retire: ['gone', 'kept'] });
+    const before = h.state();
+    const gone = h.member('gone').workspace!;
+    const kept = h.worktrees().find(ws => ws.id === h.member('kept').workspace)!;
+    await h.stop();
+    // The host persisted a removal, then the controller died before it could record the member event.
+    const host = new WorkflowWorkspaces(join(h.dir, 'workflows.sqlite.workspaces.sqlite'), join(h.dir, 'worktrees'));
+    try {
+      await host.perform({ state: before, signal: new AbortController().signal },
+        { kind: 'cleanup', key: `staff/cleanup/${before.swarms![0]!.id}/gone`, workspace: gone });
+      expect(host.removed(before.root, before.workflowId, gone)).toBe(true);
+      expect(host.removed(before.root, randomUUID(), gone)).toBe(false);
+      expect(host.removed({ ...before.root, policyFingerprint: 'changed' }, before.workflowId, gone)).toBe(false);
+      expect(host.removed(before.root, before.workflowId, randomUUID())).toBe(false);
+    } finally { await host.close(); }
+    await h.resume();
+    await h.until(() => expect(h.started('w0')).toHaveLength(2));
+    expect(h.member('gone').cleaned).toBe(true);
+    expect(h.member('gone').workspace).toBeUndefined();
+    expect(h.member('kept').workspace).toBe(kept.id);
+    expect(await exists(join(kept.path, '.git'))).toBe(true);
+    expect(await h.main('staff_swarm', { cleanup: ['gone'] })).toMatchObject({ cleaned: [] });
   }, 30_000);
 
   it('adds members at once and wakes each when its worktree is ready', async () => {

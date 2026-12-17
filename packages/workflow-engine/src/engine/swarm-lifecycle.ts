@@ -73,7 +73,7 @@ export function settleMembers(state: WorkflowView, swarm: SwarmView, worktree?: 
 }
 
 /** Rebuild completed history before rejoining the script. A failed swarm can reopen, a finished one keeps its verdict. */
-export function rejoinSwarm(state: WorkflowView, swarm: SwarmView): void {
+export function rejoinSwarm(state: WorkflowView, swarm: SwarmView, cleaning?: ReadonlySet<string>): void {
   const script = state.script!;
   const completed = swarm.turns.filter(turn => taskById(state, turn.taskId)?.status === 'result_ready');
   const archivedCalls = swarm.archivedTurns ?? 0;
@@ -82,7 +82,9 @@ export function rejoinSwarm(state: WorkflowView, swarm: SwarmView): void {
 
   const reopened = swarm.status === 'done' && swarm.stop === 'failed' && !swarm.finish;
   if (reopened) {
-    for (const member of swarm.members) if (canRevive(member)) revive(state, swarm, member, 'replay');
+    for (const member of swarm.members) {
+      if (canRevive(member) && !(member.workspace && cleaning?.has(member.workspace))) revive(state, swarm, member, 'replay');
+    }
     for (const name of new Set(swarm.members.flatMap(member => member.queue ? [member.queue] : []))) {
       if (queueControl(state, name)?.closedAt !== undefined) emit(state, { type: 'work_queue_reopened', name });
     }
@@ -127,10 +129,11 @@ function checkReplaceable(name: string, turn: TaskView | undefined): void {
 type StaffChange = { kind: 'revive' } | { kind: 'retire' } | { kind: 'replace'; by?: string; brief?: string };
 
 /** Apply each requested transition against the result of preceding changes, both in preflight and at commit. */
-export function changeMember(state: WorkflowView, swarm: SwarmView, name: string, change: StaffChange, preview?: typeof emit): void {
+export function changeMember(state: WorkflowView, swarm: SwarmView, name: string, change: StaffChange, preview?: typeof emit, cleaning?: ReadonlySet<string>): void {
   const member = swarm.members.find(item => item.name === name);
   if (!member) throw new Error('Unknown swarm member: ' + name);
   const record = preview ?? emit;
+  if (change.kind !== 'retire' && member.workspace && cleaning?.has(member.workspace)) throw new Error(`Member ${name}'s worktree is being cleaned`);
   switch (change.kind) {
     case 'revive':
       if (member.stopped !== 'failed') throw new Error(`Member ${name} has not failed`);

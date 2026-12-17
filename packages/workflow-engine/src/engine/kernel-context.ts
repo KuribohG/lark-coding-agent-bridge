@@ -13,6 +13,8 @@ export interface KernelContext {
   readonly now: () => number;
   readonly log: WorkflowLogger;
   readonly store: WorkflowStore;
+  /** Workspaces being removed by a staffing call in this controller. */
+  readonly cleaningWorkspaces: Set<string>;
   readonly hosts: WorkerHosts;
   nativeIdKind(agentKind: string): NativeIdKind;
   readonly scheduler: {

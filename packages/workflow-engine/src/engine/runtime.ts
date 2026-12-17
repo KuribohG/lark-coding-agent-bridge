@@ -155,6 +155,7 @@ export class WorkflowRuntime {
         try { manager = this.workspaceManager(); } catch { return 'ready'; }
         return manager.standing(root, workflowId, id, () => this.workspacePolicy(root));
       },
+      workspaceRemoved: (root, workflowId, id) => this.knownWorkspaces()?.removed(root, workflowId, id) ?? false,
       workspacesWanted: (_root, workflowId, ids) => {
         try { this.workspaceManager().want(workflowId, ids); } catch { /* No service, so no worktree whose turn this could move. */ }
       },

@@ -20,6 +20,7 @@ export { RESUME_DEADLINE, RESUME_ROOT_CHANGED } from './kernel-recovery';
 class KernelParts implements KernelContext {
   closed = false;
   readonly store: WorkflowStore;
+  readonly cleaningWorkspaces = new Set<string>();
   readonly hosts: WorkerHosts;
   readonly scheduler: WorkflowScheduler;
   readonly children: ChildWorkflows;

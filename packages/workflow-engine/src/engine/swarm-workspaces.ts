@@ -1,0 +1,129 @@
+import type { KernelContext } from './kernel-context';
+import { emit } from './kernel-store';
+import { scriptText } from './script-contract';
+import type { MemberView, SwarmView, WorkflowView } from './types';
+
+interface CleanupTarget { name: string; workspace: string }
+export interface CleanupPlan {
+  cleanup?: CleanupTarget[];
+  cleaning?: ReadonlySet<string>;
+}
+
+/**
+ * Create one worktree per validated name in a staffing request that asks for worktrees. A member
+ * that is added without one runs in the workflow's own checkout, where editing code races the main agent and the
+ * other members, and cannot submit work through a landing branch. Creation is the host operation behind the script's
+ * `createWorkspace` with `wait: false`, keyed by swarm and member, so a retried call reuses the worktree it already
+ * recorded; `staffSwarm` binds the IDs in the change that adds the members, and the swarm wakes each member once the
+ * files of its worktree are written.
+ */
+export async function staffWorkspaces(ctx: KernelContext, state: WorkflowView, swarm: SwarmView, like: MemberView, input: Record<string, unknown>, names: string[]) {
+  const given = input.workspace === true ? {} : input.workspace as Record<string, unknown>;
+  if (!given || typeof given !== 'object' || Array.isArray(given) || Object.keys(given).some(key => !['base', 'repo', 'isolation'].includes(key))) throw new Error('workspace is true or an object with base, repo and isolation');
+  const signal = new AbortController().signal;
+  // One view for the whole staffing call: every member's worktree is created against the same state snapshot.
+  const view = ctx.store.workspaceView(state);
+  // A new member works where the member it is added like works: unless the call says otherwise, its worktree comes from
+  // the same repository and is kept apart from it the same way. The workflow's own directory is the repository only for
+  // a member like one without a worktree, and under a bridge that directory is often no checkout at all.
+  const origin = like.workspace !== undefined && (given.repo === undefined || given.isolation === undefined)
+    ? await ctx.host.workspaceOrigin?.(view, like.workspace) : undefined;
+  const options = { ...origin, ...given };
+  const made = await Promise.all(names.map(async name => {
+    // The call does not wait for the files of each worktree: the members are added at once, and each takes its first
+    // turn when its own worktree is ready. Those with work waiting have theirs written first (see `want`).
+    const created = await ctx.host.workspace!(view, { kind: 'create', key: `staff/${swarm.id}/${name}`, wait: false, ...options }, signal) as { id?: unknown };
+    if (typeof created?.id !== 'string') throw new Error('Workspace creation did not return an ID');
+    return [name, created.id] as const;
+  }));
+  return Object.fromEntries(made);
+}
+
+/** The members a cleanup names: those it lists, or every retired member that still holds a worktree. */
+export function cleanupNames(swarm: SwarmView, value: unknown): string[] {
+  const names = value === 'retired'
+    ? swarm.members.filter(member => member.stopped === 'retired' && member.workspace && !member.cleaned).map(member => member.name)
+    : Array.isArray(value) ? value.map(name => scriptText(name, 'member name', 100)) : undefined;
+  if (!names) throw new Error('cleanup is "retired" or an array of member names');
+  if (names.length > 256) throw new Error('cleanup names at most 256 members');
+  if (new Set(names).size !== names.length) throw new Error('Member names must be unique');
+  return names;
+}
+
+/** The members whose worktrees a cleanup may release; already-cleaned ones are left out. */
+export function pendingCleanup(swarm: SwarmView, names: string[], cleaning?: ReadonlySet<string>): CleanupTarget[] {
+  return names.flatMap(name => {
+    const member = swarm.members.find(item => item.name === name);
+    if (!member) throw new Error('Unknown swarm member: ' + name);
+    if (member.cleaned) return [];
+    if (!member.stopped) throw new Error(`Member ${name} is still running; retire it before cleaning its worktree`);
+    if (!member.workspace) throw new Error(`Member ${name} has no managed worktree`);
+    if (cleaning?.has(member.workspace)) throw new Error(`Member ${name}'s worktree is being cleaned`);
+    return [{ name, workspace: member.workspace }];
+  });
+}
+
+/** A preview applies the same events to a draft. At commit the host's removals may already be in the journal. */
+export function applyCleanup(state: WorkflowView, swarm: SwarmView, value: unknown, plan: CleanupPlan, preview?: typeof emit): string[] {
+  const targets = plan.cleanup ?? [];
+  const record = preview ?? emit;
+  const names = cleanupNames(swarm, value);
+  const pending = pendingCleanup(swarm, names, plan.cleaning);
+  const selected = new Map(targets.map(item => [item.name, item.workspace]));
+  if (targets.some(item => !names.includes(item.name)) || (preview && pending.length !== targets.length)) {
+    throw new Error('The members selected for cleanup changed during staffing');
+  }
+  for (const item of pending) {
+    if (selected.get(item.name) !== item.workspace) throw new Error('The worktrees selected for cleanup changed during staffing');
+    record(state, { type: 'swarm_member_workspace_cleaned', swarmId: swarm.id, member: item.name });
+  }
+  return targets.map(item => item.name);
+}
+
+function removed(ctx: KernelContext, state: WorkflowView, workspace: string): boolean {
+  try { return ctx.host.workspaceRemoved?.(state.root, state.workflowId, workspace) ?? false; }
+  catch (error) {
+    ctx.log.warn('workspace-removal-lookup-failed', { workflowId: state.workflowId, workspace, error: String(error) });
+    return false;
+  }
+}
+
+/** Git cannot roll back with the rest of a staffing request. Journal confirmed removals even if a sibling failed. */
+export async function cleanWorkspaces(ctx: KernelContext, state: WorkflowView, swarmId: string, targets: CleanupTarget[]): Promise<void> {
+  const { cleaningWorkspaces, store } = ctx;
+  // The last preflight checked the whole batch. Reserve it before the first await.
+  for (const item of targets) cleaningWorkspaces.add(item.workspace);
+  try {
+    const view = store.workspaceView(state);
+    const signal = new AbortController().signal;
+    const results = await Promise.allSettled(targets.map(async item => ctx.host.workspace!(view,
+      { kind: 'cleanup', key: `staff/cleanup/${swarmId}/${item.name}`, workspace: item.workspace }, signal)));
+    store.transact(() => {
+      const live = store.state(state.root.scopeId, state.workflowId);
+      const swarm = live?.swarms?.find(item => item.id === swarmId);
+      if (!live || !swarm) return;
+      for (const [index, target] of targets.entries()) {
+        const member = swarm.members.find(item => item.name === target.name);
+        if (!member?.stopped || member.workspace !== target.workspace) continue;
+        // The host can fail after recording removal, e.g. while retiring a landing train.
+        if (results[index]!.status === 'fulfilled' || removed(ctx, live, target.workspace)) {
+          emit(live, { type: 'swarm_member_workspace_cleaned', swarmId, member: target.name });
+        }
+      }
+    }, 'staff:cleanup');
+    const failed = results.find(result => result.status === 'rejected');
+    if (failed) throw failed.reason;
+  } finally {
+    for (const item of targets) cleaningWorkspaces.delete(item.workspace);
+  }
+}
+
+/** Repair the gap between the host's commit and ours before a replay can revive a member. Never run Git here. */
+export function recoverCleanups(ctx: KernelContext, state: WorkflowView): void {
+  if (!ctx.host.workspaceRemoved) return;
+  for (const swarm of state.swarms ?? []) for (const member of swarm.members) {
+    if (member.stopped && member.workspace && !member.cleaned && removed(ctx, state, member.workspace)) {
+      emit(state, { type: 'swarm_member_workspace_cleaned', swarmId: swarm.id, member: member.name });
+    }
+  }
+}

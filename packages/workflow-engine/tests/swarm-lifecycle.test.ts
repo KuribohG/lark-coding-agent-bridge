@@ -11,7 +11,8 @@ function crew(maxTurns = 3) {
     { name: 'worker', selection: { agentKind: 'codex' }, workspace: 'tree' },
     { name: 'peer', selection: { agentKind: 'codex' } },
   ] };
-  const bind = () => bindSwarm(state, spec, [execution, execution], 1_000);
+  const cleaning = new Set<string>();
+  const bind = () => bindSwarm(state, spec, [execution, execution], 1_000, cleaning);
   store.transact(bind);
   pump();
   const swarm = state.swarms![0]!;
@@ -26,7 +27,7 @@ function crew(maxTurns = 3) {
     emit(state, { type: 'script_started' });
     bind();
   });
-  return { state, store, pump, swarm, worker, staff, fail, replay };
+  return { state, store, pump, swarm, worker, staff, fail, replay, cleaning };
 }
 
 describe('swarm member lifecycle', () => {
@@ -124,11 +125,13 @@ describe('swarm member lifecycle', () => {
     expect(pump().changed).toBe(false);
   });
 
-  it.each([false, true])('reopens only recoverable failures after a replay (cleaned=%s)', cleaned => {
-    const { store, state, worker, swarm, staff, fail, replay, pump } = crew();
+  it.each(['available', 'cleaning', 'cleaned'])('reopens only recoverable failures after a replay (worktree=%s)', worktree => {
+    const { store, state, worker, swarm, staff, fail, replay, pump, cleaning } = crew();
+    const available = worktree === 'available';
     fail();
     fail();
-    if (cleaned) store.transact(() => staffSwarm(state, { input: { cleanup: ['worker'] },
+    if (worktree === 'cleaning') cleaning.add('tree');
+    if (worktree === 'cleaned') store.transact(() => staffSwarm(state, { input: { cleanup: ['worker'] },
       cleanup: [{ name: 'worker', workspace: 'tree' }] }, undefined, 1_000));
     staff({ retire: ['peer'] });
     store.transact(() => emit(state, { type: 'task_failed', taskId: swarm.members[1]!.taskId!, error: 'retired' }));
@@ -136,10 +139,10 @@ describe('swarm member lifecycle', () => {
     expect(swarm.stop).toBe('failed');
     replay();
     expect(swarm.members[1]!.stopped).toBe('retired');
-    expect(worker.stopped).toBe(cleaned ? 'failed' : undefined);
-    expect(Boolean(worker.retryPending)).toBe(!cleaned);
+    expect(worker.stopped).toBe(available ? undefined : 'failed');
+    expect(Boolean(worker.retryPending)).toBe(available);
     pump();
-    expect(state.tasks[0]!.status).toBe(cleaned ? 'failed' : 'queued');
-    expect(state.script!.calls.length).toBe(cleaned ? 0 : 1);
+    expect(state.tasks[0]!.status).toBe(available ? 'queued' : 'failed');
+    expect(state.script!.calls.length).toBe(available ? 1 : 0);
   });
 });

@@ -869,6 +869,8 @@ export interface WorkflowHost extends WorkerExecutionPolicy {
    * turns are scheduled, so it answers at once and changes nothing in the workflow.
    */
   workspaceStanding?(root: WorkflowRoot, workflowId: string, workspaceId: string): WorktreeStanding;
+  /** True only for a completed removal recorded by the workspace host. A missing path is insufficient. */
+  workspaceRemoved?(root: WorkflowRoot, workflowId: string, workspaceId: string): boolean;
   /**
    * The worktrees of a workflow to write before its others, most urgent first: those of the swarm members that have
    * something to do and are held back only by their worktree. Told on every scheduling pass in place of what was

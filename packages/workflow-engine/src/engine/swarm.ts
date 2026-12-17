@@ -10,6 +10,7 @@ import { inheritedWorkerExecution, workerSelection } from './execution';
 import { boundedInteger, parseScriptAgentCall, scriptText } from './script-contract';
 import { changeMember, memberBusy, rejoinSwarm } from './swarm-lifecycle';
 import { canResume, canRevive, coordinates, hasWakeups, inRunningSwarm } from './swarm-member';
+import { applyCleanup, cleanupNames, cleanWorkspaces, pendingCleanup, staffWorkspaces, type CleanupPlan } from './swarm-workspaces';
 import { indexQueues, openQueue, unfinishedWork, workFlow, workStatus, type WorkAuthority } from './work-queue';
 import { MEMBER_NAME, queueControl, queueName } from './work-routing';
 import type { Immutable, MemberView, SwarmView, WorkerExecution, WorkerExecutionPolicy, WorkerExecutionSelection, WorkflowData, WorkflowSwarm, WorkflowView, WorkflowWorkItem } from './types';
@@ -232,14 +233,14 @@ export function assertRoomFor(swarm: Pick<SwarmView, 'members'>, names: readonly
 }
 
 /** Called after resolving every member's authorized execution binding. Creates the swarm, or rejoins it on replay. */
-export function bindSwarm(state: WorkflowView, spec: ReturnType<typeof parseSwarm>, executions: WorkerExecution[], now: number): void {
+export function bindSwarm(state: WorkflowView, spec: ReturnType<typeof parseSwarm>, executions: WorkerExecution[], now: number, cleaning?: ReadonlySet<string>): void {
   const digest = workflowDigest({ spec, executions });
   const runId = state.script!.runId;
   const swarm = state.swarms?.find(item => item.key === spec.key);
   if (swarm) {
     if (swarm.digest !== digest) throw new Error('Swarm definition changed; its key, task and member bindings are immutable across replay');
     if (swarm.runId === runId) throw new Error('Duplicate swarm call');
-    return rejoinSwarm(state, swarm);
+    return rejoinSwarm(state, swarm, cleaning);
   }
   if ((state.swarms?.length ?? 0) >= 8) throw new Error('Swarm limit reached');
   if (spec.members.some(member => nameTaken(state, member.name))) throw new Error('Swarm requires dedicated member names not already used in this workflow');
@@ -298,66 +299,11 @@ function staffSelection(state: WorkflowView, input: Record<string, unknown>, pol
     ...(input.model !== undefined ? { model: input.model } : {}), ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort } : {}) }, state.root, policy);
 }
 
-/**
- * Create one worktree per validated name in a staffing request that asks for worktrees. A member
- * that is added without one runs in the workflow's own checkout, where editing code races the main agent and the
- * other members, and cannot submit work through a landing branch. Creation is the host operation behind the script's
- * `createWorkspace` with `wait: false`, keyed by swarm and member, so a retried call reuses the worktree it already
- * recorded; `staffSwarm` binds the IDs in the change that adds the members, and the swarm wakes each member once the
- * files of its worktree are written.
- */
-async function staffWorkspaces(ctx: KernelContext, state: WorkflowView, swarm: SwarmView, input: Record<string, unknown>, names: string[]) {
-  const given = input.workspace === true ? {} : input.workspace as Record<string, unknown>;
-  if (!given || typeof given !== 'object' || Array.isArray(given) || Object.keys(given).some(key => !['base', 'repo', 'isolation'].includes(key))) throw new Error('workspace is true or an object with base, repo and isolation');
-  const like = likeMember(swarm, input.like);
-  const signal = new AbortController().signal;
-  // One view for the whole staffing call: every member's worktree is created against the same state snapshot.
-  const view = ctx.store.workspaceView(state);
-  // A new member works where the member it is added like works: unless the call says otherwise, its worktree comes from
-  // the same repository and is kept apart from it the same way. The workflow's own directory is the repository only for
-  // a member like one without a worktree, and under a bridge that directory is often no checkout at all.
-  const origin = like.workspace !== undefined && (given.repo === undefined || given.isolation === undefined)
-    ? await ctx.host.workspaceOrigin?.(view, like.workspace) : undefined;
-  const options = { ...origin, ...given };
-  const made = await Promise.all(names.map(async name => {
-    // The call does not wait for the files of each worktree: the members are added at once, and each takes its first
-    // turn when its own worktree is ready. Those with work waiting have theirs written first (see `want`).
-    const created = await ctx.host.workspace!(view, { kind: 'create', key: `staff/${swarm.id}/${name}`, wait: false, ...options }, signal) as { id?: unknown };
-    if (typeof created?.id !== 'string') throw new Error('Workspace creation did not return an ID');
-    return [name, created.id] as const;
-  }));
-  return Object.fromEntries(made);
-}
-
-/** The members a cleanup names: those it lists, or every retired member that still holds a worktree. */
-function cleanupNames(swarm: SwarmView, value: unknown): string[] {
-  const names = value === 'retired'
-    ? swarm.members.filter(member => member.stopped === 'retired' && member.workspace && !member.cleaned).map(member => member.name)
-    : Array.isArray(value) ? value.map(name => scriptText(name, 'member name', 100)) : undefined;
-  if (!names) throw new Error('cleanup is "retired" or an array of member names');
-  if (names.length > 256) throw new Error('cleanup names at most 256 members');
-  if (new Set(names).size !== names.length) throw new Error('Member names must be unique');
-  return names;
-}
-
-/** The members whose worktrees a cleanup may release; already-cleaned ones are left out. */
-function pendingCleanup(swarm: SwarmView, names: string[]): Array<{ name: string; workspace: string }> {
-  return names.flatMap(name => {
-    const member = swarm.members.find(item => item.name === name);
-    if (!member) throw new Error('Unknown swarm member: ' + name);
-    if (member.cleaned) return [];
-    if (!member.stopped) throw new Error(`Member ${name} is still running; retire it before cleaning its worktree`);
-    if (!member.workspace) throw new Error(`Member ${name} has no managed worktree`);
-    return [{ name, workspace: member.workspace }];
-  });
-}
-
-export interface Staffing {
+export interface Staffing extends CleanupPlan {
   input: Record<string, unknown>;
   execution?: WorkerExecution;
   target?: { swarmId: string; runId: string };
   workspaces?: Record<string, string>;
-  cleanup?: Array<{ name: string; workspace: string }>;
 }
 
 /**
@@ -383,7 +329,7 @@ function checkStaffing(live: WorkflowView, plan: Staffing, lead: string | undefi
 
 /** Bind the swarm and cleanup targets before yielding to the host. A later retirement must never widen a deletion. */
 export async function prepareStaffing(ctx: KernelContext, state: WorkflowView, input: Record<string, unknown>, lead?: string): Promise<Staffing> {
-  const plan: Staffing = { input };
+  const plan: Staffing = { input, cleaning: ctx.cleaningWorkspaces };
   const create = input.workspace !== undefined && input.workspace !== false;
   if (create && state.script?.readOnly) throw new Error('Workspace operations are disabled in read-only workflows');
   const selection = lead === undefined ? staffSelection(state, input, ctx.host) : undefined;
@@ -406,16 +352,15 @@ export async function prepareStaffing(ctx: KernelContext, state: WorkflowView, i
   const current = () => requireState(ctx.store.state(state.root.scopeId, state.workflowId));
   const live = current();
   const checked = checkStaffing(live, plan, lead, ctx.now());
-  if (create) plan.workspaces = await staffWorkspaces(ctx, live, runningSwarm(live, plan.input.swarm), plan.input, checked.added!);
+  if (create) {
+    const swarm = runningSwarm(live, plan.input.swarm);
+    plan.workspaces = await staffWorkspaces(ctx, live, swarm, likeMember(swarm, plan.input.like), plan.input, checked.added!);
+  }
   if (plan.cleanup?.length) {
     // Creating worktrees can yield to another staffing operation. Recheck before removing anything.
     const latest = create ? current() : live;
     if (create) checkStaffing(latest, plan, lead, ctx.now());
-    const view = ctx.store.workspaceView(latest);
-    const signal = new AbortController().signal;
-    const id = plan.target.swarmId;
-    await Promise.all(plan.cleanup.map(item => ctx.host.workspace!(view,
-      { kind: 'cleanup', key: `staff/cleanup/${id}/${item.name}`, workspace: item.workspace }, signal)));
+    await cleanWorkspaces(ctx, latest, plan.target.swarmId, plan.cleanup);
   }
   return plan;
 }
@@ -464,7 +409,7 @@ export function staffSwarm(state: WorkflowView, plan: Staffing, lead: string | u
     const names = input.revive === 'failed' ? swarm.members.filter(canRevive).map(member => member.name)
       : Array.isArray(input.revive) ? input.revive.map(name => scriptText(name, 'member name', 100)) : undefined;
     if (!names) throw new Error('revive is "failed" or an array of member names');
-    for (const name of names) changeMember(state, swarm, name, { kind: 'revive' }, preview);
+    for (const name of names) changeMember(state, swarm, name, { kind: 'revive' }, preview, plan.cleaning);
     result.revived = names;
   }
   if (input.replace !== undefined) {
@@ -475,7 +420,7 @@ export function staffSwarm(state: WorkflowView, plan: Staffing, lead: string | u
     const names = input.replace.map(name => scriptText(name, 'member name', 100));
     if (new Set(names).size !== names.length) throw new Error('Member names must be unique');
     const brief = input.brief === undefined ? undefined : scriptText(input.brief, 'member brief', 4000);
-    for (const name of names) changeMember(state, swarm, name, { kind: 'replace', by: lead, brief }, preview);
+    for (const name of names) changeMember(state, swarm, name, { kind: 'replace', by: lead, brief }, preview, plan.cleaning);
     result.replaced = names;
   }
   if (input.retire !== undefined) {
@@ -509,16 +454,7 @@ export function staffSwarm(state: WorkflowView, plan: Staffing, lead: string | u
     if (unconsumed.length) result.unconsumed = unconsumed;
   }
   if (input.cleanup !== undefined) {
-    const pending = pendingCleanup(swarm, cleanupNames(swarm, input.cleanup));
-    const done = new Map(plan.cleanup?.map(item => [item.name, item.workspace]));
-    const cleaned: string[] = [];
-    for (const item of pending) {
-      if (done.get(item.name) !== item.workspace) throw new Error('The worktrees selected for cleanup changed during staffing');
-      record(state, { type: 'swarm_member_workspace_cleaned', swarmId: swarm.id, member: item.name });
-      cleaned.push(item.name);
-    }
-    if (cleaned.length !== done.size) throw new Error('The members selected for cleanup changed during staffing');
-    result.cleaned = cleaned;
+    result.cleaned = applyCleanup(state, swarm, input.cleanup, plan, preview);
   }
   if (input.add !== undefined) {
     if (!Array.isArray(input.add) || !input.add.length || input.add.length > 256) throw new Error('add is an array of 1–256 new member names');
