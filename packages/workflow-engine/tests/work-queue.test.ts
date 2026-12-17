@@ -292,19 +292,69 @@ describe('workflow work queue', () => {
     expect(restored.state().workQueue!.items[0]).toMatchObject({ status: 'completed', result: 'done' });
   });
 
-  it('bounds retries, retains progress and requires explicit retry for terminal failures', async () => {
+  it.each([undefined, false, true])('keeps failed work claimable past the retry threshold (retry %s)', async retry => {
+    const h = harness(); await h.start(); await h.work('enqueue', { key: 'work', title: 'Work', maxAttempts: 1 });
+    await h.work('enqueue', { key: 'after', title: 'After', dependsOn: ['work'] });
+    await h.create('A'); await h.create('B'); await h.run(2);
+    const [a, b] = h.requests;
+    const first = (await h.claim(a!))!;
+    await h.send(a!, 'checkpoint_work', { ...token(first), expectedProgressVersion: 0, state: 'resume-here' });
+    const error = { operationId: 'fail', ...token(first), error: 'blocked', ...(retry !== undefined ? { retry } : {}) };
+    await expect(h.send(a!, 'fail_work', error)).resolves.toMatchObject({ status: 'pending' });
+    expect(await h.claim(a!)).toBeNull();
+    expect(await h.call('work_status')).toMatchObject({ pending: 2, claimable: 1, failed: 0 });
+    const second = (await h.claim(b!))!;
+    expect(second.item).toMatchObject({ key: 'work', generation: 2, failures: 1, progress: { state: 'resume-here' } });
+    await expect(h.send(a!, 'fail_work', error)).resolves.toMatchObject({ status: 'pending' });
+    await expect(h.send(a!, 'complete_work', { ...token(first), result: 'late' })).rejects.toThrow('stale');
+    expect(await h.claim(a!)).toBeNull();
+    await h.send(b!, 'complete_work', { ...token(second), result: true });
+    expect((await h.claim(a!))!.item.key).toBe('after');
+    await expect(h.call('retry_work', { itemId: first.item.id })).rejects.toThrow('Only failed');
+  });
+
+  it('lets the planner explicitly reopen a failed attempt in place without resetting its generation', async () => {
     const h = harness(); await h.start(); await h.work('enqueue', { key: 'work', title: 'Work', maxAttempts: 1 });
     await h.create('A'); await h.run(1); const request = h.requests[0]!;
     const first = (await h.claim(request))!;
-    await h.send(request, 'checkpoint_work', { ...token(first), expectedProgressVersion: 0, state: 'resume-here' });
     await h.send(request, 'fail_work', { ...token(first), error: 'temporary', retry: true });
     expect(await h.claim(request)).toBeNull();
-    expect(h.state().workQueue!.items[0]!.status).toBe('failed');
-    await h.call('retry_work', { itemId: first.item.id });
-    const second = (await h.claim(request))!;
-    expect(second.generation).toBe(2); expect(second.item.progress.state).toBe('resume-here');
-    await h.send(request, 'complete_work', { ...token(second), result: true });
-    await expect(h.call('retry_work', { itemId: first.item.id })).rejects.toThrow('Only failed');
+    await expect(h.call('retry_work', { itemId: first.item.id })).resolves.toMatchObject({ status: 'pending', maxAttempts: 2 });
+    expect((await h.claim(request))!.generation).toBe(2);
+  });
+
+  it('gives old work a turn even under continuous higher-priority arrivals sharing its resource', async () => {
+    const h = harness(); await h.start();
+    await h.work('enqueue', { key: 'old', title: 'Old', priority: -100, resources: ['shared'] });
+    await h.create('A'); await h.run(1);
+    const worker = h.requests[0]!;
+    const taken: string[] = [];
+    for (let i = 0; i < 10; i++) {
+      await h.call('enqueue_work', { key: 'new' + i, title: 'New', priority: 100, assignee: 'A', resources: ['shared'] });
+      const grant = (await h.claim(worker))!;
+      taken.push(grant.item.key);
+      await h.send(worker, 'complete_work', { ...token(grant), result: 'done' });
+    }
+    expect(taken[0]).toBe('new0');
+    expect(taken.slice(0, 5)).toContain('old');
+  });
+
+  it('preserves pending work at the deadline and resumes only after explicit extension and replay', async () => {
+    const h = harness(); await h.start();
+    await h.work('enqueue', { key: 'first', title: 'First' });
+    await h.work('enqueue', { key: 'second', title: 'Second' });
+    await h.create('A'); await h.run(1);
+    const held = (await h.claim(h.requests[0]!))!;
+    h.advance(h.state().deadlineAt - 1_000_000 + 1000); await h.kernel.tick();
+    await h.settle(h.requests[0]!);
+    expect(h.state().script!.status).toBe('failed');
+    expect(h.state().workQueue!.items.map(i => i.status)).toEqual(['pending', 'pending']);
+    await expect(h.call('replay_script')).rejects.toThrow('deadline');
+    await h.call('extend_deadline', { minutes: 5 }); await h.call('replay_script'); h.begin();
+    await h.create('B'); await h.run(2);
+    const next = (await h.claim(h.requests[1]!))!;
+    expect(next.item.id).toBe(held.item.id);
+    expect(next.generation).toBe(2);
   });
 
   it('does not treat an early script return as completion and cancels the queue explicitly', async () => {

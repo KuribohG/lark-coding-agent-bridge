@@ -6,9 +6,9 @@ Scripts can route different kinds of work to separate groups of consumers, wait 
 
 `enqueueWork` accepts `queue`, `priority` and `dependsOn`. Queue names are case-sensitive identifiers of 1–64 letters, digits, underscores or hyphens, starting with a letter; `parent`, `constructor` and `prototype` are reserved. Work keys remain unique across the entire workflow.
 
-`dependsOn` contains existing work **keys**, not item IDs. Enqueue prerequisites first. Dependencies can cross queues and require successful completion; failed or cancelled prerequisites leave the dependent item unclaimable, and a swarm that goes idle with such items fails with a diagnostic. Repair/retry the prerequisite and explicitly replay. Updates to dependencies are checked for cycles. Results of dependencies remain available through `work_status({itemId})`; dependency completion does not implicitly copy results into an item's immutable input.
+`dependsOn` contains existing work **keys**, not item IDs. Enqueue prerequisites first. Dependencies can cross queues and require successful completion; a failed attempt requeues the prerequisite and keeps dependents blocked until it succeeds. Replace a cancelled prerequisite or change the dependency. Updates to dependencies are checked for cycles. Results of dependencies remain available through `work_status({itemId})`; dependency completion does not implicitly copy results into an item's immutable input.
 
-Members that consume different queues have their own roles and worker bindings. A member consumes exactly one queue, and its claims are restricted to it. Within a queue, priority ranges from -100 to 100 (default 0); higher values run first, with FIFO ties. Priority does not preempt an active claim.
+Members that consume different queues have their own roles and worker bindings. A member consumes exactly one queue, and its claims are restricted to it. Within a queue, priority ranges from -100 to 100 (default 0); higher values run first with FIFO ties until an item has waited through four other grants. Older eligible work then takes precedence, including across queues competing for a worker slot or resource. Priority does not preempt an active claim.
 
 ```js
 const implementation = await enqueueWork({

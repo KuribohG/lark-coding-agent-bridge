@@ -15,9 +15,12 @@ const count = Number(process.env.SWARM_CHAOS_RUNS ?? (process.env.SWARM_CHAOS_SE
 if (!Number.isSafeInteger(seed) || !Number.isSafeInteger(count) || count < 1 || count > 10000) throw new Error('Invalid swarm chaos seed or run count');
 
 type Grant = { claimId: string; generation: number; item: { key: string } };
-const faults = ['restart', 'crash', 'expire', 'release', 'duplicate', 'mail'] as const;
+const transient = ['restart', 'crash', 'expire', 'release', 'duplicate', 'mail'] as const;
 
-function exercise(initial: number) {
+const handoffs = ['fail', 'noRetry', 'noHint', 'commitCrash', 'checkpointRestart', ...transient] as const;
+
+function exercise(initial: number, handoff: boolean) {
+  const faults = handoff ? handoffs : transient;
   let random = initial >>> 0;
   const pick = (size: number) => {
     random = (Math.imul(random, 1664525) + 1013904223) >>> 0;
@@ -28,7 +31,7 @@ function exercise(initial: number) {
     member(queue + n, { queue, workspace: n ? queue : 'shared-' + (i % 2) })), { maxTurns: 40 }));
   const jobs = Array.from({ length: 9 }, (_, i) => {
     const queue = queues[i % 3]!;
-    return item('j' + i, { queue, maxAttempts: 20, priority: pick(4), resources: ['r' + pick(3)],
+    return item('j' + i, { queue, maxAttempts: handoff ? 1 : 20, priority: pick(4), resources: ['r' + pick(3)],
       ...(i >= 3 ? { dependsOn: ['j' + pick(i)] } : {}), ...(pick(3) === 0 ? { assignee: queue + pick(2) } : {}) });
   });
   const { state, store } = setup(groups, structuredClone(jobs), 3, 256);
@@ -44,6 +47,8 @@ function exercise(initial: number) {
   const completed = new Set<string>();
   const generations = new Map<string, number>();
   const crashed = new Set<string>();
+  const checkpoints = new Map<string, number>();
+  const failures = new Map<string, number>();
   const attemptOf = (t: TaskView) => t.attempts.at(-1)!.attemptId;
   const finish = (t: TaskView, failed = false) => {
     emit(state, { type: 'attempt_ended', taskId: t.taskId, at: now, result: failed ? 'failed' : 'done', status: failed ? 'failed' : 'result_ready' });
@@ -88,7 +93,12 @@ function exercise(initial: number) {
         resources.add(key);
       }
     }
+    expect(work.items.map(j => j.key)).toEqual(jobs.map(j => j.key));
     for (const j of work.items) {
+      expect(j.failures ?? 0).toBe(failures.get(j.key) ?? 0);
+      const version = checkpoints.get(j.key) ?? 0;
+      expect(j.progress.version).toBe(version);
+      if (version) expect(j.progress.state).toEqual({ key: j.key, version });
       expect(j.generation).toBe(generations.get(j.key) ?? 0);
       expect(j.status).toBe(completed.has(j.key) ? 'completed' : claims.some(c => c.itemId === j.id) ? 'claimed' : 'pending');
     }
@@ -148,9 +158,29 @@ function exercise(initial: number) {
         const fault = !faultCount ? faults[(initial >>> 0) % faults.length]
           : step < 40 && pick(3) === 0 ? faults[pick(faults.length)] : undefined;
         if (fault) faultCount++;
+        const key = grant.item.key;
         if (fault === 'restart') { record(fault); restart(); return; }
+        if (fault === 'fail' || fault === 'noRetry' || fault === 'noHint' || fault === 'checkpointRestart') {
+          record(fault + ' ' + key);
+          const version = (checkpoints.get(key) ?? 0) + 1;
+          const checkpoint = { ...ref, operationId: 'progress', expectedProgressVersion: version - 1, state: { key, version } };
+          const saved = mutateWork(state, t, id, 'checkpoint_work', checkpoint, now);
+          expect(mutateWork(state, t, id, 'checkpoint_work', checkpoint, now)).toEqual(saved);
+          checkpoints.set(key, version);
+          if (fault === 'checkpointRestart') { restart(); return; }
+          const args = { ...ref, operationId: 'fail', error: 'injected', ...(fault === 'noHint' ? {} : { retry: fault === 'fail' }) };
+          const result = mutateWork(state, t, id, 'fail_work', args, now);
+          expect(result).toMatchObject({ status: 'pending' });
+          expect(mutateWork(state, t, id, 'fail_work', args, now)).toEqual(result);
+          expect(() => mutateWork(state, t, id, 'complete_work', { ...ref, operationId: 'late', result: 'late' }, now)).toThrow(/stale/);
+          failures.set(key, (failures.get(key) ?? 0) + 1);
+          owners.delete(t.taskId);
+          finish(t);
+          return;
+        }
         if (fault === 'crash' && !crashed.has(name)) {
           record(fault); crashed.add(name);
+          failures.set(key, (failures.get(key) ?? 0) + 1);
           releaseWorkClaims(state, now, 'worker failed', t.taskId, id, true);
           owners.delete(t.taskId); finish(t, true); return;
         }
@@ -174,9 +204,14 @@ function exercise(initial: number) {
         const complete = () => mutateWork(state, t, id, 'complete_work', { ...ref, operationId: 'complete', result: 'ok' }, now);
         const receipt = complete();
         if (fault === 'duplicate') { record(fault); expect(complete()).toEqual(receipt); }
-        completed.add(grant.item.key);
+        completed.add(key);
         owners.delete(t.taskId);
-        finish(t);
+        // The commit is durable even when the worker never sees the acknowledgement.
+        if (fault === 'commitCrash' && !crashed.has(name)) {
+          record(fault); crashed.add(name);
+          releaseWorkClaims(state, now, 'lost acknowledgement', t.taskId, id, true);
+          finish(t, true);
+        } else finish(t);
       });
       check();
     }
@@ -194,7 +229,8 @@ describe('seeded swarm fault traces', () => {
   const seeds = Array.from({ length: count }, (_, i) => seed + i);
   // Regression: both workers took items that became available after their dispatch.
   if (!process.env.SWARM_CHAOS_SEED && !process.env.SWARM_CHAOS_RUNS) seeds.push(81);
-  it.each(seeds)('replays seed %i, then drains after faults cease', exercise);
+  it.each(seeds)('replays seed %i, then drains after faults cease', initial => exercise(initial, false));
+  it.each(seeds)('preserves every job through failed handoffs and lost replies, seed %i', initial => exercise(initial, true));
 });
 
 // A successful turn says nothing about whether the item was completed. With no healthy
@@ -229,17 +265,18 @@ describe('persistent worker faults', () => {
       });
       expect(state.workQueue!.claims.some(c => c.status === 'active')).toBe(false);
     }
-    expect(attempts).toBe({ crash: 4, fail: 4, ignore: 2, release: 6 }[fault]);
+    expect(attempts).toBe({ crash: 4, fail: 6, ignore: 2, release: 6 }[fault]);
     expect(state.swarms![0]!.stop).toBe('failed');
     if (fault === 'crash') {
       // Ordinary member failures must preserve the structured result visible to scripts.
-      expect(swarmResult(state, 's')).toMatchObject({ stop: 'failed', failure: 'member', reason: expect.stringContaining('Member a'), queues: { default: { failed: 1, pending: 1 } },
+      expect(swarmResult(state, 's')).toMatchObject({ stop: 'failed', failure: 'member', reason: expect.stringContaining('Member a'), queues: { default: { failed: 0, pending: 2 } },
         members: ['a', 'b'].map(name => ({ name, status: 'failed', error: expect.stringMatching(/failed/) })) });
     } else {
       expect(state.swarms![0]).toMatchObject({ failure: 'stalled', reason: expect.stringMatching(/member|work/i) });
       expect(() => swarmResult(state, 's')).toThrow(/member|work/i);
     }
-    expect(state.workQueue!.items[0]!.status).toBe(fault === 'crash' || fault === 'fail' ? 'failed' : 'pending');
+    expect(state.workQueue!.items[0]!.status).toBe('pending');
+    if (fault === 'crash' || fault === 'fail') expect(state.workQueue!.items[0]!.failures).toBe(attempts);
     expect(state.workQueue!.items[1]).toMatchObject({ status: 'pending', generation: 0 });
     expect(state.script!.calls).toHaveLength(fault === 'crash' ? 2 : attempts);
     // One reconciliation can retire to-dos for the stopped group, without starting work.

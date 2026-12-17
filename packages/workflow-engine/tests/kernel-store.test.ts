@@ -562,7 +562,7 @@ describe('archived records read by ID or key', () => {
       emit(state, { type: 'work_enqueued', item: item('lost', 'pending', { dependsOn: ['never-made'] }) });
       emit(state, { type: 'records_archived', kind: 'workItem', ids: ['id-done'] });
     });
-    for (let pass = 0; pass < 4; pass++) expect(availableWork(state).map(found => found.key)).toEqual(['free']);
+    for (let pass = 0; pass < 4; pass++) expect(availableWork(state).map(found => found.key)).toEqual(['free', 'spent']);
     // `done` and `never-made`: the archive is asked about each once, however many items and passes name them.
     expect(reads()).toBe(2);
   });

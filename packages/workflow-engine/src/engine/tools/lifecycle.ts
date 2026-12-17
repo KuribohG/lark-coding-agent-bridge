@@ -201,11 +201,21 @@ export const lifecycleTools: WorkflowToolPlugin = {
       name: 'extend_deadline',
       main: { doc: 'extend_deadline(minutes)', ...versioned((ctx, state, args) => {
         if (state.parent) throw new Error('A child workflow ends with its parent; extend the root workflow');
-        const deadlineAt = state.deadlineAt + boundedInteger(args.minutes, 0, 1, 10_080) * 60_000;
+        const now = ctx.now();
+        const children = ctx.store.descendants(state);
+        if (state.deadlineAt <= now && !unfinishedWork(state) && !children.some(child => unfinishedWork(child))) throw new Error('Workflow deadline reached');
+        const deadlineAt = Math.max(now, state.deadlineAt) + boundedInteger(args.minutes, 0, 1, 10_080) * 60_000;
         if (deadlineAt - ctx.now() > MAX_REMAINING_MS) throw new Error('A workflow may have at most 14 days left');
         emit(state, { type: 'deadline_extended', deadlineAt });
+        // Only renew expired, paused paths to unfinished work. Preserve shorter live child budgets.
+        for (const child of children) {
+          if (child.status === 'paused' && child.deadlineAt <= now
+            && (unfinishedWork(child) || ctx.store.descendants(child).some(other => unfinishedWork(other)))) {
+            emit(child, { type: 'deadline_extended', deadlineAt });
+          }
+        }
         return { deadlineAt };
-      }, { allowInterrupted: true, appendOnly: true }) },
+      }, { allowInterrupted: true, appendOnly: true, allowAfterDeadline: true }) },
     },
     {
       name: 'pause',

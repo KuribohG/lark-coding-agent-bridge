@@ -416,7 +416,7 @@ describe('swarm', () => {
   type Action = {
     /** Claims and completes items until the queue has none for the member. */
     work?: boolean; result?: string;
-    /** Takes one item and keeps it for the turn, gives it up for good, hands it back, or completes it once `hold` is over. */
+    /** Takes one item and keeps it for the turn, reports a failed attempt, hands it back, or completes it once `hold` is over. */
     claim?: boolean; giveUp?: boolean; release?: { reason: string; waitFor?: string[] }; complete?: boolean;
     call?: [string, Record<string, unknown>]; calls?: Array<[string, Record<string, unknown>]>;
     note?: { text: string; topic?: string }; ask?: { to: string; text: string; withinMinutes?: number };
@@ -1900,7 +1900,7 @@ describe('swarm', () => {
     // The turn that completed it ends before the next item arrives, which is for the turn that gives up.
     await h.calm();
     await add('b1', 'b');
-    await h.until(() => expect(item('b1')!.status).toBe('failed'));
+    await h.until(() => expect(item('b1')).toMatchObject({ status: 'pending', failures: 1, error: 'cannot build it' }));
     for (let n = 0; n < 50; n++) await add('a' + n, 'a');
     // While the lead is in its turn the results wait for its next one.
     await h.until(() => expect(h.state().swarms![0]!.results).toHaveLength(52), 20_000);
@@ -1938,8 +1938,9 @@ describe('swarm', () => {
       'await enqueueWork({key:"k", title:"K", input:1, queue:"q", maxAttempts:1});',
       'return await swarm("Build", {key:"lost", lead:{name:"lead"}, members:[{name:"w1", queue:"q"}]});',
     ].join('\n'), {
-      w1: (_turn, state) => { const item = state.workQueue!.items[0]!; return item.revision ? { giveUp: true } : (item.idleClaims ?? 0) >= 3 ? {} : { claim: true }; },
-      lead: (_turn, state) => state.workQueue!.items[0]!.status === 'failed' ? { call: ['swarm_finish', { result: 'k is lost' }] }
+      w1: (_turn, state) => { const item = state.workQueue!.items[0]!; return item.failures ? {} : item.revision ? { giveUp: true } : (item.idleClaims ?? 0) >= 3 ? {} : { claim: true }; },
+      lead: (_turn, state) => state.workQueue!.items[0]!.failures ? { calls: [
+        ['update_work', { key: 'k', cancel: true, reason: 'no longer needed' }], ['swarm_finish', { result: 'k withdrawn' }]] }
         : state.todos?.open.some(todo => todo.kind === 'spin' && todo.told.length) ? { calls: [['update_work', { key: 'k', title: 'K, the first half only', input: { half: 1 } }]] } : {},
     });
     const { state } = await h.settled();
@@ -1949,7 +1950,7 @@ describe('swarm', () => {
     expect(spun).toContain('read why with work_status({key}), then make the item one that can be done: amend it (update_work with title, input), split it, name what it waits for in dependsOn, give it to one member (assignee) or cancel it.');
     // Three rounds used none of the one attempt it had; the member giving it up did. The rewritten item was a new one to the
     // member, which had left the old one alone.
-    expect(state.workQueue!.items[0]).toMatchObject({ key: 'k', status: 'failed', title: 'K, the first half only', input: { half: 1 }, revision: 1, failures: 1, error: expect.stringContaining('cannot build it') });
+    expect(state.workQueue!.items[0]).toMatchObject({ key: 'k', status: 'cancelled', title: 'K, the first half only', input: { half: 1 }, revision: 1, failures: 1, error: expect.stringContaining('no longer needed') });
     expect(state.workQueue!.items[0]!.idleClaims).toBeUndefined();
     const failed = h.prompts('lead').find(prompt => prompt.includes('came back since your last turn'))!;
     expect(failed).toMatch(/1 result came back since your last turn \(0 completed, 1 failed\)\. work_status\(\{key\}\) has one in full\.\n- failed "k" \(w1\): K, the first half only\n {2}Error: .*cannot build it/);
@@ -1957,7 +1958,7 @@ describe('swarm', () => {
     expect(state.todos?.open ?? []).toEqual([]);
   });
 
-  it('lets whoever plans a queue reorder, rewrite, hold, withdraw and retry its items, and a member rewrite or withdraw what it added', async () => {
+  it('lets whoever plans a queue reorder, rewrite, hold and withdraw items while failed attempts return automatically, and a member rewrite or withdraw what it added', async () => {
     const w2 = gate();
     // Nobody consumes queue "q", so its items stay where they can be changed.
     const h = await play([
@@ -1967,24 +1968,30 @@ describe('swarm', () => {
       'await enqueueWork({key:"s0", title:"Look around", input:7, assignee:"scout"});',
       'return await swarm("Build", {key:"plan", lead:{name:"lead"}, members:[{name:"ql", leads:"q"},{name:"w2", queue:"r"},{name:"scout"}]});',
     ].join('\n'), {
-      // w2 gives "f" up; the lead, handed that outcome, retries it, and w2 then holds it claimed.
+      // w2 gives "f" up; its next turn can take it without a lead intervention.
       w2: [{ giveUp: true }, { claim: true, hold: w2.hold }],
-      lead: (turn, state) => turn === 1 ? { calls: [['update_work', { key: 'b', priority: 50 }], ['update_work', { key: 'x', cancel: true, reason: 'superseded' }]] }
-        : state.workQueue!.items.find(item => item.key === 'f')!.status === 'failed' ? { calls: [['retry_work', { key: 'f' }]] } : {},
+      lead: turn => turn === 1 ? { calls: [['update_work', { key: 'b', priority: 50 }], ['update_work', { key: 'x', cancel: true, reason: 'superseded' }]] }
+        : {},
       ql: [{ calls: [['update_work', { key: 'a', hold: true }], ['update_work', { key: 'a', hold: true, reason: 'until the format is decided' }], ['update_work', { key: 'y', title: 'Y, with tests', writes: ['src/y/**'] }],
         ['update_work', { key: 'p1', priority: 5 }], ['retry_work', { key: 'p1' }]] }],
       scout: [{ work: true, calls: [['enqueue_work', { key: 'mine', title: 'Mine', input: 0, queue: 'q' }], ['update_work', { key: 'mine', priority: 9 }], ['update_work', { key: 'mine', title: 'Mine, narrowed', input: { only: 'lexer' } }],
         ['update_work', { key: 'b', cancel: true }], ['update_work', { key: 'mine', cancel: true }]] }],
     });
     const item = (key: string) => h.state().workQueue!.items.find(found => found.key === key)!;
-    await h.until(() => { expect(h.turns('w2')).toHaveLength(2); expect(item('f').status).toBe('claimed'); expect(item('mine')?.status).toBe('cancelled'); });
+    // State commits before the tool reply reaches the worker. Wait for all three callers' replies.
+    await h.until(() => {
+      expect(h.turns('w2')).toHaveLength(2);
+      expect(item('f').status).toBe('claimed');
+      expect(item('mine')?.status).toBe('cancelled');
+      expect(h.results).toHaveLength(7);
+      expect(h.errors).toHaveLength(5);
+    });
     expect(h.results).toEqual(expect.arrayContaining([
       expect.objectContaining({ itemId: item('b').id, key: 'b', queue: 'q', status: 'pending', priority: 50 }),
       // Cancelling does not cascade: the answer names what can no longer be claimed, and how to move it to a replacement.
       expect.objectContaining({ itemId: item('x').id, key: 'x', queue: 'q', status: 'cancelled', blocks: ['y'], note: expect.stringContaining('supersededBy') }),
       expect.objectContaining({ itemId: item('a').id, key: 'a', queue: 'q', status: 'pending', hold: true, holdReason: 'until the format is decided' }),
       expect.objectContaining({ key: 'mine', status: 'cancelled' }),
-      expect.objectContaining({ itemId: item('f').id, maxAttempts: 2 }),
     ]));
     // The lead of "q" plans "q" alone; a member plans nothing: it rewrites or withdraws only what it added.
     expect(h.errors.sort()).toEqual([
@@ -2000,7 +2007,7 @@ describe('swarm', () => {
     // An item is rewritten in place under its key, and says that it was.
     expect(item('y')).toMatchObject({ title: 'Y, with tests', writes: ['src/y/**'], revision: 1, input: 4 });
     expect(item('mine')).toMatchObject({ status: 'cancelled', error: 'Cancelled by scout', by: 'scout', title: 'Mine, narrowed', input: { only: 'lexer' }, revision: 1 });
-    expect(item('f')).toMatchObject({ status: 'claimed', maxAttempts: 2, failures: 1 });
+    expect(item('f')).toMatchObject({ status: 'claimed', generation: 2, maxAttempts: 1, failures: 1 });
 
     const main = h.runtime.bindMain(h.root.scopeId, 'continue'); cleanup.push(async () => main.release());
     const op = (method: string, args: Record<string, unknown>) => callWorkflow(method, { operationId: randomUUID(), workflowId: h.state().workflowId, ...args }, main.env);

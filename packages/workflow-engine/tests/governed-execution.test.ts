@@ -178,12 +178,18 @@ describe('workflow kernel with a host execution ledger', () => {
 
   it.each([[true, 'deadline', true], [false, undefined, undefined]])('fails a script at its deadline (ledger %s)', async (ledger, stopReason, frozen) => {
     const h = await harness({ ledger });
-    await h.claimed();
+    const { request } = await h.claimed();
     h.advance(h.deadline() + 1);
     await h.kernel.tick();
     expect(h.state().script).toMatchObject({ status: 'failed', error: 'Workflow deadline reached' });
     expect(h.state().script!.stopReason).toBe(stopReason);
     expect(h.state().workQueue!.claims[0]!.frozen).toBe(frozen);
+    if (ledger) {
+      expect(h.state().workQueue!.items[0]!.status).toBe('claimed');
+      h.finishers.get(request.attemptId)!({ status: 'stopped', quiescence: 'quiescent' });
+      await h.settle('cancelled');
+    }
+    expect(h.state().workQueue!.items[0]!.status).toBe('pending');
   });
 
   it('never expires a claim from under a running governed turn', async () => {

@@ -126,9 +126,9 @@ function workerRules(swarm: SwarmView, member: MemberView): string[] {
   return [
     `- You do the work of queue "${member.queue}". claim_work takes an item: read item.progress before you act, save checkpoint_work as you go, then complete_work or fail_work. Go on until claim_work returns null, then end the turn; do not wait for work.`,
     '- Do what the item asks and check it the way the item says before complete_work. Where it asks for something to be made or changed, a description of how that could be done does not complete it. '
-      + 'Work that is not finished is not complete: fail_work with what blocks you (retry: true only when another attempt could succeed), save checkpoint_work and go on in your next turn, '
+      + 'Save checkpoint_work before fail_work. Explain what blocks you. The item goes back to the queue. Use retry: true for an immediate retry below maxAttempts, '
       + 'or hand it back with release_claim({reason, waitFor: [keys]}) when it has to wait for other items. '
-      + 'When you find that it should not be done, or that what it expects is not so, complete it with that finding and its evidence, and say plainly that nothing was changed.',
+      + 'When the requested outcome is impossible, report the evidence with fail_work and ask the planner to revise or cancel the item.',
     '- An item is there for a part of the goal, which it names; that is what you are after, not the wording. When the item as written will not get it, or you see a clearly better way within what the item touches, '
       + 'take that way and say in the result where you departed from the item and why. When the better way reaches beyond the item, it is new work: add it as an item (below), finish or fail your own and name the item you added in the result.',
     '- Deliver as soon as the check passes: nobody reviews each item before it counts, and what others later find wrong with it comes back as new work. '
@@ -240,6 +240,7 @@ function resultLines(entries: BriefFacts['results'], later: number): string[] {
       lines.push(head, ...(room >= 30 && quote ? [`  ${done ? 'Result' : 'Error'}: ` + (quote.length > room ? quote.slice(0, room) + '…[truncated]' : quote)] : []));
     }
   }
+  if (entries.some(({ item }) => item.status === 'pending')) lines.push('Failed attempts returned to the queue. Review the blockers and amend or reassign the work if needed.');
   return lines;
 }
 

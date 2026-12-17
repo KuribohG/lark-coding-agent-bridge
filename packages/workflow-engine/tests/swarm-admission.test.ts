@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { ask } from '../src/engine/asks';
 import { sendMessage } from '../src/engine/durable-agents';
-import { emit } from '../src/engine/kernel-store';
+import { emit, readText } from '../src/engine/kernel-store';
 import { swarmSummary } from '../src/engine/swarm';
 import { rejoinSwarm } from '../src/engine/swarm-lifecycle';
 import { pumpSwarms } from '../src/engine/swarm-pump';
@@ -44,6 +44,115 @@ function harness(groups: WorkflowSwarm[], items: WorkflowWorkItem[] = [], capaci
 const group = (name: string, queue = name) => swarm(name, [member(name, { queue })]);
 
 describe('workflow-wide demand and completion', () => {
+  it.each(['same swarm', 'other swarm'])('serves a competing queue despite a busy producer in the %s', layout => {
+    const groups = layout === 'same swarm'
+      ? [swarm('s', [member('hot', { queue: 'hot' }), member('cold', { queue: 'cold' })], { maxTurns: 12 })]
+      : [group('hot'), group('cold')].map(s => ({ ...s, maxTurns: 12 }));
+    const h = harness(groups, [item('cold', { queue: 'cold', resources: ['tree'] })], 1);
+    const taken: string[] = [];
+    for (let wave = 0; wave < 8; wave++) {
+      h.tx(() => enqueueWork(h.state, { key: 'hot' + wave, title: 'Hot', queue: 'hot', resources: ['tree'], priority: 100 }, 1000));
+      h.pump();
+      const task = h.queued()[0]!;
+      h.start(task);
+      const grant = h.claim(task);
+      taken.push(grant.item.key);
+      h.complete(task, grant);
+      h.finish(task);
+      if (grant.item.key === 'cold') break;
+    }
+    expect(taken.slice(0, 5)).toContain('cold');
+  });
+
+  it.each(['slot', 'worktree', 'resource'])('yields a contested %s between claims of one long turn', conflict => {
+    const groups = [group('hot'), group('cold')];
+    if (conflict === 'worktree') for (const group of groups) group.members[0]!.workspace = 'shared';
+    const resources = conflict === 'resource' ? ['shared'] : [];
+    const h = harness(groups, [item('initial', { queue: 'hot', resources }), item('old', { queue: 'cold', resources })], conflict === 'slot' ? 1 : 2);
+    h.pump();
+    const t = h.queued()[0]!;
+    h.start(t);
+    for (let n = 0; n < 5; n++) {
+      const claim = h.tx(() => mutateWork(h.state, t, t.attempts[0]!.attemptId, 'claim_work',
+        { operationId: 'take' + n }, 1000)) as ReturnType<typeof h.claim> | null;
+      if (n === 4) { expect(claim).toBeNull(); break; }
+      expect(claim).toBeTruthy();
+      h.tx(() => {
+        mutateWork(h.state, t, t.attempts[0]!.attemptId, 'complete_work',
+          { operationId: 'done' + n, claimId: claim!.claimId, generation: claim!.generation, result: 'ok' }, 1000);
+        enqueueWork(h.state, { key: 'hot' + n, title: 'New', queue: 'hot', resources }, 1000);
+      });
+    }
+    h.finish(t);
+    expect(h.pump().turns).toEqual(['hot', 'cold']);
+    const next = h.queued()[0]!;
+    h.start(next);
+    expect(h.claim(next).item.key).toBe('old');
+  });
+
+  it('can finish after forty failed attempts without a manual retry or a new key', () => {
+    const h = harness([swarm('s', ['a', 'b', 'c'].map(name => member(name, { queue: 'q' })), { maxTurns: 48 })],
+      [item('keep', { queue: 'q', maxAttempts: 1 })], 1, 64);
+    const turns: string[] = [];
+    for (let n = 0; n <= 40; n++) {
+      const name = h.pump().turns.at(-1)!;
+      expect(name).not.toBe(turns.at(-1));
+      turns.push(name);
+      const task = h.queued()[0]!;
+      h.start(task);
+      const grant = h.claim(task);
+      expect(grant.generation).toBe(n + 1);
+      if (n === 40) h.complete(task, grant);
+      else h.tx(() => mutateWork(h.state, task, task.attempts.at(-1)!.attemptId, 'fail_work',
+        { operationId: 'failed', claimId: grant.claimId, generation: grant.generation, error: 'cannot finish', retry: n % 2 === 0 }, 1000));
+      h.finish(task);
+      expect(h.state.workQueue!.items[0]!.status).toBe(n === 40 ? 'completed' : 'pending');
+    }
+    expect(new Set(turns).size).toBe(3);
+    expect(h.state.workQueue!.items).toMatchObject([{ key: 'keep', generation: 41, failures: 40 }]);
+  });
+
+  it('delivers the failed handoff to a waiting lead even with one worker slot', () => {
+    const h = harness([swarm('s', [member('lead'), member('bad', { queue: 'q' }), member('good', { queue: 'q' })], { lead: 'lead' })],
+      [item('work', { queue: 'q', assignee: 'bad' })], 1);
+    h.pump();
+    const lead = h.queued()[0]!;
+    h.start(lead);
+    h.finish(lead);
+    h.pump();
+    const task = h.queued()[0]!;
+    h.start(task);
+    const grant = h.claim(task);
+    h.tx(() => mutateWork(h.state, task, task.attempts.at(-1)!.attemptId, 'fail_work',
+      { operationId: 'failed', claimId: grant.claimId, generation: grant.generation, error: 'blocked' }, 1000));
+    h.finish(task);
+    expect(h.pump().turns).toEqual(['lead', 'bad', 'lead']);
+    const review = h.queued()[0]!;
+    expect(readText(h.state, review.objective)).toContain('failed "work" (bad)');
+    h.start(review);
+    h.finish(review);
+    expect(h.pump().turns.at(-1)).toBe('good');
+  });
+
+  it('rotates a failed assignment to a healthy peer without burning through the first member’s wake-ups', () => {
+    const h = harness([swarm('s', [member('bad', { queue: 'q' }), member('good', { queue: 'q' })])],
+      [item('work', { queue: 'q', assignee: 'bad' })], 1);
+    h.pump();
+    const task = h.queued()[0]!;
+    h.start(task);
+    const grant = h.claim(task);
+    h.tx(() => mutateWork(h.state, task, task.attempts.at(-1)!.attemptId, 'fail_work',
+      { operationId: 'failed', claimId: grant.claimId, generation: grant.generation, error: 'blocked' }, 1000));
+    h.finish(task);
+    expect(h.pump().turns).toEqual(['bad', 'good']);
+    const next = h.queued()[0]!;
+    h.start(next);
+    const again = h.claim(next);
+    expect(again.generation).toBe(2);
+    h.complete(next, again);
+    expect(h.state.workQueue!.items[0]).toMatchObject({ status: 'completed', doneBy: 'good' });
+  });
+
   it.each([1, 2])('keeps a shared queue alive under capacity %i before and after the first claim', capacity => {
     const h = harness([group('a', 'q'), group('b', 'q')], [item('one', { queue: 'q' })], capacity);
     expect(h.pump().turns).toEqual(['a']);

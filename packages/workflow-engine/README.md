@@ -38,11 +38,15 @@ With `WORKFLOW_ENGINE_VERIFY=1`, which the test configuration sets, every commit
 
 ### Swarm scheduling
 
-`swarm-demand.ts` builds a single view for dispatch, to-dos and status. The view covers all running swarms and is discarded after the pass. A consumer on its way to a claim reserves one offer, preferring its assigned work. Items sharing any reserved resource drop out of the other queues for this pass. These reservations only limit speculative starts. `claim_work` checks the current queue and grants the item atomically. A claim attempt clears the wake fingerprint even if it finds nothing or takes a newer item. An unchanged offer that the member ignored does not repeatedly wake it.
+`swarm-demand.ts` builds a single view for dispatch, to-dos and status. The view covers all running swarms and is discarded after the pass. A consumer on its way to a claim reserves one offer, preferring its assigned work among items of equal age. Items sharing any reserved resource drop out of the other queues for this pass. These reservations only limit speculative starts. `claim_work` checks the current queue and grants the item atomically. A claim attempt clears the wake fingerprint even if it finds nothing or takes a newer item. An unchanged offer that the member ignored does not repeatedly wake it.
 
 `swarm-lifecycle.ts` records which members need a retry. Automatic retries, manual revivals and replay go through the same admission check in `swarm-schedule.ts`. A retry waits for a worker slot and a ready, unoccupied worktree. It keeps the original task, predecessor and role and reuses any call already recorded in this run.
 
-`swarm-pump.ts` settles prior turns, dispatches ready members in roster order and checks for progress after all groups have dispatched. An idle queue can still progress through another consumer, a resource release, a gate or a chain of dependencies. Only the remaining demand drives worktree preparation. The kind of failure determines how the script receives it. Changing a diagnostic cannot change control flow.
+`swarm-pump.ts` settles prior turns, dispatches ready members in order of demand with roster order as the tie-breaker and checks for progress after all groups have dispatched. An idle queue can still progress through another consumer, a resource release, a gate or a chain of dependencies. Only the remaining demand drives worktree preparation. The kind of failure determines how the script receives it. Changing a diagnostic cannot change control flow.
+
+A failed worker attempt releases its claim. The item stays pending with its checkpoint and generation, including after `maxAttempts`. This threshold limits immediate retries. A handoff clears the assignment and gives peers a chance before the previous worker. Only explicit cancellation or replacement removes a job without success. A rejected submission by the main agent has a separate failure receipt because no consumer owns those commits.
+
+Every grant advances a journaled counter. After four other grants, older work outranks newer work at resource selection, worker admission and claim time. A long-running consumer yields a contested slot, worktree or resource between claims. Eventual pickup requires a running workflow, remaining budget, consumers that request work and finish turns, and dependencies and resources that eventually allow progress.
 
 ### Swarm fault tests
 
@@ -54,9 +58,9 @@ SWARM_CHAOS_SEED=81 pnpm exec vitest run tests/swarm-chaos.test.ts
 SWARM_CHAOS_RUNS=1024 pnpm exec vitest run tests/swarm-chaos.test.ts
 ```
 
-A seeded trace drives the scheduler and the in-memory journal with simulated workers and a logical clock. Three swarms share resources and worktrees. Each step checks call and concurrency limits, claim generations, ownership, mutual exclusion, dependency order and completed items against an independent ledger. Test mode checks journal replay on commit. A failure reports the seed and the operations leading up to it.
+Each seed runs two traces. Each trace drives the scheduler and the in-memory journal with simulated workers and a logical clock. Three swarms share resources and worktrees. Each step checks call and concurrency limits, claim generations, ownership, mutual exclusion, dependency order and completed items against an independent ledger. Test mode checks journal replay on commit. A failure reports the seed and the operations leading up to it.
 
-For transient faults, the first 40 steps allow crashes, restarts, lease expiry, releases, duplicate results and messages. Workers then cooperate and all nine items must complete within 180 total steps. Separate cases keep injecting failures or returning without doing work. They require bounded retries, release of claims, no false success, and a diagnostic or a to-do for the lead. Cancellation must also reject late results. These tests simulate worker events. Process termination and filesystem recovery are covered separately by the host tests.
+For transient faults, the first 40 steps allow crashes, restarts, lease expiry, releases, duplicate results and messages. The second trace adds explicit failed handoffs, checkpoint recovery and lost acknowledgements after durable writes. Workers then cooperate and all nine items must complete within 180 total steps. Separate cases keep injecting failures or returning without doing work. They require bounded retries, release of claims, preservation of every unfinished job and a diagnostic or a to-do for the lead. Cancellation must also reject late results. These tests simulate worker events. Process termination and filesystem recovery are covered separately by the host tests.
 
 ### Archive search
 

@@ -254,7 +254,7 @@ export interface SwarmMember {
   /** A wake-up the member asked for with wake_me: when it is due and what it is for. Cleared by the turn it starts. */
   wakeAt?: number;
   wakeNote?: string;
-  /** Work items the member completed, and the ones its claim left failed for good. */
+  /** Items completed and failed attempts handed back for another worker. */
   itemsDone?: number;
   itemsFailed?: number;
 }
@@ -293,7 +293,7 @@ export interface WorkflowSwarm {
   /** What the dry spells of each queue that are over add up to: how many there were, and how long they lasted. */
   dry?: Record<string, { spells: number; ms: number; longest: number }>;
   /**
-   * Work items that were completed or failed for good under a member's claim and whose outcome the lead that planned
+   * Completions and failed attempts that require a handoff and whose outcome the lead that planned
    * them has not been shown yet, oldest first; a swarm without a lead keeps none. They go into the brief of that
    * lead's next turn, and wake it once enough have gathered or the oldest has waited long enough.
    */
@@ -416,7 +416,7 @@ export interface WorkflowWorkItem {
   /**
    * The member the item is for: named by whoever added it, or else the member that completed `origin`. While that
    * member can still take work from the item's queue the item is kept for it and handed to it before the queue's
-   * other items; once it has stopped or used its wake-ups, any member of the queue claims it.
+   * other items of equal age. Once it stops or uses its wake-ups, any member of the queue can claim it.
    */
   assignee?: string;
   /** The member that completed the item. */
@@ -428,24 +428,23 @@ export interface WorkflowWorkItem {
    * and that nothing orders are reported to whoever adds, reads or claims one of them.
    */
   writes?: string[];
-  /** How many attempts of its own a member may fail before the item fails for good (see `failures`). */
+  /** Failure threshold for handing off to a fresh attempt. It never retires the work item. */
   maxAttempts: number;
   /** Claims granted so far; a claim is named by the item and this number. */
   generation: number;
   /**
-   * Attempts that failed through the member that held the item: it gave the item up as something to try again, or
-   * its turn broke down. Handing an item back, a lease that ran out and a turn that was stopped are not counted, so
-   * an item does not fail for good because the host restarted or its member was told to stop.
+   * Counted failures include fail_work and a broken turn. Lease expiry, restart and release_claim do not count.
    */
   failures?: number;
   /** Claims in a row that ended with neither saved progress nor a counted failure: the item goes round without moving. */
   idleClaims?: number;
   /**
-   * The member that last handed the item back as it was (release_claim), and the attempt of its turn it did so in. For
-   * the rest of that turn the item comes after the member's other work; in its next turn, and to everyone else, it is
-   * where it was. Being claimed clears it, and so does a change by whoever plans the item.
+   * A voluntary release lowers this attempt's preference until the item ages.
+   * A failed handoff excludes the same attempt. A grant or planner edit clears the marker.
    */
-  handedBack?: { by: string; attempt: string };
+  handedBack?: { by: string; attempt: string; failed?: boolean };
+  /** Number of grants across the workflow when this item most recently entered the queue. */
+  waitingSince?: number;
   /** How often the item was amended since it was added (title, input, writes, resources). */
   revision?: number;
   status: 'pending' | 'claimed' | 'completed' | 'failed' | 'cancelled';
@@ -531,6 +530,8 @@ export interface WorkClaim {
 }
 
 export interface WorkflowWorkQueue {
+  /** Logical clock for fair selection. Claim archival and wall clock changes cannot reset it. */
+  grants?: number;
   items: WorkflowWorkItem[];
   claims: WorkClaim[];
   operations: Array<{ key: string; digest: string; response: unknown }>;
@@ -541,7 +542,7 @@ export interface WorkflowWorkQueue {
   queues?: Record<string, { closedAt?: number; closeKey?: string }>;
   /**
    * What entered and left each queue in every ten-minute slot of the last hours, oldest first: items added, completed
-   * and failed for good. `slot` counts ten-minute spans since the epoch.
+   * and handed off after failure. `slot` counts ten-minute spans since the epoch.
    */
   flow?: Record<string, WorkFlowSlot[]>;
 }

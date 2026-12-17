@@ -2,10 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { workflowDigest } from './digest';
 import { tellMember } from './durable-agents';
 import { byId } from './evolve';
-import { archivedRecord, pushEvent, workItemByKey, workOperationByKey } from './kernel-state';
+import { archivedRecord, pushEvent, taskById, workItemByKey, workOperationByKey } from './kernel-state';
 import { emit } from './kernel-store';
 import { WORK_FLOW_SLOT_MS, WORK_FLOW_SLOTS, WORK_MAX_BYTES, WORK_MAX_CLAIMS, WORK_MAX_ITEMS, WORK_MAX_OPERATIONS } from './limits';
 import { boundedInteger, scriptText } from './script-contract';
+import { canTakeTurn, inRunningSwarm, MEMBER_BUSY, memberState } from './swarm-member';
 import { matchFields, SEARCH_ARCHIVE_ROWS, searchTerms, searchText } from './search';
 import { consumes, MEMBER_NAME, memberQueue, queueControl, queueName, queueNames } from './work-routing';
 import type { Immutable, TaskView, WorkClaim, WorkflowView, WorkflowWorkItem, WorkLandingReturn } from './types';
@@ -396,10 +397,9 @@ export function retryWork(state: WorkflowView, args: Record<string, unknown>, no
   options(args, ['itemId', 'key', 'additionalAttempts']);
   const item = itemOf(state, args);
   if (authority(item) !== 'plans') throw new Error('Only the main agent, the swarm lead or the lead of its queue can retry a work item');
-  if (item.status !== 'failed') throw new Error('Only failed work items can be retried');
+  if (item.status !== 'failed' && !(item.status === 'pending' && item.handedBack?.failed)) throw new Error('Only failed work items can be retried');
   const attempts = boundedInteger(args.additionalAttempts, 1, 1, 8);
   const failures = item.failures ?? 0;
-  if (failures + attempts > 32) throw new Error('Work item attempt limit reached');
   emit(state, { type: 'work_retried', itemId: item.id, maxAttempts: Math.max(item.maxAttempts, failures + attempts), at: now });
   return { itemId: item.id, status: item.status, maxAttempts: item.maxAttempts };
 }
@@ -652,6 +652,17 @@ export function closeWorkQueue(state: WorkflowView, now: number, name = 'default
   return { closed: true, closedAt: queueControl(state, name)!.closedAt };
 }
 
+const AGE_AFTER = 4;
+
+/**
+ * After four other grants, oldest waiting work wins over priority and assignment preference.
+ * Compare logical grant counts, so the ordering survives a restart and simultaneous arrivals.
+ */
+export function waitingAge(state: WorkflowView, item: ItemView): number {
+  const grants = (state.workQueue?.grants ?? 0) - (item.waitingSince ?? 0);
+  return grants >= AGE_AFTER ? grants : 0;
+}
+
 /**
  * One read of the queues, valid until work changes. Claims occupy resources across all queues. Pending items
  * compete only within the selection being read (one queue, or all of them for an unfiltered work_status).
@@ -667,12 +678,13 @@ export function indexQueues(state: WorkflowView) {
     const group = queues.get(name);
     if (group) group.push(item); else queues.set(name, [item]);
   }
-  return (name?: string) => {
+  return (name?: string, attemptId?: string) => {
     const items = name === undefined ? all : queues.get(name) ?? [];
     const pending = items.filter(item => item.status === 'pending' && !item.gate && !item.hold);
     const reserved = new Set<string>();
-    const available = pending.sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0)).filter(item => {
-      if ((item.failures ?? 0) >= item.maxAttempts || item.dependsOn?.some(key => find(key)?.status !== 'completed')
+    const available = pending.sort((a, b) => waitingAge(state, b) - waitingAge(state, a) || (b.priority ?? 0) - (a.priority ?? 0)).filter(item => {
+      if (item.handedBack?.failed && item.handedBack.attempt === attemptId) return false;
+      if (item.dependsOn?.some(key => find(key)?.status !== 'completed')
         || item.resources.some(key => occupied.has(key) || reserved.has(key))) return false;
       for (const key of item.resources) reserved.add(key);
       return true;
@@ -687,18 +699,43 @@ export function availableWork(state: WorkflowView, name?: string): ItemView[] {
 }
 
 /**
- * What a queue holds for one member, in the order claim_work hands it out: the items that are for this member come
- * first, whatever their priority, and the ones kept for another member are left out. The rest follow as
- * `availableWork` orders them. What this member handed back as it was in this turn (`handedBack`, in `attemptId`)
- * comes after all of that: it said that the item is not for now, and an item that came straight back would be handed
- * back again, round after round. With nothing else left the member is handed it again, and in its next turn the item
- * is where it was, so that an item only this member can take does not wait behind the whole queue.
+ * Select the oldest overdue item first. Otherwise prefer assignments, then priority,
+ * leaving work voluntarily returned by this attempt until its other work is done.
  */
-function workFor(state: WorkflowView, name: string | undefined, member: string | undefined, attemptId?: string): ItemView[] {
-  const open = availableWork(state, name).filter(item => { const kept = keptFor(state, item); return !kept || kept === member; });
-  if (member === undefined) return open;
+function nextWork(state: WorkflowView, name: string, member: string | undefined, attemptId: string): ItemView | undefined {
+  const queue = indexQueues(state);
+  const open = queue(name, attemptId).available.filter(item => {
+    const kept = keptFor(state, item);
+    return !kept || kept === member;
+  });
+  if (!member || !open.length) return open[0];
   const rank = (item: ItemView) => (item.handedBack?.by === member && item.handedBack.attempt === attemptId ? 2 : 0) + (item.assignee === member ? 0 : 1);
-  return open.map((item, at) => ({ item, at })).sort((a, b) => rank(a.item) - rank(b.item) || a.at - b.at).map(({ item }) => item);
+  const next = open.sort((a, b) => waitingAge(state, b) - waitingAge(state, a) || rank(a) - rank(b))[0]!;
+  // A consumer can make many claims in one turn. When it would keep an older
+  // consumer out, return null so it ends the turn and the pump can rotate the slot.
+  // Always let a fresh turn take its first item, even if a peer cannot start.
+  if (!state.swarms?.length || (state.workQueue?.grants ?? 0) < AGE_AFTER) return next;
+  const prior = state.workQueue?.claims.find(c => c.attemptId === attemptId);
+  if (!prior) return next;
+  const workspace = taskById(state, prior.taskId)?.workspaceId;
+  const full = state.tasks.filter(t => MEMBER_BUSY.has(t.status)).length >= state.definition.maxConcurrentWorkers;
+  const age = waitingAge(state, next);
+  const checked = new Map<string, ItemView[]>();
+  for (const group of state.swarms) for (const peer of group.members) {
+    if (!peer.queue || peer.name === member || !inRunningSwarm(group, peer, state.script?.runId)) continue;
+    const current = memberState(group, peer, taskById(state, peer.taskId));
+    if (!canTakeTurn(current) || current.kind === 'busy') continue;
+    const blocks = full || (workspace && workspace === peer.workspace);
+    if (!blocks && !next.resources.length) continue;
+    let older = checked.get(peer.queue);
+    if (!older) {
+      older = queue(peer.queue).available.filter(item => waitingAge(state, item) > age);
+      checked.set(peer.queue, older);
+    }
+    if (older.some(item => (blocks || item.resources.some(key => next.resources.includes(key)))
+      && (item.assignee === peer.name || !keptFor(state, item)))) return;
+  }
+  return next;
 }
 
 /**
@@ -744,7 +781,7 @@ export function workStatus(state: WorkflowView, args: Record<string, unknown> = 
   // Of the claimed items, the ones no member is at: their commits are with the landing queue.
   const submitted = (state.workQueue?.claims ?? []).filter(claim => claim.status === 'active' && claim.landing && (name === undefined || (itemById(state, claim.itemId).queue ?? 'default') === name)).length;
   const flow = now === undefined ? undefined : workFlow(state, name, now);
-  // Pending items a member could claim now; the rest wait on dependencies, resources held by claimed items or attempts,
+  // Pending items a member could claim now. The rest wait on dependencies or resources,
   // or were set aside. Gates are conditions and are counted apart.
   const { claimable, blocked, onHold, heldReady, stuck, gates } = standing();
   const members = new Map((state.agents ?? []).map(agent => [agent.agentId, agent.key]));
@@ -1172,7 +1209,7 @@ export function mutateWork(state: WorkflowView, task: TaskView, attemptId: strin
     if (held && (itemById(state, held.itemId).queue ?? 'default') !== name) throw new Error('Member already has a claim in another queue');
     let claim: Pick<WorkClaim, 'id' | 'generation'> | undefined = held;
     if (!claim) {
-      const item = workFor(state, name, member, attemptId)[0];
+      const item = nextWork(state, name, member, attemptId);
       if (item) {
         if (claims.length >= WORK_MAX_CLAIMS) throw new Error('Work claim history limit reached');
         const granted: WorkClaim = { id: randomUUID(), itemId: item.id, agentId: task.agentId, taskId: task.taskId, attemptId,

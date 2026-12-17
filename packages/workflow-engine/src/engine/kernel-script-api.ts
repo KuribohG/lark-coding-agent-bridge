@@ -413,6 +413,14 @@ export class ScriptApi {
     const { ctx } = this;
     const state = ctx.store.state(scopeId, workflowId);
     if (!state?.script || state.script.runId !== runId || state.script.status !== 'running' || state.status !== 'active') return;
+    // Finishing a child seals its journal. A child with unfinished work must
+    // stay resumable, including when its script threw or returned too early.
+    if (state.parent && (unfinishedWork(state) || ctx.store.descendants(state).some(child => unfinishedWork(child)))) {
+      const root = requireState(ctx.store.state(scopeId, state.parent.rootWorkflowId));
+      const why = 'error' in result ? result.error : 'Script returned with unfinished work items';
+      this.finishScript(scopeId, root.workflowId, root.script!.runId, { error: `Child "${state.parent.key}" has unfinished work. ${why}` });
+      return;
+    }
     ctx.store.transact(() => {
       if ('text' in result && state.swarms?.some(swarm => swarm.status === 'running' && swarm.runId === runId)) result = { error: 'Swarm is unfinished; await swarm()' };
       if ('text' in result && unfinishedWork(state)) {
@@ -435,7 +443,8 @@ export class ScriptApi {
       } else {
         const error = result.error.slice(0, 2000);
         emit(state, { type: 'script_failed', error, ...(ctx.host.executionLedger && result.stopReason ? { stopReason: result.stopReason } : {}) });
-        ctx.children.suspendChildren(state,true);
+        // A failed parent can be replayed. Its children keep their queues and call identities.
+        ctx.children.suspendChildren(state, false);
         for (const task of state.tasks) if (task.scriptRunId === runId && (BUSY.has(task.status) || task.status==='waiting_workflow')) ctx.scheduler.cancelTask(task, state);
         pushEvent(state, { kind: 'script_failed', summary: error }, ctx.now);
       }

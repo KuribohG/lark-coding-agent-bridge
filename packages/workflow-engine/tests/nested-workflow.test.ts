@@ -225,6 +225,29 @@ describe('nested workflow capability',()=>{
     await expect(h.kernel.scriptWork('nested-test',child.workflowId,h.state(child.workflowId).script!.runId,{kind:'close',queue:'parent',key:'close'})).rejects.toThrow('Only enqueueWork');
   });
 
+  it.each(['parent', 'child', 'deadline'])('keeps queued child work after a %s failure and drains it on root replay', async failure => {
+    const h = harness(); await h.start(); await h.agent(h.state()); await h.run(1);
+    const child = await h.child(h.requests[0]!); await h.finish(h.requests[0]!); h.begin(child.workflowId);
+    const state = () => h.state(child.workflowId);
+    await h.kernel.scriptWork('nested-test', child.workflowId, state().script!.runId, { kind: 'enqueue', key: 'job', title: 'Job' });
+    if (failure === 'deadline') {
+      h.advance(state().deadlineAt - 1_000_000 + 1);
+      await h.kernel.tick();
+      await h.call('extend_deadline', { minutes: 5 });
+      expect(state().deadlineAt).toBe(h.state().deadlineAt);
+    } else h.finishScript(failure === 'child' ? child.workflowId : h.state().workflowId, { error: 'interrupted' });
+    expect(h.state().script!.status).toBe('failed');
+    expect(state().status).toBe('paused');
+    expect(state().workQueue!.items[0]!.status).toBe('pending');
+    await h.replay(); await h.agent(h.state()); await h.kernel.tick();
+    h.begin(child.workflowId); await h.agent(state(), { member: 'worker', workflowTool: false }); await h.run(2);
+    const worker = h.requests[1]!;
+    const grant = await h.send(worker, 'claim_work', { operationId: 'take' }) as { claimId: string; generation: number };
+    await h.send(worker, 'complete_work', { operationId: 'done', claimId: grant.claimId, generation: grant.generation, result: 'done' });
+    await h.finish(worker); h.finishScript(child.workflowId, { text: '42' });
+    expect(state().workQueue!.items[0]!.status).toBe('completed');
+  });
+
   it('requires explicit root replay after restart and continues the suspended child before resuming the parent',async()=>{
     const dir=await mkdtemp(join(tmpdir(),'nested-recovery-'));cleanup.push(()=>rm(dir,{recursive:true,force:true,maxRetries:20,retryDelay:100}));
     const h=harness(join(dir,'state.db'));await h.start();await h.agent(h.state());await h.run(1);

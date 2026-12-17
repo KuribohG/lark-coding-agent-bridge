@@ -1,10 +1,10 @@
 import { workflowDigest } from './digest';
 import { availableMessages } from './durable-agents';
 import { taskById } from './kernel-state';
-import { canTakeTurn, hasWakeups, isStaffed, MEMBER_BUSY, memberBusy, memberState, type MemberState } from './swarm-member';
+import { canTakeTurn, coordinates, hasWakeups, isStaffed, MEMBER_BUSY, memberBusy, memberState, type MemberState } from './swarm-member';
 import { toldSince } from './todos';
 import type { AgentView, MemberView, SwarmView, WorkflowView } from './types';
-import { indexQueues, itemsByKey, keptFor, type QueueStanding, type ItemView } from './work-queue';
+import { indexQueues, itemsByKey, keptFor, waitingAge, type QueueStanding, type ItemView } from './work-queue';
 
 /** The swarms of the current run that are running. */
 export const running = (state: WorkflowView) => state.status === 'active' && state.script?.status === 'running'
@@ -20,6 +20,7 @@ interface Offer {
   readonly kept: ReadonlyMap<string, ReadonlySet<ItemView>>;
   standing(): QueueStanding;
   wake(member: MemberView): string;
+  next(member: MemberView): ItemView | undefined;
   reserve(member: MemberView): void;
 }
 
@@ -78,12 +79,16 @@ function offers(state: WorkflowView, queues: readonly string[]) {
         for (const pool of kept.values()) count += pool.size;
         return count;
       },
+      next(member) {
+        const own = kept.get(member.name)?.values().next().value;
+        const first = shared.values().next().value;
+        if (!own || !first) return own ?? first;
+        return waitingAge(state, first) > waitingAge(state, own) ? first : own;
+      },
       reserve(member) {
-        const own = kept.get(member.name);
-        const pool = own?.size ? own : shared;
-        const chosen = pool.values().next().value;
+        const chosen = this.next(member);
         if (!chosen) return;
-        pool.delete(chosen);
+        if (!shared.delete(chosen)) kept.get(member.name)!.delete(chosen);
         for (const resource of chosen.resources) {
           reserved.add(resource);
           for (const other of conflicts.get(resource)!) other.pool.delete(other.item);
@@ -150,6 +155,30 @@ function survey(state: WorkflowView, swarm: SwarmView, now: number, work: Survey
 }
 
 /**
+ * Age has to win before reserving a worker slot or a resource, not only inside claim_work.
+ * A failed attempt also gives peers a chance. Keep roster order on ties. This orders
+ * candidates only: each turn is still checked against live demand at dispatch.
+ */
+export function dispatchOrder(state: WorkflowView, surveys: readonly Survey[]) {
+  const ranked = surveys.map(found => {
+    const members = found.swarm.members.map(member => {
+      const item = member.queue ? found.work.get(member.queue)?.next(member) : undefined;
+      const age = item ? waitingAge(state, item) : 0;
+      const handoff = item?.handedBack?.failed && item.handedBack.by !== member.name;
+      if ((age || handoff) && !found.busy(member) && canTakeTurn(found.activity(member)) && found.hasWork(member)) {
+        return { member, age, rank: handoff ? 1 : 0 };
+      }
+      // A handoff must not repeatedly take the last slot from its planner.
+      const review = found.swarm.results?.length && coordinates(found.swarm, member);
+      return { member, age: 0, rank: review ? 2 : 0 };
+    });
+    members.sort((a, b) => b.age - a.age || b.rank - a.rank || (a.rank === 1 ? a.member.turns - b.member.turns : 0));
+    return { found, members: members.map(entry => entry.member), age: members[0]?.age ?? 0, rank: members[0]?.rank ?? 0 };
+  });
+  return ranked.sort((a, b) => b.age - a.age || b.rank - a.rank);
+}
+
+/**
  * Closing a producer does not stop another swarm from satisfying a dependency or
  * releasing a resource. Propagate only from live work or gates through staffed queues.
  * A cycle with no live source, a failed prerequisite or an absent consumer cannot keep us alive.
@@ -181,7 +210,7 @@ function progressingQueues(state: WorkflowView, surveys: readonly Survey[], rese
   for (const item of items) {
     const name = item.queue ?? 'default';
     if (item.status === 'claimed' || item.status === 'pending' && item.gate) { ready.push(item); continue; }
-    if (item.status !== 'pending' || item.hold || !staffed.has(name) || (item.failures ?? 0) >= item.maxAttempts) continue;
+    if (item.status !== 'pending' || item.hold || !staffed.has(name)) continue;
     const needs = item.dependsOn?.filter(key => find(key)?.status !== 'completed');
     if (!needs?.length) {
       if (moving.has(name) || item.resources.some(key => occupied.has(key))) ready.push(item);

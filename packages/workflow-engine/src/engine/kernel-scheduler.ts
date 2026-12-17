@@ -269,12 +269,12 @@ export class WorkflowScheduler {
             ctx.scripts.finishScript(scope,workflowId,state.script!.runId,{error:'Child workflow deadline reached', stopReason: 'deadline'});
             continue;
           }
-          // The budget cannot be extended, so fail the run instead of pausing it: the main agent can still
-          // report partial results via complete, and the topic is not left bound to an unresumable workflow.
+          // A deadline stops execution. Only explicit cancellation discards the queued work.
           if (state.script && ['queued', 'running'].includes(state.script.status)) {
             store.transact(() => {
-              if (ctx.host.executionLedger) freezeWorkClaims(state, 'Workflow deadline reached; native quiescence is pending');
-              cancelWork(state, ctx.now(), Boolean(ctx.host.executionLedger));
+              // expireClaims already froze uncertain executions. Release the rest,
+              // including claims kept for a member that never resumed.
+              releaseWorkClaims(state, ctx.now(), 'Workflow deadline reached');
               if (state.script!.status !== 'running') emit(state, { type: 'script_started' });
             }, 'scheduler');
             ctx.scripts.finishScript(scope, workflowId, state.script.runId, { error: 'Workflow deadline reached', stopReason: 'deadline' });
@@ -590,7 +590,7 @@ export class WorkflowScheduler {
           summary: `${taskLabel(state, task)} 需要输入：${(result.question ?? '').slice(0, 1800)}` }, ctx.now);
       }
       // Shutdown interrupts the caller; its already committed child must remain replayable.
-      if (stopReason !== 'shutdown' && task.waitingWorkflowId && ['failed','waiting_input','cancelled'].includes(task.status) && state.status==='active') ctx.children.suspendChildren(state,true,taskId);
+      if (stopReason !== 'shutdown' && task.waitingWorkflowId && ['failed','waiting_input','cancelled'].includes(task.status) && state.status==='active') ctx.children.suspendChildren(state, false, taskId);
     }, 'worker:' + taskId);
   }
 

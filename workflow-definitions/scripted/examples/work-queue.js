@@ -11,7 +11,7 @@ for (let round = 0; round < 8; round++) {
     try {
       const answer = await agent(
         args.consumerPrompt + '\nUse claim_work to pick work. Read item.progress before acting, save work progress, '
-          + 'renew the lease before it expires, then complete_work or fail_work. Continue with a new operationId for '
+          + 'then use complete_work on success or fail_work to requeue it. Continue with a new operationId for '
           + 'each claim until claim_work returns null; then finish this turn. Do not poll or sleep waiting for work. '
           + 'Honor the declared resource/worktree ownership. Only the original authorized task may be performed.',
         { key: `consumer-${member.name}-${round}`, member: member.name, harness: member.harness, model: member.model, onError: 'throw' },

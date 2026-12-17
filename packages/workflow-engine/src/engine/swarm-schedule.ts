@@ -9,7 +9,7 @@ import { queueControl } from './work-routing';
 
 /**
  * Scheduling reads the live workflow without writing events. Queue demand is shared across a pass. A successful
- * dispatch changes both demand and the live tasks, so decide one turn at a time, in roster order.
+ * dispatch changes both demand and the live tasks, so decide one turn at a time in the order chosen for this pass.
  */
 
 /**
@@ -48,7 +48,7 @@ export function idleOutcome(state: WorkflowView, { swarm, queues, work, turnsLef
 
 type Outcome = { item: ItemView; worker: string };
 
-/** Route each settled item once, to whoever plans it now. Retried items still in the queue have no result to send. */
+/** Route each settled item once, to whoever plans it now. Report failed attempts while their items await handoff. */
 function routeResults(state: WorkflowView, swarm: SwarmView) {
   const owed = new Map<string, Outcome[]>();
   const dropped: string[] = [];
@@ -58,7 +58,7 @@ function routeResults(state: WorkflowView, swarm: SwarmView) {
     if (seen.has(id)) continue;
     seen.add(id);
     const item = workItem(state, id);
-    if (!item || (item.status !== 'completed' && item.status !== 'failed')) { dropped.push(id); continue; }
+    if (!item || (item.status !== 'completed' && item.status !== 'failed' && !(item.status === 'pending' && item.handedBack?.failed))) { dropped.push(id); continue; }
     const key = `${item.by ?? ''}\n${item.queue ?? 'default'}`;
     if (!planners.has(key)) planners.set(key, plannedBy(swarm, item));
     const to = planners.get(key);

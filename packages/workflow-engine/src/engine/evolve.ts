@@ -437,13 +437,14 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       return;
     }
     case 'work_enqueued':
-      queue(state).items.push(event.item);
+      queue(state).items.push({ ...event.item, waitingSince: queue(state).grants ?? 0 });
       // A gate is a condition, not work that enters and leaves a queue: the flow counts what members have to do.
       if (!event.item.gate) flowed(state, event.item, event.item.createdAt, 'enqueued');
       return;
     case 'work_retried': {
       const found = item(state, event.itemId);
       found.maxAttempts = event.maxAttempts; found.status = 'pending'; found.error = undefined; found.updatedAt = event.at;
+      found.handedBack = undefined;
       return;
     }
     case 'work_cancelled':
@@ -487,7 +488,9 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
     case 'work_claimed': {
       const { claim: granted } = event;
       const found = item(state, granted.itemId);
-      queue(state).claims.push(granted);
+      const work = queue(state);
+      work.claims.push(granted);
+      work.grants = (work.grants ?? 0) + 1;
       found.generation = granted.generation; found.claimId = granted.id; found.status = 'claimed';
       found.updatedAt = granted.createdAt; found.error = undefined; found.handedBack = undefined;
       return;
@@ -527,9 +530,17 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       // that item is the member's first.
       const by = event.status === 'released' && !ended.landing ? state.agents?.find(agent => agent.agentId === ended.agentId)?.key : undefined;
       if (by) found.handedBack = { by, attempt: ended.attemptId };
-      found.status = event.retry && (found.failures ?? 0) < found.maxAttempts ? 'pending' : 'failed';
-      if (event.retry && found.status === 'failed') found.error = 'Attempt budget exhausted: ' + ended.reason;
-      if (found.status === 'failed') settled(state, found, ended.agentId, event.at, 'failed');
+      found.waitingSince = queue(state).grants ?? 0;
+      // Only a main-agent landing receipt has no worker to reclaim it. Worker failures
+      // end the attempt, never the item. Keep progress and fence the old attempt.
+      found.status = ended.landing && !event.retry ? 'failed' : 'pending';
+      const handoff = event.counted && (!event.retry || found.failures! >= found.maxAttempts);
+      if (handoff) {
+        const worker = state.agents?.find(agent => agent.agentId === ended.agentId)?.key;
+        if (worker) found.handedBack = { by: worker, attempt: ended.attemptId, failed: true };
+        found.assignee = undefined;
+      }
+      if (handoff || found.status === 'failed') settled(state, found, ended.agentId, event.at, 'failed');
       return;
     }
     case 'work_progress_saved': {
@@ -637,8 +648,7 @@ function flowed(state: WorkflowData, found: WorkflowWorkItem, at: number, what: 
 }
 
 /**
- * An item was completed, or failed for good, under the claim of `agentId`. Whatever ended the claim (the member's own
- * call, a lease that ran out, a turn that stopped), the item counts in its queue's flow and for the swarm member
+ * Completion or a failed attempt requiring handoff counts in the queue flow and for the swarm member
  * that held it, and in a swarm with a lead the outcome is owed to the lead that planned the item (see `results`).
  */
 function settled(state: WorkflowData, found: WorkflowWorkItem, agentId: string, at: number, how: 'completed' | 'failed'): void {
@@ -648,7 +658,13 @@ function settled(state: WorkflowData, found: WorkflowWorkItem, agentId: string, 
     const member = owner.members.find(candidate => candidate.name === name);
     if (!member) continue;
     if (how === 'completed') member.itemsDone = (member.itemsDone ?? 0) + 1; else member.itemsFailed = (member.itemsFailed ?? 0) + 1;
-    if (owner.lead && owner.status === 'running' && !owner.finish && (owner.results?.length ?? 0) < SWARM_MAX_RESULTS) (owner.results ??= []).push({ item: found.id, worker: member.name, at });
+    if (owner.lead && owner.status === 'running' && !owner.finish) {
+      // A newer attempt can finish before the lead reads the failure. Attribute the latest outcome to its actual worker.
+      const pending = owner.results ??= [];
+      const prior = pending.find(entry => entry.item === found.id);
+      if (prior) { prior.worker = member.name; prior.at = at; }
+      else if (pending.length < SWARM_MAX_RESULTS) pending.push({ item: found.id, worker: member.name, at });
+    }
     return;
   }
 }

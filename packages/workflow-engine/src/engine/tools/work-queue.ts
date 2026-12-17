@@ -453,13 +453,13 @@ const CLAIM_INSTRUCTIONS = [
   'Work queue. Work comes as items; you hold one at a time, and the progress you save on an item outlives your turn.',
   'Taking an item: claim_work({leaseMs?,queue?}) claims one item atomically and returns {claimId,generation,leaseUntil,item}, or null when there is none for you: then end the turn and do not wait for work. '
     + 'A swarm member that consumes a queue claims from that queue only and omits queue; any other member claims from "default" unless it names one. '
-    + 'Items that are for you (item.assignee is your name) come first. item.origin, when set, is the key of the delivered item this one is about, which work_status({key}) reads. '
+    + 'Older work can take precedence over your assignments (item.assignee). item.origin, when set, is the key of the delivered item this one is about, which work_status({key}) reads. '
     + 'The bridge keeps your claim while your turn runs; you cannot renew it. When the turn ends, is cancelled or is stopped after a long silence, an unfinished claim returns to the queue with the progress you saved.',
   'Doing it: read item.progress first, which holds what an earlier attempt saved. checkpoint_work({operationId,claimId,generation,expectedProgressVersion,state}) saves progress as JSON; '
-    + 'complete_work({operationId,claimId,generation,result}) finishes the item; fail_work({operationId,claimId,generation,error,retry?}) gives it up (retry: true only when another attempt could succeed); '
+    + 'complete_work({operationId,claimId,generation,result}) finishes the item; fail_work({operationId,claimId,generation,error,retry?}) requeues it for a fresh attempt by default. Set retry: true to allow an immediate retry below maxAttempts. '
     + 'release_claim({operationId,claimId,generation,reason,waitFor?}) hands it back as it is; waitFor: [keys] names the items it has to wait for, and it is handed out again once they are completed. '
-    + 'An item you handed back is not what claim_work hands you next: for the rest of this turn your other work comes first, and that item again once nothing else is left for you. '
-    + 'Only fail_work, and a turn of yours that broke off, count against the attempts an item has: handing an item back, or losing it to a restart, does not. input, progress and result hold at most 16000 characters each. '
+    + 'After release_claim your other work normally comes first. After four other grants the oldest waiting work takes precedence. '
+    + 'Only fail_work and broken turns count toward the handoff threshold. The item stays queued until completed or cancelled. input, progress and result hold at most 16000 characters each. '
     + 'item.writeOverlaps lists the unfinished items that expect to change the same paths with nothing to order them (member says who holds one): ask that member who changes what before you start. '
     + 'item.neededBy lists the items that wait on yours and are handed out when you complete it: when yours is a check and it did not pass, end it with fail_work and say why, not with complete_work. '
     + 'Losing a claim does not undo what you changed outside the workflow: check what has already happened and make a repeat harmless.',
@@ -526,10 +526,10 @@ const QUEUE_INSTRUCTIONS = [
     + 'key is a stable name for the problem itself (bug-<module>-<symptom>); when it exists nothing is added and the answer is {itemId,key,existing:true,status}. '
     + 'title says it in one sentence; input gives the symptom, how to reproduce it and what is known. '
     + 'origin is the key of the item whose delivered result the new item is about (the commit that made the change names it, and search_work shows in doneBy who completed an item): '
-    + 'the new item goes to the queue of that item and to the member that completed it, which is woken for it and gets it before other work. assignee names the member yourself. '
+    + 'the new item goes to the queue of that item and to the member that completed it, which is woken for it and gets it before other work of equal age. assignee names the member yourself. '
     + 'The answer gives queue and assignee; an assigneeNote in it says that this member cannot take the item (it has stopped, has no wake-ups left or does not consume that queue), so that any member of the queue claims it. '
     + 'Without origin the item goes to the queue you consume ("default" when you consume none) unless queue names another; only queues that exist and are open take items. '
-    + 'priority (-100..100) puts an item ahead of lower ones; dependsOn lists keys of items that must all be completed first; items that share a key in resources are claimed one at a time. '
+    + 'priority (-100..100) orders work of equal age. dependsOn lists keys of items that must all be completed first; items that share a key in resources are claimed one at a time. '
     + 'writes lists up to 16 paths the item expects to change and locks nothing: the answer and work_status({key}) report in writeOverlaps the unfinished items whose paths overlap, which you order with dependsOn or split apart.',
   'Finding work: work_status({itemId or key}) reads one item in full; work_status({queue?,offset?,limit?}) pages through items (16 by default, 64 at most). '
     + 'search_work({query,queue?,status?,limit?}) searches every item, finished ones too: query is up to 8 words separated by spaces, matched as substrings without regard to case in key, title, input, result and error, all of which must occur. '
@@ -558,7 +558,7 @@ const LEAD_INSTRUCTIONS = 'Changing items: you plan the queues you lead (the lea
   + 'and settle_work({operationId,key or itemId,result}) declares it met, with what was established as result; the items that named it are then handed out by themselves, and the answer lists them. '
   + 'settle_work likewise ends the wait for an unclaimed item whose work was done some other way. An item on hold with nothing else in its way, one that waits on an item that was cancelled or failed, '
   + 'a gate nobody has declared met and an item that keeps coming back without progress are to-dos of whoever planned them. '
-  + 'retry_work({operationId,key or itemId,additionalAttempts?}) gives a failed item more attempts (1 by default, 8 at most) and returns it to the queue.';
+  + 'retry_work({operationId,key or itemId,additionalAttempts?}) lets the failed attempt claim again and allows more immediate retries (1 by default, 8 at most).';
 
 const MANAGE_LANDING = 'withdraw_work({key or itemId,reason}) takes the commits of an item out of the landing queue before they land, when you know that they break the checks or slow them down for everyone: '
   + 'a train that carries them stops its check and runs again without them, and the item returns to the member that submitted it, with your reason in item.landing.\n'

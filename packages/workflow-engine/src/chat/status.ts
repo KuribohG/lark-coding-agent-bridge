@@ -107,7 +107,7 @@ function taskLines(state: WorkflowState, task: WorkflowTask, now: number): strin
 function workLines(state: WorkflowState, item: WorkflowWorkItem): string[] {
   const claim = state.workQueue?.claims.find(claim => claim.id === item.claimId);
   const owner = claim && state.agents?.find(agent => agent.agentId === claim.agentId)?.key;
-  return [`- 工作项 ${compact(item.key, 100)}：${item.status}，认领 ${item.generation}/${item.maxAttempts} 次，进展 #${item.progress.version}`,
+  return [`- 工作项 ${compact(item.key, 100)}：${item.status}，认领 ${item.generation} 次，失败 ${item.failures ?? 0} 次，交接阈值 ${item.maxAttempts} 次，进展 #${item.progress.version}`,
     `  内容：${compact(item.title, 200)}`,
     ...(item.queue || item.priority || item.dependsOn?.length ? [`  队列：${compact(item.queue ?? 'default', 64)}，优先级 ${item.priority ?? 0}，依赖 ${compact(item.dependsOn?.join('、') || '无', 240)}`] : []),
     ...(item.origin || item.assignee || item.doneBy ? ['  ' + [...(item.origin ? [`出自：${compact(item.origin, 100)}`] : []), ...(item.assignee ? [`指定给：${compact(item.assignee, 50)}`] : []),

@@ -7,7 +7,7 @@ import { openingPrompt, turnBrief, type BriefFacts } from './swarm-brief';
 import { plansQueue, queueLead, takesTurns, turnCount } from './swarm';
 import { failMember, settleMembers } from './swarm-lifecycle';
 import { coordinates, isStaffed } from './swarm-member';
-import { inspectSwarms, running, type Survey } from './swarm-demand';
+import { dispatchOrder, inspectSwarms, running, type Survey } from './swarm-demand';
 import { admission, idleOutcome, keptClaim, planTurns, type Turn } from './swarm-schedule';
 import { situations } from './swarm-situations';
 import { clearTodos, deferredOf, reconcileTodos, type Situation, todosOf } from './todos';
@@ -61,7 +61,9 @@ export function pumpSwarms(state: WorkflowView, nativeIdKind: (agentKind: string
     holds = situations(state, surveys, now);
   }
   const pass: DispatchPass = { capacity: admission(state, additionalTurnsAllowed), idle: [], prepare: [] };
-  for (const found of surveys) changed = schedule(state, found, holds, nativeIdKind, now, pass) || changed;
+  for (const { found, members } of dispatchOrder(state, surveys)) {
+    changed = schedule(state, found, members, holds, nativeIdKind, now, pass) || changed;
+  }
   const { idle, prepare } = pass;
   // Observe every dispatch before deciding that another swarm has no way to make progress.
   if (idle.length) {
@@ -188,7 +190,7 @@ interface DispatchPass {
 }
 
 /** Apply one swarm's decisions in order. A blocked turn keeps the swarm alive even when no slot is free. */
-function schedule(state: WorkflowView, found: Survey, holds: ReadonlyMap<string, Situation>, nativeIdKind: (agentKind: string) => NativeIdKind,
+function schedule(state: WorkflowView, found: Survey, members: readonly MemberView[], holds: ReadonlyMap<string, Situation>, nativeIdKind: (agentKind: string) => NativeIdKind,
   now: number, pass: DispatchPass): boolean {
   const { swarm, busy, waiting } = found;
   if (swarm.status !== 'running') return false;
@@ -204,7 +206,7 @@ function schedule(state: WorkflowView, found: Survey, holds: ReadonlyMap<string,
     let exhausted = false, deferred = false;
     const woken = new Set<string>();
     let active = swarm.members.some(busy);
-    for (const member of swarm.members) {
+    for (const member of members) {
       if (capacity.full() && active) break;
       const turn = selection.next(member);
       if (!turn) continue;
