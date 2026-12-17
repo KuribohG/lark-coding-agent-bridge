@@ -186,12 +186,19 @@ for name, stash, cmd in CASES:
             rec["native_unchanged"] = a["after"] == rec["before"][0]
             rec["giv_unchanged"] = b["after"] == rec["before"][1]
             if name.endswith("-large-index"):
-                # Git 2.56.1 applies/pops the newest stash for this oversized selector;
-                # drop instead reports success without removing it.
-                # Rejecting it protects the saved data; preserve both raw outcomes.
-                assert a["exit"] == 0
-                assert rec["native_unchanged"] == name.startswith("drop-")
                 assert b["exit"] == 128 and rec["giv_unchanged"]
+                # Git 2.56.1 builds differ on overflowing numeric selectors.
+                # Some reject them, others read the newest entry without dropping it.
+                if a["exit"] == 128:
+                    assert rec["native_unchanged"]
+                else:
+                    assert a["exit"] == 0
+                    assert rec["native_unchanged"] == name.startswith("drop-")
+                    assert a["after"]["stashes"] == 1
+                    if not name.startswith("drop-"):
+                        expected = dict(rec["before"][0]["files"])
+                        expected["f"] = ["file", False, b"only working copy\n".hex()]
+                        assert a["after"]["files"] == expected
             else:
                 assert a["exit"] == b["exit"], ("exit", a["exit"], b["exit"])
                 if a["exit"]:
