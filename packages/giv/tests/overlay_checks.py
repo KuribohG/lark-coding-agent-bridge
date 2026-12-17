@@ -12,7 +12,9 @@ def interrupt(repo, w, record, *cmd):
     with block_file(state / record):
         error = run(w, *cmd, check=False)
         assert error.returncode and (state / "pending.json").is_file(), error
-    denied = run(w, repo.shim, "add", "f", check=False)
+    denied = run(
+        w, *repo.ctl, "ws_restore", "name=" + w.name, 'paths=["f"]', check=False
+    )
     assert denied.returncode and b"restart givd" in denied.stderr, denied
     return error
 
@@ -283,3 +285,119 @@ def rewind_recovery(repo):
     with mounted(repo.root):
         for name in ("tx-part", "tx-full"):
             assert (repo.mount / name / "f").read_text() == "after recovery\n"
+
+
+def restore_recovery(repo):
+    with mounted(repo.root) as daemon:
+        w = repo.create("tx-restore", "tx-restore")
+        (w / "f").write_text("staged\n")
+        large = b"z" * (4 << 20)
+        (w / "z").write_bytes(large)
+        repo.git(w, "add", "f", "z")
+        (w / "f").write_text("manual\n")
+        (w / "z").write_text("later\n")
+        (w / "untouched").write_text("local")
+        before = repo.git(w, "ls-files", "-s")
+        # Fail the second write after the first file has already been replaced.
+        limits = resource.prlimit(daemon.pid, resource.RLIMIT_FSIZE)
+        try:
+            resource.prlimit(daemon.pid, resource.RLIMIT_FSIZE, (2 << 20, limits[1]))
+            result = run(w, repo.shim, "restore", "f", "z", check=False)
+            assert result.returncode and b"File too large" in result.stderr, result
+        finally:
+            resource.prlimit(daemon.pid, resource.RLIMIT_FSIZE, limits)
+        pending = repo.state / w.name / "pending.json"
+        assert pending.stat().st_size < 4096
+        assert (w / "f").read_text() == "staged\n"
+        assert (w / "z").read_text() == "later\n"
+        assert b"restart givd" in run(w, repo.shim, "add", "f", check=False).stderr
+    compact(repo)
+    with mounted(repo.root):
+        assert not pending.exists() and (w / "z").read_bytes() == large
+        assert (w / "f").read_text() == "staged\n"
+        assert (w / "untouched").read_text() == "local"
+        assert repo.git(w, "ls-files", "-s") == before
+        (w / "f").write_text("worktree only\n")
+        interrupt(repo, w, "meta.json", repo.shim, "restore", "--staged", "f")
+    with mounted(repo.root):
+        assert (w / "f").read_text() == "worktree only\n"
+        assert not repo.git(w, "diff", "--cached", "--", "f")
+        assert b"z" in repo.git(w, "ls-files", "-s", "z")
+        assert not pending.exists()
+
+
+def resolution_recovery(repo):
+    names = ("restore", "ours", "theirs", "merged", "add", "automatic")
+    with mounted(repo.root):
+        source = repo.create("tx-sides", "tx-sides")
+        (source / "f").write_text("incoming\n")
+        (source / "f").chmod(0o755)
+        (source / "other").write_text("remote\n")
+        repo.git(source, "add", "-A")
+        repo.git(source, "commit", "-m", "incoming")
+        for side in names:
+            name = "tx-select-" + side
+            w = repo.create(name, name, human=side != "automatic")
+            (w / "f").write_text("ours\n")
+            (w / "other").write_text("local\n")
+            if side == "automatic":
+                repo.rpc("ws_commit", "name=" + name, "message=" + name)
+                result = repo.rpc("ws_merge", "name=" + name, "rev=tx-sides")
+                assert result["conflicts"]
+            else:
+                repo.git(w, "add", "-A")
+                repo.git(w, "commit", "-m", name)
+                error = run(w, repo.shim, "merge", "tx-sides", check=False)
+                assert error.returncode and repo.git(w, "ls-files", "-u"), error
+            state = repo.state / name
+            if side == "restore":
+                cmd = (repo.shim, "restore", "-SW", "--source=tx-sides", "f")
+            elif side == "add":
+                cmd = (repo.shim, "add", "f")
+            else:
+                cmd = (
+                    *repo.ctl,
+                    "ws_resolve",
+                    "name=" + name,
+                    'paths=["f", "f"]',
+                    "side=" + ("theirs" if side == "automatic" else side),
+                )
+            if side in ("merged", "add"):
+                error = run(w, *cmd, check=False)
+                assert error.returncode and b"markers" in error.stderr
+            (w / "f").write_text("manual\n")
+            (w / "f").chmod(0o644)
+            if side in ("restore", "theirs"):
+                record = "conflicts.json" if side == "restore" else "staged.json"
+                with block_file(state / record):
+                    assert run(w, *cmd, check=False).returncode
+                assert (w / "f").read_text() == "manual\n"
+                assert not (state / "pending.json").exists()
+            if side == "add":
+                repo.git(w, "add", "--dry-run", "f")
+                assert repo.git(w, "ls-files", "-u", "--", "f")
+            interrupt(repo, w, "meta.json", *cmd)
+    compact(repo)
+    with mounted(repo.root):
+        for side in names:
+            name = "tx-select-" + side
+            w = repo.mount / name
+            assert not (repo.state / name / "pending.json").exists()
+            expected = {"merged": "manual", "add": "manual", "ours": "ours"}.get(
+                side, "incoming"
+            )
+            assert (w / "f").read_text() == expected + "\n"
+            assert bool((w / "f").stat().st_mode & 0o111) == (expected == "incoming"), (
+                side,
+                oct((w / "f").stat().st_mode),
+            )
+            assert not repo.git(w, "ls-files", "-u", "--", "f")
+            assert repo.git(w, "ls-files", "-u", "--", "other")
+            cached = repo.git(w, "diff", "--cached", "--", "f")
+            if side in ("ours", "automatic"):
+                assert not cached, cached
+            else:
+                assert ("+" + expected).encode() in cached, cached
+            if side != "automatic":
+                repo.git(w, "merge", "--abort")
+                assert (w / "f").read_text() == "ours\n"

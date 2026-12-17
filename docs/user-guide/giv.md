@@ -262,6 +262,10 @@ giv compact --control "$CONTROL" --gc --grace-secs 3600 \
 
 遇到 merge、cherry-pick、revert 冲突或使用 `--no-commit` 时，工作文件、暂存区和相关操作状态会按同一份记录恢复。rebase 因冲突暂停、同步合并冲突、stash 保存与应用、完整和部分 rewind 也采用这一机制。安装中断后，受影响的工作区会拒绝写入。修复存储故障后，用同一版本重启。旧版无法安全重放这些记录。
 
+`git restore`、`giv restore`、`giv resolve` 和用 `git add` 解决冲突也会记录本次选中的改动。预检查发现目录不可写时，工作文件和暂存区保持原样，可以修复权限后重试。开始写入后遇到存储错误，部分文件可能已经改变。若出现 `recovery_required`，按上面的步骤重启后，先用 `git ls-files -u`、`git diff --cached` 和 `git diff` 确认恢复结果。
+
+重放时按需读取单个文件，内存仍受最大文件、对象缓存和路径数量影响。守护进程会检查恢复记录与工作目录的同步结果。实际断电后的数据持久性还取决于底层存储，应保留配套备份。
+
 `stash pop` 发生冲突会保留原条目。无冲突时，工作区改动写完后才按 ID 删除该条目。若操作中断，重启后先检查 `git stash list`、暂存区和工作文件。直接重试可能会弹出下一条。
 
 `giv land` 会将目标分支和本次成功落地的 Change 一起发布，冲突项见返回结果。`giv stack sync` 逐个发布 Change，后续某一步失败时，前面的成功结果仍然有效。若工作区有未提交的改动，同步会保留工作区原状，并在结果中标记 `synced_workspace: false`。重试前先检查各 Change 的版本和对应分支。

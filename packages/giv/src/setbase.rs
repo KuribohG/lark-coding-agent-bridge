@@ -5,14 +5,14 @@
 //! paths that changed between `old_root` and `new_root`.
 
 mod overlay;
-pub(crate) use overlay::{apply_overlay_ops, CherryPickState, Operation, OverlayOp, OverlayPlan};
+pub(crate) use overlay::{CherryPickState, Operation, OverlayOp, OverlayPlan};
 
 use crate::fs::Shared;
 use crate::meta::{Receipt, RefUpdate};
 use crate::oid::Oid;
 use crate::store::{EntryKind, ObjectStore};
 use crate::transaction::{self, Decision};
-use crate::workspace::{natural, split, write_whole, Found, Low, Orphan, StagedEntry, Workspace, HASH_BITS};
+use crate::workspace::{natural, split, Found, Low, Orphan, StagedEntry, Workspace, HASH_BITS};
 use fuser::INodeNo;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsStr;
@@ -70,7 +70,7 @@ impl RebaseState {
 
     pub(crate) fn save(&self, ws: &Workspace) -> io::Result<()> {
         let bytes = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
-        write_whole(&ws.dir.join("rebase_state.json"), &bytes)
+        transaction::write_record(&ws.dir.join("rebase_state.json"), &bytes)
     }
 
     // A resolved or skipped pick moves the local base only. Record progress
@@ -436,8 +436,7 @@ pub(crate) fn recovery_plan(shared: &Shared, ws: &Workspace) -> io::Result<Optio
 
 fn promote(ws: &Workspace) -> io::Result<()> {
     fs::rename(ws.dir.join("prepared.json"), ws.dir.join("pending.json"))?;
-    crate::store::sync_dir(&ws.dir);
-    Ok(())
+    transaction::sync_dir(&ws.dir)
 }
 
 pub(crate) fn recover_base(shared: &Shared, ws: &Workspace, recovery: Recovery) -> io::Result<()> {
@@ -460,6 +459,8 @@ pub(crate) fn recover_base(shared: &Shared, ws: &Workspace, recovery: Recovery) 
                 && view.base == intent.base
                 && view.root == intent.root
             {
+                // A previous sync may have failed after the metadata rename.
+                transaction::sync_dir(&ws.dir)?;
                 return transaction::remove(&pending);
             }
             return Err(io::Error::other(format!("stale recovery record {}", pending.display())));
@@ -614,8 +615,15 @@ fn begin_installation(
     }
     intent.generation = Some(generation);
     let mut receipt = None;
+    // A directory sync can fail after the new record becomes visible.
+    let fence_if_visible = |path: &std::path::Path| {
+        if path.try_exists().unwrap_or(true) {
+            ws.recovery_required.store(true, Ordering::Release);
+        }
+    };
     if let Some((publish, published)) = publication {
-        let proof = transaction::prepare(&prepared, Some(ws.name.clone()), intent)?;
+        let proof = transaction::prepare(&prepared, Some(ws.name.clone()), intent)
+            .inspect_err(|_| fence_if_visible(&prepared))?;
         if let Err(e) = publish(&proof) {
             if transaction::uncertain(&e) {
                 ws.recovery_required.store(true, Ordering::Release);
@@ -632,7 +640,8 @@ fn begin_installation(
         *published = true;
         receipt = Some(proof);
     } else {
-        write_whole(&pending, &serde_json::to_vec(intent).map_err(io::Error::other)?)?;
+        transaction::write_record(&pending, &serde_json::to_vec(intent).map_err(io::Error::other)?)
+            .inspect_err(|_| fence_if_visible(&pending))?;
     }
 
     // From here a failure must block new edits until the committed plan is replayed.
@@ -723,11 +732,9 @@ fn set_base_inner(
         let view = ws.view.read().unwrap();
         view.base == to_commit && view.root == new_root && intent.checkout.is_none()
     };
-    let files = intent
-        .overlay
-        .as_deref()
-        .map(|plan| plan.materialize(store))
-        .transpose()?;
+    if let Some(plan) = &mut intent.overlay {
+        plan.prepare_files(store)?;
+    }
     if !overlay_only {
         let sparse_hint = ws.view.read().unwrap().sparse.clone();
         store.load_trees_bounded(
@@ -1056,17 +1063,21 @@ fn set_base_inner(
     // A base reset (rewind or a paused rebase) and its overlay share one
     // generation. Notify the kernel even if only a prefix was installed.
     let result = (|| -> io::Result<()> {
-        if let (Some(plan), Some(files)) = (intent.overlay, files) {
+        if let Some(plan) = intent.overlay {
             overlay::apply_locked(
                 shared,
                 ws,
                 &mut view,
                 new_root,
-                &files,
+                &plan.files,
                 &mut changes,
                 &mut orphaned_inodes,
             )?;
+            overlay::sync_files(ws, &view, &plan.files, &dropped, &pruned)?;
             plan.install_metadata(shared, ws)?;
+            // The generation is the replay cutoff. Persist metadata removals
+            // as well as replacements before publishing that cutoff.
+            transaction::sync_dir(&ws.dir)?;
         }
         // One meta.json replacement publishes the base and its branch together.
         // Keep the previous HEAD visible if the installation needs replay.

@@ -612,8 +612,8 @@ def exercise(root, mount, control, shim, seed):
     assert (w / "ordinary").read_text() == "staged"
 
     if os.geteuid() != 0:
-        # The first file is already restored when the second unlink fails.
-        # Invalidate its cached bytes and keep the original index on failure.
+        # Reject an unwritable parent before touching the first file. Members
+        # must still be able to fix the permissions through the mount.
         w = ws("partial-restore", "human=true")
         (w / "old").write_text("staged")
         git(w, "add", "old")
@@ -623,11 +623,16 @@ def exercise(root, mount, control, shim, seed):
         (w / "src").chmod(0o555)
         try:
             rejected(w, shim, "restore", "-SW", "old", "src/main.c")
-            assert (w / "old").read_bytes() == b"a\nb\nc\n"
+            assert (w / "old").read_bytes() == b"later"
             assert (w / "src/main.c").read_text() == "blocked"
             assert b"+staged" in git(w, "diff", "--cached")
+            assert not (root / "state/ws/partial-restore/pending.json").exists()
         finally:
             (w / "src").chmod(0o755)
+        git(w, "restore", "-SW", "old", "src/main.c")
+        assert (w / "old").read_bytes() == b"a\nb\nc\n"
+        assert (w / "src/main.c").read_bytes() == b"before\n"
+        assert not git(w, "diff", "--cached")
 
     w = ws("restore-links", "human=true")
     (w / "ordinary").write_text("original edit")

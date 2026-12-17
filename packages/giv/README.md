@@ -128,7 +128,7 @@ The daemon checks `git add` pathspecs, including glob and exclusion rules, befor
 
 `git restore .` and `git checkout -- .` restore tracked files from the index and leave untracked files alone. `git restore --source=HEAD -- path` updates only the working copy. Add `--staged --worktree` to update both copies. The native `giv restore` command can also discard an explicitly named untracked file. Upgrade the shim and daemon together to use the new Git restore operation.
 
-`git clean` skips nested checkouts with a `.git` directory or gitfile unless given two force flags. Preview the matching paths with `git clean -nd`. If cleanup or a multi-file restore reports an I/O error, some earlier paths may already have changed. Check `git status`, `git diff` and `git diff --cached` before retrying. A failed cleanup keeps the files it could not remove visible.
+`git clean` skips nested checkouts with a `.git` directory or gitfile unless given two force flags. Preview the matching paths with `git clean -nd`. If cleanup reports an I/O error, some earlier paths may already have changed. Check `git status`, `git diff` and `git diff --cached` before retrying. A failed cleanup keeps the files it could not remove visible.
 
 Environment overrides for human daemon paths:
 - `GIV_HOME` (default `$XDG_DATA_HOME/giv` or `~/.local/share/giv`): persistent slab repos, upper state, and `registry.json`.
@@ -168,6 +168,10 @@ On restart, givd can finish the original workspace installation even if a differ
 An interrupted sync, branch switch, `merge --abort`, `cherry-pick --abort` or `rebase --abort` can also leave a pending installation. Restart the same version to finish applying the base, branch attachment and index cleanup. Hard reset and abort record staged additions to remove during replay, even if the index was already cleared. Unrelated untracked files survive.
 
 The daemon also records worktree edits together with the relevant index, conflicts and operation state for merge, cherry-pick and revert conflicts or `--no-commit`, a rebase paused on conflicts, sync merge conflicts, stash push/apply/pop and full or partial rewind. If installation fails, stop writers, fix the storage error and restart the same version with the original repo and state directory. Older binaries cannot replay these records. Upgrade the daemon and maintenance tools together.
+
+For `git restore`, `giv restore`, `giv resolve` and conflict resolution with `git add`, givd records the selected changes before replacing files or updating the index and conflict list. A rejected preflight leaves the selection untouched. A later I/O failure can leave some changes visible and block further writes. After fixing storage and restarting, check `git ls-files -u`, `git diff --cached` and `git diff` before retrying. The daemon can finish the original operation on restart.
+
+Recovery checks the file objects before installation and reads each file as needed. Memory still depends on the largest file, the object cache and the number of paths. The daemon checks directory syncs for the journal and the installed edits before advancing the recovery generation. Keep matched backups and verify storage durability on your target filesystem.
 
 After an interrupted `stash pop`, inspect `git stash list`, the index and the worktree before retrying. A clean pop removes the selected stash by ID after applying the edits. A conflict keeps the stash. Retrying by position can apply a different entry.
 

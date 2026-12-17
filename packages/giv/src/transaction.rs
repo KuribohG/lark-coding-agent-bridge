@@ -3,7 +3,7 @@
 //! may be retried, but recovery must never publish the repository change again.
 use crate::meta::{unique_suffix, MetaStore, Receipt, UncertainPublication};
 use crate::oid::{ObjKind, Oid};
-use crate::workspace::write_whole;
+use crate::workspace::replace_file;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::fs;
 use std::io;
@@ -25,6 +25,22 @@ pub(crate) enum Decision<T> {
     Published(T),
 }
 
+// A successful rename alone does not make a journal entry durable. An
+// error here can leave the new name visible, so callers must fence writes.
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
+    fs::File::open(dir)?
+        .sync_all()
+        .map_err(|e| io::Error::new(e.kind(), format!("cannot sync directory {}: {e}", dir.display())))
+}
+
+pub(crate) fn write_record(path: &Path, data: &[u8]) -> io::Result<()> {
+    replace_file(path, data, None)?;
+    if let Some(dir) = path.parent() {
+        sync_dir(dir)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn prepare(path: &Path, workspace: Option<String>, intent: &impl Serialize) -> io::Result<Receipt> {
     let id = unique_suffix();
     let bytes = serde_json::to_vec(&Plan {
@@ -32,7 +48,7 @@ pub(crate) fn prepare(path: &Path, workspace: Option<String>, intent: &impl Seri
         intent,
     })
     .map_err(io::Error::other)?;
-    write_whole(path, &bytes)?;
+    write_record(path, &bytes)?;
     Ok(Receipt {
         workspace,
         id,
@@ -74,7 +90,7 @@ pub(crate) fn uncertain(error: &io::Error) -> bool {
 pub(crate) fn remove(path: &Path) -> io::Result<()> {
     fs::remove_file(path)?;
     if let Some(dir) = path.parent() {
-        crate::store::sync_dir(dir);
+        sync_dir(dir)?;
     }
     Ok(())
 }

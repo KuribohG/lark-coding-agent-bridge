@@ -95,10 +95,15 @@ pub fn make_dir(path: &Path, all: bool) -> io::Result<()> {
 }
 
 pub fn write_whole(path: &Path, data: &[u8]) -> io::Result<()> {
-    write_whole_mode(path, data, None)
+    replace_file(path, data, None)?;
+    if let Some(parent) = path.parent() {
+        sync_dir(parent);
+    }
+    Ok(())
 }
 
-pub(crate) fn write_whole_mode(path: &Path, data: &[u8], mode: Option<u32>) -> io::Result<()> {
+// The caller orders the parent directory sync with its other writes.
+pub(crate) fn replace_file(path: &Path, data: &[u8], mode: Option<u32>) -> io::Result<()> {
     let tmp = path.with_file_name(format!(
         ".giv-tmp-w-{}-{}",
         std::process::id(),
@@ -109,17 +114,17 @@ pub(crate) fn write_whole_mode(path: &Path, data: &[u8], mode: Option<u32>) -> i
         f.write_all(data)?;
         if let Some(mode) = mode {
             crate::sys::set_permissions_mode(&tmp, mode)?;
+            // An executable bit is part of the installed version.
+            f.sync_all()?;
+        } else {
+            f.sync_data()?;
         }
-        f.sync_data()?;
         drop(f);
         crate::sys::atomic_replace(&tmp, path)
     };
     if let Err(e) = install() {
         let _ = fs::remove_file(tmp);
         return Err(e);
-    }
-    if let Some(parent) = path.parent() {
-        sync_dir(parent);
     }
     Ok(())
 }
@@ -1389,9 +1394,11 @@ pub(crate) struct StageOptions {
     pub intent: bool,
 }
 
-pub(crate) struct StageResult {
+pub(crate) struct StagePlan {
     pub added: Vec<String>,
     pub ignored: Vec<String>,
+    pub index: Option<BTreeMap<String, StagedEntry>>,
+    pub resolved: BTreeSet<String>,
 }
 
 /// Persisted content-addressed staging entry (`staged.json`), O(staged) with zero loose objects.
@@ -2106,7 +2113,17 @@ impl Workspace {
             token: Some(self.token.clone()),
         };
         let bytes = serde_json::to_vec(&meta).map_err(io::Error::other)?;
-        write_whole(&self.dir.join("meta.json"), &bytes)
+        self.write_state_record(&self.dir.join("meta.json"), &bytes)
+    }
+
+    // Once the journal is visible a failed sync must stop installation.
+    // Ordinary writers still rely on errors occurring before replacement.
+    fn write_state_record(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        #[cfg(unix)]
+        if self.recovery_required.load(Ordering::Acquire) {
+            return crate::transaction::write_record(path, bytes);
+        }
+        write_whole(path, bytes)
     }
 
     pub fn save_sparse(&self, spec: Option<&SparseSpec>) -> io::Result<()> {
@@ -2349,7 +2366,11 @@ impl Workspace {
         next.push(rec.clone());
         if self.persist && !self.readonly {
             let raw = serde_json::to_vec_pretty(&next).map_err(io::Error::other)?;
-            write_whole(&self.dir.join("auto_snaps.json"), &raw)?;
+            let path = self.dir.join("auto_snaps.json");
+            #[cfg(unix)]
+            crate::transaction::write_record(&path, &raw)?;
+            #[cfg(not(unix))]
+            write_whole(&path, &raw)?;
         }
         *ring = next;
         Ok(rec)
@@ -2375,7 +2396,7 @@ impl Workspace {
             };
         }
         let bytes = serde_json::to_vec(staged).map_err(io::Error::other)?;
-        write_whole(&path, &bytes)
+        self.write_state_record(&path, &bytes)
     }
 
     #[cfg(unix)]
@@ -2402,16 +2423,7 @@ impl Workspace {
             };
         }
         let bytes = serde_json::to_vec(conflicts).map_err(io::Error::other)?;
-        write_whole(&path, &bytes)
-    }
-
-    pub(crate) fn remove_conflicts(&self, resolved: &BTreeSet<String>) -> io::Result<()> {
-        let mut current = self.conflicts.write().unwrap();
-        let mut next = current.clone();
-        next.retain(|p, _| !resolved.contains(p));
-        self.persist_conflicts(&next)?;
-        *current = next;
-        Ok(())
+        self.write_state_record(&path, &bytes)
     }
 
     pub(crate) fn check_conflict_markers(&self, path: &str) -> io::Result<()> {
@@ -2600,7 +2612,7 @@ impl Workspace {
         for p in view.whites() {
             encode_whiteout(&mut buf, &p);
         }
-        write_whole(&self.dir.join("white.log"), &buf)
+        self.write_state_record(&self.dir.join("white.log"), &buf)
     }
 
     pub fn remove_dir(&self, path: &[u8]) -> io::Result<()> {
@@ -3130,29 +3142,53 @@ impl Workspace {
         Ok(entries.into_values().collect())
     }
 
-    /// For commit -a the temporary index can skip intermediate persistence.
-    /// Callers hold the workspace commit lock and a store write transaction.
-    pub fn stage_paths_in_tx_opt(
-        &self,
-        ctx: &ReadCtx<'_>,
-        all: bool,
-        update_only: bool,
-        paths: &[String],
-        persist: bool,
-    ) -> io::Result<Vec<String>> {
-        self.stage_paths_in_tx_full(ctx, all, update_only, paths, StageOptions::default(), persist)
-            .map(|result| result.added)
+    /// Commit -a uses a temporary index. The caller owns the commit lock,
+    /// the store write transaction and rollback of that temporary index.
+    pub(crate) fn stage_tracked_for_commit(&self, ctx: &ReadCtx<'_>) -> io::Result<()> {
+        let _gate = self.gate.write().unwrap();
+        let plan = self.plan_stage_locked(ctx, false, true, &[], StageOptions::default())?;
+        if let Some(index) = plan.index {
+            *self.staged.write().unwrap() = index;
+        }
+        Ok(())
     }
 
-    pub fn stage_paths_in_tx_full(
+    // Capture manual resolutions with the same mode, LFS and attribute checks
+    // as add. The caller journals the proposed index with the conflict removal.
+    #[cfg(unix)]
+    pub(crate) fn plan_manual_resolution(
+        &self,
+        ctx: &ReadCtx<'_>,
+        paths: &[String],
+        force: bool,
+        stage: bool,
+    ) -> io::Result<Option<BTreeMap<String, StagedEntry>>> {
+        let _gate = self.gate.write().unwrap();
+        if !force {
+            for path in paths {
+                self.check_conflict_markers(path)?;
+            }
+        }
+        if !stage {
+            return Ok(None);
+        }
+        let options = StageOptions {
+            resolve: true,
+            ..Default::default()
+        };
+        Ok(self.plan_stage_locked(ctx, false, false, paths, options)?.index)
+    }
+
+    // The caller holds the exclusive workspace gate and decides whether
+    // the index is temporary, standalone or paired with conflict removal.
+    pub(crate) fn plan_stage_locked(
         &self,
         ctx: &ReadCtx<'_>,
         all: bool,
         update_only: bool,
         paths: &[String],
         options: StageOptions,
-        persist: bool,
-    ) -> io::Result<StageResult> {
+    ) -> io::Result<StagePlan> {
         let StageOptions {
             force,
             intent,
@@ -3160,10 +3196,6 @@ impl Workspace {
             resolve,
             dry_run,
         } = options;
-        if self.readonly {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
-        }
-        let _gate = self.gate.write().unwrap();
         let filter = crate::pathspec::Paths::query(paths, git_paths)?;
         let status_entries = self.status_locked(ctx, force)?;
         let view = self.view.read().unwrap();
@@ -3246,14 +3278,15 @@ impl Workspace {
             }
         }
         if dry_run {
-            return Ok(StageResult {
+            return Ok(StagePlan {
                 added: candidates.into_iter().collect(),
                 ignored,
+                index: None,
+                resolved,
             });
         }
         let mut touched = Vec::new();
-        let mut index = self.staged.write().unwrap();
-        let mut staged = index.clone();
+        let mut staged = self.staged.read().unwrap().clone();
         for rel in candidates {
             // A new file at a staged deletion is untracked, even if HEAD
             // still contains the old name. Neither -u nor commit -a adds it.
@@ -3380,20 +3413,11 @@ impl Workspace {
                 }
             }
         }
-        if persist {
-            store.sync_slab()?;
-            self.persist_index(&staged)?;
-            if !resolved.is_empty() {
-                if let Err(error) = self.remove_conflicts(&resolved) {
-                    self.persist_index(&index)?;
-                    return Err(error);
-                }
-            }
-        }
-        *index = staged;
-        Ok(StageResult {
+        Ok(StagePlan {
             added: touched,
             ignored,
+            index: Some(staged),
+            resolved,
         })
     }
 

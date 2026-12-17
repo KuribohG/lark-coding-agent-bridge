@@ -9,6 +9,8 @@ from durability import mounted
 from overlay_checks import (
     conflict_creation,
     overlay_paths,
+    resolution_recovery,
+    restore_recovery,
     rewind_recovery,
     stash_recovery,
 )
@@ -334,6 +336,8 @@ if __name__ == "__main__":
             overlay_paths,
             stash_recovery,
             rewind_recovery,
+            restore_recovery,
+            resolution_recovery,
             interrupted_land,
         ):
             check(repo)

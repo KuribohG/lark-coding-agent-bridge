@@ -1466,7 +1466,7 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
             // Match `git commit -a`: stage all tracked modified/deleted files in-memory + keep
             // already-staged new files, avoiding redundant intermediate slab/staged.json fsyncs.
             rollback.1 = Some(ws.staged.read().unwrap().clone());
-            ws.stage_paths_in_tx_opt(&ctx, false, true, &[], false)?;
+            ws.stage_tracked_for_commit(&ctx)?;
             CommitSource::StagedIndex
         } else {
             CommitSource::FullWorkspace
@@ -1823,7 +1823,25 @@ pub(crate) fn op_ws_stage(shared: &Shared, req: &Value) -> io::Result<Value> {
             resolve: git_paths && !intent,
             dry_run: git_paths && flag(req, "dry_run"),
         };
-        let result = ws.stage_paths_in_tx_full(&ctx, all, update_only, &paths, options, true)?;
+        let gate = ws.gate.write().unwrap();
+        let result = ws.plan_stage_locked(&ctx, all, update_only, &paths, options)?;
+        if let Some(index) = result.index {
+            if result.resolved.is_empty() {
+                shared.store.sync_slab()?;
+                ws.persist_index(&index)?;
+                *ws.staged.write().unwrap() = index;
+            } else {
+                // Git add also resolves conflicts. Never expose one side of
+                // that update without a recovery record for the other.
+                let mut plan = OverlayPlan::start(&ws);
+                plan.index = Some(index);
+                let mut remaining = ws.conflicts.read().unwrap().clone();
+                remaining.retain(|path, _| !result.resolved.contains(path));
+                plan.conflicts = Some(remaining);
+                drop(gate);
+                plan.publish_selection(shared, &ws)?;
+            }
+        }
         if git_paths {
             return Ok(json!({ "ignored": result.ignored }));
         }
@@ -1900,6 +1918,31 @@ fn restore_tree(
     Ok(tree)
 }
 
+// Restore and side selection already know the exact object. Build the
+// index from it without re-reading a changed working file through the mount.
+fn stage_choice(
+    shared: &Shared,
+    index: &mut BTreeMap<String, StagedEntry>,
+    path: &str,
+    base: Option<(EntryKind, Oid)>,
+    wanted: Option<(EntryKind, Oid)>,
+) -> io::Result<()> {
+    index.remove(path);
+    if wanted != base {
+        let entry = match wanted {
+            None => StagedEntry::Delete,
+            Some((kind, oid)) => StagedEntry::Set {
+                oid,
+                size: shared.store.blob(&oid)?.len() as u64,
+                executable: kind == EntryKind::Exec,
+                symlink: kind == EntryKind::Link,
+            },
+        };
+        index.insert(path.to_owned(), entry);
+    }
+    Ok(())
+}
+
 pub(crate) fn op_ws_restore(shared: &Shared, req: &Value) -> io::Result<Value> {
     let name = req_str(req, "name")?;
     let git = opt_str(req, "op") == Some("git_restore");
@@ -1929,6 +1972,7 @@ pub(crate) fn op_ws_restore(shared: &Shared, req: &Value) -> io::Result<Value> {
     if ws.readonly {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
     }
+    let mut plan = OverlayPlan::start(&ws);
     let source_tree = match source {
         None | Some("HEAD" | "@") => None,
         Some(spec) => Some(shared.store.commit_tree(&resolve_rev_spec(shared, Some(name), spec)?)?),
@@ -1988,7 +2032,6 @@ pub(crate) fn op_ws_restore(shared: &Shared, req: &Value) -> io::Result<Value> {
         }
     }
     let mut next = original.clone();
-    let mut ops = Vec::new();
     let conflicts = ws.conflicts.read().unwrap();
     for path in &selected {
         if from_index && conflicts.contains_key(path) {
@@ -1999,65 +2042,43 @@ pub(crate) fn op_ws_restore(shared: &Shared, req: &Value) -> io::Result<Value> {
         let wanted = target.get(path);
         let hidden_parent = view.has_whited_ancestor(pb);
         if staged {
-            next.remove(path);
-            if wanted != base {
-                let entry = match wanted {
-                    None => StagedEntry::Delete,
-                    Some(&(kind, oid)) => StagedEntry::Set {
-                        oid,
-                        size: shared.store.blob(&oid)?.len() as u64,
-                        executable: kind == EntryKind::Exec,
-                        symlink: kind == EntryKind::Link,
-                    },
-                };
-                next.insert(path.clone(), entry);
-            }
+            stage_choice(shared, &mut next, path, base.copied(), wanted.copied())?;
         }
         if !worktree {
             continue;
         }
         if wanted == base && !hidden_parent {
             if view.has_upper(pb) || view.has_white(pb) {
-                ops.push(OverlayOp::RevertToLower { path: pb.to_vec() });
+                plan.files.push(OverlayOp::RevertToLower { path: pb.to_vec() });
             }
         } else if let Some(&(kind, oid)) = wanted {
             if oid == Oid::ZERO {
                 return Err(bad(format!("no staged content for {path}")));
             }
-            ops.push(OverlayOp::Write {
+            plan.files.push(OverlayOp::Write {
                 path: pb.to_vec(),
                 kind,
-                data: shared.store.blob(&oid)?.to_vec(),
+                data: oid,
             });
         } else {
-            ops.push(OverlayOp::Delete { path: pb.to_vec() });
+            plan.files.push(OverlayOp::Delete { path: pb.to_vec() });
         }
     }
-    let resolve = staged && selected.iter().any(|p| conflicts.contains_key(p));
+    if staged && selected.iter().any(|p| conflicts.contains_key(p)) {
+        let mut remaining = conflicts.clone();
+        remaining.retain(|path, _| !selected.contains(path));
+        plan.conflicts = Some(remaining);
+    }
     drop(conflicts);
     drop(view);
-
-    if !ops.is_empty() {
+    if next != original {
+        plan.index = Some(next);
+    }
+    if !plan.files.is_empty() {
         take_auto_snapshot(shared, &ws, "auto:pre-restore", false)?;
     }
-    if next != original {
-        ws.persist_index(&next)?;
-    }
-    let result = setbase::apply_overlay_ops(shared, &ws, &ops).and_then(|_| {
-        if resolve {
-            ws.remove_conflicts(&selected)?;
-        }
-        Ok(())
-    });
-    if let Err(e) = result {
-        if next != original {
-            ws.persist_index(&original)?;
-        }
-        return Err(e);
-    }
-    if next != original {
-        *ws.staged.write().unwrap() = next;
-    }
+    let _tx = shared.store.begin_write_tx();
+    plan.publish_selection(shared, &ws)?;
     // The shim only needs success or failure, even for a repository-wide restore.
     if git {
         return Ok(json!({ "count": selected.len() }));
@@ -2604,84 +2625,63 @@ pub(crate) fn op_ws_resolve(shared: &Shared, req: &Value) -> io::Result<Value> {
         return Ok(json!({ "conflicts": ws.list_conflicts() }));
     }
 
-    let targets: Vec<ConflictEntry> = {
-        let cmap = ws.conflicts.read().unwrap();
-        if all {
-            cmap.values().cloned().collect()
-        } else {
-            let mut out = Vec::new();
-            for p in &paths {
-                let c = p.trim_matches('/');
-                if let Some(ce) = cmap.get(c) {
-                    out.push(ce.clone());
-                } else {
-                    for (k, ce) in cmap.iter() {
-                        if k.starts_with(&format!("{c}/")) {
-                            out.push(ce.clone());
-                        }
-                    }
-                }
-            }
-            out
+    let _tx = shared.store.begin_write_tx();
+    let mut plan = OverlayPlan::start(&ws);
+    let mut remaining = ws.conflicts.read().unwrap().clone();
+    let mut targets = Vec::new();
+    // A directory and one of its children can both be specified. Resolve
+    // each conflict once, without interpreting literal names as pathspecs.
+    remaining.retain(|path, entry| {
+        let selected = all
+            || paths.iter().any(|p| {
+                let p = p.trim_matches('/');
+                path == p || path.strip_prefix(p).is_some_and(|rest| rest.starts_with('/'))
+            });
+        if selected {
+            targets.push(entry.clone());
         }
-    };
-
+        !selected
+    });
     if targets.is_empty() {
         return Ok(json!({ "resolved": [], "remaining": ws.list_conflicts() }));
     }
 
-    let mut ops = Vec::new();
-    let mut resolved = Vec::new();
-    for ce in &targets {
-        match side {
-            Some("ours" | "theirs") => {
+    let resolved: Vec<_> = targets.iter().map(|c| c.path.clone()).collect();
+    let stage = ws.human || !ws.staged.read().unwrap().is_empty();
+    match side {
+        Some("ours" | "theirs") => {
+            let root = ws.view.read().unwrap().root;
+            let mut index = stage.then(|| ws.staged.read().unwrap().clone());
+            for ce in targets {
                 let (oid, mode) = if side == Some("ours") {
                     (ce.ours, ce.modes[1])
                 } else {
                     (ce.theirs, ce.modes[2])
                 };
                 let path = ce.path.as_bytes().to_vec();
-                if let Some(oid) = oid {
-                    let kind = kind_from_mode(mode);
-                    if !matches!(kind, EntryKind::File | EntryKind::Exec | EntryKind::Link) {
-                        return Err(bad(format!("cannot resolve non-file conflict at {}", ce.path)));
-                    }
-                    let data = shared.store.blob(&oid)?.to_vec();
-                    ops.push(OverlayOp::Write { path, kind, data });
-                } else {
-                    ops.push(OverlayOp::Delete { path });
+                let wanted = oid.map(|oid| (kind_from_mode(mode), oid));
+                if let Some(index) = &mut index {
+                    let base = shared.store.lookup_path(&root, &path)?.map(|e| (e.kind, e.oid));
+                    stage_choice(shared, index, &ce.path, base, wanted)?;
                 }
+                plan.files.push(match wanted {
+                    Some((kind, data)) => OverlayOp::Write { path, kind, data },
+                    None => OverlayOp::Delete { path },
+                });
             }
-            None | Some("merged") => {
-                if !force {
-                    ws.check_conflict_markers(&ce.path)?;
-                }
-            }
-            Some(other) => return Err(bad(format!("unknown resolve side `{other}` (expected ours, theirs, or merged)"))),
+            plan.index = index;
         }
-        resolved.push(ce.path.clone());
+        None | Some("merged") => {
+            plan.index = ws.plan_manual_resolution(&shared.read_ctx(), &resolved, force, stage)?;
+        }
+        Some(other) => {
+            return Err(bad(format!(
+                "unknown resolve side `{other}` (expected ours, theirs, or merged)"
+            )))
+        }
     }
-
-    if !ops.is_empty() {
-        setbase::apply_overlay_ops(shared, &ws, &ops)?;
-    }
-    if ws.human || !ws.staged.read().unwrap().is_empty() {
-        let _tx = shared.store.begin_write_tx();
-        let ctx = shared.read_ctx();
-        ws.stage_paths_in_tx_full(
-            &ctx,
-            false,
-            false,
-            &resolved,
-            crate::workspace::StageOptions {
-                resolve: true,
-                ..Default::default()
-            },
-            true,
-        )?;
-    } else {
-        ws.remove_conflicts(&resolved.iter().cloned().collect())?;
-    }
+    plan.conflicts = Some(remaining);
+    plan.publish_selection(shared, &ws)?;
 
     Ok(json!({ "resolved": resolved, "remaining": ws.list_conflicts() }))
 }

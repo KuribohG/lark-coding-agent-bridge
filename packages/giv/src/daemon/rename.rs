@@ -99,6 +99,14 @@ pub(super) fn rename(shared: &Shared, old: &str, new: &str, force: bool, actor: 
         }
     }
     let path = shared.state.join(JOURNAL);
+    // Only a new record left by this attempt can require recovery. A
+    // pre-existing obstruction must not disable writes after it is removed.
+    if path.try_exists()? {
+        return Err(io::Error::other(format!(
+            "rename journal already exists: {}",
+            path.display()
+        )));
+    }
     let receipt = if workspaces.is_empty() {
         None
     } else {
@@ -108,7 +116,9 @@ pub(super) fn rename(shared: &Shared, old: &str, new: &str, force: bool, actor: 
             oid,
             workspaces,
         };
-        let proof = transaction::prepare(&path, None, &intent)?;
+        let proof = transaction::prepare(&path, None, &intent).inspect_err(|_| {
+            guard.rename_pending = path.try_exists().unwrap_or(true);
+        })?;
         guard.rename_pending = true;
         Some(proof)
     };

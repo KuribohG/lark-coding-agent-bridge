@@ -60,35 +60,43 @@ impl OverlayPlan {
         Ok(())
     }
 
-    pub(super) fn materialize(&self, store: &ObjectStore) -> io::Result<Vec<OverlayOp>> {
-        // A file becoming a directory must be unlinked before its children
-        // can be created, regardless of snapshot or tree iteration order.
-        let mut files = Vec::with_capacity(self.files.len());
+    // Check every object before journaling. Only retain the ordered IDs,
+    // so replay does not pin the entire batch in memory outside the cache.
+    pub(super) fn prepare_files(&mut self, store: &ObjectStore) -> io::Result<()> {
         for op in &self.files {
-            match op {
-                OverlayOp::Write { path, kind, data } => {
-                    let bytes = store.blob(data)?;
-                    if !matches!(kind, EntryKind::File | EntryKind::Exec | EntryKind::Link)
-                        || (*kind == EntryKind::Link && (bytes.is_empty() || bytes.contains(&0)))
-                    {
-                        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid overlay file"));
-                    }
-                    files.push(OverlayOp::Write {
-                        path: path.clone(),
-                        kind: *kind,
-                        data: bytes.to_vec(),
-                    });
+            if let OverlayOp::Write { kind, data, .. } = op {
+                let bytes = store.blob(data)?;
+                if !matches!(kind, EntryKind::File | EntryKind::Exec | EntryKind::Link)
+                    || (*kind == EntryKind::Link && (bytes.is_empty() || bytes.contains(&0)))
+                {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid overlay file"));
                 }
-                OverlayOp::Delete { path } => files.push(OverlayOp::Delete { path: path.clone() }),
-                OverlayOp::RevertToLower { path } => files.push(OverlayOp::RevertToLower { path: path.clone() }),
             }
         }
-        // Remove children before revealing a lower file at their parent.
-        files.sort_by_key(|op| match op {
+        // Unlink files before creating children, and remove children before
+        // revealing a lower file at their parent.
+        self.files.sort_by_key(|op| match op {
             OverlayOp::Write { .. } => std::cmp::Reverse(0),
             OverlayOp::Delete { path } | OverlayOp::RevertToLower { path } => std::cmp::Reverse(path.len()),
         });
-        Ok(files)
+        Ok(())
+    }
+
+    // Restore and resolve can reject an invalid destination before replacing
+    // a user's manual edits. A later failure is covered by the pending plan.
+    pub(crate) fn publish_selection(self, shared: &Shared, ws: &Workspace) -> io::Result<()> {
+        if self.files.is_empty() && self.index.is_none() && self.conflicts.is_none() {
+            return Ok(());
+        }
+        if ws.persist {
+            if self.index.is_some() {
+                validate_record(ws, "staged.json")?;
+            }
+            if self.conflicts.is_some() {
+                validate_record(ws, "conflicts.json")?;
+            }
+        }
+        self.publish(shared, ws, None, None)
     }
 
     pub(super) fn preflight(&self, store: &ObjectStore, ws: &Workspace, view: &View, root: &Oid) -> io::Result<()> {
@@ -96,7 +104,9 @@ impl OverlayPlan {
             return Err(io::Error::other("workspace changed while preparing edits, retry"));
         }
         ws.check_writeback(false)?;
-        validate_white_log(ws)?;
+        if !self.files.is_empty() {
+            validate_record(ws, "white.log")?;
+        }
         let writes: HashSet<&[u8]> = self
             .files
             .iter()
@@ -113,6 +123,7 @@ impl OverlayPlan {
                 OverlayOp::Write { .. } => None,
             })
             .collect();
+        let mut checked_parents = HashSet::new();
         for op in &self.files {
             let path = match op {
                 OverlayOp::Write { path, .. } | OverlayOp::Delete { path } | OverlayOp::RevertToLower { path } => path,
@@ -123,6 +134,18 @@ impl OverlayPlan {
                     .any(|c| c.is_empty() || c == b"." || c == b"..")
             {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid overlay path"));
+            }
+            // A predictable permission error must not leave the workspace
+            // fenced and unable to chmod its own directory through FUSE.
+            if matches!(op, OverlayOp::Write { .. }) || view.has_upper(path) {
+                let mut dir = split(path).0;
+                while !dir.is_empty() && !view.has_dir(dir) {
+                    dir = split(dir).0;
+                }
+                if checked_parents.insert(dir) {
+                    ws.check_upper_dir(view, dir)?;
+                    check_edit_parent(ws, dir)?;
+                }
             }
             if matches!(op, OverlayOp::RevertToLower { .. })
                 && view.has_dir(path)
@@ -201,10 +224,10 @@ impl OverlayPlan {
             Operation::Keep => {}
             Operation::Merge { oid, label } => {
                 let record = serde_json::json!({ "oid": oid, "label": label });
-                write_whole(&ws.dir.join("merge_head.json"), record.to_string().as_bytes())?;
+                transaction::write_record(&ws.dir.join("merge_head.json"), record.to_string().as_bytes())?;
             }
             Operation::CherryPick(head) => {
-                write_whole(
+                transaction::write_record(
                     &ws.dir.join("cherry_pick_head.json"),
                     &serde_json::to_vec(&head).map_err(io::Error::other)?,
                 )?;
@@ -221,7 +244,7 @@ impl OverlayPlan {
     }
 }
 
-/// Direct overlay mutation applied under `ws.gate.write()` with surgical FUSE cache invalidation.
+/// File edits use bytes while merging and object IDs in the installation plan.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub enum OverlayOp<T = Vec<u8>> {
     Write { path: Vec<u8>, kind: EntryKind, data: T },
@@ -229,54 +252,29 @@ pub enum OverlayOp<T = Vec<u8>> {
     RevertToLower { path: Vec<u8> },
 }
 
-pub fn apply_overlay_ops(shared: &Shared, ws: &Workspace, ops: &[OverlayOp]) -> io::Result<usize> {
-    if ws.readonly {
+fn check_edit_parent(ws: &Workspace, dir: &[u8]) -> io::Result<()> {
+    let (path, _parent) = ws.upper_path(dir)?;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
+    // Check the daemon's effective access, including ACLs. A later chmod
+    // or storage error is still handled by the journal.
+    // Directory fsync also needs a readable descriptor.
+    let mode = libc::R_OK | libc::W_OK | libc::X_OK;
+    if unsafe { libc::faccessat(libc::AT_FDCWD, name.as_ptr(), mode, libc::AT_EACCESS) } != 0 {
+        let e = io::Error::last_os_error();
         return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "workspace is read-only",
+            e.kind(),
+            format!("cannot edit directory {:?}: {e}", String::from_utf8_lossy(dir)),
         ));
     }
-    if ops.is_empty() {
-        return Ok(0);
-    }
-    let gate = ws.gate.write().unwrap();
-    ws.check_recovery()?;
-    let mut view = ws.view.write().unwrap();
-    ws.check_upper_dir(&view, b"")?;
-    let root = view.root;
-    let mut changes = InvalChanges::default();
-    let mut extra_inodes = Vec::new();
-
-    validate_white_log(ws)?;
-    // Only a preflighted, journaled plan may replace an upper directory.
-    for op in ops {
-        let path = match op {
-            OverlayOp::Write { path, .. } | OverlayOp::Delete { path } | OverlayOp::RevertToLower { path } => path,
-        };
-        if view.has_dir(path) {
-            return Err(io::Error::new(
-                io::ErrorKind::IsADirectory,
-                String::from_utf8_lossy(path).into_owned(),
-            ));
-        }
-    }
-    let result = apply_locked(shared, ws, &mut view, root, ops, &mut changes, &mut extra_inodes);
-    drop(view);
-    drop(gate);
-    tell_kernel(shared, ws, &changes, &extra_inodes);
-    result?;
-    Ok(ops.len())
+    Ok(())
 }
 
-fn validate_white_log(ws: &Workspace) -> io::Result<()> {
-    // Reject broken metadata before removing the only working copy. Deletes
-    // append their own records, so only a reveal needs a full log replacement.
-    match ws.dir.join("white.log").symlink_metadata() {
-        Ok(md) if !md.is_file() => return Err(io::Error::other("invalid white.log")),
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {}
+fn validate_record(ws: &Workspace, name: &str) -> io::Result<()> {
+    match ws.dir.join(name).symlink_metadata() {
+        Ok(md) if !md.is_file() => Err(io::Error::other(format!("invalid {name}"))),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 fn remove_empty_dirs(
@@ -299,12 +297,51 @@ fn remove_empty_dirs(
     Ok(())
 }
 
+// A file sync does not persist its directory entry. Flush changed parents
+// bottom-up once per batch, including ancestors created during this install.
+// Replay may already have unlinked a file or replaced its parent with a file.
+pub(super) fn sync_files(
+    ws: &Workspace,
+    view: &View,
+    ops: &[OverlayOp<Oid>],
+    dropped: &[(Vec<u8>, bool)],
+    pruned: &[Vec<u8>],
+) -> io::Result<()> {
+    let mut parents = BTreeSet::new();
+    let paths = ops.iter().map(|op| match op {
+        OverlayOp::Write { path, .. } | OverlayOp::Delete { path } | OverlayOp::RevertToLower { path } => path,
+    });
+    for path in paths.chain(dropped.iter().map(|(p, _)| p)).chain(pruned) {
+        let mut dir = split(path).0;
+        while parents.insert(dir) && !dir.is_empty() {
+            dir = split(dir).0;
+        }
+    }
+    for dir in parents.into_iter().rev() {
+        if dir.is_empty() {
+            transaction::sync_dir(&ws.upper_dir)?;
+        } else if view.has_dir(dir) {
+            let (path, _parent) = ws.upper_path(dir)?;
+            transaction::sync_dir(&path)?;
+        }
+    }
+    // Deletes append records, whereas reveals atomically replace white.log.
+    if ops.iter().any(|op| matches!(op, OverlayOp::Delete { .. })) {
+        match fs::OpenOptions::new().write(true).open(ws.dir.join("white.log")) {
+            Ok(file) => file.sync_data()?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn apply_locked(
     shared: &Shared,
     ws: &Workspace,
     view: &mut View,
     root: Oid,
-    ops: &[OverlayOp],
+    ops: &[OverlayOp<Oid>],
     changes: &mut InvalChanges,
     extra_inodes: &mut Vec<u64>,
 ) -> io::Result<()> {
@@ -313,6 +350,8 @@ pub(super) fn apply_locked(
         for op in ops {
             let (path, replace_inode) = match op {
                 OverlayOp::Write { path, kind, data } => {
+                    let bytes = shared.store.blob(data)?;
+                    let data = bytes.as_slice();
                     if view.has_dir(path) {
                         remove_empty_dirs(ws, view, path, changes, extra_inodes)?;
                     }
@@ -328,7 +367,7 @@ pub(super) fn apply_locked(
                         }
                     } else {
                         let mode = if *kind == EntryKind::Exec { 0o755 } else { 0o644 };
-                        crate::workspace::write_whole_mode(&real, data, Some(mode))?;
+                        crate::workspace::replace_file(&real, data, Some(mode))?;
                     }
                     view.add_upper(path, false);
                     if view.remove_white(path) {
