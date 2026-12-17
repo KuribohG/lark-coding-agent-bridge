@@ -248,6 +248,10 @@ pub(super) fn handle_status(marker: &WorkspaceMarker, rel_prefix: &str, args: &[
             continue;
         }
         if x == '!' && y == '!' {
+            // An ignored replacement can coexist with a staged deletion.
+            if e["index_status"].as_str() == Some("D") {
+                tracked_rows.push(('D', ' ', p.to_string()));
+            }
             ignored_paths.push(p.to_string());
         } else if x == '?' && y == '?' {
             if untracked_mode != UntrackedMode::No {

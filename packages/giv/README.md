@@ -277,6 +277,7 @@ for copy in 0 1; do
   done
 done
 for wb in 0 1; do
+  GIV="$CARGO_TARGET_DIR/release/giv" GIV_WRITEBACK="$wb" python3 tests/sequences.py || exit 1
   GIV="$CARGO_TARGET_DIR/release/giv" GIV_WRITEBACK="$wb" python3 tests/transactions.py || exit 1
   GIV="$CARGO_TARGET_DIR/release/giv" GIV_WRITEBACK="$wb" python3 tests/maintenance.py || exit 1
   GIV="$CARGO_TARGET_DIR/release/giv" GIV_WRITEBACK="$wb" python3 tests/durability.py --rounds 25 --writers 8 || exit 1
@@ -288,6 +289,8 @@ node native/build-giv.mjs
 npx vitest run packages/workflow-engine/tests/giv-workspaces.test.ts
 ```
 
-The GIV workflow runs three rounds with four writers per writeback setting on relevant pushes and pull requests. A manual run uses 25 rounds with eight writers. Each round races staged commits on a shared branch, kills the daemon after it replies, then checks the winning commit, every losing index and all later edits. The test also limits the disposable daemon's file size to force a short journal write.
+The GIV workflow compares two seeded sequences against native Git for each writeback setting. It checks command success, working files, the index and the HEAD tree after each step and restarts the daemon every 32 steps. Use `tests/sequences.py --steps 384 --seeds 17 31` with the same environment to extend a run or reproduce a failure.
+
+The concurrent publication test runs three rounds with four writers per writeback setting on relevant pushes and pull requests. A manual run uses 25 rounds with eight writers. Each round races staged commits on a shared branch, kills the daemon after it replies, then checks the winning commit, every losing index and all later edits. The test also limits the disposable daemon's file size to force a short journal write.
 
 After metadata compaction, the test shuts the daemon down, copies the self-contained `--copy` repository and state directory to a new location and checks every workspace again with the original paths unavailable. For a Git-backed repository, preserve the backing Git repository as well. Power-loss durability, sustained throughput and restoration from operational backups require separate validation on the deployment storage.

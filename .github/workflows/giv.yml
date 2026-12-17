@@ -59,6 +59,7 @@ jobs:
             writers=8
           fi
           for wb in 0 1; do
+            GIV_WRITEBACK="$wb" timeout 180s python3 tests/sequences.py 2>&1 | tee "$RUNNER_TEMP/giv-sequences.log"
             GIV_WRITEBACK="$wb" timeout 180s python3 tests/transactions.py 2>&1 | tee "$RUNNER_TEMP/giv-transactions.log"
             GIV_WRITEBACK="$wb" timeout 180s python3 tests/maintenance.py 2>&1 | tee "$RUNNER_TEMP/giv-maintenance.log"
             echo "GIV_WRITEBACK=$wb rounds=$rounds writers=$writers"
@@ -67,7 +68,7 @@ jobs:
       - name: Summarize failures
         if: failure()
         run: |
-          for log in "$RUNNER_TEMP"/giv-{tests,build,mounts,transactions,maintenance,durability}.log; do
+          for log in "$RUNNER_TEMP"/giv-{tests,build,mounts,sequences,transactions,maintenance,durability}.log; do
             [[ -s "$log" ]] || continue
             {
               echo "### $(basename "$log")"

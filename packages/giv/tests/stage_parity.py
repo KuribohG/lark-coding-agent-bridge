@@ -78,6 +78,20 @@ AFTER_DELETE = (
     ("stash", "push", "-u"),
 )
 
+# A deletion still appears in status after the path leaves the index.
+# Check missing names and ignored replacements separately from normal edits.
+DELETED_PATHS = (
+    ("missing", ("add", "--", "ordinary")),
+    ("missing", ("add", "--", "new", "ordinary")),
+    ("missing", ("add", "ord*")),
+    ("missing", ("add", "-A", "ordinary")),
+    ("missing", ("add", "-N", "ordinary")),
+    ("missing", ("add", "--dry-run", "ordinary")),
+    ("ignored", ("add", "ordinary")),
+    ("ignored", ("add", "-A")),
+    ("ignored", ("add", "-f", "ord*")),
+)
+
 
 def compare(root, seed, git, shim, run, ws):
     version = run(root, git, "--version").stdout
@@ -94,7 +108,11 @@ def compare(root, seed, git, shim, run, ws):
             (w / "new").write_text("staged")
             (w / "old").write_text("edit")
             query("add", "-A")
-            (w / "ordinary").write_text("replacement")
+            if after_delete != "missing":
+                (w / "ordinary").write_text("replacement")
+            if after_delete == "ignored":
+                with (w / ".gitignore").open("a") as rules:
+                    rules.write("\nordinary\n")
             (w / "new").write_text("later")
             (w / "old").write_text("a\nb\nc\n")
         else:
@@ -131,17 +149,25 @@ def compare(root, seed, git, shim, run, ws):
             if after_delete
             else None
         )
-        return failed, index, files, tree
+        ignored = None
+        if after_delete == "ignored":
+            ignored = (
+                query("status", "--porcelain", "--ignored"),
+                query("ls-files", "--others", "--ignored", "--exclude-standard"),
+            )
+        return failed, index, files, tree, ignored
 
-    commands = [("add", *args) for args in ADD] + list(AFTER_DELETE)
-    for i, cmd in enumerate(commands):
+    commands = [(None, ("add", *args)) for args in ADD]
+    commands.extend(("replaced", cmd) for cmd in AFTER_DELETE)
+    commands.extend(DELETED_PATHS)
+    for i, (after_delete, cmd) in enumerate(commands):
         name = f"stage-parity-{i}"
         ref = root / name
         run(root, git, "clone", "-q", seed, ref)
         w = ws(name, "human=true", "branch=" + name)
-        expected = outcome(ref, git, cmd, i >= len(ADD))
-        actual = outcome(w, shim, cmd, i >= len(ADD))
+        expected = outcome(ref, git, cmd, after_delete)
+        actual = outcome(w, shim, cmd, after_delete)
         for field, got, want in zip(
-            ("failure", "index", "files", "tree"), actual, expected
+            ("failure", "index", "files", "tree", "ignored"), actual, expected
         ):
             assert got == want, (i, cmd, field, version, got, want)

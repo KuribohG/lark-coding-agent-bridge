@@ -382,20 +382,18 @@ impl View {
         ctx: &ReadCtx<'_>,
         paths: &[String],
         status_entries: &[StatusEntry],
-        ig: &IgnoreRules,
-        force: bool,
-        update_index: Option<&BTreeMap<String, StagedEntry>>,
+        ignore: Option<&IgnoreRules>,
+        index: &BTreeMap<String, StagedEntry>,
+        update_only: bool,
     ) -> io::Result<Vec<String>> {
         let mut ignored = Vec::new();
         if !paths.is_empty() {
             // Git 2.45+ validates -u against the index. A replacement at a
             // staged deletion is visible in the worktree but no longer tracked.
-            let removed = |path: &str| matches!(update_index.and_then(|i| i.get(path)), Some(StagedEntry::Delete));
+            let removed = |path: &str| matches!(index.get(path), Some(StagedEntry::Delete));
             let names: BTreeSet<&str> = status_entries
                 .iter()
-                .filter(|e| {
-                    update_index.is_none() || e.conflicted || (e.kind != StatusKind::Untracked && !removed(&e.path))
-                })
+                .filter(|e| !update_only || e.conflicted || (e.kind != StatusKind::Untracked && !removed(&e.path)))
                 .map(|e| e.path.as_str())
                 .collect();
             let mut scanned = false;
@@ -406,13 +404,12 @@ impl View {
                     continue;
                 }
                 let literal = !raw.starts_with(':') && !raw.contains(['*', '?', '[', '\\']);
-                if literal && update_index.is_none() {
+                if literal && !update_only {
                     let path = raw.trim_end_matches('/');
                     if let Some(found) = self.find(ctx, path.as_bytes())? {
                         if !raw.ends_with('/') || found.is_dir() {
-                            if !force
-                                && ig.is_ignored(path, found.is_dir())
-                                && ctx.store.lookup_path(&self.root, path.as_bytes())?.is_none()
+                            if ignore.is_some_and(|ig| ig.is_ignored(path, found.is_dir()))
+                                && (removed(path) || ctx.store.lookup_path(&self.root, path.as_bytes())?.is_none())
                             {
                                 ignored.push(path.to_owned());
                             }
@@ -424,7 +421,7 @@ impl View {
                     continue;
                 }
                 if literal {
-                    if update_index.is_some() {
+                    if update_only {
                         let path = raw.trim_end_matches('/');
                         if let Some(entry) = ctx.store.lookup_path(&self.root, path.as_bytes())? {
                             if entry.kind.is_dir() {
@@ -3025,6 +3022,8 @@ impl Workspace {
                     }
                 };
 
+                let ignored_replacement = matches!(se, StagedEntry::Delete) && ig.is_ignored(rel, false);
+                let replacement_status = (include_ignored || !ignored_replacement).then_some('?');
                 let (mut wt_ch, executable) = match view.find(ctx, pb)? {
                     None | Some(Found::GivMarker) | Some(Found::GivVirtual { .. }) | Some(Found::Upper { dir: true, .. }) => match se {
                         StagedEntry::Delete => (None, false),
@@ -3037,13 +3036,7 @@ impl Workspace {
                         {
                             let exec = meta.is_file() && crate::sys::is_executable(&meta);
                             match se {
-                                StagedEntry::Delete => {
-                                    if ig.is_ignored(rel, false) {
-                                        (None, exec)
-                                    } else {
-                                        (Some('?'), exec)
-                                    }
-                                }
+                                StagedEntry::Delete => (replacement_status, exec),
                                 StagedEntry::Intent { .. } => (Some('A'), exec),
                                 StagedEntry::Set { oid, size, .. } => {
                                     let sk = se.kind().unwrap_or(EntryKind::File);
@@ -3063,13 +3056,7 @@ impl Workspace {
                     Some(Found::Lower(low)) => {
                         let exec = low.kind == EntryKind::Exec;
                         match se {
-                            StagedEntry::Delete => {
-                                if ig.is_ignored(rel, false) {
-                                    (None, exec)
-                                } else {
-                                    (Some('?'), exec)
-                                }
-                            }
+                            StagedEntry::Delete => (replacement_status, exec),
                             StagedEntry::Intent { .. } => (Some('A'), exec),
                             StagedEntry::Set { oid, .. } => {
                                 let sk = se.kind().unwrap_or(EntryKind::File);
@@ -3106,7 +3093,7 @@ impl Workspace {
                         path: rel.clone(),
                         kind,
                         executable,
-                        ignored: false,
+                        ignored: ignored_replacement && wt_ch == Some('?'),
                         staged: idx_ch.is_some(),
                         conflicted,
                         index_status: idx_ch,
@@ -3197,7 +3184,7 @@ impl Workspace {
             dry_run,
         } = options;
         let filter = crate::pathspec::Paths::query(paths, git_paths)?;
-        let status_entries = self.status_locked(ctx, force)?;
+        let mut status_entries = self.status_locked(ctx, force)?;
         let view = self.view.read().unwrap();
         let store = ctx.store;
         let ig = IgnoreRules::load_view(store, &view, Some(&self.upper_dir))?;
@@ -3205,8 +3192,18 @@ impl Workspace {
         let matches_path = |p: &str| filter.matches(p);
         let mut resolved = BTreeSet::new();
         let ignored = if git_paths {
-            let index = update_only.then(|| self.staged.read().unwrap());
-            view.validate_git_add(ctx, paths, &status_entries, &ig, force, index.as_deref())?
+            // A staged deletion with no visible replacement belongs in status,
+            // but cannot match an add pathspec or become a staging candidate.
+            status_entries.retain(|e| e.conflicted || e.index_status != Some('D') || e.worktree_status.is_some());
+            let index = self.staged.read().unwrap();
+            view.validate_git_add(
+                ctx,
+                paths,
+                &status_entries,
+                (!force).then_some(&ig),
+                &index,
+                update_only,
+            )?
         } else {
             Vec::new()
         };
