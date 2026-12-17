@@ -1391,6 +1391,12 @@ pub(crate) struct StageOptions {
     pub intent: bool,
 }
 
+pub(crate) enum SnapshotPaths<'a> {
+    Prefixes(&'a [String]),
+    CommitFiles(HashSet<&'a str>),
+    TrackedChanges(HashSet<&'a str>),
+}
+
 pub(crate) struct StagePlan {
     pub added: Vec<String>,
     pub ignored: Vec<String>,
@@ -3611,18 +3617,24 @@ impl Workspace {
         path_filter: Option<&[String]>,
         ignore_submodules: bool,
     ) -> io::Result<Snapshot> {
-        let snap = self.build_snapshot_filtered_in_tx(ctx, label, compute_tree, path_filter, ignore_submodules)?;
+        let snap = self.build_snapshot_filtered_in_tx(
+            ctx,
+            label,
+            compute_tree,
+            path_filter.map(SnapshotPaths::Prefixes),
+            ignore_submodules,
+        )?;
         ctx.store.sync_slab()?;
         meta_store.put_snapshot(snap)
     }
 
     /// Builds a filtered workspace `Snapshot` without syncing the slab or writing `events.jsonl` yet.
-    pub fn build_snapshot_filtered_in_tx(
+    pub(crate) fn build_snapshot_filtered_in_tx(
         &self,
         ctx: &ReadCtx<'_>,
         label: Option<String>,
         compute_tree: bool,
-        path_filter: Option<&[String]>,
+        path_filter: Option<SnapshotPaths<'_>>,
         ignore_submodules: bool,
     ) -> io::Result<Snapshot> {
         self.check_writeback(false)?;
@@ -3649,14 +3661,22 @@ impl Workspace {
             return Ok(snap);
         }
 
-        let matches_filter = |rel: &str| -> bool {
-            let Some(filters) = path_filter else {
-                return true;
-            };
-            filters.iter().any(|f| {
+        // The Git shim already expanded the pathspecs to tracked leaves.
+        // A replacement directory must never pull its untracked children
+        // into the commit. Check the shape under the same gate as capture.
+        // Stash can represent a parent deletion and tracked children together.
+        if let Some(SnapshotPaths::CommitFiles(files)) = &path_filter {
+            if let Some(path) = files.iter().find(|path| view.has_dir(path.as_bytes())) {
+                return Err(io::Error::other(format!("cannot index directory '{path}' as a file")));
+            }
+        }
+        let matches_filter = |rel: &str| match &path_filter {
+            None => true,
+            Some(SnapshotPaths::CommitFiles(files) | SnapshotPaths::TrackedChanges(files)) => files.contains(rel),
+            Some(SnapshotPaths::Prefixes(filters)) => filters.iter().any(|f| {
                 let c = f.trim_matches('/');
                 c.is_empty() || c == "." || rel == c || rel.starts_with(&format!("{c}/"))
-            })
+            }),
         };
 
         let ig = IgnoreRules::load_view(store, &view, Some(&self.upper_dir))?;

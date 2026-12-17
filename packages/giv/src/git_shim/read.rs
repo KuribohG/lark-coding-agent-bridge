@@ -299,7 +299,16 @@ pub(super) fn handle_status(marker: &WorkspaceMarker, rel_prefix: &str, args: &[
                 }
             }
         }
-        collapse_untracked_dirs(&untracked_paths, &non_empty_dirs)
+        // A directory in place of an index file is reported as a deletion.
+        // Only -uall also lists the untracked children under that name.
+        let missing_files: std::collections::HashSet<_> = tracked_rows
+            .iter()
+            .filter(|(_, y, _)| *y == 'D')
+            .map(|(_, _, p)| p.as_str())
+            .collect();
+        let mut collapsed = collapse_untracked_dirs(&untracked_paths, &non_empty_dirs);
+        collapsed.retain(|p| !p.strip_suffix('/').is_some_and(|d| missing_files.contains(d)));
+        collapsed
     } else {
         untracked_paths
     };

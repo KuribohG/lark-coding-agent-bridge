@@ -56,6 +56,67 @@ def compare(ref, ws, shim):
         assert expected == actual, (cmd, expected, actual)
 
 
+def stash_parity(repo):
+    # Compare after each half of a round trip. A successful pop can otherwise
+    # hide an incorrect index or lost untracked file during push.
+    cases = (
+        ("f", "delete", "delete"),
+        ("f", "delete", "write"),
+        ("f", "write", "delete"),
+        ("f", "write", "write"),
+        ("link", "write", "delete"),
+        ("link", "write", "write"),
+    )
+    with mounted(repo.root):
+        for flag in ("", "-u", "--keep-index"):
+            for restore in ("", "--index"):
+                for i, (path, staged, working) in enumerate(cases):
+                    name = f"stash-{i}{flag}{restore}"
+                    ref = repo.root / name
+                    run(repo.root, GIT, "clone", "-q", repo.root / "seed", ref)
+                    ws = repo.create(name, name)
+                    pair = ((ref, GIT), (ws, repo.shim))
+                    for root, git in pair:
+                        edit(root / path, staged, "staged")
+                        run(root, git, "add", "-A")
+                        edit(root / path, working, "working")
+                        edit(root / "a", "write", "untracked")
+                    for action, opt in (("push", flag), ("pop", restore)):
+                        cmd = ["stash", action] + ([opt] if opt else [])
+                        git, giv = [
+                            run(root, exe, *cmd, check=False) for root, exe in pair
+                        ]
+                        assert bool(git.returncode) == bool(giv.returncode), (
+                            name,
+                            cmd,
+                            git.stderr,
+                            giv.stderr,
+                        )
+                        # Git 2.43 checks out the empty tree after resetting
+                        # HEAD. Git 2.56 skips that checkout. Normalize only
+                        # the older reference when the last file was deleted.
+                        if (
+                            action == "push"
+                            and flag == "--keep-index"
+                            and staged == "delete"
+                            and not run(ref, GIT, "ls-files").stdout
+                        ):
+                            run(ref, GIT, "reset", "--hard", "-q")
+                        try:
+                            compare(ref, ws, repo.shim)
+                        except AssertionError as err:
+                            raise AssertionError((name, cmd, err)) from err
+                        assert len(
+                            run(ref, GIT, "stash", "list").stdout.splitlines()
+                        ) == len(repo.git(ws, "stash", "list").splitlines()), (
+                            name,
+                            cmd,
+                        )
+                        if git.returncode:
+                            break
+    print("Git stash parity passed", flush=True)
+
+
 def exercise(repo, seed, steps):
     rng = random.Random(seed)
     name = f"seq-{seed}"
@@ -105,6 +166,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.steps < 1:
         parser.error("--steps must be positive")
+    with tempfile.TemporaryDirectory(prefix="giv-stash-") as temp:
+        stash_parity(Repo(Path(temp)))
     for seed in args.seeds:
         with tempfile.TemporaryDirectory(prefix="giv-seq-") as temp:
             exercise(Repo(Path(temp)), seed, args.steps)

@@ -148,6 +148,7 @@ pub(crate) fn op_ls_files(shared: &Shared, req: &Value) -> io::Result<Value> {
     let modified = flag(req, "modified");
     let deleted = flag(req, "deleted");
     let cached = flag(req, "cached") || (!others && !modified && !deleted);
+    let include_head = flag(req, "include_head");
     let prefixes: Vec<String> = req
         .get("paths")
         .and_then(Value::as_array)
@@ -158,27 +159,23 @@ pub(crate) fn op_ls_files(shared: &Shared, req: &Value) -> io::Result<Value> {
     let matches_prefix = |p: &str| filters.matches(p);
     let stage = flag(req, "stage");
     let mut stages = BTreeMap::new();
-    if flag(req, "unmerged") || stage {
-        let mut files = Vec::new();
-        let mut rows = Vec::new();
+    let unmerged = flag(req, "unmerged");
+    let mut conflicts = BTreeMap::<String, Vec<String>>::new();
+    if unmerged || stage {
         for c in ws.list_conflicts().into_iter().filter(|c| matches_prefix(&c.path)) {
             for (i, oid) in [c.base, c.ours, c.theirs].into_iter().enumerate() {
                 if let Some(oid) = oid {
-                    files.push(c.path.clone());
                     let mode = c.modes[i].ok_or_else(|| bad("unavailable file mode in saved conflict"))?;
-                    rows.push(format!("{mode:06o} {oid} {}", i + 1));
+                    conflicts
+                        .entry(c.path.clone())
+                        .or_default()
+                        .push(format!("{mode:06o} {oid} {}", i + 1));
                 }
             }
         }
-        if flag(req, "unmerged") {
-            return Ok(json!({"files":files,"conflict_stages":rows}));
-        }
-        if !files.is_empty() {
-            return Err(bad("use ls-files -u to inspect unresolved stages"));
-        }
     }
     let mut out_set: BTreeSet<String> = BTreeSet::new();
-    if cached {
+    if cached && !unmerged {
         let (root, sparse) = {
             let v = ws.view.read().unwrap();
             (v.root, v.sparse.clone())
@@ -212,7 +209,10 @@ pub(crate) fn op_ls_files(shared: &Shared, req: &Value) -> io::Result<Value> {
         for (p, se) in staged.iter() {
             match se {
                 crate::workspace::StagedEntry::Delete => {
-                    out_set.remove(p);
+                    if !include_head {
+                        out_set.remove(p);
+                        stages.remove(p);
+                    }
                 }
                 crate::workspace::StagedEntry::Intent { .. } => {
                     if !ignored_only && matches_prefix(p) {
@@ -239,7 +239,7 @@ pub(crate) fn op_ls_files(shared: &Shared, req: &Value) -> io::Result<Value> {
             }
         }
     }
-    if others || modified || deleted {
+    if !unmerged && (others || modified || deleted) {
         let ctx = shared.read_ctx();
         let entries = ws.status(&ctx, !exclude_std || ignored_only)?;
         for e in entries {
@@ -257,8 +257,24 @@ pub(crate) fn op_ls_files(shared: &Shared, req: &Value) -> io::Result<Value> {
             }
         }
     }
+    if unmerged || !conflicts.is_empty() {
+        // -s interleaves ordinary stage-zero rows with the conflict stages
+        // for each unmerged name. -u lists just the latter.
+        for (path, row) in stages {
+            conflicts.entry(path).or_insert_with(|| vec![row]);
+        }
+        let mut files = Vec::new();
+        let mut rows = Vec::new();
+        for (path, entries) in conflicts {
+            for row in entries {
+                files.push(path.clone());
+                rows.push(row);
+            }
+        }
+        return Ok(json!({"files":files, "conflict_stages":rows}));
+    }
     let files: Vec<String> = out_set.into_iter().collect();
-    Ok(json!({ "files": files, "stages": stages }))
+    Ok(json!({ "files": files, "stages": stages, "include_head": include_head }))
 }
 
 /// Resolves a diff endpoint spec to a tree OID and whether it came from a workspace snapshot:

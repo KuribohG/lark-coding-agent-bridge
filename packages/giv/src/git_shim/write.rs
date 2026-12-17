@@ -100,15 +100,19 @@ fn invalid_option(a: &str) -> i32 {
     129
 }
 
-// Return exact index paths, including staged additions and excluding staged deletions.
-// Resolve every pathspec before permitting any filesystem changes.
-fn tracked_paths(marker: &WorkspaceMarker, paths: &[String]) -> Result<Vec<String>, String> {
+// Partial commits take paths from HEAD and the index. mv and rm only
+// operate on current index entries. Validate all pathspecs before writing.
+fn tracked_paths(marker: &WorkspaceMarker, paths: &[String], include_head: bool) -> Result<Vec<String>, String> {
     let result = call(
         marker,
         json!({
             "op": "ls_files", "workspace": marker.workspace, "cached": true, "paths": paths, "git_paths": true,
+            "include_head": include_head,
         }),
     )?;
+    if include_head && result["include_head"] != true {
+        return Err("upgrade givd to support path-limited commits".into());
+    }
     let files = result["files"].as_array().ok_or("missing index listing")?;
     let specs = Paths::new(paths).map_err(|e| e.to_string())?;
     if let Some(missing) = specs.unmatched(files) {
@@ -292,7 +296,7 @@ pub(super) fn handle_commit(marker: &WorkspaceMarker, rel_prefix: &str, args: &[
         return super::read::handle_status(marker, "", &format);
     }
     if !paths.is_empty() {
-        paths = match tracked_paths(marker, &paths) {
+        paths = match tracked_paths(marker, &paths, true) {
             Ok(files) if !files.is_empty() => files,
             Ok(_) => return 1,
             Err(e) => {
@@ -375,6 +379,7 @@ pub(super) fn handle_commit(marker: &WorkspaceMarker, rel_prefix: &str, args: &[
             "all": all,
             "amend": amend,
             "allow_empty": allow_empty,
+            "exact_paths": true,
             "paths": paths,
         }),
     ) {
@@ -969,6 +974,7 @@ pub(super) fn handle_stash(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
                     "name": marker.workspace,
                     "message": msg,
                     "keep_index": keep_index,
+                    "skip_empty_index": true,
                     "tracked_only": !include_untracked,
                     "paths": paths,
                 }),
@@ -1488,7 +1494,7 @@ pub(super) fn handle_mv(
         eprintln!("fatal: destination exists: {to}");
         return 128;
     }
-    let paths = match tracked_paths(marker, &[format!(":(literal){from}")]) {
+    let paths = match tracked_paths(marker, &[format!(":(literal){from}")], false) {
         Ok(paths) if !paths.is_empty() => paths,
         _ => {
             eprintln!("fatal: source is not under version control: {from}");
@@ -1583,7 +1589,7 @@ pub(super) fn handle_rm(
         eprintln!("usage: git rm [-rfn] [--cached] <path...>");
         return 128;
     }
-    let paths = match tracked_paths(marker, &pos) {
+    let paths = match tracked_paths(marker, &pos, false) {
         Ok(paths) => paths,
         Err(e) => {
             eprintln!("fatal: {e}");

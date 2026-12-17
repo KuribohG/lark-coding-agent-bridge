@@ -13,7 +13,7 @@ use crate::meta::{
 use crate::oid::Oid;
 use crate::setbase::{self, CherryPickState, Operation, OverlayOp, OverlayPlan, RebaseState, SyncMode, SyncOutcome};
 use crate::store::{CommitObj, EntryKind};
-use crate::workspace::{ConflictEntry, StagedEntry, StatusKind, Workspace};
+use crate::workspace::{ConflictEntry, SnapshotPaths, StagedEntry, StatusKind, Workspace};
 use fuser::INodeNo;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -228,6 +228,21 @@ fn resolve_3way_path_to_overlay(
     theirs_label: &str,
 ) -> io::Result<(OverlayOp, Option<ConflictEntry>)> {
     let path_bytes = path.as_bytes().to_vec();
+    // An unchanged side cannot conflict with a deletion or a type change.
+    // Compare the mode as well as the bytes before attempting a text merge.
+    if let (Some((base_kind, _, original)), Some((kind, _, local))) = (&base, &ours) {
+        if base_kind == kind && original == local {
+            let op = match theirs {
+                Some((kind, _, data)) => OverlayOp::Write {
+                    path: path_bytes,
+                    kind,
+                    data,
+                },
+                None => OverlayOp::Delete { path: path_bytes },
+            };
+            return Ok((op, None));
+        }
+    }
     let modes = [
         base.as_ref().map(|e| e.0.git_mode()),
         ours.as_ref().map(|e| e.0.git_mode()),
@@ -1513,7 +1528,11 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
                 &ctx,
                 Some("commit".into()),
                 true,
-                Some(&ep),
+                Some(if flag(req, "exact_paths") {
+                    SnapshotPaths::CommitFiles(ep.iter().map(String::as_str).collect())
+                } else {
+                    SnapshotPaths::Prefixes(&ep)
+                }),
                 ignore_submodules,
             )?;
             if snap.changes.is_empty() && !allow_empty && merge_head.is_none() {
@@ -2689,7 +2708,6 @@ pub(crate) fn op_ws_stash_push(shared: &Shared, req: &Value) -> io::Result<Value
     }
     let mut plan = OverlayPlan::start(&ws);
     let paths = str_list(req, "paths").filter(|v| !v.is_empty());
-    let keep_index = flag(req, "keep_index");
     let message = opt_str(req, "message")
         .filter(|m| !m.trim().is_empty())
         .map(str::to_string)
@@ -2719,9 +2737,11 @@ pub(crate) fn op_ws_stash_push(shared: &Shared, req: &Value) -> io::Result<Value
             .filter(|e| e.kind != StatusKind::Untracked && filter.matches(&e.path))
             .map(|e| e.path)
             .collect::<Vec<_>>();
-        Some(tracked.as_slice())
+        Some(SnapshotPaths::TrackedChanges(
+            tracked.iter().map(String::as_str).collect(),
+        ))
     } else {
-        paths.as_deref()
+        paths.as_deref().map(SnapshotPaths::Prefixes)
     };
     let snap = ws.build_snapshot_filtered_in_tx(&ctx, Some(format!("stash: {message}")), true, work_paths, true)?;
     let index = ws.build_filtered_index(&ctx, Some(format!("stash index: {message}")), selected)?;
@@ -2733,6 +2753,12 @@ pub(crate) fn op_ws_stash_push(shared: &Shared, req: &Value) -> io::Result<Value
         }));
     }
 
+    // Git skips checkout of an empty index after resetting to HEAD. The
+    // saved index still records every deletion for a later pop --index.
+    let keep_index = flag(req, "keep_index")
+        && !(paths.is_none()
+            && flag(req, "skip_empty_index")
+            && index.tree_oid == Some(Oid::hash_git_object(crate::oid::ObjKind::Tree, b"")));
     let index = (!index.changes.is_empty()).then_some(index);
     let entry = StashEntry {
         id: String::new(),
@@ -2741,6 +2767,7 @@ pub(crate) fn op_ws_stash_push(shared: &Shared, req: &Value) -> io::Result<Value
         base_tree: snap.base_tree,
         snapshot_id: snap.id.clone(),
         index_snapshot_id: index.as_ref().map(|s| s.id.clone()),
+        include_untracked: !flag(req, "tracked_only"),
         message,
         created_at: now_unix(),
     };
@@ -2818,42 +2845,89 @@ pub(crate) fn op_ws_stash_list(shared: &Shared, req: &Value) -> io::Result<Value
     Ok(json!({ "stashes": items }))
 }
 
-pub(crate) fn op_ws_stash_apply(shared: &Shared, req: &Value) -> io::Result<Value> {
-    let started = Instant::now();
-    let name = req_str(req, "name")?;
-    let spec = opt_str(req, "stash");
-    let pop = flag(req, "pop");
-    let ws = find_ws(shared, name)?;
-    if ws.readonly {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
+// Git keeps the symlink under its own name and places the conflicting
+// regular file beside it. Reserve both names before publishing any edits.
+fn split_stash_types(
+    shared: &Shared,
+    ws: &Workspace,
+    paths: &BTreeSet<String>,
+    plan: &mut OverlayPlan,
+    conflicts: &mut BTreeMap<String, ConflictEntry>,
+    entry: &ConflictEntry,
+) -> io::Result<bool> {
+    let (Some(ours), Some(theirs)) = (entry.ours, entry.theirs) else {
+        return Ok(false);
+    };
+    let ours_link = kind_from_mode(entry.modes[1]) == EntryKind::Link;
+    let theirs_link = kind_from_mode(entry.modes[2]) == EntryKind::Link;
+    if ours_link == theirs_link {
+        return Ok(false);
     }
-    let _commit_guard = ws.commit_lock.lock().unwrap();
-    ws.check_recovery()?;
-    if ws.has_conflicts() {
-        return Err(bad("cannot apply stash while workspace has unresolved conflicts"));
+    let (link, file, side, label) = if ours_link {
+        (ours, theirs, 2, "Stashed changes")
+    } else {
+        (theirs, ours, 1, "Updated upstream")
+    };
+    let alternate = {
+        let view = ws.view.read().unwrap();
+        let staged = ws.staged.read().unwrap();
+        let ctx = shared.read_ctx();
+        let stem = format!("{}~{label}", entry.path);
+        let mut candidate = stem.clone();
+        let mut suffix = 0;
+        loop {
+            if candidate.rsplit('/').next().unwrap().len() > 255 {
+                return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
+            }
+            if !paths.contains(&candidate)
+                && !conflicts.contains_key(&candidate)
+                && !staged.contains_key(&candidate)
+                && shared.store.lookup_path(&view.root, candidate.as_bytes())?.is_none()
+            {
+                if view.find(&ctx, candidate.as_bytes())?.is_some() {
+                    return Err(bad(format!("untracked path would be overwritten: {candidate}")));
+                }
+                break;
+            }
+            candidate = format!("{stem}_{suffix}");
+            suffix += 1;
+        }
+        candidate
+    };
+    plan.files.push(OverlayOp::Write {
+        path: entry.path.as_bytes().to_vec(),
+        kind: EntryKind::Link,
+        data: link,
+    });
+    plan.files.push(OverlayOp::Write {
+        path: alternate.as_bytes().to_vec(),
+        kind: kind_from_mode(entry.modes[side]),
+        data: file,
+    });
+    for (path, is_link) in [(entry.path.clone(), true), (alternate, false)] {
+        let mut part = entry.clone();
+        part.path = path.clone();
+        for (i, oid) in [&mut part.base, &mut part.ours, &mut part.theirs]
+            .into_iter()
+            .enumerate()
+        {
+            if (kind_from_mode(part.modes[i]) == EntryKind::Link) != is_link {
+                part.modes[i] = None;
+                *oid = None;
+            }
+        }
+        conflicts.insert(path, part);
     }
+    Ok(true)
+}
 
-    let mut plan = OverlayPlan::start(&ws);
-    let entry = shared
-        .meta
-        .resolve_stash(spec, Some(name))
-        .or_else(|| shared.meta.resolve_stash(spec, None))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "stash not found"))?;
-    let snap = shared
-        .meta
-        .get_snapshot(&entry.snapshot_id)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("stash snapshot `{}` missing", entry.snapshot_id)))?;
-    let stash_tree = ensure_snapshot_tree(shared, &snap)?;
-    let head_root = ws.view.read().unwrap().root;
-
-    let _tx = shared.store.begin_write_tx();
-    let mut restore = None;
-    if let Some(id) = entry.index_snapshot_id.as_ref().filter(|_| flag(req, "restore_index")) {
+fn saved_stash_index(shared: &Shared, entry: &StashEntry) -> io::Result<BTreeMap<String, StagedEntry>> {
+    let mut saved_index = BTreeMap::new();
+    if let Some(id) = &entry.index_snapshot_id {
         let index = shared
             .meta
             .get_snapshot(id)
             .ok_or_else(|| bad("missing stash index snapshot"))?;
-        let mut staged = ws.staged.read().unwrap().clone();
         for delta in index.changes {
             let (path, value) = match delta {
                 SnapshotDelta::Set {
@@ -2873,53 +2947,159 @@ pub(crate) fn op_ws_stash_apply(shared: &Shared, req: &Value) -> io::Result<Valu
                 ),
                 SnapshotDelta::Delete { path } => (path, StagedEntry::Delete),
             };
-            let lookup = |root: &Oid| {
-                shared
-                    .store
-                    .lookup_path(root, path.as_bytes())
-                    .map(|entry| entry.map(|e| (e.kind, e.oid)))
-            };
-            if staged.contains_key(&path) || lookup(&entry.base_tree)? != lookup(&head_root)? {
+            saved_index.insert(path, value);
+        }
+    }
+    Ok(saved_index)
+}
+
+pub(crate) fn op_ws_stash_apply(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let started = Instant::now();
+    let name = req_str(req, "name")?;
+    let spec = opt_str(req, "stash");
+    let pop = flag(req, "pop");
+    let ws = find_ws(shared, name)?;
+    if ws.readonly {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
+    }
+    let _commit_guard = ws.commit_lock.lock().unwrap();
+    ws.check_recovery()?;
+    if ws.has_conflicts() {
+        return Err(bad("cannot apply stash while workspace has unresolved conflicts"));
+    }
+
+    let mut plan = OverlayPlan::start(&ws);
+    let entry = shared
+        .meta
+        .resolve_stash(spec, Some(name))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "stash not found"))?;
+    let snap = shared
+        .meta
+        .get_snapshot(&entry.snapshot_id)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("stash snapshot `{}` missing", entry.snapshot_id)))?;
+    let stash_tree = ensure_snapshot_tree(shared, &snap)?;
+    let head_root = ws.view.read().unwrap().root;
+
+    let _tx = shared.store.begin_write_tx();
+    let saved_index = saved_stash_index(shared, &entry)?;
+    let lookup = |root: &Oid, path: &str| {
+        shared
+            .store
+            .lookup_path(root, path.as_bytes())
+            .map(|entry| entry.map(|e| (e.kind, e.oid)))
+    };
+    let restore_index = flag(req, "restore_index");
+    let mut staged = ws.staged.read().unwrap().clone();
+    let mut paths: BTreeSet<_> = merge::diff_trees(&shared.store, Some(&entry.base_tree), Some(&stash_tree))?
+        .into_iter()
+        .map(|d| d.path)
+        .collect();
+    for (path, value) in &saved_index {
+        let base = lookup(&entry.base_tree, path)?;
+        // Git keeps a staged addition in the stash even when the file was
+        // subsequently removed from the worktree.
+        if base.is_none() && matches!(value, StagedEntry::Set { .. }) && lookup(&stash_tree, path)?.is_none() {
+            paths.insert(path.clone());
+        }
+        if restore_index {
+            if staged.get(path).is_some_and(|current| current != value) || base != lookup(&head_root, path)? {
                 return Err(bad(format!("cannot restore stash index over changes to {path}")));
             }
-            staged.insert(path, value);
+            staged.insert(path.clone(), value.clone());
         }
-        restore = Some(staged);
     }
-    let diffs = merge::diff_trees(&shared.store, Some(&entry.base_tree), Some(&stash_tree))?;
-    plan.files.reserve(diffs.len());
-    let mut conflict_entries = Vec::new();
-    let mut touched_paths = Vec::with_capacity(diffs.len());
-    let label = format!("stash {}", entry.id);
 
-    for d in &diffs {
-        let pb = d.path.as_bytes();
-        touched_paths.push(d.path.clone());
+    plan.files.reserve(paths.len());
+    let mut conflicts = BTreeMap::new();
+    let mut merged = Vec::new();
+    let mut untracked_collisions = Vec::new();
+    for path in &paths {
+        let pb = path.as_bytes();
         let base = read_tree_blob(shared, Some(&entry.base_tree), pb)?;
-        let theirs = read_tree_blob(shared, Some(&stash_tree), pb)?;
+        let mut theirs = read_tree_blob(shared, Some(&stash_tree), pb)?;
         let ours = read_live_ws_bytes(shared, &ws, &head_root, pb)?.map(|(k, b)| (k, None, b));
-        let (op, ce) = resolve_3way_path_to_overlay(shared, &d.path, base, ours, theirs, "HEAD", &label)?;
-        plan.add(&shared.store, op)?;
+        let saved = saved_index.get(path);
+        let tracked = base.is_some() || saved.is_some();
+        let addition = base.is_none() && matches!(saved, Some(StagedEntry::Set { .. }));
+        if addition
+            && ours.is_some()
+            && lookup(&head_root, path)?.is_none()
+            && !ws.staged.read().unwrap().contains_key(path)
+        {
+            return Err(bad(format!("untracked path would be overwritten: {path}")));
+        }
+        if addition && theirs.is_none() {
+            if let Some(se @ StagedEntry::Set { oid, .. }) = saved {
+                theirs = Some((se.kind().unwrap(), *oid, shared.store.blob(oid)?.to_vec()));
+            }
+        }
+        if theirs.is_some() {
+            if entry.include_untracked && matches!(saved, Some(StagedEntry::Delete)) {
+                // A replacement was saved both as a tracked change and as
+                // untracked content. Git applies the tracked copy but keeps
+                // the stash when the second checkout would overwrite it.
+                untracked_collisions.push(path.clone());
+            } else if base.is_none() && !addition && ours.is_some() {
+                untracked_collisions.push(path.clone());
+                continue;
+            }
+        }
+        let (op, ce) =
+            resolve_3way_path_to_overlay(shared, path, base, ours, theirs, "Updated upstream", "Stashed changes")?;
         if let Some(c) = ce {
-            conflict_entries.push(c);
+            if !split_stash_types(shared, &ws, &paths, &mut plan, &mut conflicts, &c)? {
+                plan.add(&shared.store, op)?;
+                conflicts.insert(path.clone(), c);
+            }
+        } else {
+            plan.add(&shared.store, op)?;
+            if tracked {
+                let wanted = match plan.files.last() {
+                    Some(OverlayOp::Write { kind, data, .. }) => Some((*kind, *data)),
+                    _ => None,
+                };
+                merged.push((path, addition, wanted));
+            }
         }
     }
-    let popped = pop && conflict_entries.is_empty();
-    if conflict_entries.is_empty() {
-        plan.index = restore;
-        if popped {
-            plan.pop = Some(entry.id.clone());
+    // Git leaves clean merges staged alongside conflicts. On a clean pop
+    // without --index only new tracked files stay staged at their worktree version.
+    if !conflicts.is_empty() {
+        staged = ws.staged.read().unwrap().clone();
+        staged.retain(|p, _| !conflicts.contains_key(p));
+    }
+    for (path, addition, wanted) in merged {
+        if !conflicts.is_empty() || (addition && !restore_index && !staged.contains_key(path)) {
+            let head = lookup(&head_root, path)?;
+            if !conflicts.is_empty() || head.is_none() {
+                stage_choice(shared, &mut staged, path, head, wanted)?;
+            }
         }
-    } else {
-        plan.conflicts = Some(conflict_entries.iter().map(|e| (e.path.clone(), e.clone())).collect());
+    }
+    if *ws.staged.read().unwrap() != staged {
+        plan.index = Some(staged);
+    }
+    let popped = pop && conflicts.is_empty() && untracked_collisions.is_empty();
+    let conflict_entries: Vec<_> = conflicts.values().cloned().collect();
+    if popped {
+        plan.pop = Some(entry.id.clone());
+    }
+    if !conflicts.is_empty() {
+        plan.conflicts = Some(conflicts);
     }
     plan.publish(shared, &ws, None, None)?;
+    if !untracked_collisions.is_empty() {
+        return Err(bad(format!(
+            "could not restore untracked files from stash: {}. Stash kept; inspect the worktree",
+            untracked_collisions.join(", ")
+        )));
+    }
 
     Ok(json!({
         "applied": conflict_entries.is_empty(),
         "popped": popped,
         "stash": entry,
-        "touched_files": touched_paths,
+        "touched_files": paths,
         "conflicts": conflict_entries,
         "ms": ms(started),
     }))
@@ -2931,7 +3111,6 @@ pub(crate) fn op_ws_stash_drop(shared: &Shared, req: &Value) -> io::Result<Value
     let entry = shared
         .meta
         .resolve_stash(spec, ws)
-        .or_else(|| shared.meta.resolve_stash(spec, None))
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "stash not found"))?;
     let dropped = shared.meta.drop_stash(&entry.id)?;
     Ok(json!({ "dropped": dropped, "stash": entry }))

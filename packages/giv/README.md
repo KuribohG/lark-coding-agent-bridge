@@ -126,6 +126,8 @@ The daemon checks `git add` pathspecs, including glob and exclusion rules, befor
 
 `git add -u` follows Git 2.45 and later. Each positive pathspec must match a file in the index. If you stage a deletion and then recreate the file, `git add -u` and `git commit -a` leave the replacement untracked. Use `git add -- path` to include it.
 
+`git commit -- paths` selects names from both HEAD and the index, including staged deletions. It commits the current working copy of each selected file. If a selected file has become a directory, the command stops before publishing a commit. Stage the intended children and use a normal staged commit for that transition. Upgrade the shim and daemon together before using path-limited commits.
+
 `git restore .` and `git checkout -- .` restore tracked files from the index and leave untracked files alone. `git restore --source=HEAD -- path` updates only the working copy. Add `--staged --worktree` to update both copies. The native `giv restore` command can also discard an explicitly named untracked file. Upgrade the shim and daemon together to use the new Git restore operation.
 
 `git clean` skips nested checkouts with a `.git` directory or gitfile unless given two force flags. Preview the matching paths with `git clean -nd`. If cleanup reports an I/O error, some earlier paths may already have changed. Check `git status`, `git diff` and `git diff --cached` before retrying. A failed cleanup keeps the files it could not remove visible.
@@ -173,7 +175,11 @@ For `git restore`, `giv restore`, `giv resolve` and conflict resolution with `gi
 
 Recovery checks the file objects before installation and reads each file as needed. Memory still depends on the largest file, the object cache and the number of paths. The daemon checks directory syncs for the journal and the installed edits before advancing the recovery generation. Keep matched backups and verify storage durability on your target filesystem.
 
-After an interrupted `stash pop`, inspect `git stash list`, the index and the worktree before retrying. A clean pop removes the selected stash by ID after applying the edits. A conflict keeps the stash. Retrying by position can apply a different entry.
+With a workspace selected, `stash apply`, `pop` and `drop` resolve the default entry, numeric positions and `stash@{N}` against that workspace's list. An empty list or an out-of-range position fails. An explicit GIV stash ID (`stash_...`) still selects that record across workspaces.
+
+For a whole-workspace `git stash push --keep-index` with every file staged for deletion, the shim follows Git 2.56. It leaves HEAD's files in the worktree and index. The stash still records the deletions for `git stash pop --index`.
+
+After an interrupted or failed `stash pop`, inspect `git stash list`, the index and the worktree before retrying. A clean pop removes the selected stash by ID after applying the edits. Conflicts keep the stash. Use `git ls-files -s` to inspect the full index or `git ls-files -u` for just the conflict stages. If restoring untracked files from `stash push -u` would overwrite local files, those files are preserved and the stash is kept. Other edits may already have been applied. Retrying by position can apply a different entry.
 
 When `rebase --continue` or `rebase --skip` installs a resolved or skipped commit, its progress is saved with the index cleanup. After a restart, inspect HEAD and local edits. If the rebase is still in progress with no unresolved conflicts, use `git rebase --continue` to finish the remaining work. Before downgrading, follow [the backup instructions](#upgrading-persistent-workspaces) and restore a matched pre-upgrade repo and state directory.
 

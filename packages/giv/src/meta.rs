@@ -139,6 +139,8 @@ pub struct StashEntry {
     pub snapshot_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_untracked: bool,
     pub message: String,
     pub created_at: i64,
 }
@@ -1746,21 +1748,24 @@ impl MetaStore {
             .collect()
     }
 
-    /// Resolves a stash by ID (`stash_...`), `stash@{N}`, or numeric index `N` (0 = newest).
+    /// Explicit IDs name a stash directly. Positions always refer to the
+    /// same list the caller can see, even if that list is empty.
     pub fn resolve_stash(&self, spec: Option<&str>, workspace: Option<&str>) -> Option<StashEntry> {
-        let list = self.list_stashes(workspace);
-        let Some(raw) = spec else {
-            return list.into_iter().next();
-        };
-        if let Some(found) = list.iter().find(|s| s.id == raw) {
-            return Some(found.clone());
+        let state = self.state.read().unwrap();
+        let mut newest = state.stashes.iter().rev();
+        let raw = spec.unwrap_or("0");
+        if raw.starts_with("stash_") {
+            return newest.find(|entry| entry.id == raw).cloned();
         }
         let idx_str = raw
             .strip_prefix("stash@{")
             .and_then(|s| s.strip_suffix('}'))
             .unwrap_or(raw);
         let idx = idx_str.parse::<usize>().ok()?;
-        list.into_iter().nth(idx)
+        newest
+            .filter(|s| workspace.is_none_or(|w| s.workspace == w))
+            .nth(idx)
+            .cloned()
     }
 
     pub fn drop_stash(&self, id: &str) -> io::Result<bool> {
@@ -2544,6 +2549,7 @@ mod tests {
                     base_tree: empty,
                     snapshot_id: snap.id.clone(),
                     index_snapshot_id: None,
+                    include_untracked: false,
                     message: "wip".into(),
                     created_at: 10,
                 },
@@ -2563,6 +2569,12 @@ mod tests {
         let reopened = MetaStore::open(&dir).unwrap();
         let resolved = reopened.resolve_stash(Some("stash@{0}"), Some("main")).expect("stash present");
         assert_eq!(resolved.id, stash.id);
+        assert!(reopened.resolve_stash(None, Some("other")).is_none());
+        assert!(reopened.resolve_stash(Some("0"), Some("other")).is_none());
+        assert_eq!(
+            reopened.resolve_stash(Some(&stash.id), Some("other")).unwrap().id,
+            stash.id
+        );
         assert!(reopened.drop_stash(&stash.id).unwrap());
         assert!(reopened.list_stashes(None).is_empty());
 

@@ -12,7 +12,9 @@ from overlay_checks import (
     resolution_recovery,
     restore_recovery,
     rewind_recovery,
+    stash_conflicts,
     stash_recovery,
+    stash_selection,
 )
 from reliability import GIT, GIV, run
 from transition_checks import block_file
@@ -335,6 +337,8 @@ if __name__ == "__main__":
             conflict_creation,
             overlay_paths,
             stash_recovery,
+            stash_selection,
+            stash_conflicts,
             rewind_recovery,
             restore_recovery,
             resolution_recovery,

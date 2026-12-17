@@ -90,6 +90,12 @@ DELETED_PATHS = (
     ("ignored", ("add", "ordinary")),
     ("ignored", ("add", "-A")),
     ("ignored", ("add", "-f", "ord*")),
+    ("missing", ("commit", "-m", "partial", "--", "ordinary")),
+    ("missing", ("commit", "-m", "partial", "--", ".")),
+    ("missing", ("commit", "-m", "partial", "--", "ordinary", "absent")),
+    ("replaced", ("commit", "-m", "partial", "--", "ord*")),
+    ("directory", ("commit", "-m", "partial", "--", "ordinary")),
+    ("directory", ("commit", "-m", "partial", "--", ".")),
 )
 
 
@@ -108,7 +114,10 @@ def compare(root, seed, git, shim, run, ws):
             (w / "new").write_text("staged")
             (w / "old").write_text("edit")
             query("add", "-A")
-            if after_delete != "missing":
+            if after_delete == "directory":
+                (w / "ordinary").mkdir()
+                (w / "ordinary/kid").write_text("untracked")
+            elif after_delete != "missing":
                 (w / "ordinary").write_text("replacement")
             if after_delete == "ignored":
                 with (w / ".gitignore").open("a") as rules:
@@ -140,9 +149,10 @@ def compare(root, seed, git, shim, run, ws):
         else:
             failed = bool(run(w, exe, *cmd, check=False).returncode)
         index = sorted(query("ls-files", "-s").splitlines())
+        ordinary = "ordinary/kid" if after_delete == "directory" else "ordinary"
         files = tuple(
             (w / p).read_bytes() if (w / p).exists() else None
-            for p in ("ordinary", "new", "old")
+            for p in (ordinary, "new", "old")
         )
         tree = (
             sorted(query("ls-tree", "-r", "HEAD").splitlines())

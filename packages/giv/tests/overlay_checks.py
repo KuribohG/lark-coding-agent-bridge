@@ -173,8 +173,133 @@ def stash_recovery(repo):
         assert (w / "f").read_text() == "latest"
 
 
+def stash_selection(repo):
+    with mounted(repo.root):
+        a = repo.create("stash-a", "stash-a")
+        b = repo.create("stash-b", "stash-b")
+        (a / "f").write_text("from a")
+        repo.git(a, "stash", "push")
+        saved = repo.git(a, "stash", "list")
+        assert saved and not repo.git(b, "stash", "list")
+    with mounted(repo.root):
+        for spec in ([], ["stash@{1}"]):
+            if spec:
+                (b / "f").write_text("from b")
+                repo.git(b, "stash", "push")
+            local = repo.git(b, "stash", "list")
+            for action in ("apply", "pop", "drop"):
+                error = run(b, repo.shim, "stash", action, *spec, check=False)
+                assert error.returncode and b"stash not found" in error.stderr, error
+                assert (b / "f").read_text() == "base\n"
+                assert repo.git(b, "stash", "list") == local
+                assert repo.git(a, "stash", "list") == saved
+        repo.git(b, "stash", "pop")
+        assert (b / "f").read_text() == "from b"
+
+        # Restore a deletion and a new file with distinct index/worktree bytes.
+        for restore in (False, True):
+            name = f"stash-index-{int(restore)}"
+            w = repo.create(name, name)
+            (w / "f").unlink()
+            (w / "new").write_text("staged")
+            repo.git(w, "add", "-A")
+            index = repo.git(w, "ls-files", "-s")
+            (w / "new").write_text("working")
+            repo.git(w, "stash", "push")
+            repo.git(w, "stash", "pop", *(["--index"] if restore else []))
+            assert not (w / "f").exists() and not repo.git(w, "stash", "list")
+            assert (w / "new").read_text() == "working"
+            if restore:
+                assert repo.git(w, "ls-files", "-s") == index
+            else:
+                assert repo.git(w, "ls-files") == b"f\nnew"
+                assert not repo.git(w, "diff", "--", "new")
+
+        for tracked in (False, True):
+            name = f"stash-collision-{int(tracked)}"
+            w = repo.create(name, name)
+            (w / "new").write_text("saved")
+            if tracked:
+                repo.git(w, "add", "new")
+            repo.git(w, "stash", "push", "-u")
+            (w / "new").write_text("local")
+            error = run(w, repo.shim, "stash", "pop", check=False)
+            assert error.returncode and repo.git(w, "stash", "list")
+            assert (w / "new").read_text() == "local"
+            assert not repo.git(w, "ls-files", "-u")
+
+
+def stash_conflicts(repo):
+    with mounted(repo.root):
+        # The suffix of a conflict backup can exceed the filesystem limit.
+        # Reject it before journaling so recovery never replays an invalid name.
+        long = repo.create("stash-long", "stash-long")
+        path = long / ("l" * 245)
+        path.symlink_to("target")
+        repo.git(long, "add", "-A")
+        path.unlink()
+        path.write_text("regular")
+        repo.git(long, "stash", "push", "--keep-index")
+        error = run(long, repo.shim, "stash", "pop", check=False)
+        assert error.returncode and b"File name too long" in error.stderr, error
+        assert path.is_symlink() and repo.git(long, "stash", "list")
+        assert not (repo.state / long.name / "pending.json").exists()
+
+        w = repo.create("stash-split", "stash-split")
+        (w / "f").unlink()
+        (w / "f").symlink_to("target")
+        (w / "clean").write_text("staged")
+        repo.git(w, "add", "-A")
+        index = repo.git(w, "ls-files", "-s")
+        repo.git(w, "stash", "push", "--keep-index")
+        repo.git(w, "stash", "pop", "--index")
+        assert repo.git(w, "ls-files", "-s") == index
+        assert not repo.git(w, "stash", "list")
+        (w / "f").unlink()
+        (w / "f").write_text("regular\n")
+        repo.git(w, "stash", "push", "--keep-index")
+        (w / "f~Stashed changes").write_text("existing")
+        error = run(w, repo.shim, "stash", "pop", check=False)
+        assert error.returncode and b"untracked" in error.stderr, error
+        assert repo.git(w, "ls-files", "-s") == index
+        assert repo.git(w, "stash", "list")
+        repo.git(w, "add", "f~Stashed changes")
+        interrupt(repo, w, "conflicts.json", repo.shim, "stash", "pop")
+    with mounted(repo.root):
+        assert (w / "f").is_symlink() and str((w / "f").readlink()) == "target"
+        assert (w / "f~Stashed changes").read_text() == "existing"
+        assert (w / "f~Stashed changes_0").read_text() == "regular\n"
+        assert repo.git(w, "stash", "list")
+        rows = repo.git(w, "ls-files", "-s").splitlines()
+        assert [row.split(b" ", 2)[2] for row in rows] == [
+            b"0\tclean",
+            b"2\tf",
+            b"0\tf~Stashed changes",
+            b"1\tf~Stashed changes_0",
+            b"3\tf~Stashed changes_0",
+        ]
+        assert repo.git(w, "ls-files", "-u").splitlines() == rows[1:2] + rows[3:]
+
+
 def overlay_paths(repo):
     with mounted(repo.root):
+        w = repo.create("tx-index-directory", "tx-index-directory")
+        (w / "new").write_text("staged")
+        repo.git(w, "add", "new")
+        index = repo.git(w, "ls-files", "-s")
+        head = repo.git(w, "rev-parse", "HEAD")
+        (w / "new").unlink()
+        (w / "new").mkdir()
+        (w / "new/kid").write_text("untracked")
+        (w / "f").write_text("also modified")
+        error = run(w, repo.shim, "commit", "-m", "partial", "--", ".", check=False)
+        assert error.returncode
+        assert repo.git(w, "ls-files", "-s") == index
+        assert repo.git(w, "rev-parse", "HEAD") == head
+        assert (w / "new/kid").read_text() == "untracked"
+        assert b"?? new/" not in repo.git(w, "status", "--porcelain")
+        assert b"?? new/kid" in repo.git(w, "status", "--porcelain", "-uall")
+
         source = repo.create("tx-shape", "tx-shape")
         (source / "f").unlink()
         (source / "f").mkdir()
