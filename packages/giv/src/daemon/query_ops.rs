@@ -1359,11 +1359,71 @@ pub(crate) fn op_show_path(shared: &Shared, req: &Value) -> io::Result<Value> {
     }))
 }
 
+// Index object names must never fall back to HEAD. A conflict has stages
+// 1..3 but no stage zero; an intent-to-add names the empty blob.
+fn index_object_oid(shared: &Shared, ws: &crate::workspace::Workspace, spec: &str) -> io::Result<Oid> {
+    let tail = spec.strip_prefix(':').ok_or_else(|| bad("invalid index object"))?;
+    let (stage, path) = match tail.split_once(':') {
+        Some((s @ ("0" | "1" | "2" | "3"), path)) => (s.as_bytes()[0] - b'0', path),
+        _ => (0, tail),
+    };
+    let missing = || io::Error::new(io::ErrorKind::NotFound, format!("index entry not found: {spec}"));
+    if let Some(c) = ws.list_conflicts().into_iter().find(|c| c.path == path) {
+        return match stage {
+            1 => c.base,
+            2 => c.ours,
+            3 => c.theirs,
+            _ => None,
+        }
+        .ok_or_else(missing);
+    }
+    if stage != 0 || path.is_empty() || path.ends_with('/') {
+        return Err(missing());
+    }
+    let staged = ws.staged.read().unwrap();
+    if let Some(entry) = staged.get(path) {
+        return match entry {
+            crate::workspace::StagedEntry::Set { oid, .. } => Ok(*oid),
+            crate::workspace::StagedEntry::Intent { .. } => Ok(Oid::hash_git_object(ObjKind::Blob, b"")),
+            crate::workspace::StagedEntry::Delete => Err(missing()),
+        };
+    }
+    if path.match_indices('/').any(|(end, _)| {
+        matches!(
+            staged.get(&path[..end]),
+            Some(crate::workspace::StagedEntry::Set { .. } | crate::workspace::StagedEntry::Intent { .. })
+        )
+    }) {
+        return Err(missing());
+    }
+    let root = ws.view.read().unwrap().root;
+    shared
+        .store
+        .lookup_path(&root, path.as_bytes())?
+        .filter(|entry| !entry.kind.is_dir())
+        .map(|entry| entry.oid)
+        .ok_or_else(missing)
+}
+
 pub(crate) fn op_cat_file(shared: &Shared, req: &Value) -> io::Result<Value> {
     let ws_name = opt_str(req, "workspace");
     let spec = req_str(req, "spec")?;
     let include_data = flag(req, "data");
-    let oid = if let Some((rev, path)) = spec.split_once(':') {
+    let index_ws = if spec.starts_with(':') {
+        Some(find_ws(
+            shared,
+            ws_name.ok_or_else(|| bad("index object requires a workspace"))?,
+        )?)
+    } else {
+        None
+    };
+    // Hold the index stable through the read, and prevent GC from collecting
+    // a staged blob. Follow the mutation lock order: workspace, then GC gate.
+    let _commit_guard = index_ws.as_ref().map(|ws| ws.commit_lock.lock().unwrap());
+    let _tx = index_ws.as_ref().map(|_| shared.store.begin_write_tx());
+    let oid = if let Some(ws) = &index_ws {
+        index_object_oid(shared, ws, spec)?
+    } else if let Some((rev, path)) = spec.split_once(':') {
         let base = resolve_rev_spec(shared, ws_name, if rev.is_empty() { "HEAD" } else { rev })?;
         let tree = if shared.store.object_header(&base)?.0 == ObjKind::Tree {
             base
@@ -1383,6 +1443,10 @@ pub(crate) fn op_cat_file(shared: &Shared, req: &Value) -> io::Result<Value> {
     } else {
         resolve_rev_spec(shared, ws_name, spec)?
     };
+    if oid == Oid::hash_git_object(ObjKind::Blob, b"") {
+        return Ok(json!({ "oid": oid, "kind": "blob", "size": 0,
+                          "data_hex": include_data.then_some("") }));
+    }
     let (kind, size) = shared.store.object_header(&oid)?;
     let data_hex = if include_data {
         let (_, raw) = shared.store.read_raw(&oid)?;

@@ -18,6 +18,17 @@ fn unsupported(arg: &str) -> i32 {
 
 // Git only interprets a tree path relative to the caller if it starts with ./ or ../.
 pub(super) fn object_spec(prefix: &str, spec: &str) -> String {
+    if let Some(tail) = spec.strip_prefix(':') {
+        let (stage, path) = match tail.split_once(':') {
+            Some((s @ ("0" | "1" | "2" | "3"), p)) => (format!("{s}:"), p),
+            _ => (String::new(), tail),
+        };
+        return if path.starts_with("./") || path.starts_with("../") {
+            format!(":{stage}{}", qualify(prefix, path))
+        } else {
+            spec.to_owned()
+        };
+    }
     match spec.split_once(':') {
         Some((rev, path)) if path.starts_with("./") || path.starts_with("../") => {
             format!("{rev}:{}", qualify(prefix, path))
@@ -1374,15 +1385,12 @@ pub(super) fn handle_show(marker: &WorkspaceMarker, rel_prefix: &str, args: &[St
     }
 
     if let Some((rev, path)) = spec.split_once(':') {
-        let resp = match call(
-            marker,
-            json!({
-                "op": "show_path",
-                "workspace": marker.workspace,
-                "rev": if rev.is_empty() { "HEAD" } else { rev },
-                "path": path,
-            }),
-        ) {
+        let request = if rev.is_empty() {
+            json!({ "op": "cat_file", "workspace": marker.workspace, "spec": spec, "data": true })
+        } else {
+            json!({ "op": "show_path", "workspace": marker.workspace, "rev": rev, "path": path })
+        };
+        let resp = match call(marker, request) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("fatal: {e}");

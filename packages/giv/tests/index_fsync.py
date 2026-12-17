@@ -326,7 +326,7 @@ def rename_stage_fault(root, artifacts):
         assert set(saved) == {"f", "renamed"}, saved
         assert saved["f"]["op"] == "delete"
         assert saved["renamed"]["op"] == "set"
-        assert porcelain(ws, repo) == ["D  f", "AM renamed", "?? unrelated"]
+        assert porcelain(ws, repo) == ["RM f -> renamed", "?? unrelated"]
         assert_fenced(ws, repo)
         if artifacts:
             (artifacts / "rename.strace").write_text(raw)
@@ -348,7 +348,7 @@ def rename_stage_fault(root, artifacts):
         assert (ws / "renamed").read_text() == "moved\n"
         assert (ws / "unrelated").read_text() == "keep\n"
         assert set(staged(root)) == {"f", "renamed"}
-        assert porcelain(ws, repo) == ["D  f", "AM renamed", "?? unrelated"]
+        assert porcelain(ws, repo) == ["RM f -> renamed", "?? unrelated"]
         run(ws, repo.shim, "add", "renamed")
         run(ws, repo.shim, "commit", "-m", "renamed")
         assert run(ws, repo.shim, "show", "HEAD:renamed").stdout == b"moved\n"

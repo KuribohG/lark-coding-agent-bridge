@@ -351,6 +351,7 @@ for wb in 0 1; do
   python3 tests/workspace_publication.py --artifact-dir "$ARTIFACTS/publication-$wb" || exit 1
   python3 tests/exchange_recovery.py --artifact-dir "$ARTIFACTS/exchange-$wb" || exit 1
   python3 tests/git_transition_cases.py || exit 1
+  python3 tests/index_objects.py --artifact-dir "$ARTIFACTS/index-objects-$wb" || exit 1
   python3 tests/stash_index.py --artifact-dir "$ARTIFACTS/stash-index-$wb" || exit 1
   python3 tests/stash_index_recovery.py --repeats 2 --artifact-dir "$ARTIFACTS/stash-recovery-$wb" || exit 1
   python3 tests/state_model.py --depth 2 --steps 64 --seeds 17 31 --failure-file "$ARTIFACTS/model-$wb.json" || exit 1
@@ -360,6 +361,8 @@ python3 tests/check_changed_format.py --base "$BASE" --candidate "$CANDIDATE"
 ```
 
 `state_model.py` independently predicts HEAD, index, working files, file modes, symlinks, parent/child collisions and partial selection. It enumerates short traces and then runs seeded sequences, checking every step and actual restarts. It does not derive expected state from daemon metadata. The same model is checked against native Git. GIV permits pruning empty former tracked parents; the model enumerates that bounded set of allowed outcomes before observing the daemon. It does not predict stash, conflicts, intent-to-add, racing branches or I/O failures; differential and fault tests cover those separately. A mutation self-check prints the shortest trace for the historical deleted-pathspec validation bug. Runtime failures save their shortest failing prefix, environment and hashes for `--replay TRACE.json`; this is not a claim of globally minimal subsequences.
+
+`index_objects.py` compares `show`, `cat-file` and `rev-parse` for stage-zero and unmerged index object specifications, including relative paths, symlinks, deletion, intent-to-add and restart. These index queries read the selected stage, never substitute HEAD.
 
 `stash_index.py` compares partial stash, complete-index restoration/refusal, excluded paths, modes, symlinks, file/directory replacements, cached conflict queries and restarts with native Git. It checks exact exit codes and observable state after every command and stores raw failure repositories. CI runs it with both debug/release binaries and both writeback modes. `stash_index_recovery.py` repeatedly fails and kills recovery while syncing the selected and excluded staged files' directories, checks each injection hit, then verifies the full index, retained older stash, parent commit and another writable restart. Extended CI raises each consecutive failure count from two to four.
 
