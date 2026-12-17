@@ -50,10 +50,10 @@ def attachment(root, library, operation):
         src = repo.create("source", "main")
         repo.rpc("ref_create", "name=refs/heads/topic", "rev=main")
     target = repo.state / ("source/pending.json" if operation == "switch" else "new/meta.json")
-    if operation == "clone":
+    if operation in ("create", "clone"):
         target = root / "state/.giv-scratch-v1"
     barrier = Barrier(root, library, target)
-    if operation == "clone":
+    if operation in ("create", "clone"):
         barrier.env["GIV_BARRIER_SUFFIX"] = "/meta.json"
     with mounted(root, barrier.env), ThreadPoolExecutor(2) as pool:
         if operation == "create":

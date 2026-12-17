@@ -432,7 +432,55 @@ fn copy_file_cow(src: &std::path::Path, dst: &std::path::Path) -> io::Result<boo
     if let Ok(mtime) = src_md.modified() {
         let _ = dst_f.set_modified(mtime);
     }
+    dst_f.sync_all()?;
     Ok(reflinked)
+}
+
+// Only complete workspaces enter ws/. Unacknowledged publication may survive
+// a crash, but it must always be reopenable and reference an existing branch.
+fn publish_workspace(shared: &Shared, mut ws: Workspace, final_dir: PathBuf) -> io::Result<Arc<Workspace>> {
+    let physical = ws.persist || !ws.readonly;
+    if physical {
+        ws.sync_state()?;
+        let source = ws.dir.strip_prefix(&shared.state).map_err(io::Error::other)?;
+        let target = final_dir.strip_prefix(&shared.state).map_err(io::Error::other)?;
+        crate::longpath::rename_rel(
+            &shared.state,
+            None,
+            source.as_os_str().as_bytes(),
+            target.as_os_str().as_bytes(),
+            libc::RENAME_NOREPLACE,
+        )?;
+    }
+    ws.dir = final_dir;
+    ws.upper_dir = ws.dir.join("upper");
+    let durable = || -> io::Result<()> {
+        if physical {
+            ws.sync_state()?;
+            crate::transaction::sync_dir(ws.dir.parent().unwrap())?;
+            crate::transaction::sync_dir(&shared.state.join(super::SCRATCH_ROOT))?;
+        }
+        Ok(())
+    };
+    let result = durable();
+    if result.is_err() {
+        // Keep visible publication registered and fenced, including its branch
+        // attachment. Neither a retry nor ref deletion may reuse it before recovery.
+        ws.recovery_required.store(true, Ordering::Release);
+    }
+    let ws = Arc::new(ws);
+    {
+        let mut tbl = shared.table.write().unwrap();
+        tbl.by_name.insert(ws.name.clone(), ws.slot);
+        tbl.by_token.insert(ws.token.clone(), ws.slot);
+        tbl.by_slot.insert(ws.slot, ws.clone());
+    }
+    shared.changed_list();
+    if let Some(n) = shared.notifier.get() {
+        let _ = n.inval_entry(INodeNo(1), OsStr::new(&ws.name));
+    }
+    result?;
+    Ok(ws)
 }
 
 pub(crate) fn op_ws_create(shared: &Arc<Shared>, req: &Value) -> io::Result<Value> {
@@ -551,10 +599,10 @@ pub(crate) fn op_ws_create(shared: &Arc<Shared>, req: &Value) -> io::Result<Valu
 
     let token = crate::workspace::generate_token(name, slot);
     let marker = shared.marker_json(name, readonly, human, &token);
-    let ws = Arc::new(Workspace::create(
+    let ws = Workspace::create(
         name.to_string(),
         slot,
-        ws_dir,
+        shared.state.join(super::SCRATCH_ROOT).join(format!(".create-{slot}")),
         base,
         root,
         readonly,
@@ -566,14 +614,17 @@ pub(crate) fn op_ws_create(shared: &Arc<Shared>, req: &Value) -> io::Result<Valu
         token,
         marker,
         shared.paths.clone(),
-    )?);
+    )?;
     let initialize = || -> io::Result<()> {
         if let Some(ref sp) = initial_sparse {
             ws.view.write().unwrap().sparse = Some(sp.clone());
             ws.save_sparse(Some(sp))?;
         }
         if let Some(ref tr) = target_ref {
-            if !readonly && !shared.daemon_readonly && shared.meta.get_ref(tr).is_none() {
+            if shared.meta.get_ref(tr).is_none() {
+                if readonly || shared.daemon_readonly {
+                    return Err(bad(format!("missing branch: {tr}")));
+                }
                 shared.meta.create_ref(tr, base, name, json!({ "workspace": name }))?;
             }
         }
@@ -585,25 +636,9 @@ pub(crate) fn op_ws_create(shared: &Arc<Shared>, req: &Value) -> io::Result<Valu
         }
         return Err(e);
     }
+    let ws = publish_workspace(shared, ws, ws_dir)?;
     if flag(req, "trace_reads") {
         ws.enable_trace(true, true);
-    }
-
-    {
-        let mut tbl = shared.table.write().unwrap();
-        if tbl.by_name.contains_key(name) {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("workspace `{name}` already exists"),
-            ));
-        }
-        tbl.by_name.insert(name.to_string(), slot);
-        tbl.by_token.insert(ws.token.clone(), slot);
-        tbl.by_slot.insert(slot, ws.clone());
-    }
-    shared.changed_list();
-    if let Some(n) = shared.notifier.get() {
-        let _ = n.inval_entry(INodeNo(1), OsStr::new(name));
     }
 
     Ok(json!({
@@ -721,10 +756,10 @@ pub(crate) fn op_ws_clone(shared: &Arc<Shared>, req: &Value) -> io::Result<Value
 
     if let Some((base, root, snap_id)) = readonly_snap {
         let sparse = src_ws.view.read().unwrap().sparse.clone();
-        let ws = Arc::new(Workspace::create(
+        let ws = Workspace::create(
             dst_name.to_string(),
             slot,
-            ws_dir,
+            shared.state.join(super::SCRATCH_ROOT).join(format!(".clone-{slot}")),
             base,
             root,
             true,
@@ -736,21 +771,12 @@ pub(crate) fn op_ws_clone(shared: &Arc<Shared>, req: &Value) -> io::Result<Value
             token,
             marker,
             shared.paths.clone(),
-        )?);
+        )?;
         if let Some(ref sp) = sparse {
             ws.view.write().unwrap().sparse = Some(sp.clone());
             ws.save_sparse(Some(sp))?;
         }
-        {
-            let mut tbl = shared.table.write().unwrap();
-            tbl.by_name.insert(dst_name.to_string(), slot);
-            tbl.by_token.insert(ws.token.clone(), slot);
-            tbl.by_slot.insert(slot, ws.clone());
-        }
-        shared.changed_list();
-        if let Some(n) = shared.notifier.get() {
-            let _ = n.inval_entry(INodeNo(1), OsStr::new(dst_name));
-        }
+        publish_workspace(shared, ws, ws_dir)?;
         return Ok(json!({
             "name": dst_name,
             "cloned_from": src_name,
@@ -796,7 +822,7 @@ pub(crate) fn op_ws_clone(shared: &Arc<Shared>, req: &Value) -> io::Result<Value
 
     // A crash during population must never publish a partial persistent clone.
     let temporary = format!("{}/.clone-{slot}", super::SCRATCH_ROOT);
-    let mut dst_ws = Workspace::create(
+    let dst_ws = Workspace::create(
         dst_name.to_string(),
         slot,
         shared.state.join(&temporary),
@@ -907,7 +933,8 @@ pub(crate) fn op_ws_clone(shared: &Arc<Shared>, req: &Value) -> io::Result<Value
         // Set restrictive modes only after all descendants have been populated.
         for (rel, mode) in dir_modes.into_iter().rev() {
             let (real, _parent) = dst_ws.upper_path(rel)?;
-            fs::set_permissions(real, fs::Permissions::from_mode(mode))?;
+            fs::set_permissions(&real, fs::Permissions::from_mode(mode))?;
+            crate::transaction::sync_dir(&real)?;
         }
         for w in &whites {
             dst_view.add_white(w);
@@ -932,19 +959,7 @@ pub(crate) fn op_ws_clone(shared: &Arc<Shared>, req: &Value) -> io::Result<Value
         Ok((copied_files, reflinked_files))
     };
 
-    let finish = || -> io::Result<(usize, usize)> {
-        let counts = populate()?;
-        let final_name = ws_dir.strip_prefix(&shared.state).map_err(io::Error::other)?;
-        crate::longpath::rename_rel(
-            &shared.state,
-            None,
-            temporary.as_bytes(),
-            final_name.as_os_str().as_bytes(),
-            libc::RENAME_NOREPLACE,
-        )?;
-        Ok(counts)
-    };
-    let result = finish();
+    let result = populate();
     drop(_src_gate);
     drop(_commit);
     let (copied_files, reflinked_files) = match result {
@@ -956,38 +971,17 @@ pub(crate) fn op_ws_clone(shared: &Arc<Shared>, req: &Value) -> io::Result<Value
             return Err(e);
         }
     };
-    dst_ws.upper_dir = ws_dir.join("upper");
-    dst_ws.dir = ws_dir;
-    dst_ws.sync_state()?;
-    crate::transaction::sync_dir(&shared.state.join(super::SCRATCH_ROOT))?;
-    let dst_ws = Arc::new(dst_ws);
     if let Some(ref tr) = target_ref {
         if !shared.daemon_readonly && shared.meta.get_ref(tr).is_none() {
-            if let Err(e) = shared.meta.create_ref(
+            shared.meta.create_ref(
                 tr,
                 base,
                 dst_name,
                 json!({ "workspace": dst_name, "cloned_from": src_name }),
-            ) {
-                let scratch = shared.state.join(&temporary);
-                fs::rename(&dst_ws.dir, &scratch)?;
-                let _ = super::remove_disposable(&scratch);
-                return Err(e);
-            }
+            )?;
         }
     }
-
-    {
-        // The pending name reservation remains held through publication.
-        let mut tbl = shared.table.write().unwrap();
-        tbl.by_name.insert(dst_name.to_string(), slot);
-        tbl.by_token.insert(dst_ws.token.clone(), slot);
-        tbl.by_slot.insert(slot, dst_ws.clone());
-    }
-    shared.changed_list();
-    if let Some(n) = shared.notifier.get() {
-        let _ = n.inval_entry(INodeNo(1), OsStr::new(dst_name));
-    }
+    publish_workspace(shared, dst_ws, ws_dir)?;
 
     Ok(json!({
         "name": dst_name,

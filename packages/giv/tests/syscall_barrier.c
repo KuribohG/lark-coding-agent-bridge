@@ -60,6 +60,16 @@ int renameat(int srcfd, const char *src, int dstfd, const char *dst) {
     return real(srcfd, src, dstfd, dst);
 }
 int renameat2(int srcfd, const char *src, int dstfd, const char *dst, unsigned flags) {
+    if ((flags & 2) && getenv("GIV_BARRIER_NO_EXCHANGE")) {
+        const char *hits = getenv("GIV_NO_EXCHANGE_HITS");
+        if (hits) {
+            int fd = open(hits, O_WRONLY | O_CREAT | O_APPEND, 0600);
+            if (fd < 0 || write(fd, "hit\n", 4) != 4) _exit(94);
+            close(fd);
+        }
+        errno = EOPNOTSUPP;
+        return -1;
+    }
     if (barrier("rename", dstfd, dst) || barrier("rename-source", srcfd, src)) return -1;
     int (*real)(int, const char *, int, const char *, unsigned) = dlsym(RTLD_NEXT, "renameat2");
     return real(srcfd, src, dstfd, dst, flags);
@@ -73,4 +83,16 @@ int unlinkat(int dirfd, const char *path, int flags) {
     if (barrier("unlink", dirfd, path)) return -1;
     int (*real)(int, const char *, int) = dlsym(RTLD_NEXT, "unlinkat");
     return real(dirfd, path, flags);
+}
+
+int fsync(int fd) {
+    char proc[64], path[PATH_MAX + 1];
+    snprintf(proc, sizeof(proc), "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(proc, path, sizeof(path) - 1);
+    if (n > 0) {
+        path[n] = 0;
+        if (barrier("fsync", AT_FDCWD, path)) return -1;
+    }
+    int (*real)(int) = dlsym(RTLD_NEXT, "fsync");
+    return real(fd);
 }
