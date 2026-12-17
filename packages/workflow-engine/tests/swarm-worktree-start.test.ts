@@ -39,7 +39,7 @@ function standingRunner() {
   return { runner, specs };
 }
 
-async function harness() {
+async function harness(authorizeWorkspace: () => Promise<void> = async () => {}) {
   const dir = await mkdtemp(join(tmpdir(), 'swarm-worktrees-'));
   cleanup.push(() => rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
   const repo = join(dir, 'repo'); await mkdir(repo);
@@ -50,7 +50,7 @@ async function harness() {
     policyFingerprint: 'full', catalogBinding: 'main', modelSettings: {} };
   const fake = standingRunner(), held = gate(dir);
   const path = join(dir, 'workflows.sqlite');
-  const create = () => new WorkflowRuntime({ path, resolveRoot: async () => root, wakeMain: async () => {}, authorizeWorkspace: async () => {},
+  const create = () => new WorkflowRuntime({ path, resolveRoot: async () => root, wakeMain: async () => {}, authorizeWorkspace,
     retryDelaysMs: [20], runner: fake.runner, processes: held.processes });
   let runtime = create();
   await runtime.start();
@@ -108,6 +108,70 @@ describe('a swarm whose worktrees are still being written', () => {
     for (const spec of h.specs) expect(await exists(join(spec.workspace!.path, 'README'))).toBe(true);
     expect(new Set(h.specs.map(spec => spec.workspace!.path)).size).toBe(3);
     expect(h.worktrees().map(ws => ws.status)).toEqual(['ready', 'ready', 'ready']);
+  }, 30_000);
+
+  it('checks the full staffing change before creating or removing any worktree', async () => {
+    const h = await harness();
+    await h.run(oneMember);
+    await h.until(() => expect(h.started('w0')).toHaveLength(1));
+    const add = { add: ['spare'], like: 'w0', queue: 'other', workspace: true };
+    await expect(h.main('staff_swarm', { ...add, under: 'w0' })).rejects.toThrow('under names the lead');
+    expect(h.worktrees()).toHaveLength(1);
+    expect(h.member('spare')).toBeUndefined();
+
+    const added = await h.main<{ workspaces: Array<{ workspace: string }> }>('staff_swarm', add);
+    const made = () => h.worktrees().find(ws => ws.id === added.workspaces[0]!.workspace)!;
+    await h.until(() => expect(made().status).toBe('ready'));
+    await h.main('staff_swarm', { retire: ['spare'] });
+    const cleanup = { cleanup: ['spare'] };
+    await expect(h.main('staff_swarm', { ...cleanup, revive: ['ghost'] })).rejects.toThrow('Unknown swarm member: ghost');
+    expect(made().status).toBe('ready');
+    expect(await exists(join(made().path, '.git'))).toBe(true);
+    expect(h.member('spare').cleaned).toBeFalsy();
+    const op = { ...cleanup, ...add, add: ['next'], maxTurns: 7, operationId: randomUUID() };
+    const done = await h.main('staff_swarm', op);
+    expect(done).toMatchObject({ cleaned: ['spare'], added: ['next'], maxTurns: 7 });
+    expect(await h.main('staff_swarm', op)).toEqual(done);
+    expect(h.worktrees()).toHaveLength(3);
+    expect(made().status).toBe('removed');
+    expect(h.member('spare').cleaned).toBe(true);
+  }, 30_000);
+
+  it('validates a lead request before allowing the host to allocate a worktree', async () => {
+    const h = await harness();
+    await h.run('const ws = await createWorkspace({key:"w0", wait:true});'
+      + 'return await swarm("Plan", {key:"crew",lead:{name:"boss"},members:[{name:"w0",queue:"default",workspace:ws.id}]});');
+    await h.until(() => expect(h.started('boss')).toHaveLength(1));
+    const call = (input: Record<string, unknown>) => callWorkflow('staff_swarm',
+      { operationId: randomUUID(), add: ['spare'], workspace: true, ...input }, h.started('boss')[0]!.env);
+    await expect(call({ leads: 'other' })).rejects.toThrow('Only the main agent');
+    expect(h.worktrees()).toHaveLength(1);
+    expect(await call({ queue: 'other' })).toMatchObject({ added: ['spare'] });
+    expect(h.worktrees()).toHaveLength(2);
+  }, 30_000);
+
+  it('keeps cleanup scoped to the members retired when the staffing request began', async () => {
+    let block = false;
+    let resume!: () => void;
+    const h = await harness(async () => {
+      if (block) { block = false; await new Promise<void>(resolve => { resume = resolve; }); }
+    });
+    await h.run(oneMember);
+    await h.until(() => expect(h.started('w0')).toHaveLength(1));
+    const add = { workspace: true, like: 'w0', queue: 'other' };
+    await h.main('staff_swarm', { ...add, add: ['first', 'later'] });
+    await h.until(() => expect(h.worktrees().filter(ws => ws.status === 'ready')).toHaveLength(3));
+    await h.main('staff_swarm', { retire: ['first'] });
+    block = true;
+    const change = h.main('staff_swarm', { ...add, add: ['next'], cleanup: 'retired' });
+    await h.until(() => expect(resume).toBeTypeOf('function'));
+    try { await h.main('staff_swarm', { retire: ['later'] }); } finally { resume(); }
+    expect(await change).toMatchObject({ cleaned: ['first'], added: ['next'] });
+    expect(h.member('first').cleaned).toBe(true);
+    expect(h.member('later').cleaned).toBeFalsy();
+    const later = h.worktrees().find(ws => ws.id === h.member('later').workspace)!;
+    expect(later.status).toBe('ready');
+    expect(await exists(join(later.path, '.git'))).toBe(true);
   }, 30_000);
 
   it('adds members at once and wakes each when its worktree is ready', async () => {

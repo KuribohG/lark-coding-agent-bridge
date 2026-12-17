@@ -74,12 +74,12 @@ function itemOf(state: WorkflowView, args: Record<string, unknown>): ItemView {
 export type WorkAuthority = (item: ItemView) => 'plans' | 'added' | undefined;
 
 /** Creates the named queue (and the queue state itself) when it does not exist yet. */
-export function openQueue(state: WorkflowView, name: string): void {
+export function openQueue(state: WorkflowView, name: string, record = emit): void {
   queueName(name);
   const work = state.workQueue;
   if (work && (name === 'default' || Object.hasOwn(work.queues ?? {}, name))) return;
   if (name !== 'default' && queueNames(state).length >= 16) throw new Error('Work queue limit reached');
-  emit(state, { type: 'work_queue_opened', name });
+  record(state, { type: 'work_queue_opened', name });
 }
 
 /** A path as items are compared by it: no `.` segments, repeated or trailing slashes; `.` is the whole tree. */

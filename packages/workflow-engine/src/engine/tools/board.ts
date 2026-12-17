@@ -2,12 +2,11 @@ import { answer, ask, note, resolvePost } from '../asks';
 import { archiveSearchTool } from './archive-search';
 import { readBoard, searchBoard } from '../board';
 import { workflowDigest } from '../digest';
-import { inheritedWorkerExecution } from '../execution';
-import { finishSwarm, staffCleanups, staffSelection, staffSwarm, staffWorkspaces } from '../swarm';
+import { finishSwarm, prepareStaffing, staffSwarm, type Staffing } from '../swarm';
 import { memberOperation } from './members';
 import { mailboxOperation, taskAgent } from '../durable-agents';
 import { mailboxOperationByKey, requiredText, requireState } from '../kernel-state';
-import type { WorkerExecution, WorkflowView } from '../types';
+import type { WorkflowView } from '../types';
 import type { ToolArgs, WorkflowToolPlugin } from './types';
 
 const staffing = (args: ToolArgs): ToolArgs => Object.fromEntries(Object.entries(args).filter(([key]) => !CONTROL_ARGS.includes(key)));
@@ -102,26 +101,11 @@ export const swarmTools: WorkflowToolPlugin = {
   tools: [
     { name: 'staff_swarm',
       main: { doc: 'staff_swarm(swarm?,add?,like?,workspace?,harness?,model?,reasoningEffort?,queue?,leads?,under?,role?,brief?,move?,revive?,replace?,retire?,cleanup?,maxTurns?,maxConcurrent?)',
-        ...versioned((_ctx, state, args, resolved) => {
-          const staffed = resolved as { execution?: WorkerExecution; workspaces?: Record<string, string>; cleanedUp?: Array<{ name: string; workspace: string }> } | undefined;
-          return staffSwarm(state, staffing(args), undefined, staffed?.execution, staffed?.workspaces, staffed?.cleanedUp, _ctx.now());
-        }, {
-          // Staffing is checked against the swarm as it is when the change commits, and no worker commit changes
-          // what it checks: a swarm of a hundred members advances the version faster than a status can be read.
+        ...versioned((ctx, state, _args, resolved) => staffSwarm(state, resolved as Staffing, undefined, ctx.now()), {
+          // Other workers advance stateVersion while the host prepares worktrees. Recheck the bound
+          // request at commit instead of rejecting unrelated progress.
           appendOnly: true,
-          // Naming a harness, a model or worktrees needs the host: the execution it binds for them is resolved like a
-          // script member's, and the worktrees are made or released under the same authorization the change commits under.
-          resolve: async (ctx, state, args) => {
-            const input = staffing(args);
-            if (state.script?.readOnly && input.workspace !== undefined && input.workspace !== false) {
-              throw new Error('Workspace operations are disabled in read-only workflows');
-            }
-            const selection = staffSelection(state, input, ctx.host);
-            const execution = selection ? await (ctx.host.resolveWorker?.(state.root, selection) ?? inheritedWorkerExecution(state.root, selection)) : undefined;
-            const workspaces = await staffWorkspaces(ctx, state, input);
-            const cleanedUp = await staffCleanups(ctx, state, input);
-            return execution || workspaces || cleanedUp ? { execution, workspaces, cleanedUp } : undefined;
-          },
+          resolve: (ctx, state, args) => prepareStaffing(ctx, state, staffing(args)),
         }) },
       worker: { verifiesRoot: true,
         call: () => { throw new Error('staff_swarm runs outside a transaction'); },
@@ -138,7 +122,8 @@ export const swarmTools: WorkflowToolPlugin = {
           };
           const digest = workflowDigest({ method: 'staff_swarm', args });
           const first = bound((state, task) => {
-            if (!taskAgent(state, task)) throw new Error('This operation requires a persistent member');
+            const agent = taskAgent(state, task);
+            if (!agent) throw new Error('This operation requires a persistent member');
             active(state);
             if (state.script?.readOnly && input.workspace !== undefined && input.workspace !== false) {
               throw new Error('Workspace operations are disabled in read-only workflows');
@@ -148,16 +133,15 @@ export const swarmTools: WorkflowToolPlugin = {
               if (prior.digest !== digest) throw new Error('Mailbox operation ID conflict');
               return { prior: prior.response } as const;
             }
-            return { state } as const;
+            return { state, lead: agent.key } as const;
           });
           if ('prior' in first) return first.prior;
-          const workspaces = await staffWorkspaces(ctx, first.state, input);
-          const cleanedUp = await staffCleanups(ctx, first.state, input);
+          const plan = await prepareStaffing(ctx, first.state, input, first.lead);
           return bound((state, task) => {
             const agent = taskAgent(state, task);
             if (!agent) throw new Error('This operation requires a persistent member');
             active(state);
-            return mailboxOperation(state, key, { method: 'staff_swarm', args }, () => staffSwarm(state, input, agent.key, undefined, workspaces, cleanedUp, ctx.now()));
+            return mailboxOperation(state, key, { method: 'staff_swarm', args }, () => staffSwarm(state, plan, agent.key, ctx.now()));
           });
         } } },
     { name: 'swarm_finish', worker: { verifiesRoot: true,
