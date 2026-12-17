@@ -58,10 +58,9 @@ afterEach(async () => {
 
 describe('profile-aware account and config commands', () => {
   it('applies equivalent card and web settings through the same validation and identity policy', async () => {
-    vi.useFakeTimers();
     const card = await createHarness();
     const web = await createHarness();
-    await card.command('/config submit', {
+    const cardRoot = await submitAndReadConfig(card, {
       model_pick: '__manual__', model: 'private/custom-model', reasoning_effort: 'high',
       message_reply: 'text', show_tool_calls: 'hide', cot_messages: 'detailed',
       max_concurrent_runs: '999', run_idle_timeout_minutes: '0', require_mention_in_group: 'no',
@@ -75,7 +74,7 @@ describe('profile-aware account and config commands', () => {
       showToolCalls: false, cotMessages: 'detailed', maxConcurrentRuns: 999,
       runIdleTimeoutMinutes: 0, requireMentionInGroup: false, mode: 'team', larkCliIdentity: 'user-default',
     });
-    const cardRoot = await waitForRoot(card.rootDir, root => root.profiles.claude?.mode === 'team');
+    expect(cardRoot.profiles.claude?.mode).toBe('team');
     const webRoot = await readRoot(web.rootDir);
     const actual = cardRoot.profiles.claude!;
     const expected = webRoot.profiles.claude!;
@@ -84,14 +83,12 @@ describe('profile-aware account and config commands', () => {
     expect(actual.larkCli.identityPreset).toBe(expected.larkCli.identityPreset);
     expect(actual.preferences.maxConcurrentRuns).toBe(512);
     expect(getRunIdleTimeoutMs(actual)).toBeUndefined();
-    await vi.advanceTimersByTimeAsync(1000);
   });
 
   it('saves /config submit into the active v2 profile without flattening root config', async () => {
-    vi.useFakeTimers();
     const h = await createHarness();
 
-    await h.command('/config submit', {
+    const root = await submitAndReadConfig(h, {
       message_reply: 'text',
       show_tool_calls: 'hide',
       max_concurrent_runs: '7',
@@ -100,9 +97,7 @@ describe('profile-aware account and config commands', () => {
       lark_cli_identity: 'user-default',
     });
 
-    const root = await waitForRoot(h.rootDir, (candidate) =>
-      candidate.profiles.claude?.channels?.lark?.reply_mode === 'text',
-    );
+    expect(root.profiles.claude?.channels?.lark?.reply_mode).toBe('text');
     expect(root.schemaVersion).toBe(2);
     expect(root.activeProfile).toBe('claude');
     expect(root.profiles['codex-dev']).toBeDefined();
@@ -121,29 +116,21 @@ describe('profile-aware account and config commands', () => {
   });
 
   it('persists a hand-written model and effort, and clears both when default is chosen', async () => {
-    // Real timers: the atomic write backs off in real time when Windows briefly locks the config file,
-    // and a faked clock runs through every retry before the lock is released.
     const h = await createHarness();
 
-    await h.command('/config submit', {
+    const withModel = await submitAndReadConfig(h, {
       model: 'private/custom-model',
       model_pick: '__manual__',
       reasoning_effort: 'high',
       message_reply: 'text',
     });
-    const withModel = await waitForRoot(h.rootDir, (candidate) =>
-      candidate.profiles.claude?.preferences.model === 'private/custom-model',
-    );
     expect(withModel.profiles.claude?.preferences).toMatchObject({ model: 'private/custom-model', reasoningEffort: 'high' });
 
-    await h.command('/config submit', {
+    const cleared = await submitAndReadConfig(h, {
       model: 'default',
       reasoning_effort: 'default',
       message_reply: 'text',
     });
-    const cleared = await waitForRoot(h.rootDir, (candidate) =>
-      candidate.profiles.claude?.preferences.model === undefined,
-    );
     expect(cleared.profiles.claude?.preferences.model).toBeUndefined();
     expect(cleared.profiles.claude?.preferences.reasoningEffort).toBeUndefined();
   });
@@ -219,23 +206,20 @@ describe('profile-aware account and config commands', () => {
   });
 
   it('keeps the current message reply mode when the config submit payload omits it', async () => {
-    vi.useFakeTimers();
     const h = await createHarness({
       preferences: {
         messageReply: 'text',
       },
     });
 
-    await h.command('/config submit', {
+    const root = await submitAndReadConfig(h, {
       show_tool_calls: 'show',
       max_concurrent_runs: '8',
       run_idle_timeout_minutes: '20',
       require_mention_in_group: 'yes',
     });
 
-    const root = await waitForRoot(h.rootDir, (candidate) =>
-      candidate.profiles.claude?.preferences.maxConcurrentRuns === 8,
-    );
+    expect(root.profiles.claude?.preferences.maxConcurrentRuns).toBe(8);
     expect(root.profiles.claude?.channels?.lark?.reply_mode).toBe('text');
     expect(getMessageReplyMode(runtimeProfileConfig(root, 'claude'))).toBe('text');
   });
@@ -439,16 +423,17 @@ async function readRoot(rootDir: string): Promise<RootConfig> {
   return decodeFixture(await readFile(resolveAppPaths({ rootDir }).configFile, 'utf8')) as RootConfig;
 }
 
-async function waitForRoot(
-  rootDir: string,
-  predicate: (root: RootConfig) => boolean,
+async function submitAndReadConfig(
+  h: Awaited<ReturnType<typeof createHarness>>,
+  form: Record<string, unknown>,
 ): Promise<RootConfig> {
-  let lastRoot = await readRoot(rootDir);
-  await vi.waitFor(async () => {
-    lastRoot = await readRoot(rootDir);
-    expect(predicate(lastRoot)).toBe(true);
-  }, { timeout: process.platform === 'win32' ? 15_000 : 5_000 });
-  return lastRoot;
+  // The file is replaced before the live profile is updated. Wait for this submission's
+  // result card so a subsequent submit sees the saved settings and never races the writer.
+  const sent = h.channel.sent.length;
+  await h.command('/config submit', form);
+  await vi.waitFor(() => expect(h.channel.sent.length).toBeGreaterThan(sent), { timeout: 15_000 });
+  expect(JSON.stringify(h.channel.sent[sent]?.content)).toContain('偏好已保存');
+  return readRoot(h.rootDir);
 }
 
 function deferred<T>(): {
