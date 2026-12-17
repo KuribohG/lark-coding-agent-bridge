@@ -8,9 +8,9 @@ import { boundedInteger, parseScriptAgentCall, scriptText } from './script-contr
 import { consumerQueues, inspectSwarms, type Survey } from './swarm-demand';
 import { rejoinSwarm } from './swarm-lifecycle';
 import { coordinates, hasWakeups, inRunningSwarm, isStaffed, memberBusy, memberState } from './swarm-member';
-import { openQueue, workFlow, workStatus, type WorkAuthority } from './work-queue';
+import { openQueue, workFlow, workStatus, type WorkAuthority, type ItemView } from './work-queue';
 import { MEMBER_NAME, queueName } from './work-routing';
-import type { Immutable, MemberView, SwarmView, WorkerExecution, WorkerExecutionPolicy, WorkflowSwarm, WorkflowView, WorkflowWorkItem } from './types';
+import type { MemberView, SwarmView, WorkerExecution, WorkerExecutionPolicy, WorkflowSwarm, WorkflowView } from './types';
 
 /**
  * A swarm: members that work on one task for as long as it takes. There are two parts to play. A lead turns the goal
@@ -26,7 +26,6 @@ import type { Immutable, MemberView, SwarmView, WorkerExecution, WorkerExecution
  */
 
 const RESERVED = ['all', 'main', 'script', 'system'];
-export type ItemView = Immutable<WorkflowWorkItem>;
 
 /** Whether the member plans work for others: it is the lead of its swarm or leads queues in it. This does not change while the member lives. */
 export function plansWork(state: WorkflowView, name: string | undefined): boolean {

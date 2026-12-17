@@ -1,11 +1,10 @@
 import { workflowDigest } from './digest';
 import { availableMessages } from './durable-agents';
 import { taskById } from './kernel-state';
-import type { ItemView } from './swarm';
 import { canTakeTurn, hasWakeups, isStaffed, MEMBER_BUSY, memberBusy, memberState, type MemberState } from './swarm-member';
 import { toldSince } from './todos';
 import type { AgentView, MemberView, SwarmView, WorkflowView } from './types';
-import { indexQueues, itemsByKey, keptFor, type QueueStanding } from './work-queue';
+import { indexQueues, itemsByKey, keptFor, type QueueStanding, type ItemView } from './work-queue';
 
 /** The swarms of the current run that are running. */
 export const running = (state: WorkflowView) => state.status === 'active' && state.script?.status === 'running'

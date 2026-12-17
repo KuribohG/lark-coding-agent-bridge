@@ -1760,6 +1760,8 @@ describe('swarm', () => {
     // A member that has stopped is put off for as long as it stays so; the dry queue for the time the lead named; the
     // idle swarm, for which it named none, for half an hour.
     const first = deferred('idle')!.at;
+    // The journal is updated before the worker receives the last defer_todo response.
+    await h.until(() => expect(h.results).toHaveLength(3));
     expect(h.results).toMatchObject([{ deferred: true, until: 'its cause is gone' }, { deferred: true, until: new Date(deferred('dry')!.at + 180 * MIN).toISOString() },
       { deferred: true, until: new Date(first + 30 * MIN).toISOString() }]);
     expect(deferred('member')).not.toHaveProperty('until');

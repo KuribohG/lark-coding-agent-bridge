@@ -1,10 +1,10 @@
 import type { Survey } from './swarm-demand';
 import { taskById } from './kernel-state';
-import { chainAbove, plannedBy, type ItemView } from './swarm';
+import { chainAbove, plannedBy } from './swarm';
 import { callAdmission, canTakeTurn, coordinates, isStaffed, MEMBER_BUSY } from './swarm-member';
 import { toldSince } from './todos';
 import type { AgentView, MemberView, SwarmOutcome, SwarmView, TaskView, WorkflowView } from './types';
-import { submittedWork, unfinishedWork, workItem } from './work-queue';
+import { submittedWork, unfinishedWork, workItem, type ItemView } from './work-queue';
 import { queueControl } from './work-routing';
 
 /**

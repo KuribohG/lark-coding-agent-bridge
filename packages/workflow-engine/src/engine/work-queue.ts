@@ -11,7 +11,7 @@ import { consumes, MEMBER_NAME, memberQueue, queueControl, queueName, queueNames
 import type { Immutable, TaskView, WorkClaim, WorkflowView, WorkflowWorkItem, WorkLandingReturn } from './types';
 import { MAIN_WORKSPACE } from './workspace-types';
 
-type ItemView = Immutable<WorkflowWorkItem>;
+export type ItemView = Immutable<WorkflowWorkItem>;
 type ClaimView = Immutable<WorkClaim>;
 
 export const WORK_MUTATIONS = ['claim_work', 'checkpoint_work', 'complete_work', 'fail_work', 'release_claim'];
