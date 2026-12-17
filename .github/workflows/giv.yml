@@ -38,7 +38,6 @@ jobs:
           fetch-depth: 0
       - name: Prepare test evidence
         run: |
-          printf 'CARGO_TARGET_DIR=%s/giv-target\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/giv-logs"
           git rev-parse HEAD > "$RUNNER_TEMP/giv-logs/source.sha"
           printf 'event=%s\nref=%s\nrun=%s\nattempt=%s\n' \
@@ -74,12 +73,19 @@ jobs:
           # Fault tests attach strace to their own sibling daemon processes.
           # Permit that on this disposable runner (Yama otherwise denies it).
           sudo sysctl -w kernel.yama.ptrace_scope=0
+      - name: Build native Git for compatibility tests
+        run: |
           # Pin the native oracle: add -u pathspec semantics changed after 2.43.
           curl --fail --location --retry 3 https://www.kernel.org/pub/software/scm/git/git-2.56.1.tar.xz -o "$RUNNER_TEMP/git.tar.xz"
           echo "f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f  $RUNNER_TEMP/git.tar.xz" | sha256sum -c -
           tar -xJf "$RUNNER_TEMP/git.tar.xz" -C "$RUNNER_TEMP"
           make -C "$RUNNER_TEMP/git-2.56.1" -j6 NO_TCLTK=YesPlease NO_CURL=YesPlease prefix="$RUNNER_TEMP/native-git" install
           echo "$RUNNER_TEMP/native-git/bin" >> "$GITHUB_PATH"
+          # Git links target/release/libgitcore.a relative to its own source tree.
+          # Only redirect Cargo output for the subsequent GIV steps.
+          printf 'CARGO_TARGET_DIR=%s/giv-target\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Prepare GIV toolchain
+        run: |
           rustup toolchain install 1.93.0 --profile minimal
           rustup override set 1.93.0
           rustup component add rustfmt clippy
