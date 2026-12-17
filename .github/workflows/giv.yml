@@ -170,6 +170,10 @@ jobs:
             run_logged "mount-lifecycle-$wb" timeout 180s python3 tests/mount_lifecycle.py
             run_logged "inventory-$wb" timeout 180s python3 tests/upper_inventory.py
             run_logged "git-transition-$wb" timeout 180s python3 tests/git_transition_cases.py
+            for profile in debug release; do
+              run_logged "stash-index-$profile-$wb" env GIV="$CARGO_TARGET_DIR/$profile/giv" timeout 180s python3 tests/stash_index.py --artifact-dir "$RUNNER_TEMP/giv-logs/stash-index-$profile-$wb"
+            done
+            run_logged "stash-index-recovery-$wb" timeout 180s python3 tests/stash_index_recovery.py --repeats "$repeats" --artifact-dir "$RUNNER_TEMP/giv-logs/stash-index-recovery-$wb"
             run_logged "model-$wb" timeout 1200s python3 tests/state_model.py --depth 2 --steps "$steps" --seeds "${seeds[@]}" --failure-file "$RUNNER_TEMP/giv-logs/model-$wb-failure.json"
             run_logged "repeated-recovery-$wb" timeout 900s python3 tests/chaos_recovery.py --rounds "$fault_rounds" --repeats "$repeats"
           done

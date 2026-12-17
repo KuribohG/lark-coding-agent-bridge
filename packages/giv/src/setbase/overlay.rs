@@ -56,6 +56,7 @@ impl OverlayPlan {
             },
             OverlayOp::Delete { path } => OverlayOp::Delete { path },
             OverlayOp::RevertToLower { path } => OverlayOp::RevertToLower { path },
+            OverlayOp::PruneEmptyDir { path } => OverlayOp::PruneEmptyDir { path },
         });
         Ok(())
     }
@@ -77,7 +78,9 @@ impl OverlayPlan {
         // revealing a lower file at their parent.
         self.files.sort_by_key(|op| match op {
             OverlayOp::Write { .. } => std::cmp::Reverse(0),
-            OverlayOp::Delete { path } | OverlayOp::RevertToLower { path } => std::cmp::Reverse(path.len()),
+            OverlayOp::Delete { path } | OverlayOp::RevertToLower { path } | OverlayOp::PruneEmptyDir { path } => {
+                std::cmp::Reverse(path.len())
+            }
         });
         Ok(())
     }
@@ -127,12 +130,15 @@ impl OverlayPlan {
             .iter()
             .filter_map(|op| match op {
                 OverlayOp::Delete { path } | OverlayOp::RevertToLower { path } => Some(path.as_slice()),
-                OverlayOp::Write { .. } => None,
+                OverlayOp::Write { .. } | OverlayOp::PruneEmptyDir { .. } => None,
             })
             .collect();
         for op in &self.files {
             let path = match op {
-                OverlayOp::Write { path, .. } | OverlayOp::Delete { path } | OverlayOp::RevertToLower { path } => path,
+                OverlayOp::Write { path, .. }
+                | OverlayOp::Delete { path }
+                | OverlayOp::RevertToLower { path }
+                | OverlayOp::PruneEmptyDir { path } => path,
             };
             if path.contains(&0)
                 || path
@@ -255,6 +261,7 @@ pub enum OverlayOp<T = Vec<u8>> {
     Write { path: Vec<u8>, kind: EntryKind, data: T },
     Delete { path: Vec<u8> },
     RevertToLower { path: Vec<u8> },
+    PruneEmptyDir { path: Vec<u8> },
 }
 
 fn validate_record(ws: &Workspace, name: &str) -> io::Result<()> {
@@ -298,6 +305,23 @@ pub(super) fn apply_locked(
     let result = (|| -> io::Result<()> {
         for op in ops {
             let (path, replace_inode) = match op {
+                OverlayOp::PruneEmptyDir { path } => {
+                    if !view.has_dir(path) {
+                        continue;
+                    }
+                    match ws.remove_dir(path) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => continue,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e),
+                    }
+                    view.remove_upper(path);
+                    changes.retype(path, true);
+                    if let Some(id) = ws.nodes.lock().unwrap().orphan(path, Orphan::Gone) {
+                        extra_inodes.push(id);
+                    }
+                    continue;
+                }
                 OverlayOp::Write { path, kind, data } => {
                     let bytes = shared.store.blob(data)?;
                     let data = bytes.as_slice();

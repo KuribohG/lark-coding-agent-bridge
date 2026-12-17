@@ -78,9 +78,10 @@ impl<'a> Preflight<'a> {
             for op in &overlay.files {
                 plan.sync_whites |= matches!(op, OverlayOp::Delete { .. });
                 let path = match op {
-                    OverlayOp::Write { path, .. } | OverlayOp::Delete { path } | OverlayOp::RevertToLower { path } => {
-                        path
-                    }
+                    OverlayOp::Write { path, .. }
+                    | OverlayOp::Delete { path }
+                    | OverlayOp::RevertToLower { path }
+                    | OverlayOp::PruneEmptyDir { path } => path,
                 };
                 plan.include_parents(path);
             }

@@ -1132,6 +1132,12 @@ pub(super) fn handle_stash(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
                     } else {
                         println!("No local changes to save");
                     }
+                    if let Some(path) = v["keep_index_error"].as_str() {
+                        eprintln!(
+                            "error: pathspec '{path}' did not match any files in the saved index; stash retained"
+                        );
+                        return 128;
+                    }
                     0
                 }
                 Err(e) => {
@@ -1178,6 +1184,27 @@ pub(super) fn handle_stash(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
                 }),
             ) {
                 Ok(v) => {
+                    if v["untracked_conflicts"]
+                        .as_array()
+                        .is_some_and(|paths| !paths.is_empty())
+                    {
+                        eprintln!(
+                            "error: could not restore untracked files from stash: {}. Stash kept.",
+                            v["untracked_conflicts"]
+                        );
+                        return 128;
+                    }
+                    if v["index_conflicts"].as_array().is_some_and(|paths| !paths.is_empty()) {
+                        eprintln!("error: conflicts in index. Try without --index. Stash kept.");
+                        return 128;
+                    }
+                    if v["local_changes"].as_array().is_some_and(|paths| !paths.is_empty()) {
+                        eprintln!(
+                            "error: local changes would be overwritten: {}. Stash kept.",
+                            v["local_changes"]
+                        );
+                        return 128;
+                    }
                     if v["applied"].as_bool() != Some(true) {
                         eprintln!("CONFLICT applying stash: {}", v["conflicts"]);
                         return 1;

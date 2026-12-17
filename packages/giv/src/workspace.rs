@@ -3791,15 +3791,6 @@ impl Workspace {
     /// Builds a staged `Snapshot` in-memory/slab without syncing the slab or publishing to `MetaStore` yet,
     /// so `op_ws_commit` can coalesce blob/tree/commit slab fsync and snapshot+change metadata fsync.
     pub fn build_snapshot_staged_in_tx(&self, ctx: &ReadCtx<'_>, label: Option<String>) -> io::Result<Snapshot> {
-        self.build_filtered_index(ctx, label, &crate::pathspec::Paths::query(&[], false)?)
-    }
-
-    pub(crate) fn build_filtered_index(
-        &self,
-        ctx: &ReadCtx<'_>,
-        label: Option<String>,
-        filter: &crate::pathspec::Paths<'_>,
-    ) -> io::Result<Snapshot> {
         self.check_writeback(false)?;
         let _gate = self.gate.read().unwrap();
         let view = self.view.read().unwrap();
@@ -3813,9 +3804,6 @@ impl Workspace {
         let mut changes = Vec::new();
         let mut patches = Vec::new();
         for (rel, se) in staged.iter() {
-            if !filter.matches(rel) {
-                continue;
-            }
             let pb = rel.as_bytes();
             let base_e = store.lookup_path(&base_tree, pb)?;
             match se {

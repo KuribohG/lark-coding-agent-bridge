@@ -139,6 +139,10 @@ pub struct StashEntry {
     pub snapshot_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_snapshot_id: Option<String>,
+    /// Excluded staged files shadowed by selected untracked descendants.
+    /// Their worktree versions are retained in the saved index snapshot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub index_worktree_parents: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_untracked: bool,
     pub message: String,
@@ -2557,6 +2561,7 @@ mod tests {
                     base_tree: empty,
                     snapshot_id: snap.id.clone(),
                     index_snapshot_id: None,
+                    index_worktree_parents: Vec::new(),
                     include_untracked: false,
                     message: "wip".into(),
                     created_at: 10,
