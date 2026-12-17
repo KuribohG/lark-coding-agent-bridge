@@ -121,6 +121,53 @@ def exercise_parent(repo, repeats, sibling):
     return hits
 
 
+def exercise_context(repo, repeats):
+    with mounted(repo.root):
+        w = repo.create("context", "context")
+        base = "".join(f"line {i}\n" for i in range(40))
+        (w / "f").write_text(base)
+        repo.git(w, "add", "f")
+        repo.git(w, "commit", "-m", "context base")
+        (w / "older").write_text("retained stash\n")
+        repo.git(w, "stash", "push", "-u")
+        older = repo.git(w, "stash", "list")
+        indexed = base.replace("line 8\n", "staged\n")
+        working = indexed.replace("line 16\n", "unstaged\n")
+        (w / "f").write_text(indexed)
+        repo.git(w, "add", "f")
+        (w / "f").write_text(working)
+        repo.git(w, "stash", "push")
+        saved = repo.git(w, "stash", "list")
+        (w / "f").write_text(base.replace("line 32\n", "upstream\n"))
+        repo.git(w, "add", "f")
+        repo.git(w, "commit", "-m", "new head")
+        head = repo.git(w, "rev-parse", "HEAD")
+        interrupt(repo, w, "staged.json", repo.shim, "stash", "pop", "--index")
+        assert repo.git(w, "stash", "list") == saved
+    state = repo.state / w.name
+    pending = state / "pending.json"
+    before = pending.read_bytes(), (state / "meta.json").read_bytes()
+    hits = 0
+    for fault in ("EIO", "SIGKILL"):
+        for _ in range(repeats):
+            compact(repo)
+            fail_sync(repo, state / "upper", "fsync", fault)
+            hits += 1
+            assert before == (pending.read_bytes(), (state / "meta.json").read_bytes())
+    for _ in range(2):
+        with mounted(repo.root):
+            assert not pending.exists()
+            assert repo.git(w, "rev-parse", "HEAD") == head
+            assert repo.git(w, "rev-parse", "context") == head
+            assert repo.git(w, "stash", "list") == older
+            assert (w / "f").read_text() == working.replace("line 32\n", "upstream\n")
+            assert repo.git(w, "show", ":f") == indexed.replace("line 32\n", "upstream\n").encode().rstrip(b"\n")
+    with mounted(repo.root):
+        repo.git(w, "commit", "-m", "recovered contextual index")
+        assert repo.git(w, "rev-parse", "HEAD^") == head
+    return hits
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repeats", type=int, default=2)
@@ -131,7 +178,8 @@ def main():
     if args.artifact_dir:
         args.artifact_dir.mkdir(parents=True, exist_ok=True)
     hits = 0
-    cases = [("pop", lambda repo: exercise(repo, args.repeats)),
+    cases = [("context", lambda repo: exercise_context(repo, args.repeats)),
+             ("pop", lambda repo: exercise(repo, args.repeats)),
              ("parent-prune", lambda repo: exercise_parent(repo, args.repeats, False)),
              ("parent-sibling", lambda repo: exercise_parent(repo, args.repeats, True))]
     for name, case in cases:
@@ -145,7 +193,7 @@ def main():
                         for part in ("seed", "repo", "state"):
                             if (root / part).exists():
                                 tf.add(root / part, arcname=part)
-    assert hits == args.repeats * 8
+    assert hits == args.repeats * 10
     print(json.dumps({"passed": True, "injected": hits, "repeats": args.repeats}), flush=True)
 
 

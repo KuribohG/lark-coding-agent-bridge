@@ -25,10 +25,12 @@ def check(root, library, operation, cut, action):
         (src / "dir/local").write_text("later source edits\n")
         (src / "link").symlink_to("dir/local")
     target = repo.state / "new" if cut == "published" else root / "state/.giv-scratch-v1"
-    kind = "fsync" if cut in ("published", "data") else "rename"
+    kind = "fsync" if cut in ("published", "data", "inventory") else "rename"
     barrier = Barrier(root, library, target, kind, action)
     if cut != "published":
         barrier.env["GIV_BARRIER_SUFFIX"] = "/meta.json" if cut == "meta" else "/upper/dir/local"
+    if cut == "inventory":
+        barrier.env.update(GIV_BARRIER_SUFFIX="/upper/dir", GIV_BARRIER_SKIP="1")
     command = ["ws_create", "name=new", "branch=new-branch", "human=true"]
     if operation != "create":
         command = ["ws_clone", "src=src", "name=new"]
@@ -80,7 +82,7 @@ def main():
         subprocess.run(command, check=True)
         results = []
         for operation in ("create", "clone", "readonly"):
-            for cut in (("meta", "published", "data") if operation == "clone" else ("meta", "published")):
+            for cut in (("meta", "published", "data", "inventory") if operation == "clone" else ("meta", "published")):
                 for action in ("crash", "eio"):
                     case = root / f"{operation}-{cut}-{action}"
                     case.mkdir()

@@ -204,8 +204,21 @@ impl Workspace {
             return Ok(());
         }
         let files = Inventory::of_view(view);
+        // The clone is still private and its view is locked. Sync each
+        // ancestor once, children first, before recording the complete set.
+        let mut parents = BTreeSet::new();
         for path in &files {
-            self.inventory_result(self.sync_upper_parents(path))?;
+            let mut parent = split(path).0;
+            loop {
+                if !parents.insert(parent.to_vec()) || parent.is_empty() {
+                    break;
+                }
+                parent = split(parent).0;
+            }
+        }
+        for parent in parents.iter().rev() {
+            let (real, _hold) = self.upper_path(parent)?;
+            self.inventory_result(crate::transaction::sync_dir(&real))?;
         }
         self.inventory_result(self.inventory.lock().unwrap().checkpoint(&self.dir, files))
     }

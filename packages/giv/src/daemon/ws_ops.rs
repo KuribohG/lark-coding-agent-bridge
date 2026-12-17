@@ -456,7 +456,10 @@ fn publish_workspace(shared: &Shared, mut ws: Workspace, final_dir: PathBuf) -> 
     ws.upper_dir = ws.dir.join("upper");
     let durable = || -> io::Result<()> {
         if physical {
-            ws.sync_state()?;
+            // The unpublished workspace was fully synced before rename and
+            // has no writers. Only the moved directory and its two parents
+            // changed; do not rescan and resync unchanged contents here.
+            crate::transaction::sync_dir(&ws.dir)?;
             crate::transaction::sync_dir(ws.dir.parent().unwrap())?;
             crate::transaction::sync_dir(&shared.state.join(super::SCRATCH_ROOT))?;
         }
@@ -3158,15 +3161,41 @@ pub(crate) fn op_ws_stash_apply(shared: &Shared, req: &Value) -> io::Result<Valu
                 Some(StagedEntry::Delete | StagedEntry::Intent { .. }) => None,
                 None => lookup(&head_root, path)?,
             };
-            if current != base {
-                // Validate the whole patch before publication. A matching
-                // individual entry is not an already-applied index tree.
+            if current == base {
+                staged.insert(path.clone(), value.clone());
+                continue;
+            }
+            let patched = match (base, current, value) {
+                (Some((base_kind, base_oid)), Some((current_kind, current_oid)), StagedEntry::Set { oid, .. })
+                    if matches!(base_kind, EntryKind::File | EntryKind::Exec)
+                        && matches!(current_kind, EntryKind::File | EntryKind::Exec)
+                        && matches!(value.kind(), Some(EntryKind::File | EntryKind::Exec)) =>
+                {
+                    let saved_kind = value.kind().unwrap();
+                    let kind = if saved_kind == base_kind {
+                        current_kind
+                    } else {
+                        saved_kind
+                    };
+                    merge::apply_index_patch(
+                        &shared.store.blob(&base_oid)?,
+                        &shared.store.blob(oid)?,
+                        &shared.store.blob(&current_oid)?,
+                    )
+                    .map(|bytes| shared.store.write_blob(&bytes).map(|oid| (kind, oid)))
+                    .transpose()?
+                }
+                _ => None,
+            };
+            let Some(wanted) = patched else {
+                // Validate every hunk before publication. An individual
+                // matching entry is not an already-applied index tree.
                 return Ok(json!({
                     "applied": false, "popped": false, "stash": entry,
                     "index_conflicts": [path], "conflicts": [], "ms": ms(started),
                 }));
-            }
-            staged.insert(path.clone(), value.clone());
+            };
+            stage_choice(shared, &mut staged, path, lookup(&head_root, path)?, Some(wanted))?;
         }
     }
 

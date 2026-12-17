@@ -193,8 +193,8 @@ pub(super) fn handle_add(marker: &WorkspaceMarker, rel_prefix: &str, args: &[Str
         }
         Ok(_) => 0,
         Err(e) => {
-            eprintln!("error: {e}");
-            1
+            eprintln!("fatal: {e}");
+            128
         }
     }
 }
@@ -1142,7 +1142,14 @@ pub(super) fn handle_stash(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
                 }
                 Err(e) => {
                     eprintln!("error: {e}");
-                    1
+                    // Git's implicit push returns 1; explicit push/save returns 128.
+                    if matches!(args.first().map(String::as_str), Some("push" | "save"))
+                        && e.starts_with("cannot stash intent-to-add entries")
+                    {
+                        128
+                    } else {
+                        1
+                    }
                 }
             }
         }
