@@ -8,7 +8,7 @@ use super::{
 use crate::fs::Shared;
 use crate::merge;
 use crate::meta::{
-    now_unix, Change, ChangeEdit, ChangeRevision, ChangeStatus, RefUpdate, RevisionKind, SnapshotDelta, StashEntry,
+    now_unix, ChangeRevision, ChangeStatus, RefUpdate, RevisionEdit, RevisionKind, SnapshotDelta, StashEntry,
 };
 use crate::oid::Oid;
 use crate::setbase::{self, CherryPickState, Operation, OverlayOp, OverlayPlan, RebaseState, SyncMode, SyncOutcome};
@@ -1613,8 +1613,7 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
             .read()
             .unwrap()
             .as_deref()
-            .and_then(|cid| shared.meta.get_change(cid))
-            .filter(|c| c.status == ChangeStatus::Open)
+            .and_then(|cid| shared.meta.open_revision(cid))
     };
     let change_id = existing.as_ref().map(|ch| ch.id.clone()).unwrap_or_else(|| {
         crate::oid::make_id(
@@ -1657,28 +1656,17 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
     shared.store.sync_slab()?;
     let _ = shared.path_index.index_commit(&shared.store, &commit_oid);
 
-    let mut update = existing.map(ChangeEdit::existing).unwrap_or_else(|| {
-        ChangeEdit::new(Change {
-            id: change_id.clone(),
-            status: ChangeStatus::Open,
-            workspace: Some(name.to_string()),
-            parent_change_id: None,
-            landed_oid: None,
-            landed_rev: None,
-            revisions: Vec::new(),
-        })
-    });
-    let change = &mut update.change;
+    let mut update = existing.unwrap_or_else(|| RevisionEdit::new(change_id.clone(), name.to_string()));
     if let Some(pc) = opt_str(req, "parent_change") {
-        change.parent_change_id = Some(pc.to_owned());
+        update.parent_change_id = Some(pc.to_owned());
     }
     let rev_base_commit = if amend {
         head_commit.parents.first().copied().unwrap_or(base_commit)
     } else {
         base_commit
     };
-    let rev_no = change.revisions.len() as u32 + 1;
-    change.revisions.push(ChangeRevision {
+    let rev_no = update.next_number()?;
+    let revision = ChangeRevision {
         rev: rev_no,
         base_commit: rev_base_commit,
         commit_oid,
@@ -1688,7 +1676,7 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
         message: commit_obj.message.clone(),
         author,
         created_at: ts,
-    });
+    };
 
     let mut index = ws.staged.read().unwrap().clone();
     if clear_all_staged {
@@ -1732,6 +1720,7 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
             shared.meta.commit_snapshot_and_change(
                 pending_snap,
                 update,
+                revision,
                 target_ref.as_deref().map(|tr| (tr, base_commit)),
                 if amend {
                     RevisionKind::Amend

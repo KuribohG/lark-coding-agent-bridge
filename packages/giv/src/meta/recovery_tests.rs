@@ -35,6 +35,134 @@ fn draft(id: &str) -> Change {
     }
 }
 
+fn revision(n: u8) -> ChangeRevision {
+    ChangeRevision {
+        rev: u32::from(n),
+        base_commit: Oid([n - 1; 20]),
+        commit_oid: Oid([n; 20]),
+        tree_oid: Oid([n; 20]),
+        snapshot_id: None,
+        changed_paths: vec!["f".to_owned()],
+        message: format!("revision {n}"),
+        author: "writer".into(),
+        created_at: i64::from(n),
+    }
+}
+
+#[test]
+fn revisions_extend_full_records_across_refresh_and_checkpoint() {
+    let (repo, meta) = Repo::create();
+    let mut original = draft("a");
+    original.revisions.push(revision(1));
+    meta.upsert_change(ChangeEdit::new(original)).unwrap();
+    meta.upsert_change(ChangeEdit::new(draft("parent"))).unwrap();
+    let peer = MetaStore::open_readonly(&repo.0).unwrap();
+    let path = repo.log("events.jsonl");
+    let stale = meta.open_revision("a").unwrap();
+    let publish = |n| {
+        let mut edit = meta.open_revision("a").unwrap();
+        edit.parent_change_id = Some("parent".into());
+        meta.commit_snapshot_and_change(None, edit, revision(n), None, RevisionKind::Commit, None)
+            .unwrap();
+    };
+    for n in 2..=64 {
+        publish(n);
+    }
+    let log = fs::read_to_string(&path).unwrap();
+    assert_eq!(log.matches("\"revisions\"").count(), 2);
+    assert_eq!(log.matches("\"append_revision\"").count(), 63);
+    assert!(meta
+        .commit_snapshot_and_change(None, stale, revision(2), None, RevisionKind::Commit, None)
+        .is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), log);
+    assert_eq!(peer.refresh().unwrap(), 63);
+    assert_eq!(peer.get_change("a").unwrap().revisions.len(), 64);
+    meta.compact_meta(None, None, &Default::default()).unwrap();
+    assert!(!fs::read_to_string(&path).unwrap().contains("\"append_revision\""));
+    publish(65);
+    peer.refresh().unwrap();
+    let reopened = MetaStore::open_readonly(&repo.0).unwrap();
+    for reader in [&peer, &reopened, &meta] {
+        let change = reader.get_change("a").unwrap();
+        assert_eq!(change.parent_change_id.as_deref(), Some("parent"));
+        assert_eq!(change.revisions.len(), 65);
+        for (i, r) in change.revisions.iter().enumerate() {
+            assert_eq!(r.rev as usize, i + 1);
+            assert_eq!(r.commit_oid, Oid([(i + 1) as u8; 20]));
+        }
+    }
+}
+
+#[test]
+fn incomplete_or_invalid_revision_cannot_publish_a_partial_batch() {
+    let (repo, meta) = Repo::create();
+    let mut change = draft("a");
+    change.revisions.push(revision(1));
+    meta.upsert_change(ChangeEdit::new(change)).unwrap();
+    let base = Oid([1; 20]);
+    meta.create_ref(OLD, base, "writer", serde_json::json!({})).unwrap();
+    let peer = MetaStore::open_readonly(&repo.0).unwrap();
+    let path = repo.log("events.jsonl");
+    let prefix = fs::read_to_string(&path).unwrap();
+    let receipt = Receipt {
+        workspace: Some("a".into()),
+        id: unique_suffix(),
+        digest: base,
+    };
+    let snap = Snapshot {
+        id: "pending".into(),
+        base_commit: base,
+        base_tree: base,
+        tree_oid: None,
+        changes: vec![],
+        workspace: "a".into(),
+        label: None,
+        created_at: 2,
+    };
+    meta.commit_snapshot_and_change(
+        Some(snap),
+        meta.open_revision("a").unwrap(),
+        revision(2),
+        Some((OLD, base)),
+        RevisionKind::Commit,
+        Some(&receipt),
+    )
+    .unwrap();
+    drop(meta);
+    let complete = fs::read_to_string(&path).unwrap();
+    let batch = &complete[prefix.len()..];
+    let check_unpublished = || {
+        assert_eq!(peer.get_ref(OLD), Some(base));
+        assert_eq!(peer.get_change("a").unwrap().revisions.len(), 1);
+        assert!(peer.get_snapshot("pending").is_none());
+        assert_eq!(peer.receipt(&receipt.workspace), None);
+    };
+    fs::write(&path, complete.trim_end()).unwrap();
+    assert_eq!(peer.refresh().unwrap(), 0);
+    check_unpublished();
+    drop(MetaStore::open(&repo.0).unwrap());
+    assert_eq!(fs::read_to_string(&path).unwrap(), prefix);
+    for broken in [
+        batch.replace("\"id\":\"a\"", "\"id\":\"missing\""),
+        batch.replace("\"rev\":2", "\"rev\":3"),
+        batch.replace(&format!("\"previous\":\"{base}\""), "\"previous\":null"),
+    ] {
+        assert_ne!(broken, batch);
+        let damaged = format!("{prefix}{broken}");
+        fs::write(&path, &damaged).unwrap();
+        assert_eq!(peer.refresh().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        check_unpublished();
+        assert!(MetaStore::open(&repo.0).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), damaged);
+    }
+    fs::write(&path, complete).unwrap();
+    assert_eq!(peer.refresh().unwrap(), 3);
+    assert_eq!(peer.get_ref(OLD), Some(Oid([2; 20])));
+    assert_eq!(peer.get_change("a").unwrap().revisions.len(), 2);
+    assert!(peer.get_snapshot("pending").is_some());
+    assert_eq!(peer.receipt(&receipt.workspace), Some(receipt.clone()));
+}
+
 #[test]
 fn stale_land_and_commit_cannot_overwrite_a_concurrent_close() {
     let (repo, meta) = Repo::create();
@@ -54,7 +182,14 @@ fn stale_land_and_commit_cannot_overwrite_a_concurrent_close() {
     });
     assert!(meta.land(OLD, base, next, edits.into(), serde_json::json!({})).is_err());
     assert!(meta
-        .commit_snapshot_and_change(None, ChangeEdit::existing(b), None, RevisionKind::Commit, None)
+        .commit_snapshot_and_change(
+            None,
+            RevisionEdit::existing(&b),
+            revision(1),
+            None,
+            RevisionKind::Commit,
+            None
+        )
         .is_err());
     assert_eq!(meta.get_ref(OLD), Some(base));
     assert_eq!(meta.get_change("a").unwrap().status, ChangeStatus::Open);

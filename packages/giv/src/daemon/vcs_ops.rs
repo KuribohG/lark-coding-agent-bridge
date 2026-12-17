@@ -7,7 +7,7 @@ use super::{
 use crate::fs::Shared;
 use crate::git_bridge;
 use crate::merge;
-use crate::meta::{now_unix, Change, ChangeEdit, ChangeRevision, ChangeStatus, RevisionKind};
+use crate::meta::{now_unix, Change, ChangeEdit, ChangeRevision, ChangeStatus, RevisionEdit, RevisionKind};
 use crate::oid::Oid;
 use crate::setbase::{self, PendingBase, SyncMode};
 use crate::store::CommitObj;
@@ -275,12 +275,13 @@ fn publish_stack_revision(
     shared: &Shared,
     ws: Option<&crate::workspace::Workspace>,
     old: Oid,
-    update: ChangeEdit,
+    update: RevisionEdit,
+    revision: ChangeRevision,
 ) -> io::Result<bool> {
     if let Some(ws) = ws.filter(|ws| {
         !ws.gone.load(std::sync::atomic::Ordering::Acquire)
             && ws.view.read().unwrap().base == old
-            && ws.change_id.read().unwrap().as_deref() == Some(update.change.id.as_str())
+            && ws.change_id.read().unwrap().as_deref() == Some(update.id.as_str())
     }) {
         ws.check_recovery()?;
         if ws.staged.read().unwrap().is_empty()
@@ -288,7 +289,6 @@ fn publish_stack_revision(
             && ws.status(&shared.read_ctx(), false)?.is_empty()
         {
             let target = ws.target_ref.read().unwrap().clone();
-            let revision = update.change.latest().ok_or_else(|| bad("missing stack revision"))?;
             let intent = PendingBase {
                 base: revision.commit_oid,
                 root: revision.tree_oid,
@@ -308,6 +308,7 @@ fn publish_stack_revision(
                     shared.meta.commit_snapshot_and_change(
                         None,
                         update,
+                        revision,
                         target.as_deref().map(|branch| (branch, old)),
                         RevisionKind::StackSync,
                         Some(receipt),
@@ -319,7 +320,7 @@ fn publish_stack_revision(
     }
     shared
         .meta
-        .commit_snapshot_and_change(None, update, None, RevisionKind::StackSync, None)?;
+        .commit_snapshot_and_change(None, update, revision, None, RevisionKind::StackSync, None)?;
     Ok(false)
 }
 
@@ -418,9 +419,9 @@ pub(crate) fn op_stack_sync(shared: &Shared, req: &Value) -> io::Result<Value> {
                         };
                         let new_commit_oid = shared.store.write_commit(&new_c)?;
                         let _ = shared.path_index.index_commit(&shared.store, &new_commit_oid);
-                        let next_rev = ch.revisions.len() as u32 + 1;
-                        let mut update = ChangeEdit::existing(ch);
-                        update.change.revisions.push(ChangeRevision {
+                        let update = RevisionEdit::existing(&ch);
+                        let next_rev = update.next_number()?;
+                        let revision = ChangeRevision {
                             rev: next_rev,
                             base_commit: new_base,
                             commit_oid: new_commit_oid,
@@ -430,10 +431,10 @@ pub(crate) fn op_stack_sync(shared: &Shared, req: &Value) -> io::Result<Value> {
                             message: latest.message,
                             author: latest.author,
                             created_at: now_unix(),
-                        });
+                        };
                         shared.store.sync_slab()?;
                         let synced_ws =
-                            publish_stack_revision(shared, workspace.as_deref(), latest.commit_oid, update)?;
+                            publish_stack_revision(shared, workspace.as_deref(), latest.commit_oid, update, revision)?;
 
                         let mut entry = json!({
                             "id": cid,

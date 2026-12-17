@@ -229,6 +229,7 @@ pub(crate) struct ChangeEdit {
 }
 
 impl ChangeEdit {
+    #[cfg(test)]
     pub(crate) fn new(change: Change) -> Self {
         Self { expected: None, change }
     }
@@ -241,27 +242,80 @@ impl ChangeEdit {
     }
 
     fn checked(self, st: &State) -> io::Result<Change> {
-        let id = &self.change.id;
-        let current = st.changes.get(id);
-        if current.map(Change::version) != self.expected {
+        st.check_change(
+            &self.change.id,
+            self.expected.as_ref(),
+            self.change.parent_change_id.as_ref(),
+        )?;
+        Ok(self.change)
+    }
+}
+
+// Preparing a commit needs the current tip and mutable attributes only.
+// Never copy the full history into a pending workspace operation.
+pub(crate) struct RevisionEdit {
+    pub id: String,
+    pub parent_change_id: Option<String>,
+    workspace: Option<String>,
+    expected: Option<ChangeVersion>,
+}
+
+impl RevisionEdit {
+    pub fn new(id: String, workspace: String) -> Self {
+        Self {
+            id,
+            workspace: Some(workspace),
+            parent_change_id: None,
+            expected: None,
+        }
+    }
+
+    pub fn existing(change: &Change) -> Self {
+        Self {
+            id: change.id.clone(),
+            workspace: change.workspace.clone(),
+            parent_change_id: change.parent_change_id.clone(),
+            expected: Some(change.version()),
+        }
+    }
+
+    pub fn next_number(&self) -> io::Result<u32> {
+        next_revision(self.expected.as_ref().and_then(|v| v.tip))
+    }
+}
+
+fn next_revision(tip: Option<(u32, Oid)>) -> io::Result<u32> {
+    tip.map_or(0, |(n, _)| n)
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("revision number overflow"))
+}
+
+impl State {
+    fn check_change(&self, id: &str, expected: Option<&ChangeVersion>, parent: Option<&String>) -> io::Result<()> {
+        let current = self.changes.get(id);
+        if current.map(Change::version).as_ref() != expected {
             return Err(io::Error::other(format!("change {id} moved during publication, retry")));
         }
-        if let Some(parent) = &self.change.parent_change_id {
-            if current.and_then(|c| c.parent_change_id.as_ref()) != Some(parent) {
-                if !st.changes.contains_key(parent) {
+        self.check_parent(id, parent)
+    }
+
+    fn check_parent(&self, id: &str, parent: Option<&String>) -> io::Result<()> {
+        if let Some(parent) = parent {
+            if self.changes.get(id).and_then(|c| c.parent_change_id.as_ref()) != Some(parent) {
+                if !self.changes.contains_key(parent) {
                     return Err(io::Error::new(
                         io::ErrorKind::NotFound,
                         format!("parent change `{parent}` not found"),
                     ));
                 }
-                if st.has_change_ancestor(parent, id) {
+                if self.has_change_ancestor(parent, id) {
                     return Err(io::Error::other(format!(
                         "reparenting `{id}` onto `{parent}` would create a cycle"
                     )));
                 }
             }
         }
-        Ok(self.change)
+        Ok(())
     }
 }
 
@@ -484,6 +538,12 @@ enum MetaEvent {
     PutSnapshot { snapshot: Snapshot },
     SetSnapshotTree { id: String, tree_oid: Oid },
     UpsertChange { change: Change },
+    AppendRevision {
+        id: String,
+        previous: Option<Oid>,
+        parent_change_id: Option<String>,
+        revision: ChangeRevision,
+    },
     PushStash { stash: StashEntry },
     DropStash { id: String },
     RecordObs { obs: Observation },
@@ -1141,7 +1201,8 @@ impl MetaStore {
     pub fn commit_snapshot_and_change(
         &self,
         snap: Option<Snapshot>,
-        update: ChangeEdit,
+        update: RevisionEdit,
+        revision: ChangeRevision,
         target: Option<(&str, Oid)>,
         kind: RevisionKind,
         receipt: Option<&Receipt>,
@@ -1155,23 +1216,50 @@ impl MetaStore {
             events.push(MetaEvent::PutSnapshot { snapshot });
         }
         let mut st = self.state.write().unwrap();
-        let change = update.checked(&st)?;
-        if change.status != ChangeStatus::Open {
-            return Err(io::Error::other(format!("change {} is closed", change.id)));
+        if revision.rev != update.next_number()? {
+            return Err(io::Error::other("unexpected change revision number"));
         }
-        if let Some((name, base)) = target {
-            let oid = change
-                .latest()
-                .ok_or_else(|| io::Error::other("missing revision"))?
-                .commit_oid;
-            let actor = change.workspace.clone().unwrap_or_default();
-            let details = serde_json::json!({ "change_id": change.id, "workspace": actor });
-            events.push(MetaEvent::UpsertChange { change });
-            let update = RefUpdate::cas(name, base, kind.as_str(), details);
+        let RevisionEdit {
+            id,
+            workspace,
+            parent_change_id,
+            expected,
+        } = update;
+        st.check_change(&id, expected.as_ref(), parent_change_id.as_ref())?;
+        let oid = revision.commit_oid;
+        let reference = target.map(|(name, base)| {
+            let actor = workspace.clone().unwrap_or_default();
+            let details = serde_json::json!({ "change_id": id, "workspace": actor });
+            (RefUpdate::cas(name, base, kind.as_str(), details), actor)
+        });
+        let event = if let Some(version) = expected {
+            if version.status != ChangeStatus::Open {
+                return Err(io::Error::other(format!("change {id} is closed")));
+            }
+            MetaEvent::AppendRevision {
+                id,
+                previous: version.tip.map(|(_, oid)| oid),
+                parent_change_id,
+                revision,
+            }
+        } else {
+            MetaEvent::UpsertChange {
+                change: Change {
+                    id,
+                    status: ChangeStatus::Open,
+                    workspace,
+                    parent_change_id,
+                    landed_oid: None,
+                    landed_rev: None,
+                    revisions: vec![revision],
+                },
+            }
+        };
+        events.push(event);
+        if let Some((update, actor)) = reference {
             self.publish_ref_locked(&mut st, update, oid, &actor, events, receipt)?;
             Ok(())
         } else {
-            events.push(MetaEvent::UpsertChange { change });
             self.append_publication(&mut st, events, receipt)
         }
     }
@@ -1273,6 +1361,16 @@ impl MetaStore {
             .collect();
         self.append_events_batch_locked(&mut st, events)?;
         Ok(closed)
+    }
+
+    pub(crate) fn open_revision(&self, id: &str) -> Option<RevisionEdit> {
+        self.state
+            .read()
+            .unwrap()
+            .changes
+            .get(id)
+            .filter(|change| change.status == ChangeStatus::Open)
+            .map(RevisionEdit::existing)
     }
 
     pub fn get_change(&self, id: &str) -> Option<Change> {
@@ -2036,6 +2134,18 @@ fn apply_event(st: &mut State, ev: MetaEvent) {
         MetaEvent::UpsertChange { change } => {
             st.changes.insert(change.id.clone(), change);
         }
+        MetaEvent::AppendRevision {
+            id,
+            parent_change_id,
+            revision,
+            ..
+        } => {
+            // The writer checks the version under the publication lock. Replay
+            // validates the entire batch before applying any of its members.
+            let change = st.changes.get_mut(&id).expect("validated revision base");
+            change.parent_change_id = parent_change_id;
+            change.revisions.push(revision);
+        }
         MetaEvent::PushStash { stash } => {
             st.stashes.retain(|s| s.id != stash.id);
             st.stashes.push(stash);
@@ -2070,14 +2180,10 @@ mod tests {
         meta.create_ref(tr, a, "test", serde_json::json!({})).unwrap();
         assert!(meta.create_ref(tr, b, "test", serde_json::json!({})).is_err());
         let publish = |base, new, id: &str| {
-            let change = Change {
-                id: id.to_owned(),
-                status: ChangeStatus::Open,
-                workspace: Some("writer".into()),
-                parent_change_id: None,
-                landed_oid: None,
-                landed_rev: None,
-                revisions: vec![ChangeRevision {
+            meta.commit_snapshot_and_change(
+                None,
+                RevisionEdit::new(id.to_owned(), "writer".into()),
+                ChangeRevision {
                     rev: 1,
                     base_commit: base,
                     commit_oid: new,
@@ -2087,11 +2193,7 @@ mod tests {
                     message: "test".into(),
                     author: "tester".into(),
                     created_at: now_unix(),
-                }],
-            };
-            meta.commit_snapshot_and_change(
-                None,
-                ChangeEdit::new(change),
+                },
                 Some((tr, base)),
                 RevisionKind::Commit,
                 None,

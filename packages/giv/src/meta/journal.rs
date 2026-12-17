@@ -142,6 +142,48 @@ struct EventLine<T> {
     event: T,
 }
 
+// A commit batch may append one revision alongside a snapshot and a ref.
+// Check its base before exposing any part of the batch to a refreshing peer.
+fn validate_revision(st: &State, batch: &[EventLine<MetaEvent>]) -> io::Result<()> {
+    for line in batch {
+        let MetaEvent::AppendRevision {
+            id,
+            previous,
+            parent_change_id,
+            revision,
+        } = &line.event
+        else {
+            continue;
+        };
+        if batch
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.event,
+                    MetaEvent::UpsertChange { .. } | MetaEvent::AppendRevision { .. }
+                )
+            })
+            .count()
+            != 1
+        {
+            return Err(io::Error::other("multiple change edits in revision batch"));
+        }
+        let change = st
+            .changes
+            .get(id)
+            .ok_or_else(|| io::Error::other(format!("missing change {id}")))?;
+        let tip = change.latest().map(|r| (r.rev, r.commit_oid));
+        if change.status != super::ChangeStatus::Open
+            || tip.map(|(_, oid)| oid) != *previous
+            || super::next_revision(tip)? != revision.rev
+        {
+            return Err(io::Error::other(format!("invalid revision base for change {id}")));
+        }
+        st.check_parent(id, parent_change_id.as_ref())?;
+    }
+    Ok(())
+}
+
 pub(super) fn checkpoint_line(event: &MetaEvent, receipts: Vec<Receipt>) -> io::Result<String> {
     serde_json::to_string(&EventLine {
         batch: None,
@@ -218,6 +260,7 @@ impl Log {
                         total = count;
                         pending.push(event);
                         if pending.len() == total {
+                            validate_revision(dest, &pending).map_err(|e| invalid(&e.to_string()))?;
                             loaded += total;
                             for event in pending.drain(..) {
                                 for receipt in event.receipts {
