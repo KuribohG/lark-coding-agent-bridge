@@ -2,7 +2,7 @@ import { memberName } from './board';
 import { taskById } from './kernel-state';
 import { emit } from './kernel-store';
 import { TURN_MAIL_BATCH, TURN_MAIL_PER_TURN, TURN_MAIL_TEXT } from './limits';
-import { memberSwarm, readsPosts } from './swarm';
+import { memberInbox, memberSwarm } from './swarm';
 import type { BoardPost, Immutable, MailboxMessage, WorkflowView } from './types';
 
 /**
@@ -51,7 +51,7 @@ export function turnMail(state: WorkflowView, waits: (taskId: string) => boolean
   const turns = new Map<string, { taskId: string; room: number; mail: Array<{ id: string; post: Post }> }>();
   for (const agent of state.agents ?? []) {
     const taskId = agent.activeTurnId;
-    if (!taskId || waits(taskId) || taskById(state, taskId)?.status !== 'running' || !memberSwarm(state, agent.key) || !readsPosts(state, agent.key)) continue;
+    if (!taskId || waits(taskId) || taskById(state, taskId)?.status !== 'running' || !memberSwarm(state, agent.key) || !memberInbox(state, agent.key)) continue;
     turns.set(agent.agentId, { taskId, room: TURN_MAIL_PER_TURN, mail: [] });
   }
   if (!turns.size) return [];

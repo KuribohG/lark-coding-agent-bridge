@@ -3,7 +3,7 @@ import { mailboxOperation, sendMessage, taskAgent } from '../durable-agents';
 import { emit } from '../kernel-store';
 import { mailboxOperationByKey, pushEvent, requiredText, requireState } from '../kernel-state';
 import { boundedInteger, scriptText } from '../script-contract';
-import { readsPosts, tellTarget } from '../swarm';
+import { memberInbox, tellTarget } from '../swarm';
 import type { DirectMessage, TaskView, WorkflowView } from '../types';
 import { CONTROL_ARGS } from './control-args';
 import type { WorkflowToolPlugin } from './types';
@@ -31,15 +31,13 @@ function record(state: WorkflowView, message: DirectMessage): void {
   emit(state, { type: 'direct_message_recorded', taskId: message.taskId, message });
 }
 
-/**
- * Leaves in the member's messages what could not enter its turn: the member reads it at its next turn, and a swarm
- * member is woken for it. False when no turn will come to read it. `from` is the lead that speaks; the main agent
- * otherwise.
- */
-function leave(state: WorkflowView, from: string | undefined, member: string, text: string, now: number): boolean {
-  if (!readsPosts(state, member, from === undefined)) return false;
+/** Save what could not enter the current turn, even if the next one needs a higher maxTurns. */
+function leave(state: WorkflowView, from: string | undefined, member: string, text: string, now: number) {
+  const inbox = memberInbox(state, member, from === undefined);
+  if (!inbox) return undefined;
   sendMessage(state, member, text, now, from);
-  return true;
+  return { status: 'left', ...(!inbox.hasWakeups ? { hint: 'Message saved. To wake the member, raise maxTurns with staff_swarm.' }
+    : from === undefined ? { hint: 'No turn of the member could take the message, so it waits in its messages: the member reads it at its next turn, and a swarm member is woken for it.' } : {}) };
 }
 
 /**
@@ -54,7 +52,7 @@ export const directTools: WorkflowToolPlugin = {
     + 'reply_main({text}) hands the main agent an answer of at most 4000 characters and wakes it. Each message can be answered once, so use it only when you were asked something or the main agent has to decide; it is refused when no message awaits an answer. '
     + 'A lead may put a message into your turn in the same way (it begins with "[Message from lead "): adjust to it and go on.',
   leadInstructions: 'tell_worker({operationId,target,text}) puts up to 4000 characters into the running turn of a member that works under you at once (status accepted). '
-    + 'A member that is not in a turn, or cannot take a message in the middle of one, finds them in its messages at its next turn, for which it is woken (status left). It brings no answer: ask when you need one.',
+    + 'Otherwise the message waits for its next turn (status left). Check the hint if the member has reached maxTurns. It brings no answer: ask when you need one.',
   tools: [
     {
       name: 'tell_worker',
@@ -68,8 +66,10 @@ export const directTools: WorkflowToolPlugin = {
           const where = { taskId: task.taskId, worker: label(state, task) };
           const member = taskAgent(state, task)?.key;
           // A one-off worker has no next turn to read a message in.
-          const left = () => member !== undefined && change(current => leave(current, undefined, member, text, ctx.now()))
-            ? { status: 'left', ...where, hint: 'No turn of the member could take the message, so it waits in its messages: the member reads it at its next turn, and a swarm member is woken for it.' } : undefined;
+          const left = () => {
+            const saved = member !== undefined && change(current => leave(current, undefined, member, text, ctx.now()));
+            return saved ? { ...saved, ...where } : undefined;
+          };
           if (state.status !== 'active' || !RUNNING.includes(task.status)) {
             return left() ?? { status: 'inactive', ...where, taskStatus: task.status,
               hint: 'No turn of this worker is running, and none will come to read a message: a one-off worker cannot be reached, a stopped member is revived with staff_swarm.' };
@@ -121,7 +121,8 @@ export const directTools: WorkflowToolPlugin = {
               record(state, { id, taskId: start.taskId!, from: 'lead', by: start.lead, text, createdAt: ctx.now(), delivery });
               return { status: delivery, messageId: id, member: start.member };
             }
-            return leave(state, start.agentId, start.member, text, ctx.now()) ? { status: 'left', member: start.member }
+            const saved = leave(state, start.agentId, start.member, text, ctx.now());
+            return saved ? { ...saved, member: start.member }
               : { status: 'inactive', member: start.member, hint: 'No turn of the member will come to read it: it has stopped or has not started. The swarm lead revives or replaces a stopped member with staff_swarm.' };
           }));
         },

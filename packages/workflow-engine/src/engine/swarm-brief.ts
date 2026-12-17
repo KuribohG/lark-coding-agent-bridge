@@ -1,5 +1,6 @@
 import { BOARD_ANNOUNCE_TOPIC, BOARD_NOTICED_TOPIC } from './limits';
-import { answersFor, coordinates, leadsAbove, quoted, superior, type ItemView, type MemberView, type SwarmView } from './swarm';
+import { answersFor, leadsAbove, quoted, superior, type ItemView, type MemberView, type SwarmView } from './swarm';
+import { coordinates } from './swarm-member';
 import type { Situation } from './todos';
 import type { Immutable, WorkflowTodo, WorkflowView } from './types';
 

@@ -6,7 +6,8 @@ import type { DomainEvent } from './events';
 import { callCount, readArtifact, taskById } from './kernel-state';
 import { emit, readText } from './kernel-store';
 import { openingPrompt, turnBrief, type BriefFacts } from './swarm-brief';
-import { answersFor, chainAbove, coordinates, leadsAbove, MEMBER_BUSY, plannedBy, plansQueue, queueLead, quoted, takesTurns, turnCount, type ItemView, type MemberView, type SwarmView } from './swarm';
+import { answersFor, chainAbove, leadsAbove, MEMBER_BUSY, memberBusy, plannedBy, plansQueue, queueLead, quoted, takesTurns, turnCount, type ItemView, type MemberView, type SwarmView } from './swarm';
+import { canResume, coordinates, hasWakeups } from './swarm-member';
 import { clearTodos, deferredOf, holderOf, IDLE_DEFER_MINUTES, openTodos, reconcileTodos, type Situation, todosOf, todoView, toldSince } from './todos';
 import { answersShown } from './turn-mail';
 import { availableWork, deadDependency, itemsByKey, keptFor, queueStanding, submittedWork, unfinishedWork, waitsOn, workFlow, workItem } from './work-queue';
@@ -71,12 +72,11 @@ interface Survey {
 }
 
 function survey(state: WorkflowView, swarm: SwarmView, now: number, waiting: ReadonlySet<string> = new Set()): Survey {
-  const busy = (member: MemberView) => { const task = taskById(state, member.taskId); return Boolean(task && BUSY.has(task.status)); };
+  const busy = (member: MemberView) => memberBusy(state, member);
   // Looked up for every member on every pass, so indexed once rather than searched.
   const agents = new Map((state.agents ?? []).map(agent => [agent.key, agent]));
   const unread = (member: MemberView) => { const agent = agents.get(member.name); return Boolean(agent && availableMessages(state, agent.agentId).length); };
-  // A lead plans for as long as the swarm runs, so maxTurns bounds the other members only.
-  const turnsLeft = (member: MemberView) => coordinates(swarm, member) || member.turns < swarm.maxTurns;
+  const turnsLeft = (member: MemberView) => hasWakeups(swarm, member);
   // Work a queue member could claim now, less the turns already running that have not claimed yet.
   const queues = [...new Set(swarm.members.flatMap(member => member.queue && !member.stopped ? [member.queue] : []))];
   const claiming = new Set(queues.length ? (state.workQueue?.claims ?? []).flatMap(claim => claim.status === 'active' && !claim.landing ? [claim.taskId] : []) : []);
@@ -314,12 +314,12 @@ function stopped({ swarm }: Survey): Array<Situation & { swarm: string }> {
 }
 
 /** A queue that has work to claim and no member left that could be woken for it. Without a lead the swarm ends instead (see `schedule`). */
-function unstaffed(state: WorkflowView, { swarm, busy, turnsLeft }: Survey): Array<Situation & { swarm: string }> {
+function unstaffed(state: WorkflowView, { swarm, busy }: Survey): Array<Situation & { swarm: string }> {
   const lead = swarm.members.find(member => member.name === swarm.lead && !member.stopped);
   if (swarm.finish || !lead) return [];
   const names = [...new Set(swarm.members.flatMap(member => member.queue ? [member.queue] : []))];
   return names.flatMap(name => {
-    if (swarm.members.some(member => member.queue === name && !member.stopped && (busy(member) || turnsLeft(member)))) return [];
+    if (swarm.members.some(member => member.queue === name && !member.stopped && (busy(member) || canResume(swarm, member)))) return [];
     const open = availableWork(state, name).length;
     if (!open) return [];
     return [{ swarm: swarm.id, subject: `unstaffed:${swarm.id}:${name}`, kind: 'unstaffed' as const, chain: [lead.name, 'main'],
@@ -538,20 +538,22 @@ function schedule(state: WorkflowView, found: Survey, holds: ReadonlyMap<string,
         if (!openGates(state, queues)) end('failed', 'Swarm went idle with failed or unclaimable work items; inspect /workflow work, retry them, then explicitly replay');
       } else {
         const active = swarm.members.filter(member => !member.stopped || member.stopped === 'failed');
-        end(active.some(member => member.stopped === 'failed') ? 'failed' : active.some(member => member.turns >= swarm.maxTurns && unread(member)) ? 'max_turns' : 'quiet');
+        end(active.some(member => member.stopped === 'failed') ? 'failed' : active.some(member => !turnsLeft(member) && unread(member)) ? 'max_turns' : 'quiet');
       }
       return changed;
     }
     /** How the queues a lead answers for stand: what can be claimed against the members with nothing to do. */
     const standing = (member: MemberView) => !coordinates(swarm, member) ? undefined : queues.filter(name => plansQueue(swarm, member, name)).map(name => {
       const consumers = swarm.members.filter(other => other.queue === name && !other.stopped);
+      const idle = consumers.filter(other => !busy(other));
+      const capped = idle.filter(other => !canResume(swarm, other)).length;
       const own = queueLead(swarm, name) === member ? undefined : queueLead(swarm, name);
       const { slots, kept } = work.get(name)!;
       const held = [...kept.values()].reduce((total, items) => total + items.length, 0);
       const { heldReady, stuck, gates } = queueStanding(state, name);
       return `"${name}" ${Math.max(0, slots) + held} claimable${held ? ` (${held} kept for ${held > 1 ? 'their assignees' : 'its assignee'})` : ''}, `
         + (heldReady ? `${heldReady} set aside with nothing else in the way, ` : '') + (stuck ? `${stuck} waiting on a cancelled or failed item, ` : '') + (gates ? `${gates} gates open, ` : '')
-        + `${consumers.filter(other => !busy(other)).length} of ${consumers.length} members idle, `
+        + `${idle.length} of ${consumers.length} members idle, ` + (capped ? `${capped} at maxTurns, ` : '')
         + (consumers.some(other => waiting.has(other.name)) ? `${consumers.filter(other => waiting.has(other.name)).length} of them until the files of their worktree are written, ` : '')
         + `${workFlow(state, name, now)?.completed.at(-1) ?? 0} items completed in the last hour` + (own ? ` (lead ${own.name})` : '');
     }).join('; ') || undefined;

@@ -1,3 +1,4 @@
+import { hasWakeups, inRunningSwarm } from './swarm-member';
 import type { WorkflowView } from './types';
 
 type Routing = Pick<WorkflowView, 'workQueue' | 'swarms'>;
@@ -28,8 +29,7 @@ export function memberQueue(state: Pick<WorkflowView, 'swarms'>, name?: string):
 export function consumes(state: Pick<WorkflowView, 'swarms' | 'script'>, name: string, queue: string): boolean {
   for (const swarm of state.swarms ?? []) {
     const member = swarm.members.find(item => item.name === name);
-    if (member) return swarm.status === 'running' && swarm.runId === state.script?.runId && !swarm.finish && !member.stopped && member.queue === queue
-      && (swarm.lead === name || member.turns < swarm.maxTurns);
+    if (member) return member.queue === queue && inRunningSwarm(swarm, member, state.script?.runId) && hasWakeups(swarm, member);
   }
   return false;
 }

@@ -82,7 +82,7 @@ describe('the main agent talking to a running worker', () => {
 
 describe('a lead talking to the members it leads', () => {
   /** A swarm whose members stay in their turns until the test ends them, and record what is put into them. */
-  async function swarm(cannotReceive: string[] = []) {
+  async function swarm(cannotReceive: string[] = [], maxTurns = 4) {
     const root: WorkflowRoot = { scopeId: 'chat', profile: 'embedded', agentKind: 'custom-agent', cwdRealpath: '/repo', policyFingerprint: 'policy', catalogBinding: 'main', modelSettings: {} };
     const turns: Array<{ name: string; spec: WorkerRunSpec; received: string[]; finish(): void }> = [];
     const runtime = new WorkflowRuntime({ path: ':memory:', resolveRoot: async () => root, wakeMain: async () => {},
@@ -108,7 +108,7 @@ describe('a lead talking to the members it leads', () => {
       'await enqueueWork({key:"q1", title:"Q1", input:1, queue:"q"});',
       'await enqueueWork({key:"p1", title:"P1", input:1, queue:"p"});',
       'await enqueueWork({key:"r1", title:"R1", input:1, queue:"r"});',
-      'return await swarm("Build", {key:"tree", lead:{name:"lead"}, maxTurns:4, members:[{name:"ql", leads:"q"},{name:"w1", queue:"q"},{name:"o1", queue:"p"},{name:"idle", queue:"r"}]});',
+      `return await swarm("Build", {key:"tree", lead:{name:"lead"}, maxTurns:${maxTurns}, members:[{name:"ql", leads:"q"},{name:"w1", queue:"q"},{name:"o1", queue:"p"},{name:"idle", queue:"r"}]});`,
     ].join('\n') }, main.env);
     /** The turns of a member, the latest last. */
     const of = (name: string) => turns.filter(turn => turn.name === name);
@@ -155,6 +155,19 @@ describe('a lead talking to the members it leads', () => {
     expect(await h.main('worker_messages')).toMatchObject({ total: 2, messages: [
       { from: 'lead', by: 'lead', worker: 'w1', delivery: 'accepted', text: expect.stringContaining('src/v2') }, { from: 'lead', by: 'ql', worker: 'w1' }] });
     await expect(h.as('w1', 'reply_main', { text: 'understood' })).rejects.toThrow('none is waiting');
+    h.cleanupTurns();
+  });
+
+  it('warns a lead when its message cannot enter the last turn and needs another wake-up', async () => {
+    const h = await swarm(['idle'], 1);
+    await h.end('idle');
+    await h.as('lead', 'tell_worker', { target: 'idle', text: 'Review the change' });
+    await vi.waitFor(async () => { await h.runtime.tick(); expect(h.of('idle')).toHaveLength(2); });
+    const input = { operationId: 'more', target: 'idle', text: 'Also review the tests' };
+    const saved = await h.as('lead', 'tell_worker', input);
+    expect(saved).toMatchObject({ status: 'left', member: 'idle', hint: expect.stringContaining('maxTurns') });
+    expect(await h.as('lead', 'tell_worker', input)).toEqual(saved);
+    expect(h.state().mailbox!.messages.filter(message => message.text === input.text)).toHaveLength(1);
     h.cleanupTurns();
   });
 

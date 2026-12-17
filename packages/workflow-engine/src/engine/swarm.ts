@@ -3,12 +3,13 @@ import { postToBoard, readBoard } from './board';
 import { workflowDigest } from './digest';
 import { memberCursor } from './durable-agents';
 import { evolve } from './evolve';
-import { boardTotal, callCount, readArtifact, requireState, taskById } from './kernel-state';
+import { boardTotal, BUSY as TASK_BUSY, callCount, readArtifact, requireState, taskById } from './kernel-state';
 import { emit } from './kernel-store';
 import type { KernelContext } from './kernel-context';
 import { BOARD_ANNOUNCE_TOPIC, MAX_CONCURRENT_WORKERS, SWARM_DECLARED_MEMBERS, SWARM_MAX_LIVE_MEMBERS, SWARM_MAX_MEMBERS, SWARM_MAX_TURNS, WAKE_MAX_MINUTES } from './limits';
 import { inheritedWorkerExecution, workerSelection } from './execution';
 import { boundedInteger, parseScriptAgentCall, scriptText } from './script-contract';
+import { canResume, coordinates, hasWakeups, inRunningSwarm } from './swarm-member';
 import { openQueue, queueStanding, unfinishedWork, workFlow, workStatus, type WorkAuthority } from './work-queue';
 import { MEMBER_NAME, queueControl, queueName } from './work-routing';
 import type { Immutable, SwarmMember, WorkerExecution, WorkerExecutionPolicy, WorkerExecutionSelection, WorkflowData, WorkflowSwarm, WorkflowTask, WorkflowView, WorkflowWorkItem } from './types';
@@ -30,13 +31,6 @@ const RESERVED = ['all', 'main', 'script', 'system'];
 export type SwarmView = Immutable<WorkflowSwarm>;
 export type MemberView = Immutable<SwarmMember>;
 export type ItemView = Immutable<WorkflowWorkItem>;
-
-/**
- * A member that plans and judges instead of taking the work: the swarm's lead, and a member that leads queues under
- * it. Such a member runs for as long as the swarm does, so `maxTurns` does not bound it and its turns are not what
- * tells an idle swarm from a working one.
- */
-export const coordinates = (swarm: SwarmView, member: MemberView) => member.name === swarm.lead || Boolean(member.leads?.length);
 
 /** Whether the member plans work for others: it is the lead of its swarm or leads queues in it. This does not change while the member lives. */
 export function plansWork(state: WorkflowView, name: string | undefined): boolean {
@@ -180,15 +174,51 @@ export function plansQueue(swarm: SwarmView, member: MemberView, queue: string):
   return Boolean(own && member.leads?.length && chainAbove(swarm, own).includes(member));
 }
 
+export function memberBusy(state: WorkflowView, member: MemberView): boolean {
+  const task = taskById(state, member.taskId);
+  return Boolean(task && BUSY.has(task.status));
+}
+
+interface Availability {
+  status: 'busy' | 'idle' | 'max_turns';
+  hasInbox: boolean;
+  hasWakeups: boolean;
+}
+
 /**
- * Whether a member can still take a turn, so that something can wait on it: it belongs to a running swarm of this run
- * that is not finishing and has not stopped. A member the script runs itself has a turn whenever the script gives it one.
+ * The last turn can still take input. A retry reuses that turn, but mail left for a fresh turn needs a wake-up.
+ * The main agent can also leave mail for a paused or interrupted run.
  */
-export function takesTurns(state: WorkflowView, name: string): boolean {
-  if (state.status !== 'active' || state.script?.status !== 'running') return false;
+function availability(state: WorkflowView, name: string, later: boolean): Availability | undefined {
+  const script = state.script;
+  if (!script) return undefined;
+  const live = later ? ['active', 'paused', 'interrupted'].includes(state.status) && script.status !== 'result_ready'
+    : state.status === 'active' && script.status === 'running';
+  if (!live) return undefined;
+  const agent = state.agents?.find(item => item.key === name);
   const swarm = ownerOf(state, name);
-  if (!swarm) return Boolean(state.agents?.some(agent => agent.key === name));
-  return swarm.status === 'running' && swarm.runId === state.script.runId && !swarm.finish && !swarm.members.find(item => item.name === name)!.stopped;
+  if (!swarm) {
+    // The script itself decides when its persistent agents take another turn.
+    if (!agent) return undefined;
+    const task = taskById(state, agent.activeTurnId);
+    return { status: task && TASK_BUSY.has(task.status) ? 'busy' : 'idle', hasWakeups: true, hasInbox: true };
+  }
+  const member = swarm.members.find(item => item.name === name)!;
+  if (!inRunningSwarm(swarm, member, script.runId)) return undefined;
+  return { status: memberBusy(state, member) ? 'busy' : canResume(swarm, member) ? 'idle' : 'max_turns',
+    hasWakeups: hasWakeups(swarm, member), hasInbox: Boolean(agent) };
+}
+
+/** A to-do may wait on a member before its first turn, but not after its last. */
+export function takesTurns(state: WorkflowView, name: string): boolean {
+  const member = availability(state, name, false);
+  return member !== undefined && member.status !== 'max_turns';
+}
+
+/** Only members that have started have an inbox. Mail can wait there for an increase of maxTurns. */
+export function memberInbox(state: WorkflowView, name: string, later = false) {
+  const member = availability(state, name, later);
+  return member?.hasInbox ? member : undefined;
 }
 
 function nameTaken(state: WorkflowView, name: string): boolean {
@@ -500,7 +530,7 @@ export function staffSwarm(state: WorkflowView, plan: Staffing, lead: string | u
       // The process of that turn may still be writing to the member's worktree.
       if (turn?.status === 'unknown') throw new Error(`Whether the last turn of member ${name} has ended is not known; its session is replaced once that is settled`);
       if (turn?.status === 'waiting_input') throw new Error(`Member ${name} waits for the answer to a question it asked; answer it, or cancel the turn, before its session is replaced`);
-      if (!coordinates(swarm, member) && member.turns >= swarm.maxTurns) throw new Error(`Member ${name} has no wake-ups left (maxTurns is ${swarm.maxTurns}), so a new session would never start; raise maxTurns in the same call`);
+      if (!hasWakeups(swarm, member)) throw new Error(`Member ${name} has no wake-ups left (maxTurns is ${swarm.maxTurns}), so a new session would never start; raise maxTurns in the same call`);
       // The turn it leaves unfinished is not part of what the member did: its history ends with the turn before it,
       // which is also where a replay, which carries only finished turns, would have it end.
       const cursor = preview ? undefined : memberCursor(state, agent, agent.activeTurnId);
@@ -626,7 +656,7 @@ export function sessionRenewal(state: WorkflowView, taskId: string): ((failed: s
   const agent = member && state.agents?.find(item => item.key === member.name);
   if (!swarm || !member || !agent || swarm.finish || member.stopped || member.cleaned || (member.renewed ?? 0) >= SESSION_RENEWALS) return undefined;
   // The first turn of the new session is a wake-up; a member that has none left would never start it.
-  if (!coordinates(swarm, member) && member.turns >= swarm.maxTurns) return undefined;
+  if (!hasWakeups(swarm, member)) return undefined;
   return failed => {
     // As in staff_swarm's replace: the member's history ends with the turn before the one it leaves unfinished.
     const cursor = memberCursor(state, agent, agent.activeTurnId);
@@ -649,7 +679,7 @@ export function setMemberTimer(state: WorkflowView, caller: string, input: Recor
     if (member.wakeAt !== undefined) emit(state, { type: 'swarm_member_timer_set', swarmId: swarm.id, member: caller });
     return { wakeAt: null };
   }
-  if (!coordinates(swarm, member) && member.turns >= swarm.maxTurns) throw new Error('You have no wake-ups left; say what remains in the result of your item, or in a note');
+  if (!hasWakeups(swarm, member)) throw new Error('You have no wake-ups left; say what remains in the result of your item, or in a note');
   const note = input.note === undefined ? undefined : scriptText(input.note, 'note', 500).trim() || undefined;
   const at = now + minutes * 60_000;
   emit(state, { type: 'swarm_member_timer_set', swarmId: swarm.id, member: caller, at, ...(note ? { note } : {}) });
@@ -697,20 +727,6 @@ export function tellTarget(state: WorkflowView, caller: string, target: unknown)
   return { member: name, standing };
 }
 
-/**
- * Whether words left for the member will be read: it has had a turn, so it has an inbox, and another turn can still
- * come. A swarm member that has stopped, or whose swarm is over or finishing, is not woken again. `later` also counts
- * the turns that a paused or interrupted workflow will run once it goes on.
- */
-export function readsPosts(state: WorkflowView, name: string, later = false): boolean {
-  // The main agent also speaks to a workflow that is paused or interrupted: the words wait for the run to go on.
-  const live = later ? ['active', 'paused', 'interrupted'].includes(state.status) && state.script !== undefined && state.script.status !== 'result_ready'
-    : state.status === 'active' && state.script?.status === 'running';
-  if (!live || !state.agents?.some(agent => agent.key === name)) return false;
-  const swarm = ownerOf(state, name);
-  return !swarm || swarm.status === 'running' && swarm.runId === state.script!.runId && !swarm.finish && !swarm.members.find(item => item.name === name)!.stopped;
-}
-
 export function finishSwarm(state: WorkflowView, caller: string, input: Record<string, unknown>): unknown {
   const swarm = leadSwarm(state, caller);
   emit(state, { type: 'swarm_finish_requested', swarmId: swarm.id, result: scriptText(input.result, 'swarm result', 16_000) });
@@ -718,14 +734,14 @@ export function finishSwarm(state: WorkflowView, caller: string, input: Record<s
 }
 
 function memberSummary(state: WorkflowView, swarm: SwarmView, member: MemberView) {
-  const task = taskById(state, member.taskId);
-  const status = member.stopped ?? (task && BUSY.has(task.status) ? 'running' : swarm.status === 'running' ? 'waiting' : !coordinates(swarm, member) && member.turns >= swarm.maxTurns ? 'max_turns' : 'idle');
+  const status = member.stopped ?? (memberBusy(state, member) ? 'running' : swarm.status === 'running' ? 'waiting' : !hasWakeups(swarm, member) ? 'max_turns' : 'idle');
   const usual = likeMember(swarm, undefined).execution;
   const model = member.execution.modelSettings.model;
   return { name: member.name, ...(member.name === swarm.lead ? { lead: true } : {}), ...(member.leads?.length ? { leads: member.leads } : {}), ...(member.queue ? { queue: member.queue } : {}), ...(member.added ? { added: true } : {}), ...(member.sessions ? { sessions: member.sessions } : {}), ...(member.cleaned ? { cleaned: true } : {}),
     // Only the members bound unlike the rest carry their binding, which keeps a large swarm's summary short.
     ...(member.execution.agentKind !== usual.agentKind ? { harness: member.execution.agentKind } : {}),
     ...(model && (model !== usual.modelSettings.model || member.execution.agentKind !== usual.agentKind) ? { model } : {}), turns: member.turns, status,
+    ...(status === 'waiting' && !canResume(swarm, member) ? { wakeBlocked: 'max_turns' } : {}),
     ...(member.itemsDone ? { itemsDone: member.itemsDone } : {}), ...(member.itemsFailed ? { itemsFailed: member.itemsFailed } : {}),
     ...(member.wakeAt !== undefined ? { wakeAt: member.wakeAt } : {}), ...(member.detail ? { error: member.detail } : {}) };
 }
@@ -743,13 +759,13 @@ function queueSummary(state: WorkflowView, swarm: SwarmView, now?: number): Reco
     const items = (state.workQueue?.items ?? []).filter(item => (item.queue ?? 'default') === name);
     const { claimable, blocked, onHold, heldReady, stuck, gates } = queueStanding(state, name);
     const members = swarm.members.filter(member => member.queue === name && !member.stopped);
-    const running = members.filter(member => { const task = taskById(state, member.taskId); return Boolean(task && BUSY.has(task.status)); }).length;
+    const idle = members.filter(member => !memberBusy(state, member));
     const own = queueLead(swarm, name);
     const flow = now === undefined ? undefined : workFlow(state, name, now);
     const dry = swarm.dry?.[name];
     const minutes = (ms: number) => Math.round(ms / 6000) / 10;
     return [name, { ...(own ? { lead: own.name } : {}), claimable, blocked, ...(onHold ? { onHold } : {}), ...(heldReady ? { heldReady } : {}), ...(stuck ? { stuck } : {}), ...(gates ? { gates } : {}), claimed: items.filter(item => item.status === 'claimed').length,
-      members: members.length, running, idle: members.length - running,
+      members: members.length, running: members.length - idle.length, idle: idle.length, idleWithBudget: idle.filter(member => hasWakeups(swarm, member)).length,
       ...(flow ? { flow } : {}), ...(dry ? { dry: { spells: dry.spells, minutes: minutes(dry.ms), longestMinutes: minutes(dry.longest) } } : {}) }];
   }));
 }

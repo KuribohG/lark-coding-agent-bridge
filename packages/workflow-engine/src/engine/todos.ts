@@ -28,6 +28,8 @@ export interface Situation {
   kind: TodoKind;
   /** Who answers for it, nearest first: names of members, then `main`. */
   chain: string[];
+  /** Keep the current holder until replay restores the members that can answer for this situation. */
+  awaitingReplay?: boolean;
   /** Since when it has held, where the state says so; otherwise it is counted from the pass that first saw it. */
   since?: number;
   /** When the newest thing it covers came under it: whoever holds the to-do is told again when that is later than it was told. */
@@ -136,6 +138,7 @@ export function reconcileTodos(state: WorkflowView, found: readonly Situation[],
   for (const todo of open(state)) {
     const situation = holds.get(todo.subject);
     holds.delete(todo.subject);
+    if (situation?.awaitingReplay) continue;
     const timing = TIMING[todo.kind as TodoKind] ?? TIMING.ask;
     if (!situation) {
       // Nobody was told of what did not last its grace time; what someone was told of stays until it has been gone a while.
@@ -172,6 +175,7 @@ export function reconcileTodos(state: WorkflowView, found: readonly Situation[],
   let id = state.todos?.next ?? 1;
   let room = MAX_OPEN - open(state).length + remove.length;
   for (const situation of holds.values()) {
+    if (situation.awaitingReplay) continue;
     if (room-- <= 0) break;
     const since = situation.since ?? now;
     const first = now - since >= TIMING[situation.kind].grace ? situation.chain.find(able) : undefined;

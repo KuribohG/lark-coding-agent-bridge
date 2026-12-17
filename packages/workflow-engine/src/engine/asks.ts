@@ -1,9 +1,9 @@
 import { memberName, postToBoard, resolvePosts } from './board';
 import { member, tellMember } from './durable-agents';
-import { BUSY, postBySeq, pushEvent, taskById } from './kernel-state';
+import { postBySeq, pushEvent } from './kernel-state';
 import { BOARD_ANNOUNCE_TOPIC, BOARD_MAX_ASKS, BOARD_MAX_ASKS_EACH } from './limits';
 import { scriptText } from './script-contract';
-import { leadsAbove, memberSwarm, plansWork, readsPosts } from './swarm';
+import { leadsAbove, memberInbox, memberSwarm, plansWork } from './swarm';
 import { holderOf, settleNotice, type Situation } from './todos';
 import type { Immutable, OpenAsk, WorkflowView } from './types';
 
@@ -64,9 +64,11 @@ export function ask(state: WorkflowView, sender: Speaker, input: { to?: unknown;
   }
   const target = member(state, name);
   if (target.agentId === me) throw new Error('An ask names another member, not yourself');
-  if (!readsPosts(state, target.key, me === undefined)) throw new Error(`Member "${target.key}" will not have another turn to answer in; ask a member that runs, or the lead`);
+  const inbox = memberInbox(state, target.key, me === undefined);
+  if (!inbox) throw new Error(`Member "${target.key}" will not have another turn to answer in; ask a member that runs, or the lead`);
   const post = postToBoard(state, sender, { text: input.text, to: [target.key], topic: input.topic }, now, literal);
-  return { ask: post.seq, to: target.key, withinMinutes: minutes(within) };
+  return { ask: post.seq, to: target.key, withinMinutes: minutes(within),
+    ...(inbox.status === 'max_turns' ? { hint: 'Ask saved. The member has reached maxTurns. Its lead or the main agent gets the to-do. To wake the member, raise maxTurns with staff_swarm.' } : {}) };
 }
 
 /**
@@ -89,7 +91,7 @@ export function answer(state: WorkflowView, sender: Speaker, input: { ask?: unkn
   const asker = asked.from === undefined ? undefined : memberName(state, asked.from);
   // The answer goes to whoever asked, in the topic of the ask unless it says another.
   const topic = input.topic ?? postBySeq(state, asked.seq)?.topic;
-  const posted = postToBoard(state, sender, { text, to: !own && asker !== undefined && readsPosts(state, asker) ? [asker] : [], topic }, now, { answers: asked.seq, literal: true });
+  const posted = postToBoard(state, sender, { text, to: !own && asker !== undefined && memberInbox(state, asker) ? [asker] : [], topic }, now, { answers: asked.seq, literal: true });
   resolvePosts(state, sender, { seq: asked.seq, see: posted.seq }, now);
   settleNotice(state, `ask:${asked.seq}`, now);
   if (!own && asked.from === undefined) {
@@ -120,16 +122,9 @@ export function resolvePost(state: WorkflowView, by: Speaker, input: { seq?: unk
     const to = asked.to ? memberName(state, asked.to) : 'main';
     const how = `${typeof input.note === 'string' ? ': ' + input.note : '.'}${typeof input.see === 'number' ? ` See post ${input.see}.` : ''}`;
     if (asked.from === undefined) pushEvent(state, { kind: 'worker_reply', summary: `${who} 结掉了你给 ${to} 的第 ${asked.seq} 帖请求${how}` }, () => now);
-    else if (readsPosts(state, memberName(state, asked.from))) tellMember(state, memberName(state, asked.from), `Your ask ${asked.seq} to ${to} was closed by ${who} without an answer of its own${how}`, now);
+    else if (memberInbox(state, memberName(state, asked.from))) tellMember(state, memberName(state, asked.from), `Your ask ${asked.seq} to ${to} was closed by ${who} without an answer of its own${how}`, now);
   }
   return result;
-}
-
-/** How the one asked stands, for those who decide what to do about its silence. */
-function standing(state: WorkflowView, agentId: string): 'stopped' | 'busy' | 'idle' {
-  const agent = state.agents?.find(item => item.agentId === agentId);
-  if (!agent || !readsPosts(state, agent.key)) return 'stopped';
-  return BUSY.has(taskById(state, agent.activeTurnId)?.status ?? 'failed') ? 'busy' : 'idle';
 }
 
 /**
@@ -141,6 +136,9 @@ function standing(state: WorkflowView, agentId: string): 'stopped' | 'busy' | 'i
 export function askSituations(state: WorkflowView, now: number): Situation[] {
   if (!open(state).length) return [];
   const table = new Map((state.todos?.open ?? []).map(todo => [todo.subject, todo]));
+  // A replay starts the script before it reaches each swarm() call. Until then even its leads look unavailable.
+  const rejoining = new Set((state.swarms ?? []).filter(swarm => swarm.status === 'running' && swarm.runId !== state.script?.runId)
+    .flatMap(swarm => swarm.members.map(member => member.name)));
   return open(state).map(asked => {
     const from = asked.from ? memberName(state, asked.from) : 'main';
     const to = asked.to ? memberName(state, asked.to) : 'main';
@@ -149,20 +147,23 @@ export function askSituations(state: WorkflowView, now: number): Situation[] {
     if (cut > 0) chain = chain.slice(0, cut + 1);
     const subject = `ask:${asked.seq}`;
     const todo = table.get(subject);
-    const holder = (todo && holderOf(todo)) ?? chain[0];
+    const holder = (todo && holderOf(todo)) ?? to;
     const age = ago(now - asked.at);
-    const how = asked.to ? { stopped: 'has stopped', busy: 'is in a turn', idle: 'is between turns' }[standing(state, asked.to)] : '';
-    const howZh = asked.to ? { stopped: '已停止', busy: '在回合中', idle: '不在回合中' }[standing(state, asked.to)] : '';
+    const status = asked.to ? memberInbox(state, to)?.status ?? 'stopped' : undefined;
+    const how = status ? { stopped: 'has stopped', busy: 'is in a turn', idle: 'is between turns', max_turns: 'has reached maxTurns' }[status] : '';
+    const howZh = status ? { stopped: '已停止', busy: '在回合中', idle: '不在回合中', max_turns: '已用完唤醒次数' }[status] : '';
+    const wake = status === 'max_turns' ? `have the swarm lead or main agent raise maxTurns with staff_swarm for ${to} to answer` : undefined;
     const asker = from === 'main' ? 'the main agent' : from;
     const first = { en: `Ask ${asked.seq} from ${asker}: "${asked.excerpt}"`, act: `answer({ask: ${asked.seq}, text}); when you cannot answer yet, answer with what it waits on. read_board({after: ${asked.seq - 1}, limit: 1, resolved: true}) has the ask in full.` };
     const text = holder === to ? first
       : holder === from ? { en: `Your ask ${asked.seq} to ${to} has had no answer for ${age} min (${to} ${how}): "${asked.excerpt}"`,
-        act: `have ${to} answer (tell_worker reaches it in its turn, where you may), ask someone else, or withdraw it with answer({ask: ${asked.seq}, text}).` }
+        act: `${wake ?? `have ${to} answer (tell_worker reaches it in its turn, where you may)`}, ask someone else, or withdraw it with answer({ask: ${asked.seq}, text}).` }
       : { en: `Ask ${asked.seq} from ${asker} to ${to} has had no answer for ${age} min (${to} ${how}): "${asked.excerpt}"`,
-        act: `answer in its place with answer({ask: ${asked.seq}, text}), or have ${to} answer (tell_worker reaches it in its turn).` };
+        act: `answer in its place with answer({ask: ${asked.seq}, text}), or ${wake ?? `have ${to} answer (tell_worker reaches it in its turn)`}.` };
     return { subject, kind: 'ask' as const, chain, since: asked.at, within: asked.within, ...text, ...(holder === to ? {} : { first }),
+      awaitingReplay: rejoining.has(to) || rejoining.has(holder),
       zh: to === 'main' ? `${from} 请你答复（第 ${asked.seq} 帖，它等 ${minutes(asked.within)} 分钟）：${(postBySeq(state, asked.seq)?.text ?? asked.excerpt).slice(0, 450)}。用 answer({ask:${asked.seq},text}) 答复，它被唤醒并收到。`
-        : `第 ${asked.seq} 帖请求（${from === 'main' ? '你' : from} 问 ${to}）已 ${age} 分钟未答复，${to} ${howZh}：「${asked.excerpt.slice(0, 120)}」。可以代答（answer），用 tell_worker 催被问的成员，或用 resolve_post 结掉不再需要的。` };
+        : `第 ${asked.seq} 帖请求（${from === 'main' ? '你' : from} 问 ${to}）已 ${age} 分钟未答复，${to} ${howZh}：「${asked.excerpt.slice(0, 120)}」。可以代答（answer），${wake ? '用 staff_swarm 提高 maxTurns' : '用 tell_worker 催被问的成员'}，或用 resolve_post 结掉不再需要的。` };
   });
 }
 

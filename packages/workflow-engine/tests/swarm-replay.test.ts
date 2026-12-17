@@ -56,6 +56,33 @@ async function harness(plan: Record<string, Behaviour[]>, usual: Record<string, 
 }
 
 describe('replaying a script whose swarm lost members', () => {
+  it('keeps mail sent while paused without spending another wake-up on replay', async () => {
+    const h = await harness({}, { boss: 'idle' });
+    await h.call('run_script', { goal: 'Drain a queue', plan: 'A lead and one consumer.', maxAgents: 32,
+      script: 'await enqueueWork({key:"item-0", title:"First", input:0});'
+        + 'return await swarm("Drain", {key:"crew", lead:{name:"boss"}, maxTurns:1, members:[{name:"w0"}]});' });
+    const ended = () => expect(h.state().tasks.find(task => task.taskId === h.member('w0').taskId)?.status).toBe('result_ready');
+    await h.until(ended);
+    await h.call('enqueue_work', { key: 'item-1', title: 'Second', input: 1 });
+    await h.until(() => { expect(h.member('w0').turns).toBe(1); ended(); });
+    const run = h.swarm().runId;
+    await h.call('pause');
+    expect(await h.call('tell_worker', { target: 'w0', text: 'Check the output' })).toMatchObject({ status: 'left', hint: expect.stringContaining('maxTurns') });
+    await h.call('ask', { to: 'w0', text: 'Is the output correct?' });
+    await h.call('replay_script');
+    await h.until(() => { expect(h.swarm().runId).not.toBe(run); expect(h.swarm().runId).toBe(h.state().script!.runId); });
+    const holders = () => h.state().todos?.open.find(todo => todo.kind === 'ask')?.told.map(told => told.who);
+    await h.until(() => expect(holders()).toBeDefined());
+    expect(holders()).toEqual(['boss']);
+    const saved = () => h.state().mailbox!.messages.filter(message => message.text === 'Check the output');
+    expect(saved()).toHaveLength(1);
+    expect(saved()[0]?.consumedByTurnId).toBeUndefined();
+    expect(h.turns.filter(turn => turn.startsWith('w0'))).toHaveLength(2);
+    await h.call('staff_swarm', { maxTurns: 2 });
+    await h.until(() => { expect(h.member('w0').turns).toBe(2); ended(); });
+    expect(saved()).toMatchObject([{ consumedByTurnId: h.member('w0').taskId }]);
+  }, 30_000);
+
   it('runs a failed swarm again: its failed members retry and its closed queues take work', async () => {
     const h = await harness({ w0: ['fail-after-claim', 'fail-after-claim'] });
     await h.call('run_script', { goal: 'Drain a queue', plan: 'One member consumes the queue.', maxAgents: 32, maxConcurrent: 4,

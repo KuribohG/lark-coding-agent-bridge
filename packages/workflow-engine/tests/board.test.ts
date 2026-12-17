@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { callWorkflow, WorkflowRuntime, type WorkerRunSpec } from '../src';
+import { renderWorkflowStatus } from '../src/chat/status';
 import { WorkflowKernel } from '../src/engine/kernel';
 import type { WorkflowRoot, WorkflowState, WorkflowWorkerRequest, WorkflowWorkerResult } from '../src/engine/types';
 
@@ -224,6 +225,28 @@ describe('workflow message board', () => {
     await expect(h.worker(oneoff, 'resolve_post', { operationId: 'x', seq: 4, note: 'done' })).rejects.toThrow('persistent member');
     expect(await h.worker(oneoff, 'read_board', { resolved: true })).toMatchObject({ posts: [{ seq: 1, resolved: { by: 'main' } }, { seq: 2 }, { seq: 3 }, { seq: 4 }, { seq: 5 }, { seq: 6 }] });
     await h.finish(oneoff);
+  });
+
+  it('keeps existing and new asks in place while replay has yet to rejoin their swarm', async () => {
+    const h = harness(); await h.start();
+    const bind = () => h.kernel.scriptWork('board', h.state().workflowId, h.state().script!.runId,
+      { kind: 'swarm', key: 's', task: 'Build', lead: { name: 'lead' }, members: [{ name: 'dev' }] });
+    const holders = () => h.state().todos?.open.filter(todo => todo.kind === 'ask').map(todo => todo.told.map(told => told.who));
+    await bind();
+    await h.finish(await h.run());
+    await h.call('ask', { to: 'lead', text: 'What is left?' });
+    await h.finish(await h.run());
+    expect(holders()).toEqual([['lead']]);
+    await h.call('pause');
+    await h.call('ask', { to: 'lead', text: 'When will it be ready?' });
+    await h.call('replay_script');
+    h.kernel.beginScript('board', h.state().workflowId);
+    await h.kernel.tick();
+    expect(holders()).toEqual([['lead']]);
+    expect(h.state().events.filter(event => event.kind === 'todo')).toEqual([]);
+    await bind();
+    await h.kernel.tick();
+    expect(holders()).toEqual([['lead'], ['lead']]);
   });
 
   it('keeps an ask in front of the one asked until it is answered, brings the answer to the asker, and takes it upward when it stays open', async () => {
@@ -1078,6 +1101,68 @@ describe('swarm', () => {
     expect(h.errors).toEqual([]);
     dev.release();
     await h.cancel();
+  }, 30_000);
+
+  it('keeps the last turn reachable, then passes asks up until maxTurns is raised', async () => {
+    const last = gate();
+    const heard: string[] = [];
+    const h = await play('await enqueueWork({key:"one", title:"One", input:1});'
+      + 'return await swarm("Build", {key:"s", maxTurns:1, lead:{name:"lead"}, members:[{name:"dev",queue:"default"}]});', {
+      dev: [{ work: true }, { work: true, hold: last.hold, heard }, { work: true, answer: 'Done' }],
+    });
+    const done = (key: string) => h.state().workQueue?.items.find(item => item.key === key)?.status === 'completed';
+    const holders = () => h.todos('ask').map(todo => todo.told.map(told => told.who));
+    await h.until(() => expect(done('one')).toBe(true));
+    await h.calm();
+    await h.asMain('enqueue_work', { key: 'two', title: 'Two', input: 2 });
+    await h.until(() => expect(done('two')).toBe(true));
+    expect(await h.asMain('tell_worker', { target: 'dev', text: 'Check the build' })).toMatchObject({ status: 'accepted' });
+    expect(heard.join(' ')).toContain('Check the build');
+    expect(await h.asMain('ask', { to: 'dev', text: 'Did it build?' })).not.toHaveProperty('hint');
+    await h.until(() => expect(holders()).toEqual([['dev']]));
+    last.release();
+    await h.calm();
+    await h.until(() => expect(holders()).toEqual([['dev', 'lead']]));
+    expect(renderWorkflowStatus(h.state(), 'dev')).toContain('唤醒次数已用完');
+    await h.until(() => expect(h.prompts('lead').at(-1)).toContain('dev has reached maxTurns'));
+    expect(h.prompts('lead').at(-1)).toContain('1 of 1 members idle, 1 at maxTurns');
+    expect(await h.asMain('status')).toMatchObject({ swarms: [{
+      queues: { default: { members: 1, running: 0, idle: 1, idleWithBudget: 0 } },
+      members: [{ name: 'lead' }, { name: 'dev', status: 'waiting', turns: 1, wakeBlocked: 'max_turns' }],
+    }] });
+    await expect(h.asMain('pass_todo', { id: h.todos('ask')[0]!.id, to: 'dev' })).rejects.toThrow('not a member that will have another turn');
+    expect(await h.asMain('ask', { to: 'dev', text: 'Did tests pass?' })).toMatchObject({ to: 'dev', hint: expect.stringContaining('maxTurns') });
+    expect(await h.asMain('tell_worker', { target: 'dev', text: 'Run the full suite' })).toMatchObject({ status: 'left', hint: expect.stringContaining('maxTurns') });
+    await h.asMain('enqueue_work', { key: 'three', title: 'Three', input: 3 });
+    await h.until(() => { expect(holders()).toEqual([['dev', 'lead'], ['lead']]); expect(h.todos('unstaffed')).toHaveLength(1); });
+    expect(h.turns('dev')).toEqual(['dev1', 'dev2']);
+    await h.asMain('staff_swarm', { maxTurns: 2 });
+    await h.until(() => { expect(done('three')).toBe(true); expect(h.todos('ask')).toEqual([]); });
+    expect(h.prompts('dev')[2]).toContain('Did tests pass?');
+    expect(h.prompts('dev')[2]).toContain('Run the full suite');
+    expect(h.errors).toEqual([]);
+    await h.cancel();
+  }, 30_000);
+
+  it('allows the last wake-up to retry and sends a later ask straight to main when there is no lead', async () => {
+    const busy = gate();
+    const h = await play('return await swarm("Build", {key:"s", maxTurns:1, members:[{name:"dev"},{name:"busy"}]});', {
+      dev: [{}, { fail: true }, { answer: 'Built' }], busy: [{ hold: busy.hold }],
+    });
+    await h.calm();
+    await h.asMain('ask', { to: 'dev', text: 'Did it build?' });
+    await h.until(() => { expect(h.turns('dev')).toHaveLength(3); expect(h.todos('ask')).toEqual([]); });
+    await h.calm();
+    expect(h.state().swarms![0]!.members[0]).toMatchObject({ turns: 1 });
+    expect(h.notices('todo')).toEqual([]);
+    await h.asMain('ask', { to: 'dev', text: 'Is it ready?' });
+    await h.until(() => expect(h.todos('ask')[0]?.told.map(told => told.who)).toEqual(['main']));
+    expect(h.notices('todo')[0]?.summary).toContain('用 staff_swarm 提高 maxTurns');
+    expect(h.errors).toEqual([]);
+    busy.release();
+    const { result } = await h.settled();
+    expect(result.stop).toBe('max_turns');
+    expect(result.members[0]).not.toHaveProperty('wakeBlocked');
   }, 30_000);
 
   it('does not bound a lead by maxTurns, and gathers the results it is owed while other members work', async () => {

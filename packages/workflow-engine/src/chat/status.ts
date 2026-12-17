@@ -1,5 +1,6 @@
 import { boardTopics } from '../engine/board';
 import { BOARD_DEFAULT_TOPIC } from '../engine/limits';
+import { canResume } from '../engine/swarm-member';
 import { queueControl, queueNames } from '../engine/work-routing';
 import type { DurableAgent, WorkflowState, WorkflowTask, WorkflowWorkItem } from '../engine/types';
 
@@ -58,6 +59,7 @@ function memberLines(state: WorkflowState, member: DurableAgent, detail: boolean
   const seat = swarm?.members.find(found => found.name === member.key);
   const phase = member.activeTurnId && task ? taskStatus(task)
     : seat?.stopped ? (seat.stopped === 'failed' ? '已失败并停止' : '已退出')
+    : swarm?.status === 'running' && seat && !canResume(swarm, seat) ? '唤醒次数已用完（用 staff_swarm 提高 maxTurns）'
     : swarm?.status === 'running' ? (seat!.queue ? '等待队列任务或留言板点名（不占 worker 进程）' : '等待留言板点名（不占 worker 进程）')
     : member.wait?.kind === 'event' ? '等待消息或其它事件（不占 worker 进程）'
     : receipt?.status === 'waiting' ? '等待消息' : receipt?.status === 'ready' ? '消息已到，待开始下一轮'
