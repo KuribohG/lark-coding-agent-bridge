@@ -729,6 +729,7 @@ impl Shared {
         let ctx = self.read_ctx();
         ws.materialize_rel(&ctx, low, path, true, ws.modified(path))?;
         ws.view.write().unwrap().add_upper(path, false);
+        ws.track_upper(path)?;
         Ok(())
     }
 
@@ -1348,6 +1349,9 @@ impl Mount {
         ws.ensure_dirs(split(&path).0)?;
         let opened = build(&ws, &path)?;
         ws.view.write().unwrap().add_upper(&path, dir);
+        if !dir {
+            ws.track_upper(&path)?;
+        }
         let attr = shared.entered(&ws, &path)?;
         if let Some(f) = opened {
             shared
@@ -1497,6 +1501,7 @@ impl Mount {
                     ws.ensure_dirs(split(side_path).0)?;
                     ws.materialize_rel(&ctx, low, side_path, true, ws.modified(side_path))?;
                     ws.view.write().unwrap().add_upper(side_path, false);
+                    ws.track_upper(side_path)?;
                 }
                 Found::Lower(_)
                 | Found::Upper {
@@ -1546,6 +1551,7 @@ impl Mount {
                             ws.ensure_dirs(split(&p).0)?;
                             ws.materialize_rel(&ctx, &low, &p, true, ws.modified(&p))?;
                             ws.view.write().unwrap().add_upper(&p, false);
+                            ws.track_upper(&p)?;
                         }
                     }
                 }
@@ -1570,26 +1576,9 @@ impl Mount {
                 covered(&source).then_some(from.as_slice()),
                 covered(&target).then_some(to.as_slice()),
             )?;
-            let upper = ws.upper_fd();
-            let ufd = upper.raw();
-
-            if let Err(e) = longpath::rename_rel(&ws.upper_dir, ufd, &from, &to, libc::RENAME_EXCHANGE) {
-                if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::EOPNOTSUPP)) {
-                    let tmp = format!(".giv-tmp-exch-{}-{}", std::process::id(), now()).into_bytes();
-                    longpath::rename_rel(&ws.upper_dir, ufd, &from, &tmp, 0)?;
-                    if let Err(e2) = longpath::rename_rel(&ws.upper_dir, ufd, &to, &from, 0) {
-                        let _ = longpath::rename_rel(&ws.upper_dir, ufd, &tmp, &from, 0);
-                        return Err(e2.into());
-                    }
-                    if let Err(e3) = longpath::rename_rel(&ws.upper_dir, ufd, &tmp, &to, 0) {
-                        let _ = longpath::rename_rel(&ws.upper_dir, ufd, &from, &to, 0);
-                        let _ = longpath::rename_rel(&ws.upper_dir, ufd, &tmp, &from, 0);
-                        return Err(e3.into());
-                    }
-                } else {
-                    return Err(e.into());
-                }
-            }
+            // An exchange must be atomic. A three-rename fallback can strand
+            // the only copy in a disposable temporary name on process loss.
+            ws.rename_upper_recorded(&from, &to, libc::RENAME_EXCHANGE)?;
             let mut view = ws.view.write().unwrap();
             view.exchange_upper(&from, source.is_dir(), &to, target.is_dir());
             whites.commit(&mut view);
@@ -1627,9 +1616,7 @@ impl Mount {
                 covered(&source).then_some(from.as_slice()),
                 target.as_ref().is_some_and(covered).then_some(to.as_slice()),
             )?;
-            let upper = ws.upper_fd();
-            let ufd = upper.raw();
-            longpath::rename_rel(&ws.upper_dir, ufd, &from, &to, 0)?;
+            ws.rename_upper_recorded(&from, &to, 0)?;
             let mut view = ws.view.write().unwrap();
             view.remove_upper(&to);
             view.rename_tree(&from, &to);
@@ -1696,10 +1683,11 @@ impl Mount {
             Some(Found::Lower(low)) => Some(Orphan::Blob(*low)),
             _ => None,
         };
-        let move_res = longpath::rename_rel(&ws.upper_dir, ufd, &from, &to, 0);
+        drop(upper);
+        let move_res = ws.rename_upper_recorded(&from, &to, 0);
         if let Err(e) = move_res {
             if let Some(ref orph_rel) = replaced_orph_rel {
-                let _ = longpath::unlink(&ws.upper_dir, ufd, orph_rel);
+                let _ = longpath::unlink(&ws.upper_dir, ws.upper_fd().raw(), orph_rel);
             }
             return Err(e.into());
         }
@@ -1747,6 +1735,7 @@ impl Mount {
                 let ctx = shared.read_ctx();
                 ws.materialize_rel(&ctx, &low, &src_path, true, ws.modified(&src_path))?;
                 ws.view.write().unwrap().add_upper(&src_path, false);
+                ws.track_upper(&src_path)?;
             }
             Found::Upper { .. } => {}
         }
@@ -1755,6 +1744,7 @@ impl Mount {
         let ufd = upper.raw();
         longpath::hard_link(&ws.upper_dir, ufd, &src_path, &dst_path)?;
         ws.view.write().unwrap().add_upper(&dst_path, false);
+        ws.track_upper(&dst_path)?;
         let gen = ws
             .nodes
             .lock()
@@ -2324,8 +2314,27 @@ impl Filesystem for Mount {
         answer!(r, reply, |()| reply.ok())
     }
 
-    fn fsyncdir(&self, _req: &Request, _id: INodeNo, _fh: FileHandle, _data_only: bool, reply: ReplyEmpty) {
-        reply.ok();
+    fn fsyncdir(&self, _req: &Request, id: INodeNo, _fh: FileHandle, _data_only: bool, reply: ReplyEmpty) {
+        if id.0 == 1 {
+            return answer!(
+                crate::transaction::sync_dir(&self.0.state).map_err(Errno::from),
+                reply,
+                |()| reply.ok()
+            );
+        }
+        let ws = enter!(self.0, id.0, reply);
+        let _gate = ws.gate.read().unwrap();
+        let result = (|| -> Res<()> {
+            let path = self.0.path(&ws, id.0)?;
+            let view = ws.view.read().unwrap();
+            if !ws.readonly && view.has_dir(&path) {
+                ws.check_upper_dir(&view, &path)?;
+                let (real, _parent) = ws.upper_path(&path)?;
+                crate::transaction::sync_dir(&real)?;
+            }
+            Ok(())
+        })();
+        answer!(result, reply, |()| reply.ok())
     }
 
     fn statfs(&self, _req: &Request, _id: INodeNo, reply: ReplyStatfs) {

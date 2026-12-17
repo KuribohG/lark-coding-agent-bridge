@@ -704,6 +704,7 @@ impl IndexPlan {
                         ws.ensure_dirs_locked(view, split(path).0)?;
                         ws.materialize_rel(&ctx, &low, path, true, ws.modified(path))?;
                         view.add_upper(path, false);
+                        ws.track_upper(path)?;
                     }
                     None if !view.has_white(path)
                         && matches!(lookup_hit(&shared.store, &view.root, path)?, Hit::None) =>

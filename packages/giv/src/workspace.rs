@@ -6,6 +6,9 @@
 
 #![cfg_attr(not(unix), allow(dead_code))]
 
+#[cfg(unix)]
+mod inventory;
+
 use crate::admission;
 use crate::ignore::IgnoreRules;
 use crate::lfs::{self, LfsStore};
@@ -1387,6 +1390,8 @@ pub struct WorkspaceMeta {
     pub target_ref: Option<String>,
     #[serde(default)]
     pub token: Option<String>,
+    #[serde(default)]
+    pub upper_inventory: bool,
 }
 
 fn has_conflict_markers(bytes: &[u8]) -> bool {
@@ -1653,6 +1658,8 @@ impl UpperDir {
 }
 
 pub struct Workspace {
+    #[cfg(unix)]
+    inventory: Mutex<inventory::Inventory>,
     pub name: String,
     pub slot: u64,
     pub dir: PathBuf,
@@ -1894,7 +1901,15 @@ impl Workspace {
         } else {
             UpperDir::default()
         };
+        #[cfg(unix)]
+        let inventory = if persist && !readonly {
+            inventory::Inventory::open(&dir, &View::new(base, root, 1), false)?
+        } else {
+            inventory::Inventory::default()
+        };
         let ws = Workspace {
+            #[cfg(unix)]
+            inventory: Mutex::new(inventory),
             name,
             slot,
             dir,
@@ -2019,6 +2034,13 @@ impl Workspace {
             }
         }
 
+        #[cfg(unix)]
+        let inventory = if !meta.readonly {
+            inventory::Inventory::open(&dir, &view, meta.upper_inventory)?
+        } else {
+            inventory::Inventory::default()
+        };
+        let migrate_inventory = !meta.readonly && !meta.upper_inventory;
         let staged = read_optional_json(&dir, "staged.json")?.unwrap_or_default();
         let conflicts = read_optional_json(&dir, "conflicts.json")?.unwrap_or_default();
         let auto_snaps = read_optional_json(&dir, "auto_snaps.json")?.unwrap_or_default();
@@ -2045,6 +2067,8 @@ impl Workspace {
             UpperDir::default()
         };
         let ws = Workspace {
+            #[cfg(unix)]
+            inventory: Mutex::new(inventory),
             name: meta.name,
             slot,
             dir,
@@ -2078,7 +2102,7 @@ impl Workspace {
             gone: AtomicBool::new(false),
             recovery_required: AtomicBool::new(false),
         };
-        if generated_token {
+        if generated_token || migrate_inventory {
             ws.save(&ws.view.read().unwrap())?;
         }
         Ok(ws)
@@ -2166,13 +2190,15 @@ impl Workspace {
         let mut nodes = self.nodes.lock().unwrap();
         let id = nodes.peek(path);
         if nodes.has_other_alias(path) {
-            longpath::unlink(&self.upper_dir, upper.raw(), path)?;
+            self.remove_upper_recorded(path, || longpath::unlink(&self.upper_dir, upper.raw(), path))?;
             nodes.unlink_alias(path);
         } else if let Some(id) = id {
-            longpath::rename_rel(&self.upper_dir, upper.raw(), path, &self.orphan_rel(id), 0)?;
+            self.remove_upper_recorded(path, || {
+                longpath::rename_rel(&self.upper_dir, upper.raw(), path, &self.orphan_rel(id), 0)
+            })?;
             nodes.orphan(path, Orphan::File(Arc::new(self.orphan_path(id))));
         } else {
-            longpath::unlink(&self.upper_dir, upper.raw(), path)?;
+            self.remove_upper_recorded(path, || longpath::unlink(&self.upper_dir, upper.raw(), path))?;
         }
         view.remove_upper(path);
         Ok(id)
@@ -2257,6 +2283,7 @@ impl Workspace {
             snapshot_id: self.snapshot_id.read().unwrap().clone(),
             target_ref,
             token: Some(self.token.clone()),
+            upper_inventory: !self.readonly,
         };
         let bytes = serde_json::to_vec(&meta).map_err(io::Error::other)?;
         self.write_state_record(&self.dir.join("meta.json"), &bytes)

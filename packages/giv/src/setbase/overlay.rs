@@ -319,6 +319,7 @@ pub(super) fn apply_locked(
                         crate::workspace::replace_file(&real, data, Some(mode))?;
                     }
                     view.add_upper(path, false);
+                    ws.track_upper(path)?;
                     if view.remove_white(path) {
                         reveals.insert(path);
                     }
@@ -339,7 +340,9 @@ pub(super) fn apply_locked(
                             remove_empty_dirs(ws, view, path, changes, extra_inodes)?;
                         }
                     } else if view.has_upper(path) {
-                        crate::longpath::unlink(&ws.upper_dir, ws.upper_fd().raw(), path)?;
+                        ws.remove_upper_recorded(path, || {
+                            crate::longpath::unlink(&ws.upper_dir, ws.upper_fd().raw(), path)
+                        })?;
                         view.remove_upper(path);
                     }
                     if delete {

@@ -312,6 +312,10 @@ def main():
             intentional_orphans(root, ctl, mount)
             concurrent_handle(root, ctl, mount)
             restart_roundtrip(root, ctl, mount)
+            # These cases intentionally destroyed data. Inventory recovery must
+            # reject them, so retire them before testing an unrelated restart.
+            for name in ("lost-edits", "open-sync", "open-close"):
+                run(root, GIV, "ctl", "--control", ctl, "ws_remove", "name=" + name)
             # close() returned success for the last write. Kill only this
             # disposable daemon before unmounting to verify restart durability.
             daemon.kill()

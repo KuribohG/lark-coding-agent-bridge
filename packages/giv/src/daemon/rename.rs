@@ -35,6 +35,7 @@ fn write_attachment(ws: &Workspace, view: &crate::workspace::View, target_ref: O
         snapshot_id: ws.snapshot_id.read().unwrap().clone(),
         target_ref,
         token: Some(ws.token.clone()),
+        upper_inventory: !ws.readonly,
     };
     let bytes = serde_json::to_vec(&meta).map_err(io::Error::other)?;
     transaction::write_record(&ws.dir.join("meta.json"), &bytes)

@@ -170,7 +170,9 @@ impl FilePlan {
             self.preserved = index.install(shared, ws, view, keep_edits)?;
         }
         for (path, still) in &self.dropped {
-            crate::longpath::unlink(&ws.upper_dir, ws.upper_fd().raw(), path)?;
+            ws.remove_upper_recorded(path, || {
+                crate::longpath::unlink(&ws.upper_dir, ws.upper_fd().raw(), path)
+            })?;
             view.remove_upper(path);
             ws.nodes.lock().unwrap().unlink_alias(path);
             touched_files.push(natural(path));

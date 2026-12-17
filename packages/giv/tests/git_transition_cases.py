@@ -157,6 +157,8 @@ def main(storage_dir=None):
                 (target / "a.c").write_text("a-edit\n")
                 (target / "note.txt").write_text("note-edit\n")
 
+            run_pair(root, seed, "stash-default", both_modified, [("stash",), ("stash", "pop")])
+            run_pair(root, seed, "stash-option-default", both_modified, [("stash", "-u"), ("stash", "pop")])
             run_pair(
                 root,
                 seed,

@@ -915,6 +915,7 @@ pub(crate) fn op_ws_clone(shared: &Arc<Shared>, req: &Value) -> io::Result<Value
         if !whites.is_empty() {
             dst_ws.rewrite_whites(&dst_view)?;
         }
+        dst_ws.inventory_from_view(&dst_view)?;
         drop(dst_view);
 
         if !staged.is_empty() {
@@ -957,6 +958,8 @@ pub(crate) fn op_ws_clone(shared: &Arc<Shared>, req: &Value) -> io::Result<Value
     };
     dst_ws.upper_dir = ws_dir.join("upper");
     dst_ws.dir = ws_dir;
+    dst_ws.sync_state()?;
+    crate::transaction::sync_dir(&shared.state.join(super::SCRATCH_ROOT))?;
     let dst_ws = Arc::new(dst_ws);
     if let Some(ref tr) = target_ref {
         if !shared.daemon_readonly && shared.meta.get_ref(tr).is_none() {
