@@ -128,16 +128,19 @@ jobs:
           export GIV="$CARGO_TARGET_DIR/debug/giv"
           rounds=3
           writers=4
+          chaos_timeout=360
           if [[ "$GIV_EXTENDED" == true ]]; then
             rounds=25
             writers=8
+            chaos_timeout=1200
           fi
           for wb in 0 1; do
             run_logged "sequences-wb-$wb" env GIV_WRITEBACK="$wb" timeout 180s python3 tests/sequences.py
-            run_logged "transactions-wb-$wb" env GIV_WRITEBACK="$wb" timeout 180s python3 tests/transactions.py
+            # Repeated durable reopen checks can exceed three minutes on shared storage.
+            run_logged "transactions-wb-$wb" env GIV_WRITEBACK="$wb" timeout 600s python3 tests/transactions.py
             run_logged "replay-wb-$wb" env GIV_WRITEBACK="$wb" timeout 180s python3 tests/replay_io.py
             run_logged "maintenance-wb-$wb" env GIV_WRITEBACK="$wb" timeout 180s python3 tests/maintenance.py
-            run_logged "chaos-wb-$wb-rounds-$rounds-seed-$((17 + wb))" env GIV_WRITEBACK="$wb" timeout 360s python3 tests/chaos.py --rounds "$rounds" --seed "$((17 + wb))"
+            run_logged "chaos-wb-$wb-rounds-$rounds-seed-$((17 + wb))" env GIV_WRITEBACK="$wb" timeout "${chaos_timeout}s" python3 tests/chaos.py --rounds "$rounds" --seed "$((17 + wb))"
             echo "GIV_WRITEBACK=$wb rounds=$rounds writers=$writers"
             run_logged "durability-wb-$wb-rounds-$rounds-writers-$writers" env GIV_WRITEBACK="$wb" timeout 360s python3 tests/durability.py --rounds "$rounds" --writers "$writers"
           done
