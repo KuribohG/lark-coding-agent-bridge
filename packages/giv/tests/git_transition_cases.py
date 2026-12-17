@@ -79,6 +79,8 @@ def snapshot(root, exe):
         "tree": sorted(run(root, exe, "ls-tree", "-r", "HEAD").stdout.splitlines()),
         "head": run(root, exe, "rev-parse", "HEAD").stdout,
         "stashes": len(run(root, exe, "stash", "list").stdout.splitlines()),
+        "cached": run(root, exe, "diff", "--cached", "--name-status").stdout,
+        "cached_exit": run(root, exe, "diff", "--cached", "--quiet", check=False).returncode,
     }
 
 

@@ -357,7 +357,7 @@ pub(super) fn handle_status(marker: &WorkspaceMarker, rel_prefix: &str, args: &[
             .map(|(_, _, p)| p.as_str())
             .collect();
         let mut collapsed = collapse_untracked_dirs(&untracked_paths, &non_empty_dirs);
-        collapsed.retain(|p| !p.strip_suffix('/').is_some_and(|d| missing_files.contains(d)));
+        collapsed.retain(|p| !p.match_indices('/').any(|(end, _)| missing_files.contains(&p[..end])));
         collapsed
     } else {
         untracked_paths
