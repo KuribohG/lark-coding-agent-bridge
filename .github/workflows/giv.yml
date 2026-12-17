@@ -25,8 +25,8 @@ jobs:
     timeout-minutes: 90
     env:
       CARGO_TARGET_DIR: ${{ runner.temp }}/giv-target
-      PYTHONDONTWRITEBYTECODE: 1
-      GIV_AUTO_SNAP_SECS: 0
+      PYTHONDONTWRITEBYTECODE: '1'
+      GIV_AUTO_SNAP_SECS: '0'
       GIV_EXTENDED: ${{ github.event_name == 'workflow_dispatch' && inputs.extended }}
     defaults:
       run:
@@ -71,6 +71,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y fuse3 libfuse3-dev strace libssl-dev libz-dev gettext
+          # Fault tests attach strace to their own sibling daemon processes.
+          # Permit that on this disposable runner (Yama otherwise denies it).
+          sudo sysctl -w kernel.yama.ptrace_scope=0
           # Pin the native oracle: add -u pathspec semantics changed after 2.43.
           curl --fail --location --retry 3 https://www.kernel.org/pub/software/scm/git/git-2.56.1.tar.xz -o "$RUNNER_TEMP/git.tar.xz"
           echo "f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f  $RUNNER_TEMP/git.tar.xz" | sha256sum -c -

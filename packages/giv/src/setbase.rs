@@ -1098,7 +1098,7 @@ impl CleanPlan {
         opts: &CleanOpts,
         include_empty_dirs: bool,
     ) -> io::Result<Self> {
-        let ig = crate::ignore::IgnoreRules::load_view(&shared.store, &view, Some(&ws.upper_dir))?;
+        let ig = crate::ignore::IgnoreRules::load_view(&shared.store, view, Some(&ws.upper_dir))?;
         let mut staged_keys: HashSet<String> = ws.staged.read().unwrap().keys().cloned().collect();
         staged_keys.extend(ws.conflicts.read().unwrap().keys().cloned());
 
