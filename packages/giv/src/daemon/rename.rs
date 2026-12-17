@@ -5,6 +5,7 @@ use crate::oid::Oid;
 use crate::transaction::{self, Decision};
 use crate::workspace::{read_optional_json, Workspace, WorkspaceMeta};
 use std::io;
+use std::sync::atomic::Ordering;
 
 const JOURNAL: &str = "ref_rename.json";
 
@@ -16,17 +17,65 @@ struct Rename {
     workspaces: Vec<String>,
 }
 
+// Publication and attachment are separate durability boundaries. Keep this
+// write on the explicit transaction path so a failed directory sync leaves
+// the rename journal in place for restart recovery.
+fn write_attachment(ws: &Workspace, view: &crate::workspace::View, target_ref: Option<String>) -> io::Result<()> {
+    if !ws.persist {
+        return Ok(());
+    }
+    let meta = WorkspaceMeta {
+        name: ws.name.clone(),
+        base: view.base,
+        root: view.root,
+        generation: view.generation,
+        readonly: ws.readonly,
+        human: ws.human,
+        change_id: ws.change_id.read().unwrap().clone(),
+        snapshot_id: ws.snapshot_id.read().unwrap().clone(),
+        target_ref,
+        token: Some(ws.token.clone()),
+    };
+    let bytes = serde_json::to_vec(&meta).map_err(io::Error::other)?;
+    transaction::write_record(&ws.dir.join("meta.json"), &bytes)
+}
+
 fn attach(ws: &Workspace, old: &str, new: &str) -> io::Result<()> {
     let view = ws.view.read().unwrap();
     let mut target = ws.target_ref.write().unwrap();
     if target.as_deref() == Some(new) {
+        // A previous write may have replaced meta.json before its parent
+        // directory sync failed. Persist that directory entry before the
+        // caller removes the journal, even when the live value already names
+        // the new branch.
+        if ws.persist {
+            if let Err(error) = transaction::sync_dir(&ws.dir) {
+                ws.recovery_required.store(true, Ordering::Release);
+                return Err(error);
+            }
+        }
         return Ok(());
     }
     if target.as_deref() != Some(old) {
+        ws.recovery_required.store(true, Ordering::Release);
         return Err(io::Error::other(format!("workspace {} changed during rename", ws.name)));
     }
     let next = Some(new.to_owned());
-    ws.save_head(view.base, view.root, view.generation, next.clone())?;
+    if let Err(error) = write_attachment(ws, &view, next.clone()) {
+        // atomic_replace happens before the directory sync. If the new
+        // attachment is already visible, expose it to concurrent readers,
+        // but keep the workspace fenced and the journal present until a
+        // retry proves the directory entry durable.
+        if read_optional_json::<WorkspaceMeta>(&ws.dir, "meta.json")
+            .ok()
+            .flatten()
+            .is_some_and(|meta| meta.target_ref.as_deref() == Some(new))
+        {
+            *target = next;
+        }
+        ws.recovery_required.store(true, Ordering::Release);
+        return Err(error);
+    }
     *target = next;
     Ok(())
 }
@@ -80,6 +129,11 @@ pub(super) fn rename(shared: &Shared, old: &str, new: &str, force: bool, actor: 
         .filter(|ws| ws.target_ref.read().unwrap().as_deref() == Some(old))
         .cloned()
         .collect();
+    let fence_attached = || {
+        for ws in &attached {
+            ws.recovery_required.store(true, Ordering::Release);
+        }
+    };
     let mut workspaces = Vec::new();
     for ws in &attached {
         ws.check_recovery()?;
@@ -116,33 +170,43 @@ pub(super) fn rename(shared: &Shared, old: &str, new: &str, force: bool, actor: 
             oid,
             workspaces,
         };
-        let proof = transaction::prepare(&path, None, &intent).inspect_err(|_| {
-            guard.rename_pending = path.try_exists().unwrap_or(true);
-        })?;
+        let proof = match transaction::prepare(&path, None, &intent) {
+            Ok(proof) => proof,
+            Err(error) => {
+                if path.try_exists().unwrap_or(true) {
+                    guard.rename_pending = true;
+                    fence_attached();
+                }
+                return Err(error);
+            }
+        };
         guard.rename_pending = true;
         Some(proof)
     };
     let publication = shared.meta.rename_ref(old, new, force, actor, receipt.as_ref());
     if let Err(error) = &publication {
         if transaction::uncertain(error) {
+            fence_attached();
             return publication;
         }
     } else {
         for ws in &attached {
-            attach(ws, old, new).map_err(|e| {
-                io::Error::other(format!(
-                    "renamed {old} to {new}, failed to update workspace {}: {e}; restart givd to recover",
-                    ws.name
-                ))
-            })?;
+            if let Err(error) = attach(ws, old, new) {
+                fence_attached();
+                return Err(io::Error::other(format!(
+                    "renamed {old} to {new}, failed to update workspace {}: {error}; restart givd to recover",
+                    ws.name,
+                )));
+            }
         }
     }
     if let Some(proof) = receipt {
-        transaction::remove(&path).map_err(|e| {
-            io::Error::other(format!(
-                "could not finalize rename journal: {e}; restart givd before writing"
-            ))
-        })?;
+        if let Err(error) = transaction::remove(&path) {
+            fence_attached();
+            return Err(io::Error::other(format!(
+                "could not finalize rename journal: {error}; restart givd before writing"
+            )));
+        }
         shared.meta.installed(&proof);
         guard.rename_pending = false;
     }

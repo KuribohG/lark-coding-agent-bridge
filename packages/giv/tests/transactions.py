@@ -1,10 +1,13 @@
 """Publication and installation failures on disposable Linux FUSE mounts."""
 
+import errno
 import json
 import os
 from pathlib import Path
 import resource
+import subprocess
 import tempfile
+import time
 
 from durability import mounted
 from overlay_checks import (
@@ -404,6 +407,145 @@ def interrupted_land(repo):
         )
 
 
+def rename_attachment_sync(repo):
+    state = repo.state / "rename-sync"
+    journal = repo.root / "state/ref_rename.json"
+    mount, ctl = repo.mount, repo.root / "ctl"
+
+    def attach(pid, trace):
+        log = trace.with_suffix(".strace.log").open("wb")
+        args = [
+            "strace",
+            "-f",
+            "-qq",
+            "-P",
+            str(state),
+            "-e",
+            "trace=fsync",
+            "-e",
+            "inject=fsync:error=EIO:when=1",
+            "-o",
+            str(trace),
+            "-p",
+            str(pid),
+        ]
+        proc = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT)
+        deadline = time.monotonic() + 10
+        while True:
+            status = Path(f"/proc/{pid}/status")
+            if not status.exists() or "TracerPid:\t0" not in status.read_text():
+                return proc, log
+            assert proc.poll() is None and time.monotonic() < deadline
+            time.sleep(0.01)
+
+    def launch_under_strace(trace):
+        ctl.unlink(missing_ok=True)
+        log = trace.with_suffix(".daemon.log").open("wb")
+        proc = subprocess.Popen(
+            [
+                "strace",
+                "--kill-on-exit",
+                "-f",
+                "-qq",
+                "-P",
+                str(state),
+                "-e",
+                "trace=fsync",
+                "-e",
+                "inject=fsync:error=EIO:when=1",
+                "-o",
+                str(trace),
+                str(GIV),
+                "daemon",
+                "--repo",
+                str(repo.root / "repo"),
+                "--state",
+                str(repo.root / "state"),
+                "--control",
+                str(ctl),
+                "--threads",
+                "8",
+                str(mount),
+            ],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+        return proc, log
+
+    first_trace = repo.root / "rename-sync-first.strace"
+    with mounted(repo.root) as daemon:
+        w = repo.create("rename-sync", "rename-sync")
+        peer = repo.create("rename-sync-peer", "rename-sync")
+        head = repo.git(w, "rev-parse", "HEAD")
+        tracer, log = attach(daemon.pid, first_trace)
+        try:
+            result = run(w, repo.shim, "branch", "-m", "renamed", check=False)
+            assert (
+                result.returncode and b"failed to update workspace" in result.stderr
+            ), result
+            assert journal.is_file()
+            meta = json.loads((state / "meta.json").read_bytes())
+            assert meta["target_ref"] == "refs/heads/renamed"
+            assert repo.git(w, "branch", "--show-current") == b"renamed"
+            receipt = json.loads(journal.read_bytes())
+            assert receipt["transaction"]
+            assert set(receipt["workspaces"]) == {w.name, peer.name}
+            for fenced in (w, peer):
+                try:
+                    (fenced / "blocked").write_text("must not land\n")
+                    raise AssertionError(f"{fenced.name} was not fenced")
+                except OSError as error:
+                    assert error.errno == errno.EROFS, error
+            tracer.terminate()
+            tracer.wait(timeout=10)
+            log.close()
+            run(repo.root, *repo.ctl, "shutdown", check=False)
+            daemon.wait(timeout=15)
+        finally:
+            if tracer.poll() is None:
+                tracer.kill()
+            tracer.wait(timeout=10)
+            if not log.closed:
+                log.close()
+
+    first = first_trace.read_text()
+    assert first.count("INJECTED") == 1, first
+    assert journal.is_file()
+
+    # The durable ref rename and disk attachment are already visible. A
+    # restart must retry the directory sync before dropping the journal.
+    recovery_trace = repo.root / "rename-sync-recovery.strace"
+    daemon, log = launch_under_strace(recovery_trace)
+    try:
+        daemon.wait(timeout=20)
+    finally:
+        if daemon.poll() is None:
+            daemon.kill()
+        daemon.wait(timeout=10)
+        log.close()
+        run(repo.root, "fusermount3", "-uz", mount, check=False)
+        assert not mount.is_mount()
+
+    assert daemon.returncode, "recovery swallowed the injected fsync failure"
+    recovery = recovery_trace.read_text()
+    assert recovery.count("INJECTED") == 1, recovery
+    assert journal.is_file()
+
+    with mounted(repo.root):
+        assert not journal.exists()
+        current = repo.git(w, "branch", "--show-current")
+        assert current == b"renamed", current
+        assert repo.git(peer, "branch", "--show-current") == b"renamed"
+        assert repo.git(w, "rev-parse", "renamed") == head
+        (peer / "writable").write_text("workspace attachment is writable\n")
+        (w / "after").write_text("writable after recovery\n")
+        repo.git(w, "add", "after")
+        repo.git(w, "commit", "-m", "after rename recovery")
+    with mounted(repo.root):
+        assert repo.git(w, "show", "HEAD:after") == b"writable after recovery"
+    print("Rename attachment recovery passed injected=2", flush=True)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="giv-tx-") as directory:
         repo = Repo(Path(directory))
@@ -423,6 +565,7 @@ if __name__ == "__main__":
             restore_recovery,
             resolution_recovery,
             interrupted_land,
+            rename_attachment_sync,
         ):
             check(repo)
             print(f"{check.__name__} passed", flush=True)
