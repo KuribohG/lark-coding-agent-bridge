@@ -47,14 +47,16 @@ export function memberCursor(state: WorkflowView, agent: AgentView, except?: str
   return archivedCalls ? archiveOf(state)?.lastTurn(runId, agent.agentId) : undefined;
 }
 
-export function scheduleMemberTurn(state: WorkflowView, call: ScriptAgentCall, execution: WorkerExecution, nativeIdKind: NativeIdKind, inputRefs: readonly string[] = []): { task: TaskView; cached: boolean } {
+export function scheduleMemberTurn(state: WorkflowView, call: ScriptAgentCall, execution: WorkerExecution, nativeIdKind: NativeIdKind,
+  { inputRefs = [], retry }: { inputRefs?: readonly string[]; retry?: TaskView } = {}): { task: TaskView; cached: boolean } {
   let agent = state.agents?.find(item => item.key === call.member);
   if (agent) {
     const session = state.sessions.find(item => item.sessionRef === agent!.sessionRef)!;
     if (workflowDigest(session.execution) !== workflowDigest(execution)) throw new Error('Member execution binding changed; use a new member name');
     if (session.workspaceId !== call.workspace) throw new Error('Member workspace binding changed; use a new member name');
   }
-  const previousTurnId = agent ? memberCursor(state, agent) : undefined;
+  // The retry may already occupy this run's cursor. Its predecessor must still be the prior turn.
+  const previousTurnId = agent ? memberCursor(state, agent, retry?.taskId) : undefined;
   const readOnly = Boolean(state.script?.readOnly || call.readOnly);
   const digest = workflowDigest({ key: call.key, prompt: call.prompt, output: call.output, execution,
     member: call.member, previousTurnId, root: state.root, goal: state.goal, definition: state.definitionDigest,
@@ -62,7 +64,10 @@ export function scheduleMemberTurn(state: WorkflowView, call: ScriptAgentCall, e
     ...(readOnly ? { readOnly: true } : {}),
     ...(call.workflowTool ? {workflowTool:true} : {}), ...(call.workspace ? {workspace:call.workspace} : {}),
     ...(inputRefs.length ? { inputs: inputRefs.map(ref => artifactOf(state, ref).digest) } : {}) });
-  const existing = agent && (state.tasks.find(task => task.agentId === agent!.agentId && task.requestDigest === digest) ?? archiveOf(state)?.turn(agent.agentId, digest));
+  if (retry && (!agent || retry.agentId !== agent.agentId || retry.requestDigest !== digest)) {
+    throw new Error('Cannot retry a different member turn or change its original input');
+  }
+  const existing = retry ?? (agent && (state.tasks.find(task => task.agentId === agent!.agentId && task.requestDigest === digest) ?? archiveOf(state)?.turn(agent.agentId, digest)));
   if (existing?.status === 'result_ready') return { task: existing, cached: true };
   if (existing) {
     if (agent!.activeTurnId !== existing.taskId || ['queued', 'starting', 'running', 'cancelling'].includes(existing.status)) {

@@ -233,9 +233,12 @@ describe('persistent worker faults', () => {
     expect(state.swarms![0]!.stop).toBe('failed');
     if (fault === 'crash') {
       // Ordinary member failures must preserve the structured result visible to scripts.
-      expect(swarmResult(state, 's')).toMatchObject({ stop: 'failed', queues: { default: { failed: 1, pending: 1 } },
+      expect(swarmResult(state, 's')).toMatchObject({ stop: 'failed', failure: 'member', reason: expect.stringContaining('Member a'), queues: { default: { failed: 1, pending: 1 } },
         members: ['a', 'b'].map(name => ({ name, status: 'failed', error: expect.stringMatching(/failed/) })) });
-    } else expect(state.swarms![0]!.reason).toMatch(/member|work/i);
+    } else {
+      expect(state.swarms![0]).toMatchObject({ failure: 'stalled', reason: expect.stringMatching(/member|work/i) });
+      expect(() => swarmResult(state, 's')).toThrow(/member|work/i);
+    }
     expect(state.workQueue!.items[0]!.status).toBe(fault === 'crash' || fault === 'fail' ? 'failed' : 'pending');
     expect(state.workQueue!.items[1]).toMatchObject({ status: 'pending', generation: 0 });
     expect(state.script!.calls).toHaveLength(fault === 'crash' ? 2 : attempts);

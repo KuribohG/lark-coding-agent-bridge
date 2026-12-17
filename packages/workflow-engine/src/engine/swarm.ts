@@ -5,9 +5,10 @@ import { boardTotal, BUSY as TASK_BUSY, readArtifact, taskById } from './kernel-
 import { emit } from './kernel-store';
 import { SWARM_DECLARED_MEMBERS, SWARM_MAX_LIVE_MEMBERS, SWARM_MAX_MEMBERS, SWARM_MAX_TURNS, WAKE_MAX_MINUTES } from './limits';
 import { boundedInteger, parseScriptAgentCall, scriptText } from './script-contract';
+import { consumerQueues, inspectSwarms, type Survey } from './swarm-demand';
 import { rejoinSwarm } from './swarm-lifecycle';
 import { coordinates, hasWakeups, inRunningSwarm, isStaffed, memberBusy, memberState } from './swarm-member';
-import { indexQueues, openQueue, workFlow, workStatus, type WorkAuthority } from './work-queue';
+import { openQueue, workFlow, workStatus, type WorkAuthority } from './work-queue';
 import { MEMBER_NAME, queueName } from './work-routing';
 import type { Immutable, MemberView, SwarmView, WorkerExecution, WorkerExecutionPolicy, WorkflowSwarm, WorkflowView, WorkflowWorkItem } from './types';
 
@@ -19,7 +20,8 @@ import type { Immutable, MemberView, SwarmView, WorkerExecution, WorkerExecution
  * a lead names the lead it answers to (`under`), so the leads form a tree of whatever depth the work needs.
  *
  * This file defines the roster and staffing operations. swarm-lifecycle.ts handles failures, retries and session
- * changes. swarm-schedule.ts decides who is due a turn. swarm-situations.ts derives to-dos, swarm-pump.ts
+ * changes. swarm-demand.ts indexes queue demand and blockers across groups. swarm-schedule.ts decides
+ * who is due a turn and whether capacity is available. swarm-situations.ts derives to-dos, swarm-pump.ts
  * applies decisions, and swarm-brief.ts renders the prompts.
  */
 
@@ -353,12 +355,11 @@ function memberSummary(state: WorkflowView, swarm: SwarmView, member: MemberView
  * the queue has moved: what entered and left it in each of the last hours (`flow`), and how often and for how long
  * its members sat idle with nothing to claim (`dry`).
  */
-function queueSummary(state: WorkflowView, swarm: SwarmView, now?: number): Record<string, unknown> | undefined {
-  const names = [...new Set(swarm.members.flatMap(member => member.queue && isStaffed(member) ? [member.queue] : []))];
+function queueSummary(state: WorkflowView, swarm: SwarmView, work: Survey['work'], now?: number): Record<string, unknown> | undefined {
+  const names = consumerQueues(swarm);
   if (!names.length) return undefined;
-  const queue = indexQueues(state);
   return Object.fromEntries(names.map(name => {
-    const { items, standing } = queue(name);
+    const { claimed, unreserved, standing } = work.get(name)!;
     const { claimable, blocked, onHold, heldReady, stuck, gates } = standing();
     const members = swarm.members.filter(member => member.queue === name && isStaffed(member));
     const idle = members.filter(member => !memberBusy(state, member));
@@ -366,15 +367,15 @@ function queueSummary(state: WorkflowView, swarm: SwarmView, now?: number): Reco
     const flow = now === undefined ? undefined : workFlow(state, name, now);
     const dry = swarm.dry?.[name];
     const minutes = (ms: number) => Math.round(ms / 6000) / 10;
-    return [name, { ...(own ? { lead: own.name } : {}), claimable, blocked, ...(onHold ? { onHold } : {}), ...(heldReady ? { heldReady } : {}), ...(stuck ? { stuck } : {}), ...(gates ? { gates } : {}), claimed: items.filter(item => item.status === 'claimed').length,
+    return [name, { ...(own ? { lead: own.name } : {}), claimable, blocked, ...(onHold ? { onHold } : {}), ...(heldReady ? { heldReady } : {}), ...(stuck ? { stuck } : {}), ...(gates ? { gates } : {}), claimed, unreserved,
       members: members.length, running: members.length - idle.length, idle: idle.length, idleWithBudget: idle.filter(member => hasWakeups(swarm, member)).length,
       ...(flow ? { flow } : {}), ...(dry ? { dry: { spells: dry.spells, minutes: minutes(dry.ms), longestMinutes: minutes(dry.longest) } } : {}) }];
   }));
 }
 
-export function swarmSummary(state: WorkflowView, swarm: SwarmView, now?: number): unknown {
-  const queues = swarm.status === 'running' ? queueSummary(state, swarm, now) : undefined;
-  return { key: swarm.key, status: swarm.status, stop: swarm.stop, reason: swarm.reason, lead: swarm.lead, maxTurns: swarm.maxTurns, turns: turnCount(swarm),
+export function swarmSummary(state: WorkflowView, swarm: SwarmView, now?: number, work: Survey['work'] = inspectSwarms(state, now ?? 0).work): unknown {
+  const queues = swarm.status === 'running' ? queueSummary(state, swarm, work, now) : undefined;
+  return { key: swarm.key, status: swarm.status, stop: swarm.stop, failure: swarm.failure, reason: swarm.reason, lead: swarm.lead, maxTurns: swarm.maxTurns, turns: turnCount(swarm),
     posts: boardTotal(state) - swarm.firstPost + 1, ...(queues ? { queues } : {}), members: swarm.members.map(member => memberSummary(state, swarm, member)) };
 }
 
@@ -383,12 +384,12 @@ export function swarmResult(state: WorkflowView, key: string): unknown | undefin
   const swarm = state.swarms?.find(item => item.key === key);
   if (!swarm) throw new Error('Unknown swarm');
   if (swarm.status === 'running') return undefined;
-  if (swarm.stop === 'failed' && swarm.reason) throw new Error(swarm.reason);
+  if (swarm.stop === 'failed' && swarm.failure !== 'member') throw new Error(swarm.reason ?? 'Swarm failed');
   const board = readBoard(state, { after: swarm.firstPost - 1, limit: 50, upTo: swarm.lastPost });
   const queues = [...new Set(swarm.members.flatMap(member => member.queue ? [member.queue] : []))];
   // The whole result must fit a script value, so a large swarm gets shorter notes.
   const noteChars = Math.min(2000, Math.floor(40_000 / swarm.members.length));
-  return { stop: swarm.stop, ...(swarm.finish ? { result: swarm.finish.result } : {}), turns: turnCount(swarm),
+  return { stop: swarm.stop, ...(swarm.failure ? { failure: swarm.failure, reason: swarm.reason } : {}), ...(swarm.finish ? { result: swarm.finish.result } : {}), turns: turnCount(swarm),
     members: swarm.members.map(member => {
       const latest = [...swarm.turns].reverse().map(turn => taskById(state, turn.taskId)).find(task => task?.status === 'result_ready' && state.agents?.find(agent => agent.agentId === task.agentId)?.key === member.name);
       const ref = latest?.resultRefs.at(-1);

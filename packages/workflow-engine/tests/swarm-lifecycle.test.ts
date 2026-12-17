@@ -33,7 +33,7 @@ function crew(maxTurns = 3) {
 
 describe('swarm member lifecycle', () => {
   it('reuses the turn once automatically and on explicit revival, without a second call or wake-up', () => {
-    const { state, worker, staff, fail } = crew();
+    const { state, worker, staff, fail, pump } = crew();
     const task = state.tasks[0]!;
     fail();
     expect(task.status).toBe('queued');
@@ -41,6 +41,9 @@ describe('swarm member lifecycle', () => {
     fail();
     expect(worker.stopped).toBe('failed');
     expect(staff({ revive: 'failed' }).revived).toEqual(['worker']);
+    expect(worker.retryPending).toBe(true);
+    expect(task.status).toBe('failed');
+    pump();
     expect(task.status).toBe('queued');
     fail();
     expect(worker.stopped).toBe('failed');
@@ -116,7 +119,7 @@ describe('swarm member lifecycle', () => {
     fail();
     store.transact(() => {
       emit(state, { type: 'swarm_member_workspace_cleaned', swarmId: swarm.id, member: 'worker' });
-      emit(state, { type: 'swarm_member_revived', swarmId: swarm.id, member: 'worker' });
+      emit(state, { type: 'swarm_member_revived', swarmId: swarm.id, member: 'worker', retry: true });
       emit(state, { type: 'swarm_rebound', swarmId: swarm.id, runId: 'run', retryPending: ['worker'] });
     });
     expect(worker.stopped).toBeUndefined();

@@ -1,7 +1,7 @@
 import { askSituations } from './asks';
 import { answersFor, leadsAbove, plannedBy, quoted, type ItemView } from './swarm';
 import { canRevive, canTakeTurn, coordinates, isStaffed } from './swarm-member';
-import { running, survey, type Survey } from './swarm-schedule';
+import { inspectSwarms, type Survey } from './swarm-demand';
 import { holderOf, IDLE_DEFER_MINUTES, openTodos, type Situation, todosOf, todoView } from './todos';
 import type { Immutable, WorkflowTodo, WorkflowView } from './types';
 import { availableWork, deadDependency, itemsByKey, type QueueStanding, submittedWork, waitsOn } from './work-queue';
@@ -63,7 +63,7 @@ export function situations(state: WorkflowView, surveys: readonly Survey[], now:
 
 /** The situations as they stand, outside a scheduling pass: for what a member reads of its own to-dos, and for the status. */
 function currentSituations(state: WorkflowView, now: number): Map<string, Situation> {
-  return situations(state, running(state).map(swarm => survey(state, swarm, now)), now);
+  return situations(state, inspectSwarms(state, now).surveys, now);
 }
 
 /**
@@ -269,7 +269,7 @@ export function memberTodos(state: WorkflowView, name: string, now: number): { t
 const TODOS_IN_STATUS = 40;
 
 /** Every to-do someone was told of, for the main agent's status. */
-export function workflowTodos(state: WorkflowView, now: number): { todos: unknown[]; moreTodos?: number } {
-  const all = openTodos(state, currentSituations(state, now), now);
+export function workflowTodos(state: WorkflowView, now: number, surveys: readonly Survey[] = inspectSwarms(state, now).surveys): { todos: unknown[]; moreTodos?: number } {
+  const all = openTodos(state, situations(state, surveys, now), now);
   return { todos: all.slice(0, TODOS_IN_STATUS), ...(all.length > TODOS_IN_STATUS ? { moreTodos: all.length - TODOS_IN_STATUS } : {}) };
 }

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { workflowDigest } from '../digest';
 import { swarmSummary } from '../swarm';
+import { inspectSwarms } from '../swarm-demand';
 import { workflowTodos } from '../swarm-situations';
 import { workerSelection } from '../execution';
 import { addArtifact, acknowledge, BUSY, findTask, readArtifact, requiredText, textArray } from '../kernel-state';
@@ -29,6 +30,8 @@ type Summary = Record<string, unknown>;
 interface SummaryList { path: string; holder: Summary; field: string; items: unknown[] }
 
 function fullSummary(ctx: KernelContext, state: WorkflowView): Summary {
+  const now = ctx.now();
+  const demand = inspectSwarms(state, now);
   // Archived tasks are counted; the lists below hold the ones still in the state.
   const taskCounts: Record<string, number> = { ...state.archived?.statuses };
   for (const task of state.tasks) taskCounts[task.status] = (taskCounts[task.status] ?? 0) + 1;
@@ -42,9 +45,9 @@ function fullSummary(ctx: KernelContext, state: WorkflowView): Summary {
     ...(state.archived || state.archivedRecords ? { archived: { tasks: state.archived?.tasks ?? 0, ...state.archivedRecords } } : {}),
     sessions: state.sessions,
     agents: state.agents ?? [],
-    workQueue: state.workQueue ? workStatus(state, {}, ctx.now()) : undefined,
-    swarms: (state.swarms ?? []).map(swarm => swarmSummary(state, swarm, ctx.now())),
-    ...(state.todos?.open.length ? workflowTodos(state, ctx.now()) : {}),
+    workQueue: state.workQueue ? workStatus(state, {}, now) : undefined,
+    swarms: (state.swarms ?? []).map(swarm => swarmSummary(state, swarm, now, demand.work)),
+    ...(state.todos?.open.length ? workflowTodos(state, now, demand.surveys) : {}),
     waits: (state.waits ?? []).map(wait => ({ key: wait.key, status: wait.status, createdAt: wait.createdAt,
       kinds: wait.any.map(arm => arm.kind), selected: wait.result?.index })),
     parent: state.parent ? {workflowId:state.parent.workflowId,taskId:state.parent.taskId,depth:state.parent.depth,key:state.parent.key} : undefined,

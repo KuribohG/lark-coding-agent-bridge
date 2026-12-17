@@ -38,9 +38,11 @@ With `WORKFLOW_ENGINE_VERIFY=1`, which the test configuration sets, every commit
 
 ### Swarm scheduling
 
-`swarm-schedule.ts` builds one demand index per pass across all running swarms. A consumer on its way to a claim reserves one offer, preferring its assigned work. Items sharing any reserved resource drop out of the other queues for this pass. These reservations only limit speculative starts. `claim_work` checks the current queue and grants the item atomically. A claim attempt clears the wake fingerprint even if it finds nothing or takes a newer item. An unchanged offer that the member ignored does not repeatedly wake it.
+`swarm-demand.ts` builds a single view for dispatch, to-dos and status. The view covers all running swarms and is discarded after the pass. A consumer on its way to a claim reserves one offer, preferring its assigned work. Items sharing any reserved resource drop out of the other queues for this pass. These reservations only limit speculative starts. `claim_work` checks the current queue and grants the item atomically. A claim attempt clears the wake fingerprint even if it finds nothing or takes a newer item. An unchanged offer that the member ignored does not repeatedly wake it.
 
-`swarm-pump.ts` settles prior turns before dispatch. It visits members in roster order, rereading live state after each dispatch. Fresh turns and retries share worker and worktree limits. A retry keeps the original role and reuses any call already recorded in this run. After dispatch, the scheduler checks whether an idle queue can progress through another consumer, a resource release, a gate or a chain of dependencies. It then asks for worktrees in the remaining demand, prioritizing leads within each swarm.
+`swarm-lifecycle.ts` records which members need a retry. Automatic retries, manual revivals and replay go through the same admission check in `swarm-schedule.ts`. A retry waits for a worker slot and a ready, unoccupied worktree. It keeps the original task, predecessor and role and reuses any call already recorded in this run.
+
+`swarm-pump.ts` settles prior turns, dispatches ready members in roster order and checks for progress after all groups have dispatched. An idle queue can still progress through another consumer, a resource release, a gate or a chain of dependencies. Only the remaining demand drives worktree preparation. The kind of failure determines how the script receives it. Changing a diagnostic cannot change control flow.
 
 ### Swarm fault tests
 

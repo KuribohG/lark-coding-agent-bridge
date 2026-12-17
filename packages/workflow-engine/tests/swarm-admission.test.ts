@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { ask } from '../src/engine/asks';
 import { sendMessage } from '../src/engine/durable-agents';
 import { emit } from '../src/engine/kernel-store';
+import { swarmSummary } from '../src/engine/swarm';
 import { rejoinSwarm } from '../src/engine/swarm-lifecycle';
 import { pumpSwarms } from '../src/engine/swarm-pump';
 import { staffSwarm } from '../src/engine/swarm-staffing';
@@ -58,6 +59,20 @@ describe('workflow-wide demand and completion', () => {
     h.finish(t);
     h.pump();
     expect(h.state.swarms!.map(s => s.stop)).toEqual(['quiet', 'quiet']);
+  });
+
+  it('shows speculative demand separately from the actual resource lock', () => {
+    const h = harness([group('a'), group('b')], ['a', 'b'].map(queue => item(queue, { queue, resources: ['tree'] })));
+    const summary = () => swarmSummary(h.state, h.state.swarms![1]!);
+    expect(summary()).toMatchObject({ queues: { b: { claimable: 1, unreserved: 1, claimed: 0 } } });
+    h.pump();
+    expect(summary()).toMatchObject({ queues: { b: { claimable: 1, unreserved: 0, claimed: 0 } } });
+    const [t] = h.queued();
+    h.start(t!);
+    const grant = h.claim(t!);
+    expect(summary()).toMatchObject({ queues: { b: { claimable: 0, unreserved: 0, blocked: 1 } } });
+    h.complete(t!, grant); h.finish(t!);
+    expect(summary()).toMatchObject({ queues: { b: { claimable: 1, unreserved: 1 } } });
   });
 
   it('does not fail a peer for work assigned to a different swarm', () => {
@@ -224,6 +239,25 @@ describe('recovery and admission', () => {
     expect(() => h.staff({ revive: ['a'] })).toThrow(/call limit/);
     expect(h.state.script!.calls).toHaveLength(2);
     expect(a!.status).toBe('failed');
+  });
+
+  it.each(['auto', 'manual'])('waits for a preparing worktree on %s revival, even with an available slot', kind => {
+    const h = harness([swarm('s', [member('a', { workspace: 'tree' }), member('peer')])], [], 2, 2);
+    h.pump();
+    const [task] = h.queued();
+    h.start(task!); h.finish(task!, true);
+    if (kind === 'manual') {
+      h.pump();
+      h.start(task!); h.finish(task!, true); h.pump();
+      h.staff({ revive: ['a'] });
+    }
+    expect(h.pump(['tree']).wanted).toEqual(['tree']);
+    expect(task!.status).toBe('failed');
+    expect(h.pump(['tree']).changed).toBe(false);
+    h.pump();
+    expect(task!.status).toBe('queued');
+    expect(h.state.script!.calls).toHaveLength(2);
+    expect(h.state.swarms![0]!.turns).toHaveLength(2);
   });
 
   it('does not admit a revived turn into an occupied worktree', () => {

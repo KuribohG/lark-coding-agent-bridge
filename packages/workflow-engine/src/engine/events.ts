@@ -1,5 +1,5 @@
 import type {
-  DirectMessage, AgentCheckpoint, BoardPost, DurableAgent, MailboxMessage, MainWake, MailboxReceipt, OpenAsk, PostResolution, SessionBinding, StoredArtifact, StoredTask, SwarmMember, TurnAttempt, WorkClaim,
+  DirectMessage, AgentCheckpoint, BoardPost, DurableAgent, MailboxMessage, MainWake, MailboxReceipt, OpenAsk, PostResolution, SessionBinding, StoredArtifact, StoredTask, SwarmMember, SwarmOutcome, TurnAttempt, WorkClaim,
   WorkerExecutionSelection, WorkflowData, WorkflowEvent, WorkflowScript, WorkflowStopReason, WorkflowSwarm, WorkflowTodo, WorkflowWait, WorkflowWorkItem, WorkLandingReturn,
 } from './types';
 import type { RecordKind } from './records';
@@ -111,7 +111,7 @@ export type DomainEvent =
   | { type: 'swarm_member_added'; swarmId: string; member: SwarmMember }
   | { type: 'swarm_member_stopped'; swarmId: string; member: string; reason: 'failed' | 'retired'; detail?: string }
   | { type: 'swarm_member_workspace_cleaned'; swarmId: string; member: string }
-  | { type: 'swarm_member_revived'; swarmId: string; member: string; auto?: boolean }
+  | { type: 'swarm_member_revived'; swarmId: string; member: string; retry: boolean; auto?: boolean }
   /**
    * The member goes on under its name in a new session. A turn it had not finished is given up, and what that turn
    * held of its messages is unread again. `cursor` is the member's last turn in the script's record, after which the
@@ -125,7 +125,7 @@ export type DomainEvent =
   | { type: 'swarm_results_seen'; swarmId: string; items: string[] }
   | { type: 'swarm_turns_extended'; swarmId: string; maxTurns: number }
   | { type: 'swarm_finish_requested'; swarmId: string; result: string }
-  | { type: 'swarm_ended'; swarmId: string; stop: NonNullable<WorkflowSwarm['stop']>; reason?: string }
+  | ({ type: 'swarm_ended'; swarmId: string } & SwarmOutcome)
   // Event waits
   | { type: 'wait_opened'; wait: WorkflowWait; agentIds: string[] }
   | { type: 'wait_rebound'; waitId: string; runId: string; agentIds: string[] }

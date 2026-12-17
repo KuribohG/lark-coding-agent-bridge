@@ -308,8 +308,9 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       const found = swarm(state, event.swarmId);
       found.runId = event.runId;
       if (event.archivedCalls) state.script!.archivedCalls = (state.script!.archivedCalls ?? 0) + event.archivedCalls;
-      for (const member of found.members) member.retryPending = event.retryPending.includes(member.name) || undefined;
-      if (event.reopened) { found.status = 'running'; found.stop = undefined; found.reason = undefined; found.lastPost = undefined; }
+      const pending = new Set(event.retryPending);
+      for (const member of found.members) member.retryPending = pending.has(member.name) || undefined;
+      if (event.reopened) { found.status = 'running'; found.stop = undefined; found.failure = undefined; found.reason = undefined; found.lastPost = undefined; }
       return;
     }
     case 'swarm_turn_scheduled': {
@@ -346,6 +347,7 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
     case 'swarm_member_revived': {
       const member = swarm(state, event.swarmId).members.find(item => item.name === event.member)!;
       member.stopped = undefined; member.detail = undefined; member.lastWake = undefined;
+      member.retryPending = event.retry || undefined;
       if (event.auto) member.autoRevived = (member.autoRevived ?? 0) + 1;
       return;
     }
@@ -402,7 +404,10 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
     case 'swarm_finish_requested': swarm(state, event.swarmId).finish = { result: event.result }; return;
     case 'swarm_ended': {
       const found = swarm(state, event.swarmId);
-      found.status = 'done'; found.stop = event.stop; found.reason = event.reason; found.lastPost = (state.board?.posts.length ?? 0) + (state.archivedRecords?.post ?? 0);
+      found.status = 'done'; found.stop = event.stop;
+      found.failure = event.stop === 'failed' ? event.failure : undefined;
+      found.reason = event.stop === 'failed' ? event.reason : undefined;
+      found.lastPost = (state.board?.posts.length ?? 0) + (state.archivedRecords?.post ?? 0);
       return;
     }
 

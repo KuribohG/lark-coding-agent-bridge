@@ -228,13 +228,13 @@ export interface SwarmMember {
   leads?: string[];
   /** For a member that leads queues: the lead it answers to, when that is not the lead of the swarm. */
   under?: string;
-  /** The available work the member was last woken for; the same set does not wake it twice. */
+  /** The last offer until the member attempts a claim. An ignored offer cannot wake it twice. */
   lastWake?: string;
   /** When the member's latest turn was scheduled: what it is told of after that was not in the brief of that turn. */
   briefedAt?: number;
   /** Wake-ups used after the opening turn. */
   turns: number;
-  /** Its unfinished turn is retried under the same key when the script is replayed. */
+  /** Revival or replay requested the original turn. Dispatch clears this once admitted. */
   retryPending?: boolean;
   stopped?: 'failed' | 'retired';
   detail?: string;
@@ -261,6 +261,12 @@ export interface SwarmMember {
 
 export type SwarmRole = 'member' | 'queueLead' | 'lead';
 
+/** Diagnostics are for people. The failure kind determines how a script receives the outcome. */
+export type SwarmFailure = 'member' | 'lead' | 'budget' | 'stalled' | 'scheduler';
+export type SwarmOutcome =
+  | { stop: 'finished' | 'quiet' | 'max_turns' }
+  | { stop: 'failed'; failure: SwarmFailure; reason: string };
+
 /**
  * A group of persistent members that coordinate on the board. The kernel schedules their turns: every member runs
  * once, then again whenever a post names it. An optional lead may add and retire members and decides when to finish;
@@ -277,7 +283,8 @@ export interface WorkflowSwarm {
   lead?: string;
   maxTurns: number;
   status: 'running' | 'done';
-  stop?: 'finished' | 'quiet' | 'max_turns' | 'failed';
+  stop?: SwarmOutcome['stop'];
+  failure?: SwarmFailure;
   reason?: string;
   /** Board seq of the swarm's brief, and of the last post when it ended. */
   firstPost: number;

@@ -1,0 +1,205 @@
+import { workflowDigest } from './digest';
+import { availableMessages } from './durable-agents';
+import { taskById } from './kernel-state';
+import type { ItemView } from './swarm';
+import { canTakeTurn, hasWakeups, isStaffed, MEMBER_BUSY, memberBusy, memberState, type MemberState } from './swarm-member';
+import { toldSince } from './todos';
+import type { AgentView, MemberView, SwarmView, WorkflowView } from './types';
+import { indexQueues, itemsByKey, keptFor, type QueueStanding } from './work-queue';
+
+/** The swarms of the current run that are running. */
+export const running = (state: WorkflowView) => state.status === 'active' && state.script?.status === 'running'
+  ? (state.swarms ?? []).filter(swarm => swarm.runId === state.script!.runId && swarm.status === 'running') : [];
+
+interface Offer {
+  /** Claimable before any consumer reservations, including work kept for one member. */
+  readonly claimable: number;
+  readonly claimed: number;
+  /** Shared slots exclude assigned work. Unreserved includes assignments still available to their owners. */
+  readonly slots: number;
+  readonly unreserved: number;
+  readonly kept: ReadonlyMap<string, ReadonlySet<ItemView>>;
+  standing(): QueueStanding;
+  wake(member: MemberView): string;
+  reserve(member: MemberView): void;
+}
+
+/** How one running swarm stands in this pass: who is in a turn, and what each queue has to offer. Reads only. */
+export interface Survey {
+  agents: ReadonlyMap<string, AgentView>;
+  swarm: SwarmView;
+  queues: string[];
+  work: ReadonlyMap<string, Offer>;
+  /** Members waiting for their worktrees cannot start yet. */
+  waiting: ReadonlySet<string>;
+  busy(member: MemberView): boolean;
+  activity(member: MemberView): MemberState;
+  unread(member: MemberView): boolean;
+  turnsLeft(member: MemberView): boolean;
+  hasWork(member: MemberView): boolean;
+  /** Whether a member that does the work is at it, or can be woken for something. */
+  stirring(member: MemberView): boolean;
+}
+
+/**
+ * One dispatch pass, across all running swarms. A reservation only limits speculative starts.
+ * claim_work still grants the actual item atomically and may return null. Never persist this index.
+ */
+function offers(state: WorkflowView, queues: readonly string[]) {
+  const work = new Map<string, Offer>();
+  const reserved = new Set<string>();
+  if (!queues.length) return { work, reserved };
+  const queue = indexQueues(state);
+  const conflicts = new Map<string, Array<{ pool: Set<ItemView>; item: ItemView }>>();
+  for (const name of new Set(queues)) {
+    const { items, available, standing } = queue(name);
+    const kept = new Map<string, Set<ItemView>>();
+    const shared = new Set<ItemView>();
+    const holders = available.map(item => {
+      const to = keptFor(state, item);
+      const pool = to ? kept.get(to) ?? new Set<ItemView>() : shared;
+      if (to) kept.set(to, pool);
+      pool.add(item);
+      // Each resource appears at most once per queue in this snapshot.
+      for (const resource of item.resources) {
+        let entries = conflicts.get(resource);
+        if (!entries) conflicts.set(resource, entries = []);
+        entries.push({ pool, item });
+      }
+      return to;
+    });
+    // Wakes describe the claimable snapshot, independent of speculative reservations.
+    const digests = new Map<string, string>();
+    work.set(name, {
+      claimable: available.length, kept, standing,
+      get claimed() { return items.filter(item => item.status === 'claimed').length; },
+      get slots() { return shared.size; },
+      get unreserved() {
+        let count = shared.size;
+        for (const pool of kept.values()) count += pool.size;
+        return count;
+      },
+      reserve(member) {
+        const own = kept.get(member.name);
+        const pool = own?.size ? own : shared;
+        const chosen = pool.values().next().value;
+        if (!chosen) return;
+        pool.delete(chosen);
+        for (const resource of chosen.resources) {
+          reserved.add(resource);
+          for (const other of conflicts.get(resource)!) other.pool.delete(other.item);
+        }
+      },
+      wake(member) {
+        const own = kept.has(member.name) ? member.name : '';
+        let digest = digests.get(own);
+        if (digest === undefined) {
+          const offered = available.filter((_, index) => !holders[index] || holders[index] === own);
+          digest = workflowDigest(offered.map(item => ({ id: item.id, generation: item.generation, revision: item.revision ?? 0 })));
+          digests.set(own, digest);
+        }
+        return digest;
+      },
+    });
+  }
+  const claiming = new Set((state.workQueue?.claims ?? []).flatMap(claim => claim.status === 'active' && !claim.landing ? [claim.taskId] : []));
+  for (const other of state.swarms ?? []) for (const member of other.members) {
+    const offer = member.queue && work.get(member.queue);
+    if (!offer) continue;
+    const task = taskById(state, member.taskId);
+    if (task && MEMBER_BUSY.has(task.status) && !task.consumerMessageTurn && !claiming.has(task.taskId)) offer.reserve(member);
+  }
+  return { work, reserved };
+}
+
+export function consumerQueues(swarm: SwarmView): string[] {
+  return [...new Set(swarm.members.flatMap(m => m.queue && isStaffed(m) ? [m.queue] : []))];
+}
+
+/** One view for dispatch, to-dos and status. Paused groups still have queues to display. */
+export function inspectSwarms(state: WorkflowView, now: number, waiting?: ReadonlyMap<SwarmView, ReadonlySet<string>>) {
+  const queues = (state.swarms ?? []).filter(s => s.status === 'running').flatMap(consumerQueues);
+  const { work, reserved } = offers(state, queues);
+  const agents = new Map((state.agents ?? []).map(agent => [agent.key, agent]));
+  const surveys = running(state).map(swarm => survey(state, swarm, now, work, agents, waiting?.get(swarm) ?? new Set()));
+  return { work, surveys, progressing: () => progressingQueues(state, surveys, reserved) };
+}
+
+function survey(state: WorkflowView, swarm: SwarmView, now: number, work: Survey['work'], agents: Survey['agents'], waiting: ReadonlySet<string>): Survey {
+  const busy = (member: MemberView) => memberBusy(state, member);
+  const activity = (member: MemberView) => memberState(swarm, member, taskById(state, member.taskId));
+  const unread = (member: MemberView) => {
+    const agent = agents.get(member.name);
+    if (!agent) return false;
+    const wait = agent.wait;
+    return Boolean(wait?.kind === 'message' && state.mailbox?.receipts.some(r => r.id === wait.receiptId && r.status === 'ready' && !r.turnId))
+      || availableMessages(state, agent.agentId).length > 0;
+  };
+  const turnsLeft = (member: MemberView) => hasWakeups(swarm, member);
+  const queues = consumerQueues(swarm);
+  const hasWork = (member: MemberView) => {
+    const found = member.queue ? work.get(member.queue) : undefined;
+    return Boolean(found && (found.slots > 0 || found.kept.get(member.name)?.size) && member.lastWake !== found.wake(member));
+  };
+  const stirring = (member: MemberView) => {
+    const current = activity(member);
+    if (!canTakeTurn(current)) return false;
+    return current.kind === 'busy' || current.kind === 'retry' || member.wakeAt !== undefined || unread(member) || hasWork(member)
+      || toldSince(state, member.name, member.briefedAt ?? 0, now);
+  };
+  return { swarm, queues, work, waiting, agents, busy, activity, unread, turnsLeft, hasWork, stirring };
+}
+
+/**
+ * Closing a producer does not stop another swarm from satisfying a dependency or
+ * releasing a resource. Propagate only from live work or gates through staffed queues.
+ * A cycle with no live source, a failed prerequisite or an absent consumer cannot keep us alive.
+ */
+function progressingQueues(state: WorkflowView, surveys: readonly Survey[], reserved: ReadonlySet<string>): Set<string> {
+  const moving = new Set<string>();
+  const staffed = new Set<string>();
+  for (const found of surveys) {
+    if (found.swarm.status !== 'running') continue;
+    for (const member of found.swarm.members) {
+      if (!member.queue || !canTakeTurn(found.activity(member))) continue;
+      staffed.add(member.queue);
+      if (found.stirring(member)) moving.add(member.queue);
+    }
+  }
+  const items = state.workQueue?.items ?? [];
+  if (!items.length) return moving;
+  const find = itemsByKey(state);
+  const occupied = new Set(reserved);
+  for (const item of items) if (item.status === 'claimed') {
+    moving.add(item.queue ?? 'default');
+    for (const resource of item.resources) occupied.add(resource);
+  }
+  // Walk dependency edges once. A gate or an unrelated active item cannot unblock
+  // a job which also needs a failed, held or unstaffed prerequisite.
+  const ready: ItemView[] = [];
+  const waiting = new Map<string, ItemView[]>();
+  const remaining = new Map<ItemView, number>();
+  for (const item of items) {
+    const name = item.queue ?? 'default';
+    if (item.status === 'claimed' || item.status === 'pending' && item.gate) { ready.push(item); continue; }
+    if (item.status !== 'pending' || item.hold || !staffed.has(name) || (item.failures ?? 0) >= item.maxAttempts) continue;
+    const needs = item.dependsOn?.filter(key => find(key)?.status !== 'completed');
+    if (!needs?.length) {
+      if (moving.has(name) || item.resources.some(key => occupied.has(key))) ready.push(item);
+      continue;
+    }
+    remaining.set(item, needs.length);
+    for (const key of needs) {
+      const list = waiting.get(key);
+      if (list) list.push(item); else waiting.set(key, [item]);
+    }
+  }
+  for (const item of ready) {
+    moving.add(item.queue ?? 'default');
+    for (const next of waiting.get(item.key) ?? []) {
+      const left = remaining.get(next)! - 1;
+      if (!left) ready.push(next); else remaining.set(next, left);
+    }
+  }
+  return moving;
+}
