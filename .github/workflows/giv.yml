@@ -24,7 +24,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
-      CARGO_TARGET_DIR: ${{ runner.temp }}/giv-target
       PYTHONDONTWRITEBYTECODE: '1'
       GIV_AUTO_SNAP_SECS: '0'
       GIV_EXTENDED: ${{ github.event_name == 'workflow_dispatch' && inputs.extended }}
@@ -39,6 +38,7 @@ jobs:
           fetch-depth: 0
       - name: Prepare test evidence
         run: |
+          printf 'CARGO_TARGET_DIR=%s/giv-target\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/giv-logs"
           git rev-parse HEAD > "$RUNNER_TEMP/giv-logs/source.sha"
           printf 'event=%s\nref=%s\nrun=%s\nattempt=%s\n' \
