@@ -161,6 +161,8 @@ jobs:
             export GIV_WRITEBACK="$wb"
             run_logged "index-fsync-$wb" timeout 180s python3 tests/index_fsync.py --artifact-dir "$RUNNER_TEMP/giv-logs/index-$wb"
             run_logged "namespace-$wb" timeout 180s python3 tests/namespace_contract.py --artifact-dir "$RUNNER_TEMP/giv-logs/namespace-$wb"
+            run_logged "workspace-publication-$wb" timeout 240s python3 tests/workspace_publication.py --artifact-dir "$RUNNER_TEMP/giv-logs/publication-$wb"
+            run_logged "exchange-recovery-$wb" timeout 240s python3 tests/exchange_recovery.py --artifact-dir "$RUNNER_TEMP/giv-logs/exchange-$wb"
             run_logged "mount-lifecycle-$wb" timeout 180s python3 tests/mount_lifecycle.py
             run_logged "inventory-$wb" timeout 180s python3 tests/upper_inventory.py
             run_logged "git-transition-$wb" timeout 180s python3 tests/git_transition_cases.py

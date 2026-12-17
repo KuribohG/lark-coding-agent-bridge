@@ -1463,7 +1463,7 @@ impl Mount {
                 src_dir
             }
         };
-        let (_rg, _wg) = if moves_dir {
+        let (_rg, _wg) = if moves_dir || is_exchange {
             (None, Some(ws.gate.write().unwrap()))
         } else {
             (Some(ws.gate.read().unwrap()), None)
@@ -1576,8 +1576,8 @@ impl Mount {
                 covered(&source).then_some(from.as_slice()),
                 covered(&target).then_some(to.as_slice()),
             )?;
-            // An exchange must be atomic. A three-rename fallback can strand
-            // the only copy in a disposable temporary name on process loss.
+            // The exclusive gate also covers the journaled fallback on backing
+            // filesystems without atomic exchange support.
             ws.rename_upper_recorded(&from, &to, libc::RENAME_EXCHANGE)?;
             let mut view = ws.view.write().unwrap();
             view.exchange_upper(&from, source.is_dir(), &to, target.is_dir());

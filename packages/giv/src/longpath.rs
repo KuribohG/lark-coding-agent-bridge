@@ -353,16 +353,7 @@ pub fn rename_rel(
         let rc = if flags == 0 {
             unsafe { libc::renameat(d1, l1.as_ptr(), d2, l2.as_ptr()) }
         } else {
-            unsafe {
-                libc::syscall(
-                    libc::SYS_renameat2,
-                    d1,
-                    l1.as_ptr(),
-                    d2,
-                    l2.as_ptr(),
-                    flags as libc::c_uint,
-                ) as libc::c_int
-            }
+            unsafe { libc::renameat2(d1, l1.as_ptr(), d2, l2.as_ptr(), flags as libc::c_uint) }
         };
         if rc != 0 {
             return Err(io::Error::last_os_error());
@@ -375,14 +366,13 @@ pub fn rename_rel(
         unsafe { libc::rename(c1.as_ptr(), c2.as_ptr()) }
     } else {
         unsafe {
-            libc::syscall(
-                libc::SYS_renameat2,
+            libc::renameat2(
                 libc::AT_FDCWD,
                 c1.as_ptr(),
                 libc::AT_FDCWD,
                 c2.as_ptr(),
                 flags as libc::c_uint,
-            ) as libc::c_int
+            )
         }
     };
     if rc != 0 {

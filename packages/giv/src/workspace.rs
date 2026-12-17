@@ -7,6 +7,8 @@
 #![cfg_attr(not(unix), allow(dead_code))]
 
 #[cfg(unix)]
+mod exchange;
+#[cfg(unix)]
 mod inventory;
 
 use crate::admission;
@@ -1980,6 +1982,8 @@ impl Workspace {
                     "missing or invalid upper directory",
                 ));
             }
+            #[cfg(unix)]
+            exchange::recover(&dir)?;
             // Scan upper tree on disk to rebuild in-memory upper index (cleanup leftover temp files).
             fn scan_upper(base: &Path, rel: &[u8], view: &mut View) -> io::Result<()> {
                 let mut cur = crate::sys::join_git_rel(base, rel);

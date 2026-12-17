@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -31,6 +32,11 @@ static int barrier(const char *kind, int dirfd, const char *path) {
         size_t n = strlen(path), m = strlen(suffix);
         if (strncmp(target, path, strlen(target)) || n < m || strcmp(path + n - m, suffix)) return 0;
     } else if (strcmp(target, path)) return 0;
+    const char *armed = getenv("GIV_BARRIER_ARM");
+    if (armed && access(armed, F_OK)) return 0;
+    const char *skip = getenv("GIV_BARRIER_SKIP");
+    static _Atomic unsigned seen;
+    if (skip && atomic_fetch_add(&seen, 1) < strtoul(skip, NULL, 10)) return 0;
     char hit[PATH_MAX], release[PATH_MAX];
     snprintf(hit, sizeof(hit), "%s/hit", dir);
     snprintf(release, sizeof(release), "%s/release", dir);

@@ -164,7 +164,7 @@ impl Inventory {
 }
 
 impl Workspace {
-    fn inventory_result<T>(&self, result: io::Result<T>) -> io::Result<T> {
+    pub(super) fn inventory_result<T>(&self, result: io::Result<T>) -> io::Result<T> {
         result.map_err(|e| {
             self.recovery_required.store(true, Ordering::Release);
             io::Error::new(
@@ -235,8 +235,22 @@ impl Workspace {
     }
 
     pub(crate) fn rename_upper_recorded(&self, from: &[u8], to: &[u8], flags: u32) -> io::Result<()> {
+        let rename = || {
+            let result = longpath::rename_rel(&self.upper_dir, self.upper_fd().raw(), from, to, flags);
+            if flags == libc::RENAME_EXCHANGE
+                && result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|e| matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)))
+            {
+                // Even a failed journal sync can have become visible. Keep the
+                // inventory intent and fence instead of recording a failed move.
+                return self.exchange_fallback(from, to);
+            }
+            result
+        };
         if !self.persist || self.readonly {
-            return longpath::rename_rel(&self.upper_dir, self.upper_fd().raw(), from, to, flags);
+            return rename();
         }
         let mut inventory = self.inventory.lock().unwrap();
         let movement = Move {
@@ -245,7 +259,10 @@ impl Workspace {
             exchange: flags == libc::RENAME_EXCHANGE,
         };
         self.inventory_result(inventory.append(&self.dir, Record::Moving { movement }))?;
-        let result = longpath::rename_rel(&self.upper_dir, self.upper_fd().raw(), from, to, flags);
+        let result = rename();
+        if self.recovery_required.load(Ordering::Acquire) {
+            return result;
+        }
         if result.is_ok() {
             // If a directory sync fails retain both allowed layouts for restart.
             self.inventory_result(self.sync_upper_parents(from))?;
