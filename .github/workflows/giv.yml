@@ -2,6 +2,11 @@ name: GIV
 
 on:
   workflow_dispatch:
+    inputs:
+      extended:
+        description: Run additional seeds and repeated recovery failures
+        type: boolean
+        default: true
   push:
     paths:
       - 'packages/giv/**'
@@ -17,7 +22,12 @@ permissions:
 jobs:
   linux:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 90
+    env:
+      CARGO_TARGET_DIR: ${{ runner.temp }}/giv-target
+      PYTHONDONTWRITEBYTECODE: 1
+      GIV_AUTO_SNAP_SECS: 0
+      GIV_EXTENDED: ${{ github.event_name == 'workflow_dispatch' && inputs.extended }}
     defaults:
       run:
         working-directory: packages/giv
@@ -26,6 +36,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Prepare test evidence
         run: |
           mkdir -p "$RUNNER_TEMP/giv-logs"
@@ -40,7 +51,7 @@ jobs:
             local base="$RUNNER_TEMP/giv-logs/$name"
             local -a statuses
             {
-              printf 'cwd=%q\nGIV=%q\ncommand=' "$PWD" "${GIV-}"
+              printf 'cwd=%q\nGIV=%q\nGIV_WRITEBACK=%q\nGIV_TEST_COPY=%q\nCARGO_TARGET_DIR=%q\ncommand=' "$PWD" "${GIV-}" "${GIV_WRITEBACK-}" "${GIV_TEST_COPY-}" "$CARGO_TARGET_DIR"
               printf '%q ' "$@"
               printf '\n'
             } > "$base.command"
@@ -59,9 +70,17 @@ jobs:
       - name: Install Linux dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y fuse3 libfuse3-dev strace
+          sudo apt-get install -y fuse3 libfuse3-dev strace libssl-dev libz-dev gettext
+          # Pin the native oracle: add -u pathspec semantics changed after 2.43.
+          curl --fail --location --retry 3 https://www.kernel.org/pub/software/scm/git/git-2.56.1.tar.xz -o "$RUNNER_TEMP/git.tar.xz"
+          echo "f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f  $RUNNER_TEMP/git.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/git.tar.xz" -C "$RUNNER_TEMP"
+          make -C "$RUNNER_TEMP/git-2.56.1" -j6 NO_TCLTK=YesPlease NO_CURL=YesPlease prefix="$RUNNER_TEMP/native-git" install
+          echo "$RUNNER_TEMP/native-git/bin" >> "$GITHUB_PATH"
           rustup toolchain install 1.93.0 --profile minimal
           rustup override set 1.93.0
+          rustup component add rustfmt clippy
+          cargo fetch --locked
           {
             git --version
             python3 --version
@@ -73,12 +92,19 @@ jobs:
       - name: Run Rust tests
         run: |
           source "$RUNNER_TEMP/giv-logs/run.sh"
-          run_logged tests cargo test --locked
+          run_logged tests cargo test --locked --offline -j 6
+          run_logged tests-release cargo test --release --locked --offline -j 6
+          run_logged clippy cargo clippy --all-targets --locked --offline -j 6
+          base="${{ github.event.pull_request.base.sha || github.event.before }}"
+          if [[ -z "$base" || "$base" =~ ^0+$ ]]; then base=HEAD^; fi
+          run_logged changed-format python3 tests/check_changed_format.py --base "$base" --candidate HEAD
       - name: Build daemon and shim
         run: |
           source "$RUNNER_TEMP/giv-logs/run.sh"
-          run_logged build cargo build --locked
-          sha256sum target/debug/giv > "$RUNNER_TEMP/giv-logs/binary.sha256"
+          run_logged build cargo build --locked --offline -j 6
+          run_logged build-release cargo build --release --locked --offline -j 6
+          sha256sum "$CARGO_TARGET_DIR"/{debug,release}/giv > "$RUNNER_TEMP/giv-logs/binary.sha256"
+          git --version >> "$RUNNER_TEMP/giv-logs/versions.txt"
       - name: Check real mounts, recovery and Git compatibility
         run: |
           if [[ ! -c /dev/fuse ]]; then
@@ -86,20 +112,20 @@ jobs:
           fi
           test -r /dev/fuse && test -w /dev/fuse || { echo "::error::FUSE unavailable"; exit 1; }
           source "$RUNNER_TEMP/giv-logs/run.sh"
-          export GIV="$PWD/target/debug/giv"
+          export GIV="$CARGO_TARGET_DIR/debug/giv"
           for copy in 0 1; do
             for wb in 0 1; do
               echo "GIV_TEST_COPY=$copy GIV_WRITEBACK=$wb"
-              run_logged "mounts-copy-$copy-wb-$wb" env GIV_TEST_COPY="$copy" GIV_WRITEBACK="$wb" timeout 180s python3 tests/reliability.py
+              run_logged "mounts-copy-$copy-wb-$wb" env GIV_TEST_COPY="$copy" GIV_WRITEBACK="$wb" timeout 300s python3 tests/reliability.py
             done
           done
       - name: Verify short writes, concurrent commits and crash recovery
         run: |
           source "$RUNNER_TEMP/giv-logs/run.sh"
-          export GIV="$PWD/target/debug/giv"
+          export GIV="$CARGO_TARGET_DIR/debug/giv"
           rounds=3
           writers=4
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+          if [[ "$GIV_EXTENDED" == true ]]; then
             rounds=25
             writers=8
           fi
@@ -111,6 +137,32 @@ jobs:
             run_logged "chaos-wb-$wb-rounds-$rounds-seed-$((17 + wb))" env GIV_WRITEBACK="$wb" timeout 360s python3 tests/chaos.py --rounds "$rounds" --seed "$((17 + wb))"
             echo "GIV_WRITEBACK=$wb rounds=$rounds writers=$writers"
             run_logged "durability-wb-$wb-rounds-$rounds-writers-$writers" env GIV_WRITEBACK="$wb" timeout 360s python3 tests/durability.py --rounds "$rounds" --writers "$writers"
+          done
+      - name: Check regression contracts and independent model
+        run: |
+          source "$RUNNER_TEMP/giv-logs/run.sh"
+          export GIV="$CARGO_TARGET_DIR/debug/giv"
+          steps=64
+          seeds=(17 31)
+          repeats=2
+          fault_rounds=1
+          if [[ "$GIV_EXTENDED" == true ]]; then
+            steps=256
+            seeds=(17 31 97 211)
+            repeats=4
+            fault_rounds=5
+          fi
+          run_logged startup timeout 180s python3 tests/startup_recovery.py
+          run_logged native-model timeout 900s python3 tests/state_model.py --backend native --depth 2 --steps "$steps" --seeds "${seeds[@]}" --failure-file "$RUNNER_TEMP/giv-logs/model-native-failure.json"
+          for wb in 0 1; do
+            export GIV_WRITEBACK="$wb"
+            run_logged "index-fsync-$wb" timeout 180s python3 tests/index_fsync.py --artifact-dir "$RUNNER_TEMP/giv-logs/index-$wb"
+            run_logged "namespace-$wb" timeout 180s python3 tests/namespace_contract.py --artifact-dir "$RUNNER_TEMP/giv-logs/namespace-$wb"
+            run_logged "mount-lifecycle-$wb" timeout 180s python3 tests/mount_lifecycle.py
+            run_logged "inventory-$wb" timeout 180s python3 tests/upper_inventory.py
+            run_logged "git-transition-$wb" timeout 180s python3 tests/git_transition_cases.py
+            run_logged "model-$wb" timeout 1200s python3 tests/state_model.py --depth 2 --steps "$steps" --seeds "${seeds[@]}" --failure-file "$RUNNER_TEMP/giv-logs/model-$wb-failure.json"
+            run_logged "repeated-recovery-$wb" timeout 900s python3 tests/chaos_recovery.py --rounds "$fault_rounds" --repeats "$repeats"
           done
       - name: Summarize failures
         if: failure()

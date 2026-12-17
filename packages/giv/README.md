@@ -222,9 +222,15 @@ FUSE can read a requested window directly from raw records and these aligned del
 
 Keep `--state` private to givd. If a live workspace loses its `upper/` directory, run `giv status` inside that workspace. The running daemon can recreate the directory tree when its in-memory index shows that no files were lost. Creating a file or copying a tracked file up for editing also triggers this check. This preserves the workspace identity, base and deletion records. Recreated directories use default permissions.
 
-If givd reports lost upper files, stop writing and recover the affected workspace from a matched backup. Cached reads can still return old bytes. Moving or replacing `upper/` does not count as a deletion. On Linux, givd checks the original open directory directly, including on filesystems where the link count cannot identify a removed directory. After a restart the live index is gone, so a missing persistent `upper/` still stops startup.
+If givd reports lost upper files, stop writing and recover the affected workspace from a matched backup. Cached reads can still return old bytes. Moving or replacing `upper/` does not count as a deletion. On Linux, givd checks the original open directory directly, including on filesystems where the link count cannot identify a removed directory. A missing persistent `upper/` still stops startup. Upgraded writable workspaces also keep an append-only `upper-inventory.jsonl`: if a recorded file or symlink disappears, including through a lost child directory, restart stops instead of exposing the old lower contents as clean. Restore the missing data from a matched backup before restarting. The inventory detects missing names; it is not a content backup or checksum. Normal file writes still require the usual `fsync` contract for power-loss durability.
 
 Writable workspace clones are built in scratch storage and published after copying the selected files and metadata. An unreadable or missing source file aborts the clone. The daemon applies directory permissions after copying their contents, so a read-only directory can contain edits. An interrupted copy in scratch storage is discarded on restart.
+
+A namespace mutation records permission to remove or move only its selected names. Recovery checks every other recorded name, accepts the old or new layout of an interrupted atomic rename, then checkpoints the observed namespace. A failed inventory or rename-directory sync blocks further writes in that workspace until restart. A complete malformed inventory record or a missing inventory in an upgraded workspace stops startup; an incomplete final record is repaired under the state lock. An older workspace without the inventory flag is imported once from its existing upper tree, which cannot retrospectively detect files lost before the upgrade.
+
+Clean uses one selection and preflight plan under the workspace gate. Dry-run and execution select the same names. An I/O failure after some deletions leaves those deletions visible; it does not replay the original selection on restart, because new files at those names belong to the user. Open file descriptors retain ordinary unlink behavior, including read, write and fsync after successful clean. An unsupported atomic rename exchange returns the underlying error: GIV does not emulate it with a crash-unsafe sequence of temporary renames.
+
+The inventory syncs the parent directories and its log when a file first enters upper, and records deletion and rename intents. Repeated writes to an already recorded file do not add inventory syncs. Checkpoint cost scales with the number of upper files; compaction occurs after more than `2 * files + 1024` records. Many tiny creates/deletes on high-latency backing storage can therefore be slower. Measure the intended storage and workload before making throughput claims.
 
 ### Garbage collection and snapshot retention
 
@@ -277,8 +283,10 @@ It uses a local `.giv-src` symlink, which affects source spellings in diagnostic
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"
 export CARGO_TARGET_DIR="/tmp/giv-build-$(id -u)"
-cargo test --release --offline --locked
-cargo build --release --offline --locked
+cargo test --offline --locked -j 6
+cargo test --release --offline --locked -j 6
+cargo build --release --offline --locked -j 6
+cargo clippy --all-targets --offline --locked -j 6
 GIV="$CARGO_TARGET_DIR/release/giv" bash tests/smoke.sh
 
 # Linux with /dev/fuse, fusermount3, native Git, strace and a mountable local TMPDIR
@@ -313,3 +321,29 @@ The GIV workflow compares two seeded sequences against native Git for each write
 The concurrent publication test runs three rounds with four writers per writeback setting on relevant pushes and pull requests. A manual run uses 25 rounds with eight writers. Each round races staged commits on a shared branch, kills the daemon after it replies, then checks the winning commit, every losing index and all later edits. The test also limits the disposable daemon's file size to force a short journal write.
 
 After metadata compaction, the test shuts the daemon down, copies the self-contained `--copy` repository and state directory to a new location and checks every workspace again with the original paths unavailable. For a Git-backed repository, preserve the backing Git repository as well. Power-loss durability, sustained throughput and restoration from operational backups require separate validation on the deployment storage.
+### Model and persistence regressions
+
+Use a separate `CARGO_TARGET_DIR`, a disposable local `TMPDIR`, native Git 2.45+ (CI pins 2.56.1), and the candidate binary. These tests never need an existing user repository. Do not run Python with `-O`.
+
+```bash
+export GIV="$CARGO_TARGET_DIR/release/giv"
+python3 tests/startup_recovery.py
+python3 tests/state_model.py --backend native --depth 2 --steps 64 --seeds 17 31
+for wb in 0 1; do
+  export GIV_WRITEBACK="$wb"
+  python3 tests/index_fsync.py --artifact-dir "$ARTIFACTS/index-$wb" || exit 1
+  python3 tests/namespace_contract.py --artifact-dir "$ARTIFACTS/namespace-$wb" || exit 1
+  python3 tests/mount_lifecycle.py || exit 1
+  python3 tests/upper_inventory.py || exit 1
+  python3 tests/git_transition_cases.py || exit 1
+  python3 tests/state_model.py --depth 2 --steps 64 --seeds 17 31 --failure-file "$ARTIFACTS/model-$wb.json" || exit 1
+  python3 tests/chaos_recovery.py --rounds 1 --repeats 2 || exit 1
+done
+python3 tests/check_changed_format.py --base "$BASE" --candidate "$CANDIDATE"
+```
+
+`state_model.py` independently predicts HEAD, index, working files, file modes, symlinks, parent/child collisions and partial selection. It enumerates short traces and then runs seeded sequences, checking every step and actual restarts. It does not derive expected state from daemon metadata. The same model is checked against native Git. GIV permits pruning empty former tracked parents; the model enumerates that bounded set of allowed outcomes before observing the daemon. It does not predict stash, conflicts, intent-to-add, racing branches or I/O failures; differential and fault tests cover those separately. A mutation self-check prints the shortest trace for the historical deleted-pathspec validation bug. Runtime failures save their shortest failing prefix, environment and hashes for `--replay TRACE.json`; this is not a claim of globally minimal subsequences.
+
+`index_fsync.py` checks that post-replacement directory-sync failures return errors and fence both commands and existing write handles. `namespace_contract.py` holds actual syscalls to race create/switch/clone against branch deletion, checks clean with open descriptors against Git, and fails or kills a partial clean. `upper_inventory.py` checks missing child data, legal unlink/rename, transaction cleanup, migration, malformed/torn records, two consecutive injected rename-sync failures and a later successful commit. `chaos_recovery.py` requires at least two failed replays per intent and rejects missed fault points. Missing tools, missed injections and timeouts are failures, not skips.
+
+Relevant push/PR CI runs debug and release Rust tests/builds, Clippy, formatting on changed Rust lines, the four copy/writeback reliability combinations, both writeback settings for transactions, replay, maintenance, sequences, durability, chaos and the regressions above. Manual dispatch with `extended=true` increases durability to 25 rounds/eight writers, model seeds to 17/31/97/211 with 256 steps, and repeated recovery to five rounds/four failures per intent. Command exits, versions, source SHA, binary hashes, logs, traces and model failures are retained as Actions artifacts. A local pass or an Actions run is evidence for that candidate; production signoff still requires independent review, an identical final SHA, upgrade/backup checks and storage-specific durability/performance validation.
