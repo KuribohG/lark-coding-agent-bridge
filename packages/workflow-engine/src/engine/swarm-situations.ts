@@ -4,7 +4,9 @@ import { canRevive, canTakeTurn, coordinates, isStaffed } from './swarm-member';
 import { inspectSwarms, type Survey } from './swarm-demand';
 import { holderOf, IDLE_DEFER_MINUTES, openTodos, type Situation, todosOf, todoView } from './todos';
 import type { Immutable, WorkflowTodo, WorkflowView } from './types';
-import { availableWork, deadDependency, itemsByKey, type QueueStanding, submittedWork, waitsOn, type ItemView } from './work-queue';
+import { SPIN_CLAIMS } from './limits';
+import { submittedWork } from './work-queue';
+import { availableWork, deadDependency, itemsByKey, type QueueStanding, waitsOn, type ItemView } from './work-selection';
 
 const MIN = 60_000;
 /**
@@ -18,8 +20,6 @@ const DEAD_AFTER_MS = 10 * MIN;
 /** An item set aside, and a gate nobody has declared met, come back to whoever answers for them after this long. */
 const ASIDE_REVIEW_MS = 60 * MIN;
 const GATE_REVIEW_MS = 60 * MIN;
-/** Claims in a row that left neither progress nor a failure before an item is said to go round without moving. */
-const SPIN_CLAIMS = 3;
 /** Items a to-do that covers several names; it counts the rest. */
 const ITEMS_SHOWN = 6;
 

@@ -15,6 +15,30 @@ export function memberBusy(state: WorkflowView, member: Member): boolean {
   return Boolean(task && MEMBER_BUSY.has(task.status));
 }
 
+type Candidate = { member: Member; retry?: TaskView };
+
+/** One shared capacity ledger for the whole pass. Only successful dispatches take a slot. */
+export function admission(state: WorkflowView, newTurns: number, leaving?: TaskView) {
+  const busy = state.tasks.filter(task => task.taskId !== leaving?.taskId && MEMBER_BUSY.has(task.status));
+  const occupied = new Set(busy.map(task => task.workspaceId));
+  let slots = state.definition.maxConcurrentWorkers - busy.length;
+  return {
+    full: () => slots <= 0,
+    check({ member, retry }: Candidate, waiting: boolean) {
+      if (!retry && newTurns <= 0) return 'exhausted';
+      const call = callAdmission(state, retry);
+      if (call === 'exhausted') return call;
+      if (slots <= 0 || waiting || member.workspace && occupied.has(member.workspace)) return 'wait';
+      return call;
+    },
+    take({ member, retry }: Candidate) {
+      if (member.workspace) occupied.add(member.workspace);
+      if (!retry) newTurns--;
+      slots--;
+    },
+  };
+}
+
 /** Older journals could revive a cleaned member. Exclude it even before the scheduler records its failure. */
 export function isStaffed(member: Member): boolean {
   return !member.stopped && !member.cleaned;

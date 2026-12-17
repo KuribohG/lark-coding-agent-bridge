@@ -46,7 +46,10 @@ const claimWork: WorkflowTool = {
       const taken = bound((state, task) => {
         active(ctx, state);
         const held = heldWork(state, task);
-        const response = mutateWork(state, task, caller.attemptId, 'claim_work', named, ctx.now()) as { item?: { landing?: WorkLandingReturn } } | null;
+        const response = mutateWork(state, task, caller.attemptId, 'claim_work', named, ctx.now(), {
+          worktree: ctx.host.workspaceStanding && (id => ctx.host.workspaceStanding!(state.root, state.workflowId, id)),
+          remaining: () => ctx.children.remainingTreeTasks(state),
+        }) as { item?: { landing?: WorkLandingReturn } } | null;
         // An item the member was at already is where its worktree is.
         const place = !held && response && task.workspaceId && ctx.host.position && !state.script?.readOnly && !task.readOnly
           ? { workspace: task.workspaceId, state: ctx.store.workspaceView(state) } : undefined;
@@ -458,8 +461,8 @@ const CLAIM_INSTRUCTIONS = [
   'Doing it: read item.progress first, which holds what an earlier attempt saved. checkpoint_work({operationId,claimId,generation,expectedProgressVersion,state}) saves progress as JSON; '
     + 'complete_work({operationId,claimId,generation,result}) finishes the item; fail_work({operationId,claimId,generation,error,retry?}) requeues it for a fresh attempt by default. Set retry: true to allow an immediate retry below maxAttempts. '
     + 'release_claim({operationId,claimId,generation,reason,waitFor?}) hands it back as it is; waitFor: [keys] names the items it has to wait for, and it is handed out again once they are completed. '
-    + 'After release_claim your other work normally comes first. After four other grants the oldest waiting work takes precedence. '
-    + 'Only fail_work and broken turns count toward the handoff threshold. The item stays queued until completed or cancelled. input, progress and result hold at most 16000 characters each. '
+    + 'After release_claim other work normally comes first. Three unchanged returns pass the item to a fresh attempt. After four grants older work wins. '
+    + 'Only fail_work and broken turns count toward maxAttempts. The item stays queued until completed or cancelled. input, progress and result hold at most 16000 characters each. '
     + 'item.writeOverlaps lists the unfinished items that expect to change the same paths with nothing to order them (member says who holds one): ask that member who changes what before you start. '
     + 'item.neededBy lists the items that wait on yours and are handed out when you complete it: when yours is a check and it did not pass, end it with fail_work and say why, not with complete_work. '
     + 'Losing a claim does not undo what you changed outside the workflow: check what has already happened and make a repeat harmless.',

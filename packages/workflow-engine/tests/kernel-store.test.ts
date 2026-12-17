@@ -7,7 +7,7 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { emit, putText, readText, readWorkflowStates, replaceWorkflowState, WorkflowStore, type WorkflowStoreOptions } from '../src/engine/kernel-store';
 import { SCRIPT_DEFINITION } from '../src/engine/script-contract';
-import { availableWork } from '../src/engine/work-queue';
+import { availableWork } from '../src/engine/work-selection';
 import type { BoardPost, StoredTask, WorkClaim, WorkflowData, WorkflowView, WorkflowWorkItem } from '../src/engine/types';
 
 const cleanup: Array<() => unknown> = [];

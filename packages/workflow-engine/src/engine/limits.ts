@@ -158,6 +158,8 @@ export const TURN_MAIL_PER_TURN = 16;
 /** Characters of one post quoted in a running turn; read_board has the rest. */
 export const TURN_MAIL_TEXT = 2000;
 
+/** Repeated unchanged returns trigger a handoff and a to-do, without recording a failure. */
+export const SPIN_CLAIMS = 3;
 export const WORK_MAX_ITEMS = 4096;
 export const WORK_MAX_CLAIMS = 8192;
 export const WORK_MAX_OPERATIONS = 32_768;

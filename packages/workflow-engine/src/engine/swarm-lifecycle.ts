@@ -1,5 +1,5 @@
 import { memberCursor } from './durable-agents';
-import { callCount, taskById } from './kernel-state';
+import { callCount, scriptKeyRecorded, taskById } from './kernel-state';
 import { emit } from './kernel-store';
 import { callAdmission, canRevive, cleanedMessage, hasWakeups, inRunningSwarm, isStaffed, MEMBER_BUSY, memberBusy, memberState, revivalError } from './swarm-member';
 import type { AgentView, MemberView, SwarmView, TaskView, WorkflowView, WorktreeStanding } from './types';
@@ -74,7 +74,11 @@ export function rejoinSwarm(state: WorkflowView, swarm: SwarmView, cleaning?: Re
       if (canRevive(state, member) && !(member.workspace && cleaning?.has(member.workspace))) revive(state, swarm, member, 'replay');
     }
     for (const name of new Set(swarm.members.flatMap(member => member.queue ? [member.queue] : []))) {
-      if (queueControl(state, name)?.closedAt !== undefined) emit(state, { type: 'work_queue_reopened', name });
+      // The producer may already have closed this queue in the new run, before awaiting swarm().
+      const control = queueControl(state, name);
+      if (control?.closedAt !== undefined && !(control.closeKey && scriptKeyRecorded(state, 'workCalls', control.closeKey))) {
+        emit(state, { type: 'work_queue_reopened', name });
+      }
     }
   }
   const retryPending = swarm.members.filter(member => isStaffed(member) && member.taskId

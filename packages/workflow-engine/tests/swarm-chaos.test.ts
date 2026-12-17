@@ -5,8 +5,10 @@ import { swarmResult } from '../src/engine/swarm';
 import { rejoinSwarm } from '../src/engine/swarm-lifecycle';
 import { pumpSwarms } from '../src/engine/swarm-pump';
 import type { TaskView } from '../src/engine/types';
-import { adoptWorkClaims, cancelWork, closeWorkQueue, expireWorkClaims, holdWorkClaims, mutateWork, releaseWorkClaims } from '../src/engine/work-queue';
+import { adoptWorkClaims, cancelWork, closeWorkQueue, enqueueWork, expireWorkClaims, holdWorkClaims, mutateWork, releaseWorkClaims } from '../src/engine/work-queue';
 import { item, member, setup, swarm } from './helpers/swarm';
+import { runtimeHarness } from './helpers/swarm-runtime';
+import { harness } from './helpers/swarm-turns';
 
 // Reproduce one trace with SWARM_CHAOS_SEED=<number>. Choices depend only on the seed and
 // roster order, never wall time, UUIDs, real workers or the order of asynchronous callbacks.
@@ -31,7 +33,11 @@ function exercise(initial: number, handoff: boolean) {
     member(queue + n, { queue, workspace: n ? queue : 'shared-' + (i % 2) })), { maxTurns: 40 }));
   const jobs = Array.from({ length: 9 }, (_, i) => {
     const queue = queues[i % 3]!;
-    return item('j' + i, { queue, maxAttempts: handoff ? 1 : 20, priority: pick(4), resources: ['r' + pick(3)],
+    const priority = pick(4), resource = pick(3);
+    // Vary the resource graph without consuming another draw from the failure stream.
+    const resources = ['r' + resource];
+    if (handoff && (initial + i) % 3 === 0) resources.push('r' + ((resource + 1) % 3));
+    return item('j' + i, { queue, maxAttempts: handoff ? 1 : 20, priority, resources,
       ...(i >= 3 ? { dependsOn: ['j' + pick(i)] } : {}), ...(pick(3) === 0 ? { assignee: queue + pick(2) } : {}) });
   });
   const { state, store } = setup(groups, structuredClone(jobs), 3, 256);
@@ -316,5 +322,273 @@ describe('persistent worker faults', () => {
     expect(state.todos!.open).toContainEqual(expect.objectContaining({ subject: 'member:s:worker', told: [{ who: 'lead', at: 1000 }] }));
     expect(state.workQueue!.claims).toHaveLength(0);
     expect(pump().turns).toEqual(['lead']);
+  });
+});
+
+// These faults need several operations in one turn, competing producers, or an actual script replay.
+// An oracle that only drains a fixed backlog after the faults stop would miss starvation.
+describe('progress under sustained contention', () => {
+  it.each([1, 6])('keeps working while the peer worktree is preparing (maxTurns=%i)', maxTurns => {
+    const h = harness([swarm('s', [member('hot', { queue: 'hot' }), member('cold', { queue: 'cold', workspace: 'tree' })], { maxTurns })],
+      [item('initial', { queue: 'hot' }), item('old', { queue: 'cold' })], 1, 32);
+    h.pump(['tree']);
+    const task = h.queued()[0]!;
+    h.start(task);
+    const first = h.claim(task);
+    h.tx(() => {
+      for (let i = 0; i < 15; i++) enqueueWork(h.state, { key: 'hot' + i, title: 'Fresh', queue: 'hot' }, 1000);
+      for (const queue of ['hot', 'cold']) closeWorkQueue(h.state, 1000, queue);
+    });
+    h.complete(task, first);
+    for (let i = 0; i < 15; i++) {
+      h.pump(['tree']);
+      const grant = h.claim(task);
+      expect(grant.item.key).toBe('hot' + i);
+      h.complete(task, grant);
+    }
+    expect(h.take(task)).toBeNull();
+    h.finish(task);
+    expect(h.pump().turns).toEqual(['hot', 'cold']);
+    const peer = h.queued()[0]!;
+    h.start(peer);
+    h.complete(peer, h.claim(peer));
+    h.finish(peer);
+    h.pump();
+    expect(h.state.swarms![0]!.stop).toBe('quiet');
+    expect(h.state.workQueue!.items.filter(i => i.status === 'completed')).toHaveLength(17);
+  });
+
+  it('respects the older offer between a peer being dispatched and its first claim', () => {
+    const h = harness([swarm('s', [member('hot', { queue: 'hot' }), member('cold', { queue: 'cold', workspace: 'tree' })])],
+      [item('old', { queue: 'cold', resources: ['x'] }), ...[1, 2, 3, 4].map(i => item('hot' + i, { queue: 'hot' }))], 2);
+    h.pump(['tree']);
+    const hot = h.queued()[0]!;
+    h.start(hot);
+    for (let i = 0; i < 4; i++) h.complete(hot, h.claim(hot));
+    expect(h.pump().turns).toEqual(['hot', 'cold']);
+    h.tx(() => enqueueWork(h.state, { key: 'fresh', title: 'Fresh', queue: 'hot', resources: ['x'] }, 1000));
+    expect(h.take(hot)).toBeNull();
+    h.finish(hot);
+    const cold = h.queued()[0]!;
+    h.start(cold);
+    expect(h.claim(cold).item.key).toBe('old');
+  });
+
+  it.each(['calls', 'tree'])('keeps the current turn productive when a peer has no remaining %s budget', limit => {
+    const h = harness([swarm('s', [member('hot', { queue: 'hot' }), member('cold', { queue: 'cold' })])],
+      [item('first', { queue: 'hot' }), item('old', { queue: 'cold' })], 1, limit === 'calls' ? 1 : 32);
+    h.pump();
+    const task = h.queued()[0]!;
+    h.start(task);
+    for (let i = 0; i < 6; i++) {
+      const grant = h.claim(task);
+      h.complete(task, grant);
+      if (i < 5) h.tx(() => enqueueWork(h.state, { key: 'hot' + i, title: 'Fresh', queue: 'hot' }, 1000));
+      h.pump([], limit === 'tree' ? 0 : Infinity);
+    }
+    h.finish(task);
+    h.pump([], 0);
+    expect(h.state.swarms![0]!.failure).toBe('budget');
+    expect(h.state.workQueue!.items.filter(i => i.status !== 'completed').map(i => i.key)).toEqual(['old']);
+  });
+
+  it('does not let continuous lead mail consume every slot before the first claim', () => {
+    const h = harness([swarm('s', [member('boss'), member('worker', { queue: 'q' })], { lead: 'boss' })],
+      [item('job', { queue: 'q' })], 1, 80);
+    for (let i = 0; i < 32; i++) {
+      const name = h.pump().turns.at(-1)!;
+      const task = h.queued()[0]!;
+      h.start(task);
+      if (name === 'worker') {
+        h.complete(task, h.claim(task));
+        h.finish(task);
+        break;
+      }
+      h.tx(() => sendMessage(h.state, 'boss', 'request ' + i, 1000));
+      h.finish(task);
+    }
+    expect(h.state.workQueue!.items[0]).toMatchObject({ status: 'completed', doneBy: 'worker', generation: 1 });
+    expect(h.pump().turns.at(-1)).toBe('boss');
+  });
+
+  it('rotates an unchanged job away from a worker that keeps handing it back in one turn', () => {
+    const h = harness([swarm('s', ['giver', 'peer'].map(name => member(name, { queue: 'q' })))],
+      [item('job', { queue: 'q', assignee: 'giver' })], 1);
+    h.pump();
+    const task = h.queued()[0]!;
+    h.start(task);
+    let returned = 0;
+    for (; returned < 30; returned++) {
+      const grant = h.take(task);
+      if (!grant) break;
+      h.tx(() => mutateWork(h.state, task, task.attempts[0]!.attemptId, 'release_claim', {
+        operationId: 'return' + returned, claimId: grant.claimId, generation: grant.generation, reason: 'cannot do this',
+      }, 1000));
+      h.pump();
+    }
+    expect(returned).toBe(3);
+    expect(h.state.todos?.open.some(t => t.kind === 'spin')).toBe(true);
+    h.finish(task);
+    expect(h.pump().turns).toEqual(['giver', 'peer']);
+    const peer = h.queued()[0]!;
+    h.start(peer);
+    h.complete(peer, h.claim(peer));
+    expect(h.state.workQueue!.items[0]).toMatchObject({ status: 'completed', doneBy: 'peer', generation: returned + 1 });
+  });
+
+  it.each(['solo', 'waitFor', 'abandon'])('preserves useful work when three claims return via %s', mode => {
+    const roster = mode === 'solo' ? ['giver'] : ['giver', 'peer'];
+    const h = harness([swarm('s', roster.map(name => member(name, { queue: 'q' })))],
+      [item('job', { queue: 'q', assignee: 'giver' }), item('gate', { gate: true })], 1);
+    h.pump();
+    let task = h.queued()[0]!;
+    h.start(task);
+    for (let i = 0; i < 3; i++) {
+      const grant = h.claim(task);
+      const id = task.attempts[0]!.attemptId;
+      if (mode === 'abandon') {
+        h.tx(() => releaseWorkClaims(h.state, 1000, 'turn ended', task.taskId, id));
+        h.finish(task);
+        h.pump();
+        task = h.queued()[0]!;
+        h.start(task);
+      } else {
+        h.tx(() => mutateWork(h.state, task, id, 'release_claim', {
+          operationId: 'back' + i, claimId: grant.claimId, generation: grant.generation, reason: 'defer',
+          ...(mode === 'waitFor' && i === 2 ? { waitFor: ['gate'] } : {}),
+        }, 1000));
+      }
+    }
+    const job = h.state.workQueue!.items[0]!;
+    expect(job.failures ?? 0).toBe(0);
+    if (mode === 'waitFor') {
+      expect(job).toMatchObject({ status: 'pending', assignee: 'giver', dependsOn: ['gate'] });
+      expect(job.idleClaims).toBeUndefined();
+      expect(h.take(task)).toBeNull();
+      return;
+    }
+    if (mode === 'solo') {
+      expect(h.take(task)).toBeNull();
+      h.finish(task);
+      h.pump();
+      task = h.queued()[0]!;
+      h.start(task);
+    }
+    h.complete(task, h.claim(task));
+    expect(job).toMatchObject({ doneBy: mode === 'solo' ? 'giver' : 'peer', generation: 4 });
+  });
+
+  it('keeps a closed downstream queue alive behind a two-resource offer displaced by another swarm', () => {
+    const h = harness(['one', 'two', 'three'].map(name => swarm(name, [member(name, { queue: name })])), [
+      item('first', { queue: 'one', resources: ['x'] }),
+      item('pair', { queue: 'two', resources: ['x', 'y'] }),
+      item('next', { queue: 'two', resources: ['y'] }),
+      item('last', { queue: 'three', dependsOn: ['next'] }),
+    ]);
+    h.tx(() => { for (const name of ['one', 'two', 'three']) closeWorkQueue(h.state, 1000, name); });
+    // 'first' displaces 'pair' before any real claim. 'next' still waits behind 'pair' in this pass.
+    expect(h.pump().turns).toEqual(['one']);
+    expect(h.state.swarms![2]!.status).toBe('running');
+    for (const key of ['first', 'pair', 'next', 'last']) {
+      const task = h.queued()[0]!;
+      h.start(task);
+      const grant = h.claim(task);
+      expect(grant.item.key).toBe(key);
+      h.complete(task, grant);
+      h.finish(task);
+      h.pump();
+    }
+    expect(h.state.swarms!.map(g => g.stop)).toEqual(['quiet', 'quiet', 'quiet']);
+  });
+
+  it.each(['held', 'gate', 'dependency', 'unstaffed', 'ready'])('only drains conflicting resources for a runnable queue (%s)', mode => {
+    const h = harness(['y', 'churn', 'pair', 'x', 'z'].map(name => swarm(name, [member(name, { queue: name })])), [
+      item('busy', { queue: 'y', resources: ['y'] }), item('control', { queue: 'churn' }), item('gate', { gate: true }),
+      item('pair', { queue: mode === 'unstaffed' ? 'nobody' : 'pair', resources: ['x', 'y'], gate: mode === 'gate',
+        hold: mode === 'held', ...(mode === 'dependency' ? { dependsOn: ['gate'] } : {}) }),
+    ], 5);
+    h.pump();
+    const [holder, churn] = h.queued();
+    h.start(holder!);
+    const busy = h.claim(holder!);
+    h.start(churn!);
+    for (let i = 0; i < 3; i++) {
+      h.complete(churn!, h.claim(churn!));
+      if (i < 2) h.tx(() => enqueueWork(h.state, { key: 'turn' + i, title: 'Churn', queue: 'churn' }, 1000));
+    }
+    h.finish(churn!);
+    h.tx(() => {
+      for (const key of ['x', 'z']) {
+        enqueueWork(h.state, { key, title: key, queue: key, resources: [key] }, 1000);
+        closeWorkQueue(h.state, 1000, key);
+      }
+    });
+    const turns = h.pump().turns;
+    expect(turns).toContain('z');
+    expect(turns.includes('x')).toBe(mode !== 'ready');
+    expect(h.state.swarms!.find(g => g.key === 'x')!.status).toBe('running');
+    if (mode === 'ready') {
+      h.complete(holder!, busy);
+      h.finish(holder!);
+      expect(h.pump().turns).toContain('pair');
+      const pair = h.queued().find(t => t.taskId === h.state.swarms!.find(g => g.key === 'pair')!.members[0]!.taskId)!;
+      h.start(pair);
+      h.complete(pair, h.claim(pair));
+      h.finish(pair);
+      expect(h.pump().turns).toContain('x');
+    }
+  });
+
+  it.each([false, true])('drains alternating locks for an older job needing both (cross-queue=%s)', separate => {
+    const workers = ['a', 'b'].map(name => member(name, { queue: 'q' }));
+    if (separate) workers.push(member('both', { queue: 'pair' }));
+    const h = harness([swarm('s', workers)], [item('first', { queue: 'q', resources: ['x'] }),
+      item('second', { queue: 'q', resources: ['y'] })], 2, 64);
+    h.pump();
+    const tasks = h.queued();
+    const claims = tasks.map(t => { h.start(t); return h.claim(t); });
+    h.tx(() => enqueueWork(h.state, { key: 'old', title: 'Both', resources: ['x', 'y'], priority: 100, queue: separate ? 'pair' : 'q' }, 1000));
+    for (let n = 0; n < 60; n++) {
+      const i = n % 2, t = tasks[i]!;
+      h.tx(() => enqueueWork(h.state, { key: 'fresh' + n, title: 'Fresh', resources: [i ? 'y' : 'x'], priority: -100, queue: 'q' }, 1000));
+      h.complete(t, claims[i]!);
+      h.pump();
+      const next = h.take(t);
+      if (next) { claims[i] = next; continue; }
+      h.finish(t);
+      const other = tasks[1 - i]!;
+      h.complete(other, claims[1 - i]!);
+      h.finish(other);
+      h.pump();
+      const peer = h.queued()[0]!;
+      h.start(peer);
+      const grant = h.claim(peer);
+      expect(grant.item.key).toBe('old');
+      h.complete(peer, grant);
+      break;
+    }
+    expect(h.state.workQueue!.items.find(i => i.key === 'old')).toMatchObject({ generation: 1, status: 'completed' });
+  });
+});
+
+describe('replaying a failed consumer after the producer closed the queue', () => {
+  it.each(['idle', 'fail-after-claim'] as const)('drains and ends after %s without manual intervention', async fault => {
+    const h = await runtimeHarness({ w: fault === 'idle' ? ['idle'] : [fault, fault] });
+    const queue = fault === 'idle' ? 'named' : 'default';
+    const closed = () => queue === 'default' ? h.state().workQueue!.closedAt : h.state().workQueue!.queues?.[queue]?.closedAt;
+    await h.call('run_script', { goal: 'Drain', plan: 'Close before starting the consumer', maxAgents: 32, maxConcurrent: 1,
+      script: 'const queue = "' + queue + '"; await enqueueWork({key:"job", title:"Job", input:0, queue}); await closeWorkQueue({key:"end", queue});'
+        + 'return await swarm("Process job", {key:"crew", maxTurns:8, members:[{name:"w",queue}]});' });
+    await h.until(() => expect(h.state().script?.status).toBe('failed'));
+    expect(h.item('job')?.status).toBe('pending');
+    expect(closed()).toBeDefined();
+    await h.call('replay_script');
+    await h.until(() => expect(h.state().script?.revision).toBe(1));
+    await h.until(() => expect(h.state().script?.status === 'failed' || h.item('job')?.status === 'completed').toBe(true));
+    expect(h.turns.at(-1)).toBe('w:drain');
+    expect(closed()).toBeDefined();
+    await h.until(() => expect(h.state().script?.status).toBe('result_ready'));
+    expect(h.swarm().stop).toBe('quiet');
+    expect(h.item('job')).toMatchObject({ status: 'completed', generation: fault === 'idle' ? 1 : 3 });
   });
 });

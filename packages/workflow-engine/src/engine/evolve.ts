@@ -1,5 +1,5 @@
 import { RETIRED_EVENTS, type DomainEvent } from './events';
-import { BOARD_DEFAULT_TOPIC, BOARD_TOPIC_RECENT, SWARM_MAX_RESULTS, WORK_FLOW_SLOT_MS, WORK_FLOW_SLOTS } from './limits';
+import { BOARD_DEFAULT_TOPIC, BOARD_TOPIC_RECENT, SPIN_CLAIMS, SWARM_MAX_RESULTS, WORK_FLOW_SLOT_MS, WORK_FLOW_SLOTS } from './limits';
 import { CALL_KINDS, RECORDS } from './records';
 import type { BoardPost, Immutable, MailboxMessage, MailboxReceipt, OpenAsk, StoredTask, WorkFlowSlot, WorkflowData, WorkflowTodo, WorkflowView, WorkflowWait, WorkflowWorkItem, WorkflowWorkQueue } from './types';
 
@@ -309,13 +309,18 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       found.runId = event.runId;
       if (event.archivedCalls) state.script!.archivedCalls = (state.script!.archivedCalls ?? 0) + event.archivedCalls;
       const pending = new Set(event.retryPending);
-      for (const member of found.members) member.retryPending = pending.has(member.name) || undefined;
+      for (const member of found.members) {
+        member.retryPending = pending.has(member.name) || undefined;
+        // A failed run may have ended with an idle consumer ignoring its last offer.
+        if (event.reopened && member.queue) member.lastWake = undefined;
+      }
       if (event.reopened) { found.status = 'running'; found.stop = undefined; found.failure = undefined; found.reason = undefined; found.lastPost = undefined; }
       return;
     }
     case 'swarm_turn_scheduled': {
       const found = swarm(state, event.swarmId);
       const member = found.members.find(item => item.name === event.member)!;
+      if (state.workQueue) state.workQueue.turnsWithoutClaim = (state.workQueue.turnsWithoutClaim ?? 0) + 1;
       member.taskId = event.taskId; member.retryPending = undefined; member.lastWake = event.wake;
       if (event.timer) { member.wakeAt = undefined; member.wakeNote = undefined; }
       // A retry reuses the original prompt, call key and wake-up. Only a new brief consumes pending changes.
@@ -491,6 +496,7 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       const work = queue(state);
       work.claims.push(granted);
       work.grants = (work.grants ?? 0) + 1;
+      work.turnsWithoutClaim = 0;
       found.generation = granted.generation; found.claimId = granted.id; found.status = 'claimed';
       found.updatedAt = granted.createdAt; found.error = undefined; found.handedBack = undefined;
       return;
@@ -526,10 +532,14 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       if (event.counted) found.failures = (found.failures ?? 0) + 1;
       // A claim that left neither progress nor a failure behind is one more round the item made without moving.
       found.idleClaims = !event.counted && ended.progress === found.progress.version ? (found.idleClaims ?? 0) + 1 : undefined;
-      // The member handed it back itself. What the landing queue turns back is released as well, and is not this:
-      // that item is the member's first.
-      const by = event.status === 'released' && !ended.landing ? state.agents?.find(agent => agent.agentId === ended.agentId)?.key : undefined;
-      if (by) found.handedBack = { by, attempt: ended.attemptId };
+      // Rotate even when a worker repeatedly ends its turn holding the claim.
+      // A submission returned by the landing queue stays with its author.
+      const spinning = (found.idleClaims ?? 0) >= SPIN_CLAIMS;
+      if (!ended.landing && (event.status === 'released' || spinning)) {
+        const by = state.agents?.find(agent => agent.agentId === ended.agentId)?.key;
+        if (by) found.handedBack = { by, attempt: ended.attemptId };
+        if (spinning) found.assignee = undefined;
+      }
       found.waitingSince = queue(state).grants ?? 0;
       // Only a main-agent landing receipt has no worker to reclaim it. Worker failures
       // end the attempt, never the item. Keep progress and fence the old attempt.

@@ -8,7 +8,8 @@ import { boundedInteger, parseScriptAgentCall, scriptText } from './script-contr
 import { consumerQueues, inspectSwarms, type Survey } from './swarm-demand';
 import { rejoinSwarm } from './swarm-lifecycle';
 import { coordinates, hasWakeups, inRunningSwarm, isStaffed, memberBusy, memberState } from './swarm-member';
-import { openQueue, workFlow, workStatus, type WorkAuthority, type ItemView } from './work-queue';
+import { openQueue, workFlow, workStatus, type WorkAuthority } from './work-queue';
+import type { ItemView } from './work-selection';
 import { MEMBER_NAME, queueName } from './work-routing';
 import type { MemberView, SwarmView, WorkerExecution, WorkerExecutionPolicy, WorkflowSwarm, WorkflowView } from './types';
 

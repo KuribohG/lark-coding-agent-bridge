@@ -3,43 +3,11 @@ import { ask } from '../src/engine/asks';
 import { sendMessage } from '../src/engine/durable-agents';
 import { emit, readText } from '../src/engine/kernel-store';
 import { swarmSummary } from '../src/engine/swarm';
-import { rejoinSwarm } from '../src/engine/swarm-lifecycle';
 import { pumpSwarms } from '../src/engine/swarm-pump';
-import { staffSwarm } from '../src/engine/swarm-staffing';
-import type { TaskView, WorkflowSwarm, WorkflowWorkItem } from '../src/engine/types';
 import { consumes } from '../src/engine/work-routing';
 import { closeWorkQueue, enqueueWork, mutateWork, settleWork } from '../src/engine/work-queue';
-import { item, member, setup, swarm } from './helpers/swarm';
-
-function harness(groups: WorkflowSwarm[], items: WorkflowWorkItem[] = [], capacity = 8, maxCalls = 32) {
-  const { store, state, pump } = setup(groups, items, capacity, maxCalls);
-  const tx = <T>(run: () => T) => store.transact(run);
-  const staff = (input: Record<string, unknown>) => tx(() => staffSwarm(state, { input }, undefined, 1000));
-  const queued = () => state.tasks.filter(task => task.status === 'queued');
-  const start = (task: TaskView) => tx(() => {
-    const attemptId = task.taskId + '-' + task.attempts.length;
-    emit(state, { type: 'attempt_started', taskId: task.taskId, attempt: { attemptId, startedAt: 1000, sessionGeneration: 1 } });
-    emit(state, { type: 'attempt_spawned', taskId: task.taskId, runId: attemptId, at: 1000 });
-  });
-  const finish = (task: TaskView, failed = false) => tx(() => {
-    emit(state, { type: 'attempt_ended', taskId: task.taskId, at: 1000, result: failed ? 'failed' : 'done',
-      status: failed ? 'failed' : 'result_ready' });
-    if (!failed) emit(state, { type: 'member_turn_completed', taskId: task.taskId });
-  });
-  const claim = (task: TaskView) => tx(() => mutateWork(state, task, task.attempts.at(-1)!.attemptId,
-    'claim_work', { operationId: 'take' }, 1000)) as { claimId: string; generation: number; item: { key: string } };
-  const complete = (task: TaskView, grant: ReturnType<typeof claim>) => tx(() =>
-    mutateWork(state, task, task.attempts.at(-1)!.attemptId, 'complete_work',
-      { operationId: 'done', claimId: grant.claimId, generation: grant.generation, result: 'ok' }, 1000));
-  const replay = (task?: TaskView) => tx(() => {
-    emit(state, { type: 'workflow_paused' });
-    if (task) emit(state, { type: 'task_interrupted', taskId: task.taskId, error: 'pause' });
-    emit(state, { type: 'script_replayed', runId: 'again', counted: false });
-    emit(state, { type: 'script_started' });
-    for (const group of state.swarms!) rejoinSwarm(state, group);
-  });
-  return { state, pump, queued, start, finish, claim, complete, replay, staff, tx };
-}
+import { item, member, swarm } from './helpers/swarm';
+import { harness } from './helpers/swarm-turns';
 
 const group = (name: string, queue = name) => swarm(name, [member(name, { queue })]);
 

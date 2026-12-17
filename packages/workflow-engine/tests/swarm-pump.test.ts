@@ -3,7 +3,7 @@ import { sendMessage } from '../src/engine/durable-agents';
 import { emit } from '../src/engine/kernel-store';
 import { rejoinSwarm } from '../src/engine/swarm-lifecycle';
 import { pumpSwarms } from '../src/engine/swarm-pump';
-import { indexQueues } from '../src/engine/work-queue';
+import { indexQueues } from '../src/engine/work-selection';
 import { item, member, setup, swarm } from './helpers/swarm';
 
 describe('a swarm scheduling pass', () => {
@@ -18,7 +18,7 @@ describe('a swarm scheduling pass', () => {
       item('gate', { gate: true }),
       item('waiting', { dependsOn: ['gate'] }),
     ]);
-    const queue = indexQueues(state);
+    const { queue } = indexQueues(state);
     expect(queue('a').available.map(entry => entry.key)).toEqual(['first']);
     expect(queue('b').available.map(entry => entry.key)).toEqual(['other']);
     expect(queue('b').standing()).toMatchObject({ claimable: 1, blocked: 2, onHold: 1, heldReady: 1 });

@@ -6,9 +6,9 @@ import { emit, readText } from './kernel-store';
 import { openingPrompt, turnBrief, type BriefFacts } from './swarm-brief';
 import { plansQueue, queueLead, takesTurns, turnCount } from './swarm';
 import { failMember, settleMembers } from './swarm-lifecycle';
-import { coordinates, isStaffed } from './swarm-member';
+import { admission, coordinates, isStaffed } from './swarm-member';
 import { dispatchOrder, inspectSwarms, running, type Survey } from './swarm-demand';
-import { admission, idleOutcome, keptClaim, planTurns, type Turn } from './swarm-schedule';
+import { idleOutcome, keptClaim, planTurns, type Turn } from './swarm-schedule';
 import { situations } from './swarm-situations';
 import { clearTodos, deferredOf, reconcileTodos, type Situation, todosOf } from './todos';
 import { answersShown } from './turn-mail';
@@ -212,7 +212,7 @@ function schedule(state: WorkflowView, found: Survey, members: readonly MemberVi
       if (!turn) continue;
       active = true;
       if (capacity.full()) break;
-      const action = capacity.check(turn, waiting);
+      const action = capacity.check(turn, waiting.has(member.name));
       if (action === 'exhausted') { exhausted = true; continue; }
       if (action === 'wait') { deferred = true; continue; }
       changed = true;

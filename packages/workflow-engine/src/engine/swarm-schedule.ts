@@ -1,10 +1,11 @@
 import type { Survey } from './swarm-demand';
 import { taskById } from './kernel-state';
 import { chainAbove, plannedBy } from './swarm';
-import { callAdmission, canTakeTurn, coordinates, isStaffed, MEMBER_BUSY } from './swarm-member';
+import { canTakeTurn, coordinates, isStaffed } from './swarm-member';
 import { toldSince } from './todos';
 import type { AgentView, MemberView, SwarmOutcome, SwarmView, TaskView, WorkflowView } from './types';
-import { submittedWork, unfinishedWork, workItem, type ItemView } from './work-queue';
+import { submittedWork, unfinishedWork, workItem } from './work-queue';
+import type { ItemView } from './work-selection';
 import { queueControl } from './work-routing';
 
 /**
@@ -82,28 +83,6 @@ export interface Turn {
   readonly results: readonly Outcome[];
   /** Read at the turn event, after dispatch has applied its earlier events. */
   readonly wake?: () => string;
-}
-
-/** One shared capacity ledger for the whole pass. Only successful dispatches take a slot. */
-export function admission(state: WorkflowView, newTurns: number) {
-  const busy = state.tasks.filter(task => MEMBER_BUSY.has(task.status));
-  const occupied = new Set(busy.map(task => task.workspaceId));
-  let slots = state.definition.maxConcurrentWorkers - busy.length;
-  return {
-    full: () => slots <= 0,
-    check({ member, retry }: Turn, waiting: ReadonlySet<string>) {
-      if (!retry && newTurns <= 0) return 'exhausted';
-      const call = callAdmission(state, retry);
-      if (call === 'exhausted') return call;
-      if (slots <= 0 || waiting.has(member.name) || member.workspace && occupied.has(member.workspace)) return 'wait';
-      return call;
-    },
-    take({ member, retry }: Turn) {
-      if (member.workspace) occupied.add(member.workspace);
-      if (!retry) newTurns--;
-      slots--;
-    },
-  };
 }
 
 /** A timer or mail can coincide with work and results. Deliver all of them together, except on an exact retry. */

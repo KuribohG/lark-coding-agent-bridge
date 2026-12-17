@@ -10,6 +10,10 @@ Scripts can route different kinds of work to separate groups of consumers, wait 
 
 Members that consume different queues have their own roles and worker bindings. A member consumes exactly one queue, and its claims are restricted to it. Within a queue, priority ranges from -100 to 100 (default 0); higher values run first with FIFO ties until an item has waited through four other grants. Older eligible work then takes precedence, including across queues competing for a worker slot or resource. Priority does not preempt an active claim.
 
+A consumer can take several items per turn. It yields between claims when another consumer can use the contested slot or worktree for older work. A peer already dispatched for older work gets a chance to claim a shared resource. An aged job waiting for multiple resources can delay younger contenders while the remaining claims finish. Unrelated resources stay available.
+
+When mail or planning consumes four dispatches without a grant, ready consumers with work take precedence. After three unchanged returns the job goes to a fresh attempt, preferably another worker. A failed swarm that rejoins after the producer has closed a queue in the current run respects that closure and drains the remaining work.
+
 ```js
 const implementation = await enqueueWork({
   key: 'implement-parser', queue: 'implementation', title: 'Implement the parser change',

@@ -1,10 +1,9 @@
-import { workflowDigest } from './digest';
 import { availableMessages } from './durable-agents';
 import { taskById } from './kernel-state';
-import { canTakeTurn, coordinates, hasWakeups, isStaffed, MEMBER_BUSY, memberBusy, memberState, type MemberState } from './swarm-member';
+import { canTakeTurn, coordinates, hasWakeups, isStaffed, memberBusy, memberState, type MemberState } from './swarm-member';
 import { toldSince } from './todos';
 import type { AgentView, MemberView, SwarmView, WorkflowView } from './types';
-import { indexQueues, itemsByKey, keptFor, waitingAge, type QueueStanding, type ItemView } from './work-queue';
+import { AGE_AFTER, awaitingClaim, indexQueues, itemsByKey, keptFor, needsHandoff, offerDigest, waitingAge, type QueueStanding, type ItemView } from './work-selection';
 
 /** The swarms of the current run that are running. */
 export const running = (state: WorkflowView) => state.status === 'active' && state.script?.status === 'running'
@@ -49,7 +48,9 @@ function offers(state: WorkflowView, queues: readonly string[]) {
   const work = new Map<string, Offer>();
   const reserved = new Set<string>();
   if (!queues.length) return { work, reserved };
-  const queue = indexQueues(state);
+  const { queue, draining } = indexQueues(state);
+  // These resources become available when live claims in other queues finish.
+  for (const key of draining.keys()) reserved.add(key);
   const conflicts = new Map<string, Array<{ pool: Set<ItemView>; item: ItemView }>>();
   for (const name of new Set(queues)) {
     const { items, available, standing } = queue(name);
@@ -99,19 +100,18 @@ function offers(state: WorkflowView, queues: readonly string[]) {
         let digest = digests.get(own);
         if (digest === undefined) {
           const offered = available.filter((_, index) => !holders[index] || holders[index] === own);
-          digest = workflowDigest(offered.map(item => ({ id: item.id, generation: item.generation, revision: item.revision ?? 0 })));
+          digest = offerDigest(offered);
           digests.set(own, digest);
         }
         return digest;
       },
     });
   }
-  const claiming = new Set((state.workQueue?.claims ?? []).flatMap(claim => claim.status === 'active' && !claim.landing ? [claim.taskId] : []));
+  const awaiting = awaitingClaim(state);
   for (const other of state.swarms ?? []) for (const member of other.members) {
     const offer = member.queue && work.get(member.queue);
     if (!offer) continue;
-    const task = taskById(state, member.taskId);
-    if (task && MEMBER_BUSY.has(task.status) && !task.consumerMessageTurn && !claiming.has(task.taskId)) offer.reserve(member);
+    if (awaiting(taskById(state, member.taskId))) offer.reserve(member);
   }
   return { work, reserved };
 }
@@ -160,22 +160,28 @@ function survey(state: WorkflowView, swarm: SwarmView, now: number, work: Survey
  * candidates only: each turn is still checked against live demand at dispatch.
  */
 export function dispatchOrder(state: WorkflowView, surveys: readonly Survey[]) {
+  // Mail and planning can monopolize the last slot without ever advancing the grant clock.
+  const due = (state.workQueue?.turnsWithoutClaim ?? 0) >= AGE_AFTER;
+  type Rank = { age: number; due: boolean; rank: number };
+  const compare = (a?: Rank, b?: Rank) => (b?.age ?? 0) - (a?.age ?? 0)
+    || Number(Boolean(b?.due)) - Number(Boolean(a?.due)) || (b?.rank ?? 0) - (a?.rank ?? 0);
   const ranked = surveys.map(found => {
     const members = found.swarm.members.map(member => {
       const item = member.queue ? found.work.get(member.queue)?.next(member) : undefined;
       const age = item ? waitingAge(state, item) : 0;
-      const handoff = item?.handedBack?.failed && item.handedBack.by !== member.name;
-      if ((age || handoff) && !found.busy(member) && canTakeTurn(found.activity(member)) && found.hasWork(member)) {
-        return { member, age, rank: handoff ? 1 : 0 };
+      const handoff = item && needsHandoff(item) && item.handedBack?.by !== member.name;
+      if (item && (age || handoff || due) && !found.waiting.has(member.name)
+        && !found.busy(member) && canTakeTurn(found.activity(member)) && found.hasWork(member)) {
+        return { member, age, due, rank: handoff ? 1 : 0 };
       }
       // A handoff must not repeatedly take the last slot from its planner.
       const review = found.swarm.results?.length && coordinates(found.swarm, member);
-      return { member, age: 0, rank: review ? 2 : 0 };
+      return { member, age: 0, due: false, rank: review ? 2 : 0 };
     });
-    members.sort((a, b) => b.age - a.age || b.rank - a.rank || (a.rank === 1 ? a.member.turns - b.member.turns : 0));
-    return { found, members: members.map(entry => entry.member), age: members[0]?.age ?? 0, rank: members[0]?.rank ?? 0 };
+    members.sort((a, b) => compare(a, b) || (a.rank === 1 ? a.member.turns - b.member.turns : 0));
+    return { found, members: members.map(entry => entry.member), first: members[0] };
   });
-  return ranked.sort((a, b) => b.age - a.age || b.rank - a.rank);
+  return ranked.sort((a, b) => compare(a.first, b.first));
 }
 
 /**
@@ -205,6 +211,7 @@ function progressingQueues(state: WorkflowView, surveys: readonly Survey[], rese
   // Walk dependency edges once. A gate or an unrelated active item cannot unblock
   // a job which also needs a failed, held or unstaffed prerequisite.
   const ready: ItemView[] = [];
+  const independent: ItemView[] = [];
   const waiting = new Map<string, ItemView[]>();
   const remaining = new Map<ItemView, number>();
   for (const item of items) {
@@ -213,7 +220,8 @@ function progressingQueues(state: WorkflowView, surveys: readonly Survey[], rese
     if (item.status !== 'pending' || item.hold || !staffed.has(name)) continue;
     const needs = item.dependsOn?.filter(key => find(key)?.status !== 'completed');
     if (!needs?.length) {
-      if (moving.has(name) || item.resources.some(key => occupied.has(key))) ready.push(item);
+      independent.push(item);
+      if (item.resources.some(key => occupied.has(key))) moving.add(name);
       continue;
     }
     remaining.set(item, needs.length);
@@ -222,6 +230,9 @@ function progressingQueues(state: WorkflowView, surveys: readonly Survey[], rese
       if (list) list.push(item); else waiting.set(key, [item]);
     }
   }
+  // Reservation of X can displace an X+Y offer which already excluded a Y-only
+  // item in its own queue. Resolve that queue before propagating dependencies.
+  for (const item of independent) if (moving.has(item.queue ?? 'default')) ready.push(item);
   for (const item of ready) {
     moving.add(item.queue ?? 'default');
     for (const next of waiting.get(item.key) ?? []) {

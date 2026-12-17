@@ -440,7 +440,7 @@ export interface WorkflowWorkItem {
   idleClaims?: number;
   /**
    * A voluntary release lowers this attempt's preference until the item ages.
-   * A failed handoff excludes the same attempt. A grant or planner edit clears the marker.
+   * A failure handoff or repeated unchanged return excludes the same attempt. A grant or planner edit clears the marker.
    */
   handedBack?: { by: string; attempt: string; failed?: boolean };
   /** Number of grants across the workflow when this item most recently entered the queue. */
@@ -532,6 +532,8 @@ export interface WorkClaim {
 export interface WorkflowWorkQueue {
   /** Logical clock for fair selection. Claim archival and wall clock changes cannot reset it. */
   grants?: number;
+  /** Dispatches since the last grant, including turns spent on mail or retries. */
+  turnsWithoutClaim?: number;
   items: WorkflowWorkItem[];
   claims: WorkClaim[];
   operations: Array<{ key: string; digest: string; response: unknown }>;
