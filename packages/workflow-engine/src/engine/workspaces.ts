@@ -7,7 +7,7 @@ import { workflowDigest } from './digest';
 import { MAX_WORKSPACES, MAX_WORKSPACE_RECORDS, TRAIN_HALT_POLL_MS, TRAIN_LEDGER_KEPT, TRAIN_PACK_GC_PID_MS, TRAIN_PACK_LOOSE_OBJECTS, TRAIN_PACK_STALE_LOCK_MS, TRAIN_RETRY_DELAYS_MS, TRAIN_SLOW_CHECK_EXTRA_MS, TRAIN_SLOW_CHECK_FACTOR, TRAIN_STALE_LOCK_MS, TRAIN_STALL_WAIT_MS, TRAIN_USUAL_CHECKS, TRAIN_USUAL_CHECKS_MIN, WORKSPACE_CHECKOUT_PROCESSES, WORKSPACE_CHECKOUT_SLOTS, WORKSPACE_LARGE_CHECKOUTS } from './limits';
 import { boundedInteger, scriptText } from './script-contract';
 import { largeCheckout, writeCheckout, type CheckoutGit } from './workspace-checkout';
-import { nodeProcesses, records, workspaceCommand, type CommandOutput, type CommandResult } from './workspace-process';
+import { nodeProcesses, records, STOP_GRACE_MS, workspaceCommand, type CommandOutput, type CommandResult } from './workspace-process';
 import { GivMounts } from './workspace-giv';
 import { WsfsMounts, type WsfsOwner } from './workspace-wsfs';
 import type { WorkflowProcesses } from './ports';
@@ -566,7 +566,16 @@ export class WorkflowWorkspaces {
     const file = join(gitDir, 'config.worktree');
     const current = await this.git(path, ['config', '--file', file, '--get', 'core.bare'], signal, true);
     if (!current.code && current.stdout.trim() === 'false') return;
-    await this.git(path, ['config', '--file', file, 'core.bare', 'false'], signal);
+    // Interrupting Git between locking config.worktree and renaming it can strand the lock across a restart.
+    // Give just this write a bounded chance to finish, then observe cancellation before starting checkout.
+    signal.throwIfAborted();
+    const write = new AbortController();
+    let timer: NodeJS.Timeout | undefined;
+    const cancel = () => { timer = setTimeout(() => write.abort(), this.processes.stopGraceMs ?? STOP_GRACE_MS); };
+    signal.addEventListener('abort', cancel, { once: true });
+    try { await this.git(path, ['config', '--file', file, 'core.bare', 'false'], write.signal); }
+    finally { clearTimeout(timer); signal.removeEventListener('abort', cancel); }
+    signal.throwIfAborted();
   }
   /**
    * What Git's refusal to find a work tree in `cwd` means when `cwd` is a checkout and the repository's config says it

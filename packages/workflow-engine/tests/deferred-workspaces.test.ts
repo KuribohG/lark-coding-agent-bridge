@@ -97,6 +97,25 @@ describe('worktrees whose files are written after their creation has answered', 
     await expect(h.manager.prepared(h.root, h.workflow, other.id, signal())).rejects.toThrow('could not be prepared: Git read-tree failed');
   }, 30_000);
 
+  it.each([false, true])('allows a worktree config write to finish on close, within the stop grace period (stalled=%s)', async stalled => {
+    const h = await fixture();
+    if (stalled) h.held.processes.stopGraceMs = 100;
+    const writingConfig = (args: readonly string[]) => args.includes('config') && args.includes('core.bare') && args.includes('false');
+    h.held.hold(writingConfig);
+    const ws = await h.op<WorkspaceBinding>('create', 'a', { wait: false });
+    await vi.waitFor(() => expect(h.held.ran.some(writingConfig)).toBe(true), { timeout: 10_000 });
+    const restarting = h.restart();
+    if (!stalled) await h.held.release();
+    await restarting;
+    if (stalled) await h.held.release();
+    else {
+      const admin = await git(ws.path, 'rev-parse', '--absolute-git-dir');
+      expect(await git(ws.path, 'config', '--file', join(admin, 'config.worktree'), '--get', 'core.bare')).toBe('false');
+    }
+    expect(h.held.ran.some(args => args.includes('read-tree'))).toBe(false);
+    await vi.waitFor(() => expect(h.standing(ws)).toBe('ready'), { timeout: 10_000 });
+  }, 30_000);
+
   it('writes the files again after a restart, once the host allows it', async () => {
     const h = await fixture(); h.held.hold(writes);
     const ws = await h.op<WorkspaceBinding>('create', 'a', { wait: false });

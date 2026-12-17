@@ -27,7 +27,7 @@ const KEPT_BYTES = 65_536;
  * what it may be in the middle of: a Git that is killed leaves its lock files behind, and the next Git command in
  * that worktree fails on them until someone removes them, while a Git that is asked to stop removes them itself.
  */
-const STOP_GRACE_MS = 3_000;
+export const STOP_GRACE_MS = 3_000;
 /** How long after the kill the processes of a stopped command are waited for; one that is gone but not reaped still counts as there. */
 const STOP_REAP_MS = 1_000;
 
