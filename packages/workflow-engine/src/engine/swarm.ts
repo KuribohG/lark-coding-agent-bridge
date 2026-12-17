@@ -10,7 +10,7 @@ import { BOARD_ANNOUNCE_TOPIC, MAX_CONCURRENT_WORKERS, SWARM_DECLARED_MEMBERS, S
 import { inheritedWorkerExecution, workerSelection } from './execution';
 import { boundedInteger, parseScriptAgentCall, scriptText } from './script-contract';
 import { canResume, coordinates, hasWakeups, inRunningSwarm } from './swarm-member';
-import { openQueue, queueStanding, unfinishedWork, workFlow, workStatus, type WorkAuthority } from './work-queue';
+import { indexQueues, openQueue, unfinishedWork, workFlow, workStatus, type WorkAuthority } from './work-queue';
 import { MEMBER_NAME, queueControl, queueName } from './work-routing';
 import type { Immutable, SwarmMember, WorkerExecution, WorkerExecutionPolicy, WorkerExecutionSelection, WorkflowData, WorkflowSwarm, WorkflowTask, WorkflowView, WorkflowWorkItem } from './types';
 
@@ -21,8 +21,8 @@ import type { Immutable, SwarmMember, WorkerExecution, WorkerExecutionPolicy, Wo
  * of its queue, the leads that one answers to, the lead of the swarm and the main agent, in that order (`leadsAbove`):
  * a lead names the lead it answers to (`under`), so the leads form a tree of whatever depth the work needs.
  *
- * This file holds who the members are and how the staff changes. When members are woken and what waits on whom is in
- * swarm-pump.ts, and what a member is told in swarm-brief.ts.
+ * This file holds who the members are and how the staff changes. swarm-schedule.ts decides who is due a turn,
+ * swarm-situations.ts derives to-dos, swarm-pump.ts applies decisions, and swarm-brief.ts renders the prompts.
  */
 
 export const MEMBER_BUSY = new Set<WorkflowTask['status']>(['queued', 'starting', 'running', 'cancelling', 'waiting_workflow']);
@@ -755,9 +755,10 @@ function memberSummary(state: WorkflowView, swarm: SwarmView, member: MemberView
 function queueSummary(state: WorkflowView, swarm: SwarmView, now?: number): Record<string, unknown> | undefined {
   const names = [...new Set(swarm.members.flatMap(member => member.queue && !member.stopped ? [member.queue] : []))];
   if (!names.length) return undefined;
+  const queue = indexQueues(state);
   return Object.fromEntries(names.map(name => {
-    const items = (state.workQueue?.items ?? []).filter(item => (item.queue ?? 'default') === name);
-    const { claimable, blocked, onHold, heldReady, stuck, gates } = queueStanding(state, name);
+    const { items, standing } = queue(name);
+    const { claimable, blocked, onHold, heldReady, stuck, gates } = standing();
     const members = swarm.members.filter(member => member.queue === name && !member.stopped);
     const idle = members.filter(member => !memberBusy(state, member));
     const own = queueLead(swarm, name);

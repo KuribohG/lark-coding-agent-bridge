@@ -4,7 +4,7 @@ import { requiredText, requireState } from '../kernel-state';
 import { nestedContext } from '../nested-workflow';
 import { openAsksOf } from '../asks';
 import { goalView, statusesFor } from '../steering';
-import { memberTodos } from '../swarm-pump';
+import { memberTodos } from '../swarm-situations';
 import { workContext } from '../work-queue';
 import type { KernelContext } from '../kernel-context';
 import { readText } from '../kernel-store';

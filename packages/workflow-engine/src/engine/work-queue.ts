@@ -148,11 +148,14 @@ export const deadDependency = (waits: ReadonlyArray<{ key: string; status: strin
  * claim now, of which `onHold` were set aside (`heldReady` of them with nothing else in their way) and `stuck` wait on
  * a dependency that will never be completed; `gates` are the conditions nobody has declared met.
  */
-export function queueStanding(state: WorkflowView, name?: string): { claimable: number; blocked: number; onHold: number; heldReady: number; stuck: number; gates: number } {
-  const standing = { claimable: availableWork(state, name).length, blocked: 0, onHold: 0, heldReady: 0, stuck: 0, gates: 0 };
-  const find = itemsByKey(state);
-  for (const item of state.workQueue?.items ?? []) {
-    if (item.status !== 'pending' || name !== undefined && (item.queue ?? 'default') !== name) continue;
+export interface QueueStanding {
+  claimable: number; blocked: number; onHold: number; heldReady: number; stuck: number; gates: number;
+}
+
+function queueStanding(state: WorkflowView, items: readonly ItemView[], find: ReturnType<typeof itemsByKey>, claimable: number): QueueStanding {
+  const standing = { claimable, blocked: 0, onHold: 0, heldReady: 0, stuck: 0, gates: 0 };
+  for (const item of items) {
+    if (item.status !== 'pending') continue;
     const waits = item.dependsOn?.length ? waitsOn(state, item, find) : [];
     if (deadDependency(waits)) standing.stuck++;
     if (item.gate) { standing.gates++; continue; }
@@ -649,20 +652,38 @@ export function closeWorkQueue(state: WorkflowView, now: number, name = 'default
   return { closed: true, closedAt: queueControl(state, name)!.closedAt };
 }
 
-/** A conservative dispatch capacity: occupied keys and overlapping pending work consume one slot. */
-export function availableWork(state: WorkflowView, name?: string): ItemView[] {
-  const items = state.workQueue?.items ?? [];
-  const occupied = new Set(items.filter(item => item.status === 'claimed').flatMap(item => item.resources));
-  const available: ItemView[] = [], find = itemsByKey(state);
-  for (const item of [...items].sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0))) {
-    if (name !== undefined && (item.queue ?? 'default') !== name) continue;
-    // What the item says of itself first: only one that could be handed out has its prerequisites looked up.
-    if (item.status !== 'pending' || item.gate || item.hold || (item.failures ?? 0) >= item.maxAttempts) continue;
-    if (item.dependsOn?.some(key => find(key)?.status !== 'completed') || item.resources.some(key => occupied.has(key))) continue;
-    available.push(item);
-    for (const key of item.resources) occupied.add(key);
+/**
+ * One read of the queues, valid until work changes. Claims occupy resources across all queues. Pending items
+ * compete only within the selection being read (one queue, or all of them for an unfiltered work_status).
+ */
+export function indexQueues(state: WorkflowView) {
+  const all = state.workQueue?.items ?? [];
+  const find = itemsByKey(state);
+  const occupied = new Set<string>();
+  const queues = new Map<string, ItemView[]>();
+  for (const item of all) {
+    if (item.status === 'claimed') for (const resource of item.resources) occupied.add(resource);
+    const name = item.queue ?? 'default';
+    const group = queues.get(name);
+    if (group) group.push(item); else queues.set(name, [item]);
   }
-  return available;
+  return (name?: string) => {
+    const items = name === undefined ? all : queues.get(name) ?? [];
+    const pending = items.filter(item => item.status === 'pending' && !item.gate && !item.hold);
+    const reserved = new Set<string>();
+    const available = pending.sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0)).filter(item => {
+      if ((item.failures ?? 0) >= item.maxAttempts || item.dependsOn?.some(key => find(key)?.status !== 'completed')
+        || item.resources.some(key => occupied.has(key) || reserved.has(key))) return false;
+      for (const key of item.resources) reserved.add(key);
+      return true;
+    });
+    let counts: QueueStanding | undefined;
+    return { items, available, standing: () => counts ??= queueStanding(state, items, find, available.length) };
+  };
+}
+
+export function availableWork(state: WorkflowView, name?: string): ItemView[] {
+  return indexQueues(state)(name).available;
 }
 
 /**
@@ -715,7 +736,7 @@ export function workStatus(state: WorkflowView, args: Record<string, unknown> = 
     return { ...item, digest: undefined, claim: state.workQueue?.claims.find(claim => claim.id === item.claimId), ...(waits.length ? { waitsOn: waits } : {}),
       ...(item.status === 'completed' ? {} : keysShown(dependents(state, item.key).map(other => other.key), 'neededBy', 'moreNeededBy')), ...writeOverlaps(state, item) };
   }
-  const items = (state.workQueue?.items ?? []).filter(item => name === undefined || (item.queue ?? 'default') === name);
+  const { items, standing } = indexQueues(state)(name);
   const offset = boundedInteger(args.offset, 0, 0, WORK_MAX_ITEMS);
   const limit = boundedInteger(args.limit, 16, 1, 64);
   const counts = { pending: 0, claimed: 0, completed: 0, failed: 0, cancelled: 0 };
@@ -725,7 +746,7 @@ export function workStatus(state: WorkflowView, args: Record<string, unknown> = 
   const flow = now === undefined ? undefined : workFlow(state, name, now);
   // Pending items a member could claim now; the rest wait on dependencies, resources held by claimed items or attempts,
   // or were set aside. Gates are conditions and are counted apart.
-  const { claimable, blocked, onHold, heldReady, stuck, gates } = queueStanding(state, name);
+  const { claimable, blocked, onHold, heldReady, stuck, gates } = standing();
   const members = new Map((state.agents ?? []).map(agent => [agent.agentId, agent.key]));
   // Archived items are counted; the page below lists the ones still in the state.
   let archived = 0;
