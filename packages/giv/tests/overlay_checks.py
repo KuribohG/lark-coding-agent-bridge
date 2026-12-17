@@ -281,6 +281,54 @@ def stash_conflicts(repo):
         assert repo.git(w, "ls-files", "-u").splitlines() == rows[1:2] + rows[3:]
 
 
+def index_paths(repo):
+    with mounted(repo.root):
+        w = repo.create("tx-index-shapes", "tx-index-shapes")
+        f = w / "f"
+        f.unlink()
+        f.mkdir()
+        (f / "a").write_text("a")
+        (f / "b").write_text("b")
+        repo.git(w, "add", "-u")
+        assert not repo.git(w, "ls-files")
+        repo.git(w, "add", "f/a", "f/b")
+        repo.git(w, "stash", "push")
+        interrupt(repo, w, "meta.json", repo.shim, "stash", "pop")
+    compact(repo)
+    with mounted(repo.root):
+        assert not repo.git(w, "stash", "list")
+        assert repo.git(w, "ls-files") == b"f/a\nf/b"
+        assert (f / "a").read_text() == "a" and (f / "b").read_text() == "b"
+        repo.git(w, "commit", "-m", "directory")
+        (f / "a").unlink()
+        (f / "b").unlink()
+        f.rmdir()
+        f.write_text("only copy")
+        # The untracked file would prevent revealing either tracked child.
+        error = run(w, repo.shim, "stash", "push", check=False)
+        assert error.returncode and not repo.git(w, "stash", "list"), error
+        assert f.read_text() == "only copy"
+        repo.git(w, "add", "-N", "f/a")
+        assert repo.git(w, "ls-files") == b"f/b"
+        repo.git(w, "add", "-A")
+        repo.git(w, "stash", "push")
+        repo.git(w, "stash", "pop")
+        assert repo.git(w, "ls-files") == b"f"
+        for cmd in (("restore", "--staged"), ("reset", "HEAD"), ("unstage",)):
+            if cmd == ("unstage",):
+                run(w, GIV, "unstage", "f/a")
+            else:
+                repo.git(w, *cmd, "--", "f/a")
+            assert repo.git(w, "ls-files") == b"f/a"
+            assert f.read_text() == "only copy"
+            repo.git(w, "add", "f")
+            assert repo.git(w, "ls-files") == b"f"
+    with mounted(repo.root):
+        assert repo.git(w, "ls-files") == b"f"
+        repo.git(w, "commit", "-m", "single file")
+        assert repo.git(w, "show", "HEAD:f") == b"only copy"
+
+
 def overlay_paths(repo):
     with mounted(repo.root):
         w = repo.create("tx-index-directory", "tx-index-directory")

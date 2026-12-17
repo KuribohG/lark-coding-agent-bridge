@@ -1870,17 +1870,26 @@ pub(crate) fn op_ws_unstage(shared: &Shared, req: &Value) -> io::Result<Value> {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace is read-only"));
     }
     {
+        let root = ws.view.read().unwrap().root;
         let mut index = ws.staged.write().unwrap();
         let mut staged = index.clone();
         if all || paths.is_empty() {
             staged.clear();
         } else {
+            let mut restored = Vec::new();
             staged.retain(|s, _| {
-                !paths.iter().any(|p| {
+                let selected = paths.iter().any(|p| {
                     let c = p.trim_matches('/');
                     c.is_empty() || c == "." || s == c || s.starts_with(&format!("{c}/"))
-                })
+                });
+                if selected {
+                    restored.push(s.clone());
+                }
+                !selected
             });
+            if !staged.is_empty() {
+                StagedEntry::reconcile_files(&shared.store, &root, &mut staged, restored.iter().map(String::as_str))?;
+            }
         }
         ws.persist_index(&staged)?;
         *index = staged;
@@ -2071,6 +2080,14 @@ pub(crate) fn op_ws_restore(shared: &Shared, req: &Value) -> io::Result<Value> {
         } else {
             plan.files.push(OverlayOp::Delete { path: pb.to_vec() });
         }
+    }
+    if staged && !next.is_empty() && next != original {
+        StagedEntry::reconcile_files(
+            &shared.store,
+            &view.root,
+            &mut next,
+            selected.iter().filter(|p| target.contains_key(*p)).map(String::as_str),
+        )?;
     }
     if staged && selected.iter().any(|p| conflicts.contains_key(p)) {
         let mut remaining = conflicts.clone();
@@ -2986,7 +3003,7 @@ pub(crate) fn op_ws_stash_apply(shared: &Shared, req: &Value) -> io::Result<Valu
         shared
             .store
             .lookup_path(root, path.as_bytes())
-            .map(|entry| entry.map(|e| (e.kind, e.oid)))
+            .map(|entry| entry.filter(|e| !e.kind.is_dir()).map(|e| (e.kind, e.oid)))
     };
     let restore_index = flag(req, "restore_index");
     let mut staged = ws.staged.read().unwrap().clone();
@@ -3068,14 +3085,17 @@ pub(crate) fn op_ws_stash_apply(shared: &Shared, req: &Value) -> io::Result<Valu
         staged = ws.staged.read().unwrap().clone();
         staged.retain(|p, _| !conflicts.contains_key(p));
     }
+    let mut staged_paths = Vec::new();
     for (path, addition, wanted) in merged {
         if !conflicts.is_empty() || (addition && !restore_index && !staged.contains_key(path)) {
             let head = lookup(&head_root, path)?;
             if !conflicts.is_empty() || head.is_none() {
                 stage_choice(shared, &mut staged, path, head, wanted)?;
+                staged_paths.push(path.as_str());
             }
         }
     }
+    StagedEntry::reconcile_files(&shared.store, &head_root, &mut staged, staged_paths)?;
     if *ws.staged.read().unwrap() != staged {
         plan.index = Some(staged);
     }

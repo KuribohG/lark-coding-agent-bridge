@@ -147,16 +147,19 @@ impl OverlayPlan {
                     check_edit_parent(ws, dir)?;
                 }
             }
-            if matches!(op, OverlayOp::RevertToLower { .. })
-                && view.has_dir(path)
-                && matches!(lookup_hit(store, root, path)?, Hit::Entry(low) if !low.kind.is_dir())
-            {
-                view.replaceable_dirs(path, &removes)?;
-            }
-            if !matches!(op, OverlayOp::Write { .. }) {
+            // Revealing a lower file also needs a usable parent chain.
+            // Otherwise a local file can hide the successful "restore".
+            let write = matches!(op, OverlayOp::Write { .. });
+            let reveal = matches!(op, OverlayOp::RevertToLower { .. })
+                && matches!(lookup_hit(store, root, path)?, Hit::Entry(low) if !low.kind.is_dir());
+            if !write && !reveal {
                 continue;
             }
-            if self.protect_untracked && view.has_upper(path) && lookup_hit(store, &view.root, path)? == Hit::None {
+            if write
+                && self.protect_untracked
+                && view.has_upper(path)
+                && lookup_hit(store, &view.root, path)? == Hit::None
+            {
                 return Err(io::Error::other(format!(
                     "untracked path would be overwritten: {:?}",
                     String::from_utf8_lossy(path)

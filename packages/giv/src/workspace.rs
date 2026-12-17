@@ -1424,6 +1424,62 @@ pub enum StagedEntry {
 }
 
 impl StagedEntry {
+    // The index is a set of leaves. Installing a/b also removes a from
+    // the index, even for a pathspec that selected only the child. A HEAD
+    // leaf needs a tombstone while a staged-only leaf can simply go away.
+    pub(crate) fn reconcile_files<'a>(
+        store: &ObjectStore,
+        root: &Oid,
+        index: &mut BTreeMap<String, Self>,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> io::Result<()> {
+        let mut parents = HashSet::new();
+        for path in paths {
+            if matches!(index.get(path), Some(Self::Delete)) {
+                continue;
+            }
+            // Restoring an unchanged HEAD file removes its delta but still
+            // installs that file in the index.
+            let base = store.lookup_path(root, path.as_bytes())?;
+            if !index.contains_key(path) && base.as_ref().is_none_or(|e| e.kind.is_dir()) {
+                continue;
+            }
+            for (end, _) in path.match_indices('/') {
+                let parent = &path[..end];
+                if parents.insert(parent) {
+                    if store
+                        .lookup_path(root, parent.as_bytes())?
+                        .is_some_and(|e| !e.kind.is_dir())
+                    {
+                        index.insert(parent.to_owned(), Self::Delete);
+                    } else {
+                        index.remove(parent);
+                    }
+                }
+            }
+            // The reverse transition must remove staged-only descendants as
+            // well as the tracked descendants hidden by the new file.
+            let prefix = format!("{path}/");
+            let children: Vec<_> = index
+                .range(prefix.clone()..)
+                .take_while(|(p, _)| p.starts_with(&prefix))
+                .filter(|(_, e)| e.kind().is_some())
+                .map(|(p, _)| p.clone())
+                .collect();
+            for child in children {
+                index.remove(&child);
+            }
+            if let Some(dir) = base.filter(|e| e.kind.is_dir()) {
+                let mut files = Vec::new();
+                store.list_files(&dir.oid, path.as_bytes(), &mut files)?;
+                for (child, _) in files {
+                    index.insert(checked_path(&child)?, Self::Delete);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn kind(&self) -> Option<EntryKind> {
         match self {
             StagedEntry::Delete => None,
@@ -2902,7 +2958,7 @@ impl Workspace {
                     continue;
                 }
             }
-            let base_entry = store.lookup_path(&view.root, &up_path)?;
+            let base_entry = store.lookup_path(&view.root, &up_path)?.filter(|e| !e.kind.is_dir());
             let tracked = base_entry.is_some();
             let is_ignored = !tracked && !staged_map.contains_key(&rel) && ig.is_ignored(&rel, false);
             if is_ignored && !include_ignored {
@@ -3013,7 +3069,7 @@ impl Workspace {
         if !staged_map.is_empty() {
             for (rel, se) in staged_map.iter() {
                 let pb = rel.as_bytes();
-                let base_e = store.lookup_path(&view.root, pb)?;
+                let base_e = store.lookup_path(&view.root, pb)?.filter(|e| !e.kind.is_dir());
                 let mut idx_ch = match se {
                     // Intent after a staged deletion keeps the deletion in the index.
                     StagedEntry::Intent { .. } | StagedEntry::Delete => base_e.as_ref().map(|_| 'D'),
@@ -3302,8 +3358,18 @@ impl Workspace {
                     continue;
                 }
             }
-            let base_e = store.lookup_path(&view.root, pb)?;
+            let base_e = store.lookup_path(&view.root, pb)?.filter(|e| !e.kind.is_dir());
             if intent {
+                // -N only affects additions. Tracked paths that disappeared
+                // must still be removed from the index.
+                if base_e.is_some()
+                    && !matches!(staged.get(&rel), Some(StagedEntry::Delete))
+                    && matches!(view.find(ctx, pb)?, None | Some(Found::Upper { dir: true, .. }))
+                {
+                    staged.insert(rel.clone(), StagedEntry::Delete);
+                    touched.push(rel);
+                    continue;
+                }
                 if (base_e.is_none() && !staged.contains_key(&rel))
                     || matches!(staged.get(&rel), Some(StagedEntry::Delete))
                 {
@@ -3326,7 +3392,10 @@ impl Workspace {
                 continue;
             }
             match view.find(ctx, pb)? {
-                None | Some(Found::GivMarker) | Some(Found::GivVirtual { .. }) => {
+                None
+                | Some(Found::GivMarker)
+                | Some(Found::GivVirtual { .. })
+                | Some(Found::Upper { dir: true, .. }) => {
                     if base_e.is_some() {
                         staged.insert(rel.clone(), StagedEntry::Delete);
                         touched.push(rel);
@@ -3340,7 +3409,6 @@ impl Workspace {
                         touched.push(rel);
                     }
                 }
-                Some(Found::Upper { dir: true, .. }) => {}
                 Some(Found::Upper { dir: false, .. }) => {
                     let (real, _hold, meta) = self.inspect_upper(pb)?;
                     if meta.file_type().is_symlink() {
@@ -3416,6 +3484,7 @@ impl Workspace {
                 }
             }
         }
+        StagedEntry::reconcile_files(store, &view.root, &mut staged, touched.iter().map(String::as_str))?;
         Ok(StagePlan {
             added: touched,
             ignored,

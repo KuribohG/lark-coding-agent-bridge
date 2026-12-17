@@ -8,6 +8,7 @@ import tempfile
 from durability import mounted
 from overlay_checks import (
     conflict_creation,
+    index_paths,
     overlay_paths,
     resolution_recovery,
     restore_recovery,
@@ -335,6 +336,7 @@ if __name__ == "__main__":
             interrupted_rebase,
             stack_publication,
             conflict_creation,
+            index_paths,
             overlay_paths,
             stash_recovery,
             stash_selection,
