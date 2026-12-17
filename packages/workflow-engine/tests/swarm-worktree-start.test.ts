@@ -215,6 +215,74 @@ describe('a swarm whose worktrees are still being written', () => {
     expect(await exists(join(later.path, '.git'))).toBe(true);
   }, 30_000);
 
+  it('keeps the original retired worktrees across a partial failure, restart and retry', async () => {
+    const h = await harness();
+    await h.run(oneMember);
+    await h.until(() => expect(h.started('w0')).toHaveLength(1));
+    await h.main('staff_swarm', { add: ['first', 'second', 'later'], workspace: true, like: 'w0', queue: 'other' });
+    await h.until(() => expect(h.worktrees().filter(ws => ws.status === 'ready')).toHaveLength(4));
+    await h.main('staff_swarm', { retire: ['first', 'second'] });
+    const second = h.worktrees().find(ws => ws.id === h.member('second').workspace)!;
+    const later = h.worktrees().find(ws => ws.id === h.member('later').workspace)!;
+    h.held.fail(args => args.includes('unlock') && args.includes(second.path));
+    const request = { operationId: randomUUID(), cleanup: 'retired', maxTurns: 9 };
+    await expect(h.main('staff_swarm', request)).rejects.toThrow('Cannot unlock worktree');
+    expect(h.member('first').cleaned).toBe(true);
+    await h.main('staff_swarm', { retire: ['later'] });
+    h.held.fail(() => false);
+    await h.stop();
+    await h.resume();
+    await h.until(() => expect(h.started('w0')).toHaveLength(2));
+
+    const result = await h.main('staff_swarm', request);
+    expect(result).toMatchObject({ cleaned: ['second'], maxTurns: 9 });
+    expect(await h.main('staff_swarm', request)).toEqual(result);
+    expect(h.member('later').workspace).toBe(later.id);
+    expect(await exists(join(later.path, '.git'))).toBe(true);
+    expect(await h.main('staff_swarm', { cleanup: 'retired' })).toMatchObject({ cleaned: ['later'] });
+  }, 30_000);
+
+  it('binds even an empty lead cleanup before creation and scopes the ID to its caller', async () => {
+    const h = await harness();
+    await h.run('const ws = await createWorkspace({key:"w0", wait:true});'
+      + 'return await swarm("Plan", {key:"crew",lead:{name:"boss"},members:[{name:"w0",queue:"default",workspace:ws.id}]});');
+    await h.until(() => expect(h.started('boss')).toHaveLength(1));
+    const operationId = randomUUID();
+    const request = { operationId, cleanup: 'retired', add: ['next'], queue: 'other', workspace: true, like: 'w0' };
+    const lead = () => callWorkflow('staff_swarm', request, h.started('boss')[0]!.env);
+    const { started, resume } = h.holdWorkspace(new Error('creation refused'));
+    const refused = expect(lead()).rejects.toThrow('creation refused');
+    await started;
+    resume();
+    await refused;
+    await expect(callWorkflow('staff_swarm', { ...request, add: ['other'] }, h.started('boss')[0]!.env))
+      .rejects.toThrow('Mailbox operation ID conflict');
+    await h.main('staff_swarm', { operationId, retire: ['w0'] });
+    const reply = await lead();
+    expect(reply).toMatchObject({ cleaned: [], added: ['next'] });
+    expect(await lead()).toEqual(reply);
+    expect(h.member('w0').workspace).toBeDefined();
+    expect(h.worktrees().every(ws => ws.status !== 'removed')).toBe(true);
+  }, 30_000);
+
+  it('reserves the cleanup ID only after preflight and rejects a changed retry before Git runs', async () => {
+    const h = await harness();
+    await h.run(oneMember);
+    await h.until(() => expect(h.started('w0')).toHaveLength(1));
+    await h.main('staff_swarm', { add: ['spare'], workspace: true, like: 'w0', queue: 'other' });
+    await h.until(() => expect(h.worktrees().filter(ws => ws.status === 'ready')).toHaveLength(2));
+    await h.main('staff_swarm', { retire: ['spare'] });
+    const request = { operationId: randomUUID(), cleanup: 'retired' };
+    await expect(h.main('staff_swarm', { ...request, revive: ['ghost'] })).rejects.toThrow('Unknown swarm member');
+    await expect(h.main('staff_swarm', { ...request, add: ['new'], workspace: { invalid: true } })).rejects.toThrow('workspace is true');
+    h.held.fail(args => args.includes('unlock'));
+    await expect(h.main('staff_swarm', request)).rejects.toThrow('Cannot unlock worktree');
+    h.held.fail(() => false);
+    await expect(h.main('staff_swarm', { ...request, cleanup: ['spare'] })).rejects.toThrow('operationId conflict');
+    expect(h.member('spare').cleaned).toBeFalsy();
+    expect(await h.main('staff_swarm', request)).toMatchObject({ cleaned: ['spare'] });
+  }, 30_000);
+
   it('records each completed cleanup when a sibling fails, and retries only what is left', async () => {
     const h = await harness();
     await h.run(oneMember);

@@ -2,16 +2,24 @@ import { answer, ask, note, resolvePost } from '../asks';
 import { archiveSearchTool } from './archive-search';
 import { readBoard, searchBoard } from '../board';
 import { workflowDigest } from '../digest';
-import { finishSwarm, prepareStaffing, staffSwarm, type Staffing } from '../swarm';
+import { finishSwarm } from '../swarm';
+import { prepareStaffing, staffSwarm, type Staffing } from '../swarm-staffing';
 import { memberOperation } from './members';
 import { mailboxOperation, taskAgent } from '../durable-agents';
 import { mailboxOperationByKey, requiredText, requireState } from '../kernel-state';
 import type { WorkflowView } from '../types';
 import type { ToolArgs, WorkflowToolPlugin } from './types';
-
-const staffing = (args: ToolArgs): ToolArgs => Object.fromEntries(Object.entries(args).filter(([key]) => !CONTROL_ARGS.includes(key)));
 import { CONTROL_ARGS } from './control-args';
 import { versioned } from './versioned';
+
+const withoutControl = (args: ToolArgs): ToolArgs => Object.fromEntries(Object.entries(args).filter(([name]) => !CONTROL_ARGS.includes(name)));
+
+function staffing(args: ToolArgs, key: string) {
+  return {
+    key, digest: workflowDigest({ method: 'staff_swarm', args }),
+    input: withoutControl(args),
+  };
+}
 
 /** The shared message board: one ordered, append-only feed that every agent of the workflow can read, and whose posts can be marked resolved. */
 export const boardTools: WorkflowToolPlugin = {
@@ -73,7 +81,7 @@ export const boardTools: WorkflowToolPlugin = {
       main: { kind: 'read', doc: 'read_board(after?,limit?,member?,topic?,resolved?)', read: (_ctx, state, args) => readBoard(requireState(state), args) },
       worker: { call: (_ctx, state, _task, _caller, args) => readBoard(state, args) },
     },
-    archiveSearchTool('search_board', 'search_board(query,member?,topic?,limit?)', 'post', staffing, searchBoard),
+    archiveSearchTool('search_board', 'search_board(query,member?,topic?,limit?)', 'post', withoutControl, searchBoard),
   ],
 };
 
@@ -105,22 +113,21 @@ export const swarmTools: WorkflowToolPlugin = {
           // Other workers advance stateVersion while the host prepares worktrees. Recheck the bound
           // request at commit instead of rejecting unrelated progress.
           appendOnly: true,
-          resolve: (ctx, state, args) => prepareStaffing(ctx, state, staffing(args)),
+          resolve: (ctx, state, args) => prepareStaffing(ctx, state, staffing(args, 'main:' + requiredText(args.operationId, 200))),
         }) },
       worker: { verifiesRoot: true,
         call: () => { throw new Error('staff_swarm runs outside a transaction'); },
         run: async (ctx, caller, args, bound) => {
-          const input = staffing(args);
           // A lead names neither harness nor model and cannot change concurrency; refuse before making worktrees that a
           // rejected change would strand.
-          const forbidden = ['harness', 'model', 'reasoningEffort', 'maxConcurrent'].find(option => input[option] !== undefined);
+          const forbidden = ['harness', 'model', 'reasoningEffort', 'maxConcurrent'].find(option => args[option] !== undefined);
           if (forbidden) throw new Error(forbidden === 'maxConcurrent' ? 'Only the main agent can change maxConcurrent' : 'Only the main agent can choose the harness or model of new members; a lead adds members like an existing one');
-          const operationId = requiredText(args.operationId, 160);
-          const key = 'worker:' + caller.taskId + ':' + operationId;
+          const key = 'worker:' + caller.taskId + ':' + requiredText(args.operationId, 160);
+          const request = staffing(args, key);
+          const { input, digest } = request;
           const active = (state: WorkflowView) => {
             if (state.status !== 'active' || state.script?.status !== 'running' || ctx.now() >= state.deadlineAt) throw new Error('Workflow is inactive');
           };
-          const digest = workflowDigest({ method: 'staff_swarm', args });
           const first = bound((state, task) => {
             const agent = taskAgent(state, task);
             if (!agent) throw new Error('This operation requires a persistent member');
@@ -136,7 +143,7 @@ export const swarmTools: WorkflowToolPlugin = {
             return { state, lead: agent.key } as const;
           });
           if ('prior' in first) return first.prior;
-          const plan = await prepareStaffing(ctx, first.state, input, first.lead);
+          const plan = await prepareStaffing(ctx, first.state, request, first.lead);
           return bound((state, task) => {
             const agent = taskAgent(state, task);
             if (!agent) throw new Error('This operation requires a persistent member');

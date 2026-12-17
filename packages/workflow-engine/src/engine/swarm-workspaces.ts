@@ -1,12 +1,18 @@
 import type { KernelContext } from './kernel-context';
-import { emit } from './kernel-store';
+import { emit, type CleanupSelection } from './kernel-store';
 import { scriptText } from './script-contract';
 import type { MemberView, SwarmView, WorkflowView } from './types';
 
-interface CleanupTarget { name: string; workspace: string }
+type CleanupTarget = CleanupSelection['targets'][number];
 export interface CleanupPlan {
   cleanup?: CleanupTarget[];
   cleaning?: ReadonlySet<string>;
+}
+
+export function workspaceOptions(value: unknown): Record<string, unknown> {
+  const given = value === true ? {} : value as Record<string, unknown>;
+  if (!given || typeof given !== 'object' || Array.isArray(given) || Object.keys(given).some(key => !['base', 'repo', 'isolation'].includes(key))) throw new Error('workspace is true or an object with base, repo and isolation');
+  return given;
 }
 
 /**
@@ -17,9 +23,7 @@ export interface CleanupPlan {
  * recorded; `staffSwarm` binds the IDs in the change that adds the members, and the swarm wakes each member once the
  * files of its worktree are written.
  */
-export async function staffWorkspaces(ctx: KernelContext, state: WorkflowView, swarm: SwarmView, like: MemberView, input: Record<string, unknown>, names: string[]) {
-  const given = input.workspace === true ? {} : input.workspace as Record<string, unknown>;
-  if (!given || typeof given !== 'object' || Array.isArray(given) || Object.keys(given).some(key => !['base', 'repo', 'isolation'].includes(key))) throw new Error('workspace is true or an object with base, repo and isolation');
+export async function staffWorkspaces(ctx: KernelContext, state: WorkflowView, swarm: SwarmView, like: MemberView, given: Record<string, unknown>, names: string[]) {
   const signal = new AbortController().signal;
   // One view for the whole staffing call: every member's worktree is created against the same state snapshot.
   const view = ctx.store.workspaceView(state);
@@ -40,7 +44,7 @@ export async function staffWorkspaces(ctx: KernelContext, state: WorkflowView, s
 }
 
 /** The members a cleanup names: those it lists, or every retired member that still holds a worktree. */
-export function cleanupNames(swarm: SwarmView, value: unknown): string[] {
+function cleanupNames(swarm: SwarmView, value: unknown): string[] {
   const names = value === 'retired'
     ? swarm.members.filter(member => member.stopped === 'retired' && member.workspace && !member.cleaned).map(member => member.name)
     : Array.isArray(value) ? value.map(name => scriptText(name, 'member name', 100)) : undefined;
@@ -51,32 +55,45 @@ export function cleanupNames(swarm: SwarmView, value: unknown): string[] {
 }
 
 /** The members whose worktrees a cleanup may release; already-cleaned ones are left out. */
-export function pendingCleanup(swarm: SwarmView, names: string[], cleaning?: ReadonlySet<string>): CleanupTarget[] {
+function pendingCleanup(swarm: SwarmView, names: string[], retiredOnly: boolean, cleaning?: ReadonlySet<string>): CleanupTarget[] {
   return names.flatMap(name => {
     const member = swarm.members.find(item => item.name === name);
     if (!member) throw new Error('Unknown swarm member: ' + name);
     if (member.cleaned) return [];
     if (!member.stopped) throw new Error(`Member ${name} is still running; retire it before cleaning its worktree`);
+    if (retiredOnly && member.stopped !== 'retired') throw new Error('The members selected for cleanup are no longer retired');
     if (!member.workspace) throw new Error(`Member ${name} has no managed worktree`);
     if (cleaning?.has(member.workspace)) throw new Error(`Member ${name}'s worktree is being cleaned`);
     return [{ name, workspace: member.workspace }];
   });
 }
 
+/** A retry may drop completed removals. A replay gets a new run ID, but cannot retarget the swarm or a member's worktree. */
+export function selectCleanup(swarm: SwarmView, value: unknown, prior?: CleanupSelection) {
+  if (prior && prior.swarmId !== swarm.id) throw new Error('Swarm changed during staffing');
+  const names = prior ? prior.targets.map(item => item.name) : cleanupNames(swarm, value);
+  const targets = pendingCleanup(swarm, names, value === 'retired');
+  if (prior) verifyTargets(targets, prior.targets);
+  return targets;
+}
+
+function verifyTargets(pending: CleanupTarget[], targets: CleanupTarget[]): void {
+  const selected = new Map(targets.map(item => [item.name, item.workspace]));
+  if (pending.some(item => selected.get(item.name) !== item.workspace)) throw new Error('The worktrees selected for cleanup changed during staffing');
+}
+
 /** A preview applies the same events to a draft. At commit the host's removals may already be in the journal. */
 export function applyCleanup(state: WorkflowView, swarm: SwarmView, value: unknown, plan: CleanupPlan, preview?: typeof emit): string[] {
   const targets = plan.cleanup ?? [];
   const record = preview ?? emit;
-  const names = cleanupNames(swarm, value);
-  const pending = pendingCleanup(swarm, names, plan.cleaning);
-  const selected = new Map(targets.map(item => [item.name, item.workspace]));
+  // A wildcard is expanded only once. A retirement during creation must never widen this operation.
+  const names = value === 'retired' && plan.cleanup ? targets.map(item => item.name) : cleanupNames(swarm, value);
+  const pending = pendingCleanup(swarm, names, value === 'retired', plan.cleaning);
   if (targets.some(item => !names.includes(item.name)) || (preview && pending.length !== targets.length)) {
     throw new Error('The members selected for cleanup changed during staffing');
   }
-  for (const item of pending) {
-    if (selected.get(item.name) !== item.workspace) throw new Error('The worktrees selected for cleanup changed during staffing');
-    record(state, { type: 'swarm_member_workspace_cleaned', swarmId: swarm.id, member: item.name });
-  }
+  verifyTargets(pending, targets);
+  for (const item of pending) record(state, { type: 'swarm_member_workspace_cleaned', swarmId: swarm.id, member: item.name });
   return targets.map(item => item.name);
 }
 

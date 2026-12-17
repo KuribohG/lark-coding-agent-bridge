@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { sendMessage } from '../src/engine/durable-agents';
 import { emit } from '../src/engine/kernel-store';
-import { bindSwarm, staffSwarm, type parseSwarm } from '../src/engine/swarm';
+import { bindSwarm, type parseSwarm } from '../src/engine/swarm';
+import { staffSwarm } from '../src/engine/swarm-staffing';
 import { execution, member, setup, swarm as roster } from './helpers/swarm';
 
 /** Leave a second member in a turn to keep the swarm open during staffing changes. */

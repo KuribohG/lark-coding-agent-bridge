@@ -103,10 +103,14 @@ describe('journal maintenance', () => {
     store.transact(() => emit(root, { type: 'workflow_completed' }));
     expect(count(store, 'SELECT count(*) AS count FROM wf_texts')).toBe(2);
     expect(count(store, 'SELECT count(*) AS count FROM workflow_operations')).toBe(1);
+    store.pinCleanup('root', 'main:cleanup', { digest: 'digest', swarmId: 'crew', targets: [] });
+    expect(() => store.pinCleanup('root', 'main:cleanup', { digest: 'digest', swarmId: 'crew', targets: [{ name: 'later', workspace: 'tree' }] }))
+      .toThrow('already selected worktrees');
+    expect(store.cleanupSelection('root', 'main:cleanup')?.targets).toEqual([]);
 
     const result = await store.maintenance({ finishedBefore: 2_000, compact: false });
     expect(result.workflows).toBe(2);
-    for (const table of ['wf_events', 'wf_snapshots', 'wf_catalog', 'wf_archive', 'wf_archived_tasks', 'wf_text_refs', 'workflow_operations']) {
+    for (const table of ['wf_events', 'wf_snapshots', 'wf_catalog', 'wf_archive', 'wf_archived_tasks', 'wf_text_refs', 'workflow_operations', 'wf_staff_cleanup']) {
       expect(count(store, `SELECT count(*) AS count FROM ${table}`)).toBe(0);
     }
     expect(count(store, 'SELECT count(*) AS count FROM wf_texts')).toBe(0);

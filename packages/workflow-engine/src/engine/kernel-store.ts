@@ -93,6 +93,13 @@ export interface WorkflowArchive {
 
 interface PendingEvent { aggregate: Aggregate; type: string; entity?: string; data: string; topics: string[] }
 
+/** The original cleanup scope survives a failed staffing call, independently of its eventual response. */
+export interface CleanupSelection {
+  digest: string;
+  swarmId: string;
+  targets: Array<{ name: string; workspace: string }>;
+}
+
 interface Transaction {
   cause: string;
   events: PendingEvent[];
@@ -296,6 +303,8 @@ export class WorkflowStore {  readonly db: Database.Database;
         CREATE INDEX IF NOT EXISTS wf_catalog_tree ON wf_catalog(root_id);
         CREATE TABLE IF NOT EXISTS workflow_operations (scope TEXT NOT NULL, id TEXT NOT NULL, digest TEXT NOT NULL,
           response TEXT NOT NULL, workflow_id TEXT, PRIMARY KEY(scope, id));
+        CREATE TABLE IF NOT EXISTS wf_staff_cleanup (workflow_id TEXT NOT NULL REFERENCES wf_catalog(id) ON DELETE CASCADE,
+          operation_key TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(workflow_id, operation_key));
         CREATE TABLE IF NOT EXISTS workflow_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS wf_archived_tasks (workflow_id TEXT NOT NULL, task_id TEXT NOT NULL, script_key TEXT, cache_key TEXT,
           agent_id TEXT, request_digest TEXT NOT NULL, status TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(workflow_id, task_id));
@@ -658,6 +667,22 @@ export class WorkflowStore {  readonly db: Database.Database;
       const task = tasks.get(call.taskId);
       if (task) rows.calls.push({ workflowId, runId: state.script!.runId, key: call.key, taskId: call.taskId, ...(task.agentId ? { agentId: task.agentId } : {}) });
     }
+  }
+
+  cleanupSelection(workflowId: string, key: string): CleanupSelection | undefined {
+    const row = this.db.prepare('SELECT data FROM wf_staff_cleanup WHERE workflow_id = ? AND operation_key = ?')
+      .get(workflowId, key) as { data: string } | undefined;
+    return row && JSON.parse(row.data) as CleanupSelection;
+  }
+
+  /** Persist before yielding to Git. A caller that lost the race during model resolution must start from the winning selection. */
+  pinCleanup(workflowId: string, key: string, selection: CleanupSelection): void {
+    this.db.pragma('synchronous = FULL');
+    try {
+      const inserted = this.db.prepare(`INSERT INTO wf_staff_cleanup(workflow_id, operation_key, data) VALUES (?, ?, ?)
+        ON CONFLICT(workflow_id, operation_key) DO NOTHING`).run(workflowId, key, JSON.stringify(selection));
+      if (!inserted.changes) throw new Error('A concurrent staffing request already selected worktrees for this operationId; retry the original request');
+    } finally { this.db.pragma('synchronous = NORMAL'); }
   }
 
   operation(scope: string, id: string): { digest: string; response: string; workflowId?: string } | undefined {

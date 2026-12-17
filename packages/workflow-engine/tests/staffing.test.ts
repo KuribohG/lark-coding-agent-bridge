@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { callWorkflow, WorkflowRuntime, type WorkerRunSpec, type WorkflowRoot } from '../src';
 import { assertRoomFor } from '../src/engine/swarm';
+import { selectCleanup } from '../src/engine/swarm-workspaces';
+import { member, swarm } from './helpers/swarm';
 
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0)) await close(); });
@@ -21,6 +23,18 @@ describe('swarm member ceilings', () => {
     // The lifetime count still bounds the state one swarm keeps.
     expect(() => assertRoomFor({ members: members(100, 1947) }, ['new'])).not.toThrow();
     expect(() => assertRoomFor({ members: members(100, 1948) }, ['new'])).toThrow('over its life');
+  });
+});
+
+describe('retrying a saved cleanup', () => {
+  const prior = { digest: 'request', swarmId: 'crew', targets: [{ name: 'original', workspace: 'tree' }] };
+  const retired = member('original', { stopped: 'retired', workspace: 'tree' });
+
+  it('refuses a different swarm, a rebound workspace and a member that is no longer retired', () => {
+    expect(() => selectCleanup(swarm('different', [retired]), 'retired', prior)).toThrow('Swarm changed');
+    expect(() => selectCleanup(swarm('crew', [{ ...retired, workspace: 'new' }]), 'retired', prior)).toThrow('worktrees selected');
+    expect(() => selectCleanup(swarm('crew', [{ ...retired, stopped: 'failed' }]), 'retired', prior)).toThrow('no longer retired');
+    expect(() => selectCleanup(swarm('crew', [{ ...retired, stopped: undefined }]), 'retired', prior)).toThrow('still running');
   });
 });
 
