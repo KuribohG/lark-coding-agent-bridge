@@ -283,8 +283,12 @@ describe.skipIf(process.platform === 'win32')('run host', () => {
     const adapter = claude(await fakeAgent(FAKE_CLAUDE));
     const key = newRunHostKey();
     const first = await start(adapter, key);
-    await next(first.events[Symbol.asyncIterator](), 'tool_use');
+    const iterator = first.events[Symbol.asyncIterator]();
+    await next(iterator, 'tool_use');
+    // The fake emits tool_use on startup, before it has necessarily read the prompt.
+    await until(async () => (await readFile(join(tmp.root, 'stdin.log'), 'utf8').catch(() => '')).includes('hosted prompt'));
     await first.stop('shutdown');
+    await next(iterator, 'done');
     await writeFile(join(tmp.root, 'release'), '');
     // Like claude -p, the agent then waits for stdin to close, which only a bridge does.
     await until(async () => (await readFile(join(process.env.LARK_RUN_HOST_DIR!, key, 'stdout'), 'utf8'))

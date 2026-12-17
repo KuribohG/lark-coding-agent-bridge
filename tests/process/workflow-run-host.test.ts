@@ -105,6 +105,7 @@ rl.on('line', line => {
   else if (msg.method === 'session/new') out({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'worker-session', models: { currentModelId: 'gemini-4-carbon' }, configOptions: [] } });
   else if (msg.method === 'session/prompt') {
     const promptId = msg.id;
+    writeFileSync(dir + '/prompt-received', '');
     timer = setInterval(() => {
       if (!existsSync(dir + '/release')) return;
       clearInterval(timer);
@@ -267,6 +268,9 @@ describe.skipIf(process.platform === 'win32')('workflow workers under run hosts'
     await until(() => expect(holder()).toMatchObject({ hostKey: hosts[0] }));
     const workerEnv = JSON.parse(await readFile(join(tmp.root, 'env.json'), 'utf8')) as Record<string, string>;
 
+    // A running ACP process may still be negotiating its session. Reattachment
+    // restores the in-flight prompt, so detach only once the worker has it.
+    if (kind === 'agy') await until(async () => { await readFile(join(tmp.root, 'prompt-received')); });
     await runtime.close();
     // No bridge runs, and the worker goes on: it commits in its worktree, which nobody else may take.
     expect(holder()).toMatchObject({ hostKey: hosts[0] });

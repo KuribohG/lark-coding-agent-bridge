@@ -51,8 +51,9 @@ async function harness(plan: Record<string, Behaviour[]>, usual: Record<string, 
   const swarm = () => state().swarms![0]!;
   const member = (name: string) => (state().swarms?.[0]?.members ?? []).find(item => item.name === name) ?? { name } as ReturnType<typeof swarm>['members'][number];
   const item = (key: string) => state().workQueue!.items.find(entry => entry.key === key);
+  const expectTurnEnded = (name: string) => expect(state().tasks.find(task => task.taskId === member(name).taskId)?.status).toBe('result_ready');
   const until = (check: () => void) => vi.waitFor(async () => { await runtime.tick(); check(); }, { timeout: 5000 });
-  return { runtime, turns, state, call, swarm, member, item, until };
+  return { runtime, turns, state, call, swarm, member, item, until, expectTurnEnded };
 }
 
 describe('replaying a script whose swarm lost members', () => {
@@ -61,7 +62,7 @@ describe('replaying a script whose swarm lost members', () => {
     await h.call('run_script', { goal: 'Drain a queue', plan: 'A lead and one consumer.', maxAgents: 32,
       script: 'await enqueueWork({key:"item-0", title:"First", input:0});'
         + 'return await swarm("Drain", {key:"crew", lead:{name:"boss"}, maxTurns:1, members:[{name:"w0"}]});' });
-    const ended = () => expect(h.state().tasks.find(task => task.taskId === h.member('w0').taskId)?.status).toBe('result_ready');
+    const ended = () => h.expectTurnEnded('w0');
     await h.until(ended);
     await h.call('enqueue_work', { key: 'item-1', title: 'Second', input: 1 });
     await h.until(() => { expect(h.member('w0').turns).toBe(1); ended(); });
@@ -98,7 +99,12 @@ describe('replaying a script whose swarm lost members', () => {
     await expect(h.call('enqueue_work', { key: 'late', title: 'Late', input: 0 })).rejects.toThrow();
 
     await h.call('replay_script');
-    await h.until(() => expect(h.item('item-0')?.status ?? 'archived').not.toBe('pending'));
+    // A worker keeps claiming items until the queue is empty. Wait for it to leave
+    // the drain loop before adding the work that should wake it again.
+    await h.until(() => {
+      expect(h.item('item-0')?.status ?? 'archived').not.toBe('pending');
+      h.expectTurnEnded('w0');
+    });
     expect(h.swarm()).toMatchObject({ status: 'running' });
     expect(h.swarm().stop).toBeUndefined();
     expect(h.member('w0').stopped).toBeUndefined();
@@ -131,7 +137,10 @@ describe('replaying a script whose swarm lost members', () => {
     expect(h.member('w0').stopped).toBe('failed');
 
     expect(await h.call('staff_swarm', { revive: 'failed' })).toMatchObject({ revived: ['w0'] });
-    await h.until(() => expect(h.item('item-0')?.status).toBe('completed'));
+    await h.until(() => {
+      expect(h.item('item-0')?.status).toBe('completed');
+      h.expectTurnEnded('w0');
+    });
     // The turn it finished belongs to this run's calls, so the member's history is whole.
     expect(h.member('w0').taskId).toBe(failedTurn);
     expect(h.state().script!.calls.filter(entry => entry.taskId === failedTurn)).toHaveLength(1);
