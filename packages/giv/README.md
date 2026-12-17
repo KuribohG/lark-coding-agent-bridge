@@ -23,6 +23,7 @@ packages/giv/src/
 ├── ignore.rs          # Root + nested `.gitignore` & `<git>/info/exclude` matcher
 ├── workspace.rs       # Per-workspace overlay (`upper/`, `white.log`, `staged.json`, `conflicts.json`, `sparse.json`, `auto_snaps.json`)
 ├── setbase.rs         # O(changed) base-pointer sync (`reset`/`keep`/`merge`) & writeback-safe inode orphaning
+├── setbase/install.rs # Shared file preflight, cleanup and durable installation during execution and replay
 ├── setbase/overlay.rs # Replay worktree edits with their index, conflicts and operation state
 ├── transaction.rs     # Match local installation plans to durable repository events
 ├── fs.rs              # FUSE3 server (writeback cache, lower dir rename, hard links, sparse views, virtual `.giv/` browser)

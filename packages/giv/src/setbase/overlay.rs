@@ -99,7 +99,14 @@ impl OverlayPlan {
         self.publish(shared, ws, None, None)
     }
 
-    pub(super) fn preflight(&self, store: &ObjectStore, ws: &Workspace, view: &View, root: &Oid) -> io::Result<()> {
+    pub(super) fn preflight(
+        &self,
+        store: &ObjectStore,
+        root: &Oid,
+        checks: &mut install::Preflight<'_>,
+    ) -> io::Result<()> {
+        let ws = checks.ws;
+        let view = checks.view;
         if self.epoch.is_some_and(|n| n != ws.dirty_epoch.load(Ordering::Relaxed)) {
             return Err(io::Error::other("workspace changed while preparing edits, retry"));
         }
@@ -123,7 +130,6 @@ impl OverlayPlan {
                 OverlayOp::Write { .. } => None,
             })
             .collect();
-        let mut checked_parents = BTreeSet::new();
         for op in &self.files {
             let path = match op {
                 OverlayOp::Write { path, .. } | OverlayOp::Delete { path } | OverlayOp::RevertToLower { path } => path,
@@ -138,7 +144,7 @@ impl OverlayPlan {
             // A predictable permission error must not leave the workspace
             // fenced and unable to chmod its own directory through FUSE.
             if matches!(op, OverlayOp::Write { .. }) || view.has_upper(path) {
-                check_parent(ws, view, path, &mut checked_parents)?;
+                checks.check_parent(path)?;
             }
             // Revealing a lower file also needs a usable parent chain.
             // Otherwise a local file can hide the successful "restore".
@@ -160,7 +166,7 @@ impl OverlayPlan {
             }
             if view.has_dir(path) {
                 for dir in view.replaceable_dirs(path, &removes)? {
-                    check_parent(ws, view, &dir, &mut checked_parents)?;
+                    checks.check_parent(&dir)?;
                 }
             }
             let mut parent = split(path).0;
@@ -251,37 +257,6 @@ pub enum OverlayOp<T = Vec<u8>> {
     RevertToLower { path: Vec<u8> },
 }
 
-pub(super) fn check_parent(
-    ws: &Workspace,
-    view: &View,
-    path: &[u8],
-    checked: &mut BTreeSet<Vec<u8>>,
-) -> io::Result<()> {
-    let mut dir = split(path).0;
-    while !dir.is_empty() && !view.has_dir(dir) {
-        dir = split(dir).0;
-    }
-    if checked.contains(dir) {
-        return Ok(());
-    }
-    ws.check_upper_dir(view, dir)?;
-    checked.insert(dir.to_vec());
-    let (path, _parent) = ws.upper_path(dir)?;
-    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
-    // Check the daemon's effective access, including ACLs. A later chmod
-    // or storage error is still handled by the journal.
-    // Directory fsync also needs a readable descriptor.
-    let mode = libc::R_OK | libc::W_OK | libc::X_OK;
-    if unsafe { libc::faccessat(libc::AT_FDCWD, name.as_ptr(), mode, libc::AT_EACCESS) } != 0 {
-        let e = io::Error::last_os_error();
-        return Err(io::Error::new(
-            e.kind(),
-            format!("cannot edit directory {:?}: {e}", String::from_utf8_lossy(dir)),
-        ));
-    }
-    Ok(())
-}
-
 fn validate_record(ws: &Workspace, name: &str) -> io::Result<()> {
     match ws.dir.join(name).symlink_metadata() {
         Ok(md) if !md.is_file() => Err(io::Error::other(format!("invalid {name}"))),
@@ -305,61 +280,6 @@ fn remove_empty_dirs(
         changes.retype(&dir, true);
         if let Some(id) = ws.nodes.lock().unwrap().orphan(&dir, Orphan::Gone) {
             extra_inodes.push(id);
-        }
-    }
-    Ok(())
-}
-
-// A file sync does not persist its directory entry. Flush changed parents
-// bottom-up once per batch, including ancestors created during this install.
-// Replay may already have unlinked a file or replaced its parent with a file.
-pub(super) fn sync_files(
-    ws: &Workspace,
-    view: &View,
-    ops: &[OverlayOp<Oid>],
-    cleanup_dirs: &BTreeSet<Vec<u8>>,
-    preserved: &[String],
-) -> io::Result<()> {
-    let mut parents = BTreeSet::new();
-    let mut sync_whites = ops.iter().any(|op| matches!(op, OverlayOp::Delete { .. }));
-    // A snapshot commit can copy the old lower file into upper or keep a
-    // later deletion. Replay must flush even an already materialized copy.
-    for path in preserved {
-        let path = path.as_bytes();
-        sync_whites |= view.has_white(path);
-        if view.has_upper(path) && !view.has_dir(path) {
-            let (real, _parent) = ws.upper_path(path)?;
-            if fs::symlink_metadata(&real)?.is_file() {
-                fs::File::open(&real)?.sync_all()?;
-            }
-        }
-    }
-    let paths = ops.iter().map(|op| match op {
-        OverlayOp::Write { path, .. } | OverlayOp::Delete { path } | OverlayOp::RevertToLower { path } => {
-            path.as_slice()
-        }
-    });
-    for path in paths.chain(preserved.iter().map(String::as_bytes)) {
-        let mut dir = split(path).0;
-        while parents.insert(dir) && !dir.is_empty() {
-            dir = split(dir).0;
-        }
-    }
-    parents.extend(cleanup_dirs.iter().map(Vec::as_slice));
-    for dir in parents.into_iter().rev() {
-        if dir.is_empty() {
-            transaction::sync_dir(&ws.upper_dir)?;
-        } else if view.has_dir(dir) {
-            let (path, _parent) = ws.upper_path(dir)?;
-            transaction::sync_dir(&path)?;
-        }
-    }
-    // Deletes append records, whereas reveals atomically replace white.log.
-    if sync_whites {
-        match fs::OpenOptions::new().write(true).open(ws.dir.join("white.log")) {
-            Ok(file) => file.sync_data()?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
         }
     }
     Ok(())

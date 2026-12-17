@@ -1,6 +1,7 @@
 """Fail Linux fsync during workspace recovery, after the edits are visible."""
 
 import json
+import os
 from pathlib import Path
 import tempfile
 
@@ -73,6 +74,18 @@ def exercise(repo, action):
                 if action == "reset"
                 else (repo.shim, "commit", "-m", "selected")
             )
+        if os.geteuid() != 0:
+            folder.chmod(0o555)
+            try:
+                denied = run(w, *cmd, check=False)
+                assert (
+                    denied.returncode and b"cannot edit directory" in denied.stderr
+                ), denied
+                assert repo.git(w, "rev-parse", "topic") == head
+                assert not (state / "pending.json").exists()
+                assert not (state / "prepared.json").exists()
+            finally:
+                folder.chmod(0o755)
         interrupt(repo, w, "meta.json", *cmd)
 
     pending = state / "pending.json"
