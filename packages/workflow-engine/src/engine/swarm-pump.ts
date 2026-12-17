@@ -7,7 +7,7 @@ import { openingPrompt, turnBrief, type BriefFacts } from './swarm-brief';
 import { plansQueue, queueLead, takesTurns, turnCount } from './swarm';
 import { failMember, settleMembers } from './swarm-lifecycle';
 import { coordinates, isStaffed, MEMBER_BUSY } from './swarm-member';
-import { idleOutcome, keptClaim, planTurns, reserve, running, survey, wantedWorktrees, type Survey, type Turn } from './swarm-schedule';
+import { idleOutcome, keptClaim, planTurns, running, survey, type Survey, type Turn } from './swarm-schedule';
 import { situations } from './swarm-situations';
 import { clearTodos, deferredOf, reconcileTodos, type Situation, todosOf } from './todos';
 import { answersShown } from './turn-mail';
@@ -117,9 +117,9 @@ function facts(state: WorkflowView, found: Survey, holds: ReadonlyMap<string, Si
 
 /** A failed dispatch stops only this member. Its work, results and slot remain available. */
 function dispatch(state: WorkflowView, found: Survey, holds: ReadonlyMap<string, Situation>, turn: Turn,
-  nativeIdKind: (agentKind: string) => NativeIdKind, now: number): boolean {
+  accepted: (turn: Turn) => boolean, nativeIdKind: (agentKind: string) => NativeIdKind, now: number): boolean {
   const { swarm } = found;
-  const { member, retry, opening, timed, receive, queue, carried, claimable } = turn;
+  const { member, retry, opening, timed, receive, wake } = turn;
   const key = retry ? retry.scriptKey! : `@swarm/${swarm.id}/${turnCount(swarm)}`;
   const shown = retry ? undefined : facts(state, found, holds, turn, now);
   const prompt = retry ? readText(state, retry.objective) : (opening ? openingPrompt : turnBrief)(state, swarm, member, shown!);
@@ -137,11 +137,9 @@ function dispatch(state: WorkflowView, found: Survey, holds: ReadonlyMap<string,
     return false;
   }
   if (shown?.results.length) emit(state, { type: 'swarm_results_seen', swarmId: swarm.id, items: shown.results.map(entry => entry.item.id) });
-  // A carried claim or a message-only turn does not take a new item from the queue.
-  if (claimable && !carried) reserve(turn);
-  else if (!retry && queue && !task.consumerMessageTurn) emit(state, { type: 'task_message_turn_marked', taskId: task.taskId });
+  if (accepted(turn) && !task.consumerMessageTurn) emit(state, { type: 'task_message_turn_marked', taskId: task.taskId });
   emit(state, { type: 'swarm_turn_scheduled', swarmId: swarm.id, member: member.name, key, taskId: task.taskId, retry: Boolean(retry), opening, at: now,
-    ...(queue && !carried ? { wake: queue.wake(member) } : {}), ...(timed ? { timer: true } : {}) });
+    ...(wake ? { wake: wake() } : {}), ...(timed ? { timer: true } : {}) });
   emit(state, { type: 'script_call_recorded', call: { key, taskId: task.taskId, cached: false } });
   return true;
 }
@@ -153,7 +151,8 @@ function schedule(state: WorkflowView, found: Survey, holds: ReadonlyMap<string,
   if (swarm.status !== 'running') return false;
   let changed = false;
   try {
-    const { dropped, next } = planTurns(state, found, now);
+    const selection = planTurns(state, found, now);
+    const { dropped } = selection;
     if (dropped.length) {
       emit(state, { type: 'swarm_results_seen', swarmId: swarm.id, items: dropped });
       changed = true;
@@ -165,7 +164,7 @@ function schedule(state: WorkflowView, found: Survey, holds: ReadonlyMap<string,
     let active = swarm.members.some(busy);
     for (const member of swarm.members) {
       if (slots <= 0 && active) break;
-      const turn = next(member);
+      const turn = selection.next(member);
       if (!turn) continue;
       active = true;
       if (slots <= 0) break;
@@ -179,7 +178,7 @@ function schedule(state: WorkflowView, found: Survey, holds: ReadonlyMap<string,
         break;
       }
       changed = true;
-      if (!dispatch(state, found, holds, turn, nativeIdKind, now)) continue;
+      if (!dispatch(state, found, holds, turn, selection.accepted, nativeIdKind, now)) continue;
       woken.add(member.name);
       if (member.workspace) workspaces.add(member.workspace);
       if (!turn.retry) budget.turns--;
@@ -191,7 +190,7 @@ function schedule(state: WorkflowView, found: Survey, holds: ReadonlyMap<string,
       emit(state, { type: 'swarm_ended', swarmId: swarm.id, ...outcome });
       return true;
     }
-    wanted.push(...wantedWorktrees(found, next, woken));
+    wanted.push(...selection.wanted(woken));
     return changed;
   } catch (error) {
     emit(state, { type: 'swarm_ended', swarmId: swarm.id, stop: 'failed', reason: error instanceof Error ? error.message : String(error) });

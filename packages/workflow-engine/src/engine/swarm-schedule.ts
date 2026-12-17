@@ -27,9 +27,9 @@ export const running = (state: WorkflowView) => state.status === 'active' && sta
 
 interface Offer {
   /** Claimable before any consumer reservations, including work kept for one member. */
-  claimable: number;
+  readonly claimable: number;
   slots: number;
-  kept: Map<string, ItemView[]>;
+  readonly kept: ReadonlyMap<string, readonly ItemView[]>;
   standing(): QueueStanding;
   wake(member: MemberView): string;
 }
@@ -39,7 +39,7 @@ export interface Survey {
   agents: ReadonlyMap<string, AgentView>;
   swarm: SwarmView;
   queues: string[];
-  work: Map<string, Offer>;
+  work: ReadonlyMap<string, Offer>;
   /** The members whose worktree is still being written (see `unready`); none of them is woken. */
   waiting: ReadonlySet<string>;
   busy(member: MemberView): boolean;
@@ -170,17 +170,18 @@ function routeResults(state: WorkflowView, swarm: SwarmView) {
 }
 
 export interface Turn {
-  member: MemberView;
-  agent?: AgentView;
-  retry?: TaskView;
-  opening: boolean;
-  timed: boolean;
-  receive: boolean;
-  carried: boolean;
-  queue?: Offer;
-  own: number;
-  claimable: number;
-  results: readonly Outcome[];
+  readonly member: MemberView;
+  readonly agent?: AgentView;
+  readonly retry?: TaskView;
+  readonly opening: boolean;
+  readonly timed: boolean;
+  readonly receive: boolean;
+  readonly carried: boolean;
+  readonly own: number;
+  readonly claimable: number;
+  readonly results: readonly Outcome[];
+  /** Read at the turn event, after dispatch has applied its earlier events. */
+  readonly wake?: () => string;
 }
 
 /** A timer or mail can coincide with work and results. Deliver all of them together, except on an exact retry. */
@@ -214,27 +215,37 @@ export function planTurns(state: WorkflowView, found: Survey, now: number) {
     if (!due) return;
     const queue = member.queue ? found.work.get(member.queue) : undefined;
     const own = queue?.kept.get(member.name)?.length ?? 0;
-    return { member, agent, retry, opening, timed, receive, carried, queue, own,
+    return { member, agent, retry, opening, timed, receive, carried, own,
+      ...(queue && !carried ? { wake: () => queue.wake(member) } : {}),
       claimable: own + Math.max(0, queue?.slots ?? 0), results: owed.get(member.name) ?? [] };
   }
-  return { dropped, next };
-}
 
-/** Kept items are already excluded from the shared supply. */
-export function reserve({ queue, own }: Turn): void {
-  if (queue && !own && queue.slots > 0) queue.slots--;
-}
-
-/** After ready members had first pick, prioritize leads, then only as many worktrees as there is work left. */
-export function wantedWorktrees({ swarm, waiting }: Survey, next: (member: MemberView) => Turn | undefined, woken: ReadonlySet<string>): string[] {
-  if (!waiting.size) return [];
-  const leads: string[] = [], workers: string[] = [];
-  for (const member of swarm.members) {
-    if (woken.has(member.name)) continue;
-    const turn = next(member);
-    if (!turn) continue;
-    if (waiting.has(member.name)) (coordinates(swarm, member) ? leads : workers).push(member.workspace!);
-    reserve(turn);
+  /** Kept items are already excluded from the shared supply. */
+  function reserve({ member, own }: Turn): void {
+    const queue = member.queue ? found.work.get(member.queue) : undefined;
+    if (queue && !own && queue.slots > 0) queue.slots--;
   }
-  return [...leads, ...workers];
+
+  /** Called after scheduling and results_seen; returns whether this is a queue message turn. */
+  function accepted(turn: Turn): boolean {
+    // Having one's own item is still work, even though reserve does not reduce shared demand.
+    if (turn.claimable && !turn.carried) { reserve(turn); return false; }
+    return Boolean(!turn.retry && turn.member.queue && found.work.has(turn.member.queue));
+  }
+
+  /** Recheck after dispatch: ready members may have consumed demand or become busy. */
+  function wanted(woken: ReadonlySet<string>): string[] {
+    if (!found.waiting.size) return [];
+    const leads: string[] = [], workers: string[] = [];
+    for (const member of swarm.members) {
+      if (woken.has(member.name)) continue;
+      const turn = next(member);
+      if (!turn) continue;
+      if (found.waiting.has(member.name)) (coordinates(swarm, member) ? leads : workers).push(member.workspace!);
+      // Preparation reserves even for non-waiting, carried and retry candidates, unlike accepted.
+      reserve(turn);
+    }
+    return [...leads, ...workers];
+  }
+  return { dropped, next, accepted, wanted };
 }

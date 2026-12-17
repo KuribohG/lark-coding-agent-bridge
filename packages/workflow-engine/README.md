@@ -36,6 +36,14 @@ The store keeps its tables (`wf_*`) in the same database file as earlier version
 
 With `WORKFLOW_ENGINE_VERIFY=1`, which the test configuration sets, every commit replays the workflow from its first event and fails if the result differs from the state in memory. `readWorkflowStates(path)` and `replaceWorkflowState(path, state)` in `kernel-store.ts` read and overwrite workflows in a store file that no kernel has open, for tests and repair.
 
+### Swarm scheduling
+
+`swarm-schedule.ts` owns candidate selection and queue demand. Each survey keeps its own demand counters; claimed resource locks and pending-item reservations still belong to queue selection. `planTurns()` returns a local selector, not a saved plan: `next(member)` reads live member/task state after every dispatch. `accepted(turn)` consumes demand at the existing dispatch event boundary and identifies queue message turns. An assigned item is work even when it does not consume a shared slot; retries still consume demand when applicable, and carried claims do not.
+
+`swarm-pump.ts` owns dispatch, events and workflow limits. It receives read-only turn facts and a deferred wake fingerprint, not a mutable queue offer. Event order remains receive, schedule, results seen, demand/message-turn marking, turn scheduled, call recorded. A caught scheduling failure may leave a receipt; it does not consume a successful dispatch's slot or new-turn budget. Later event failures retain the store's transaction semantics.
+
+Worktree preparation is a second selection after ready members dispatch. `wanted(woken)` rechecks live eligibility, excludes successful dispatches, and reserves remaining demand even for candidates whose trees are ready or whose turns carry a claim or retry. It cannot reuse the first scan or the higher-level `accepted` rule. Ordering remains roster order for dispatch, then leads before workers within each swarm for preparation. Keep candidate activity, emitted changes, successful dispatches, occupied workspaces and new-turn budget separate; admission also has its own running-worker limits. `tests/swarm-pump.test.ts` and `tests/swarm-selection.test.ts` exercise these distinctions with an in-memory journal and simulated dispatch.
+
 ### Archive search
 
 `search_work` and `search_board` scan file-backed archives on a read-only worker. Equivalent prefilters share a request, even when callers choose different display limits or filters. The owning store caches raw candidates (including misses) for up to 60 seconds, capped at 256 entries and a 32 MiB byte budget. Archive changes invalidate the affected workflow and record kind. Each caller still uses its own binding, current live records, field matching and ranking. Read-only observers do not cache, and in-memory and transactional reads keep their synchronous path.
