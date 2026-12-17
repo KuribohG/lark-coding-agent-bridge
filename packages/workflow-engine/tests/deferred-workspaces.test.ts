@@ -156,6 +156,31 @@ describe('worktrees whose files are written after their creation has answered', 
     expect(listed[0]).toContain(`locked bridge-workflow:${ws.id}`);
   }, 30_000);
 
+  it('waits for worktree registration before fetching a clone into the same repository', async () => {
+    const h = await fixture();
+    const clone = await h.op<WorkspaceBinding>('create', 'clone', { isolation: 'clone' });
+    await git(clone.path, 'commit', '--allow-empty', '-m', 'from clone');
+    const head = await git(clone.path, 'rev-parse', 'HEAD');
+    const adding = (args: readonly string[]) => args.includes('worktree') && args.includes('add');
+    const fetched = () => h.held.in(h.repo).some(args => args.includes('fetch') && args.includes(clone.path));
+    h.held.hold(adding);
+    const other = await h.op<WorkspaceBinding>('create', 'other', { wait: false });
+    await vi.waitFor(() => expect(h.held.ran.some(adding)).toBe(true), { timeout: 10_000 });
+    const change = h.op<{ headCommit: string }>('freeze', 'publish', { workspace: clone.id });
+    try {
+      // The clone can prepare its ref while the source has a half-registered HEAD.
+      await vi.waitFor(async () => expect(await git(clone.path, 'rev-parse', 'refs/bridge-workflow/publish')).toBe(head),
+        { timeout: 10_000 });
+      expect(fetched()).toBe(false);
+    } finally {
+      await h.held.release();
+      await Promise.all([change, h.manager.prepared(h.root, h.workflow, other.id, signal())]);
+    }
+    expect(fetched()).toBe(true);
+    expect((await change).headCommit).toBe(head);
+    expect(await git(h.repo, 'rev-parse', head + '^{commit}')).toBe(head);
+  }, 30_000);
+
   it('gives the next turn to a worktree somebody waits for, then to those it is told are wanted, then to the others', async () => {
     const h = await fixture();
     // A repository's worktrees are registered one at a time: while the first registration is held, the others wait their turn.

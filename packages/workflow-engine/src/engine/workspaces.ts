@@ -27,8 +27,8 @@ const CHECK_TIMEOUT_MAX_MS = 4 * 3_600_000;
  * bounds a hung Git without failing a large repository on a network filesystem.
  */
 const GIT_TIMEOUT_MS = 3_600_000;
-// Git registers a new worktree in several steps. Concurrent commands can observe a partial entry, so those of one
-// repository run one at a time.
+// Git registers a worktree in several steps. Fetch also walks linked HEADs
+// during its connectivity check, so it must see a complete registration.
 const worktreeCommands = new Map<string, Slots>();
 /** The checkout a clone was made from, as the clone's remote. */
 export const CLONE_REMOTE = 'bridge-source';
@@ -393,12 +393,15 @@ export class WorkflowWorkspaces {
       || (result.signal ? `killed by ${result.signal}` : `exit code ${result.code}`)).slice(0, 1600)}`);
     return result;
   }
-  private async worktree(ws: Pick<WorkspaceBinding, 'repository' | 'commonDir'>, args: string[], signal: AbortSignal, allowFailure = false, rank?: () => number): Promise<CommandResult> {
+  private worktree(ws: Pick<WorkspaceBinding, 'repository' | 'commonDir'>, args: string[], signal: AbortSignal, allowFailure = false, rank?: () => number): Promise<CommandResult> {
+    return this.withWorktreeRegistry(ws, ['worktree', ...args], signal, allowFailure, rank);
+  }
+  private async withWorktreeRegistry(ws: Pick<WorkspaceBinding, 'repository' | 'commonDir'>, args: string[], signal: AbortSignal, allowFailure = false, rank?: () => number): Promise<CommandResult> {
     let turns = worktreeCommands.get(ws.commonDir);
     if (!turns) worktreeCommands.set(ws.commonDir, turns = new Slots(1));
     const release = await turns.acquire(signal, rank);
     try {
-      return await this.git(ws.repository, ['worktree', ...args], signal, allowFailure);
+      return await this.git(ws.repository, args, signal, allowFailure);
     } finally {
       release();
       if (turns.idle && worktreeCommands.get(ws.commonDir) === turns) worktreeCommands.delete(ws.commonDir);
@@ -878,7 +881,7 @@ export class WorkflowWorkspaces {
     }
     if (ws.isolation !== 'clone') return;
     await this.git(ws.path, ['update-ref', CLONE_PUBLISH_REF, head], signal);
-    await this.git(ws.repository, ['fetch', '--quiet', '--no-tags', '--no-write-fetch-head', ws.path, `+${CLONE_PUBLISH_REF}:${this.cloneRef(ws)}`], signal);
+    await this.withWorktreeRegistry(ws, ['fetch', '--quiet', '--no-tags', '--no-write-fetch-head', ws.path, `+${CLONE_PUBLISH_REF}:${this.cloneRef(ws)}`], signal);
     if (await this.refHead(ws.repository, this.cloneRef(ws), signal) !== head) throw new Error('Clone changed while its commits were copied to the source repository');
   }
 
