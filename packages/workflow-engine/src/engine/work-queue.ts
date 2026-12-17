@@ -1073,7 +1073,7 @@ export function mutateWork(state: WorkflowView, task: TaskView, attemptId: strin
     if (held && (itemById(state, held.itemId).queue ?? 'default') !== name) throw new Error('Member already has a claim in another queue');
     let claim: Pick<WorkClaim, 'id' | 'generation'> | undefined = held;
     if (!claim) {
-      const item = nextWork(state, name, member, attemptId, context);
+      const item = nextWork(state, task, name, member, attemptId, context);
       if (item) {
         if (claims.length >= WORK_MAX_CLAIMS) throw new Error('Work claim history limit reached');
         const granted: WorkClaim = { id: randomUUID(), itemId: item.id, agentId: task.agentId, taskId: task.taskId, attemptId,

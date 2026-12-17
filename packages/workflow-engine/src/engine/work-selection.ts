@@ -131,12 +131,12 @@ export function indexQueues(state: WorkflowView) {
     if (group) group.push(item); else queues.set(name, [item]);
   }
   const draining = drainingResources(state, occupied, find);
-  function queue(name?: string, attemptId?: string) {
+  function queue(name?: string, excluded?: ReadonlySet<string>) {
     const items = name === undefined ? all : queues.get(name) ?? [];
     const pending = items.filter(item => item.status === 'pending' && !item.gate && !item.hold);
     const reserved = new Set<string>();
     const available = pending.sort((a, b) => waitingAge(state, b) - waitingAge(state, a) || (b.priority ?? 0) - (a.priority ?? 0)).filter(item => {
-      if (attemptId && item.handedBack?.attempt === attemptId && needsHandoff(item)) return false;
+      if (excluded?.has(item.id)) return false;
       if (item.dependsOn?.some(key => find(key)?.status !== 'completed')
         || item.resources.some(key => occupied.has(key) || reserved.has(key) || (draining.get(key) ?? 0) > waitingAge(state, item))) return false;
       for (const key of item.resources) reserved.add(key);
@@ -156,9 +156,10 @@ export function availableWork(state: WorkflowView, name?: string): ItemView[] {
  * Select the oldest overdue item first. Otherwise prefer assignments, then priority,
  * leaving work voluntarily returned by this attempt until its other work is done.
  */
-export function nextWork(state: WorkflowView, name: string, member: string | undefined, attemptId: string, context?: ClaimContext): ItemView | undefined {
+export function nextWork(state: WorkflowView, caller: TaskView, name: string, member: string | undefined, attemptId: string, context?: ClaimContext): ItemView | undefined {
   const { queue } = indexQueues(state);
-  const open = queue(name, attemptId).available.filter(item => {
+  const excluded = caller.workAttempt?.handedOff;
+  const open = queue(name, excluded?.length ? new Set(excluded) : undefined).available.filter(item => {
     const kept = keptFor(state, item);
     return !kept || kept === member;
   });
@@ -167,14 +168,13 @@ export function nextWork(state: WorkflowView, name: string, member: string | und
   const next = open.sort((a, b) => waitingAge(state, b) - waitingAge(state, a) || rank(a) - rank(b))[0]!;
   // A consumer can make many claims in one turn. When it would keep an older
   // consumer out, return null so it ends the turn and the pump can rotate the slot.
-  // Always let a fresh turn take its first item, even if a peer cannot start.
+  // A first claim can still race a peer already dispatched for an older resource offer.
   if (!state.swarms?.length || (state.workQueue?.grants ?? 0) < AGE_AFTER) return next;
-  const prior = state.workQueue?.claims.find(c => c.attemptId === attemptId);
-  if (!prior) return next;
+  const first = !caller.workAttempt;
+  if (first && !next.resources.length) return next;
   const age = waitingAge(state, next);
   if (age === state.workQueue?.grants) return next;
-  const leaving = taskById(state, prior.taskId);
-  const workspace = leaving?.workspaceId;
+  const workspace = caller.workspaceId;
   let capacity: ReturnType<typeof admission> | undefined;
   const full = state.tasks.filter(t => MEMBER_BUSY.has(t.status)).length >= state.definition.maxConcurrentWorkers;
   const checked = new Map<string, ItemView[]>();
@@ -183,7 +183,7 @@ export function nextWork(state: WorkflowView, name: string, member: string | und
     if (!peer.queue || peer.name === member || !inRunningSwarm(group, peer, state.script?.runId)) continue;
     const task = taskById(state, peer.taskId);
     const current = memberState(group, peer, task);
-    if (!canTakeTurn(current)) continue;
+    if (!canTakeTurn(current) || (first && current.kind !== 'busy')) continue;
     const blocks = current.kind !== 'busy' && (full || (workspace && workspace === peer.workspace));
     if (!blocks && !next.resources.length) continue;
     let offered = checked.get(peer.queue);
@@ -193,7 +193,7 @@ export function nextWork(state: WorkflowView, name: string, member: string | und
     }
     // Offers are sorted by age. The same queue may have hundreds of peers.
     if (!offered[0] || waitingAge(state, offered[0]) <= age) continue;
-    const eligible = (item: ItemView) => item.assignee === peer.name || !keptFor(state, item);
+    const eligible = (item: ItemView) => !task?.workAttempt?.handedOff.includes(item.id) && (item.assignee === peer.name || !keptFor(state, item));
     if (!offered.some(item => waitingAge(state, item) > age && eligible(item)
       && (blocks || item.resources.some(key => next.resources.includes(key))))) continue;
     // A dispatched peer already owns its slot. Only a competing resource can delay its claim.
@@ -205,7 +205,7 @@ export function nextWork(state: WorkflowView, name: string, member: string | und
     // Yield only for a peer that can start once this turn releases its slot and workspace.
     const retry = current.kind === 'retry' ? current.task : undefined;
     if (!retry && peer.lastWake && peer.lastWake === offerDigest(offered.filter(eligible))) continue;
-    capacity ??= admission(state, context?.remaining?.() ?? Infinity, leaving);
+    capacity ??= admission(state, context?.remaining?.() ?? Infinity, caller);
     const waiting = Boolean(peer.workspace && context?.worktree && context.worktree(peer.workspace) !== 'ready');
     const action = capacity.check({ member: peer, retry }, waiting);
     if (action === 'record' || action === 'reuse') return;

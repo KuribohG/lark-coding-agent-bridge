@@ -1,11 +1,12 @@
 import { describe, expect, it } from 'vitest';
+import { archiveRecords } from '../src/engine/archive';
 import { sendMessage } from '../src/engine/durable-agents';
 import { emit } from '../src/engine/kernel-store';
 import { swarmResult } from '../src/engine/swarm';
 import { rejoinSwarm } from '../src/engine/swarm-lifecycle';
 import { pumpSwarms } from '../src/engine/swarm-pump';
 import type { TaskView } from '../src/engine/types';
-import { adoptWorkClaims, cancelWork, closeWorkQueue, enqueueWork, expireWorkClaims, holdWorkClaims, mutateWork, releaseWorkClaims } from '../src/engine/work-queue';
+import { adoptWorkClaims, cancelWork, closeWorkQueue, enqueueWork, expireWorkClaims, holdWorkClaims, mutateWork, releaseWorkClaims, retryWork, updateWork } from '../src/engine/work-queue';
 import { item, member, setup, swarm } from './helpers/swarm';
 import { runtimeHarness } from './helpers/swarm-runtime';
 import { harness } from './helpers/swarm-turns';
@@ -21,7 +22,8 @@ const transient = ['restart', 'crash', 'expire', 'release', 'duplicate', 'mail']
 
 const handoffs = ['fail', 'noRetry', 'noHint', 'commitCrash', 'checkpointRestart', ...transient] as const;
 
-function exercise(initial: number, handoff: boolean) {
+function exercise(initial: number, mode: 'transient' | 'handoff' | 'mixed') {
+  const mixed = mode === 'mixed', handoff = mode !== 'transient';
   const faults = handoff ? handoffs : transient;
   let random = initial >>> 0;
   const pick = (size: number) => {
@@ -31,22 +33,34 @@ function exercise(initial: number, handoff: boolean) {
   const queues = ['build', 'check', 'ship'];
   const groups = queues.map((queue, i) => swarm(queue, [0, 1].map(n =>
     member(queue + n, { queue, workspace: n ? queue : 'shared-' + (i % 2) })), { maxTurns: 40 }));
-  const jobs = Array.from({ length: 9 }, (_, i) => {
+  // In the mixed trace two independent swarms share each queue. A turn can take
+  // several claims, while a delayed workspace and a second prerequisite change eligibility.
+  const consumers = mixed ? groups.flatMap(g => g.members.map(m => swarm(m.name, [m], { maxTurns: 40 }))) : groups;
+  const jobs = Array.from({ length: mixed ? 15 : 9 }, (_, i) => {
     const queue = queues[i % 3]!;
     const priority = pick(4), resource = pick(3);
     // Vary the resource graph without consuming another draw from the failure stream.
     const resources = ['r' + resource];
     if (handoff && (initial + i) % 3 === 0) resources.push('r' + ((resource + 1) % 3));
+    const dependsOn = i >= 3 ? ['j' + pick(i)] : [];
+    if (mixed && i >= 6) {
+      const second = 'j' + pick(i);
+      if (!dependsOn.includes(second)) dependsOn.push(second);
+    }
     return item('j' + i, { queue, maxAttempts: handoff ? 1 : 20, priority, resources,
-      ...(i >= 3 ? { dependsOn: ['j' + pick(i)] } : {}), ...(pick(3) === 0 ? { assignee: queue + pick(2) } : {}) });
+      ...(dependsOn.length ? { dependsOn } : {}), ...(pick(3) === 0 ? { assignee: queue + pick(2) } : {}) });
   });
-  const { state, store } = setup(groups, structuredClone(jobs), 3, 256);
+  const capacity = mixed ? 1 + pick(4) : 3;
+  const { state, store } = setup(consumers, structuredClone(jobs), capacity, 256);
+  const delayed = mixed ? queues[pick(queues.length)] : undefined;
+  let step = 0;
+  const worktree = (id: string) => id === delayed && step < 24 ? 'preparing' as const : 'ready' as const;
   const trace: string[] = [];
   let now = 1000, run = 0, attempt = 0;
   const pass = () => store.transact(() => {
     // The host renews other live attempts even when an injected expiry jumps the clock.
     expect(expireWorkClaims(state, now, () => true)).toEqual([]);
-    return pumpSwarms(state, () => 'threadId', now);
+    return pumpSwarms(state, () => 'threadId', now, Infinity, worktree);
   });
   const active = () => state.tasks.filter(t => t.status === 'queued' || t.status === 'running');
   const owners = new Map<string, Grant>(); // Logical task -> outstanding item, retained across restarts.
@@ -72,7 +86,8 @@ function exercise(initial: number, handoff: boolean) {
   // eligibility, routing or idle-outcome helpers to predict the correct answer.
   const check = () => {
     const busy = active();
-    expect(busy.length).toBeLessThanOrEqual(3);
+    expect(busy.length).toBeLessThanOrEqual(capacity);
+    if (delayed && step < 24) expect(busy.some(t => t.workspaceId === delayed)).toBe(false);
     expect(new Set(busy.map(t => t.workspaceId)).size).toBe(busy.length);
     expect(new Set(busy.map(t => t.agentId)).size).toBe(busy.length);
     const calls = state.script!.calls;
@@ -113,7 +128,7 @@ function exercise(initial: number, handoff: boolean) {
         members: g.members.map(({name, turns, lastWake, stopped}) => ({name, turns, lastWake, stopped})),
         items: work.items.filter(i => i.status !== 'completed').map(({key, status, assignee, dependsOn, resources}) => ({key, status, assignee, dependsOn, resources})),
       }));
-      if (g.status === 'done') expect(work.items.filter(j => j.queue === g.key).every(j => completed.has(j.key))).toBe(true);
+      if (g.status === 'done') expect(work.items.filter(j => j.queue === g.members[0]!.queue).every(j => completed.has(j.key))).toBe(true);
     }
   };
   try {
@@ -123,13 +138,14 @@ function exercise(initial: number, handoff: boolean) {
     });
     // The first fault is forced so the small CI seed range covers every transition.
     let faultCount = 0;
-    for (let step = 0; step < 180; step++) {
+    for (; step < (mixed ? 280 : 180); step++) {
       now++;
       pass();
       check();
       const runnable = active();
       if (!runnable.length) {
         if (state.swarms!.every(g => g.status === 'done')) break;
+        if (delayed && step < 24) continue;
         throw new Error('No eligible turn, timer, gate or external producer can make progress');
       }
       const t = runnable[pick(runnable.length)]!;
@@ -147,7 +163,7 @@ function exercise(initial: number, handoff: boolean) {
         const id = attemptOf(t);
         const grant = owners.get(t.taskId);
         if (!grant) {
-          const taken = mutateWork(state, t, id, 'claim_work', { operationId: 'claim', leaseMs: 1000 }, now) as Grant | null;
+          const taken = mutateWork(state, t, id, 'claim_work', { operationId: 'claim' + step, leaseMs: 1000 }, now, { worktree }) as Grant | null;
           record('claim ' + (taken?.item.key ?? 'empty'));
           if (!taken) { finish(t); return; }
           const job = jobs.find(j => j.key === taken.item.key)!;
@@ -162,26 +178,26 @@ function exercise(initial: number, handoff: boolean) {
         const ref = { claimId: grant.claimId, generation: grant.generation };
         // After a bounded fault window use a fair, fault-free suffix and require a complete drain.
         const fault = !faultCount ? faults[(initial >>> 0) % faults.length]
-          : step < 40 && pick(3) === 0 ? faults[pick(faults.length)] : undefined;
+          : step < (mixed ? 64 : 40) && pick(3) === 0 ? faults[pick(faults.length)] : undefined;
         if (fault) faultCount++;
         const key = grant.item.key;
         if (fault === 'restart') { record(fault); restart(); return; }
         if (fault === 'fail' || fault === 'noRetry' || fault === 'noHint' || fault === 'checkpointRestart') {
           record(fault + ' ' + key);
           const version = (checkpoints.get(key) ?? 0) + 1;
-          const checkpoint = { ...ref, operationId: 'progress', expectedProgressVersion: version - 1, state: { key, version } };
+          const checkpoint = { ...ref, operationId: 'progress' + step, expectedProgressVersion: version - 1, state: { key, version } };
           const saved = mutateWork(state, t, id, 'checkpoint_work', checkpoint, now);
           expect(mutateWork(state, t, id, 'checkpoint_work', checkpoint, now)).toEqual(saved);
           checkpoints.set(key, version);
           if (fault === 'checkpointRestart') { restart(); return; }
-          const args = { ...ref, operationId: 'fail', error: 'injected', ...(fault === 'noHint' ? {} : { retry: fault === 'fail' }) };
+          const args = { ...ref, operationId: 'fail' + step, error: 'injected', ...(fault === 'noHint' ? {} : { retry: fault === 'fail' }) };
           const result = mutateWork(state, t, id, 'fail_work', args, now);
           expect(result).toMatchObject({ status: 'pending' });
           expect(mutateWork(state, t, id, 'fail_work', args, now)).toEqual(result);
-          expect(() => mutateWork(state, t, id, 'complete_work', { ...ref, operationId: 'late', result: 'late' }, now)).toThrow(/stale/);
+          expect(() => mutateWork(state, t, id, 'complete_work', { ...ref, operationId: 'late' + step, result: 'late' }, now)).toThrow(/stale/);
           failures.set(key, (failures.get(key) ?? 0) + 1);
           owners.delete(t.taskId);
-          finish(t);
+          if (!mixed) finish(t);
           return;
         }
         if (fault === 'crash' && !crashed.has(name)) {
@@ -197,17 +213,19 @@ function exercise(initial: number, handoff: boolean) {
           const expired = expireWorkClaims(state, now, c => c.taskId !== t.taskId);
           expect(expired.map(c => c.id)).toEqual([grant.claimId]);
           expect(() => mutateWork(state, t, id, 'complete_work',
-            { ...ref, operationId: 'late', result: 'stale' }, now)).toThrow(/stale/);
+            { ...ref, operationId: 'late' + step, result: 'stale' }, now)).toThrow(/stale/);
           owners.delete(t.taskId); finish(t); return;
         }
         if (fault === 'release') {
           record(fault);
-          mutateWork(state, t, id, 'release_claim', { ...ref, operationId: 'release', reason: 'transient' }, now);
-          owners.delete(t.taskId); finish(t); return;
+          mutateWork(state, t, id, 'release_claim', { ...ref, operationId: 'release' + step, reason: 'transient' }, now);
+          owners.delete(t.taskId);
+          if (!mixed) finish(t);
+          return;
         }
         if (fault === 'mail') { record(fault); sendMessage(state, name, 'follow up', now); }
         record('complete ' + grant.item.key);
-        const complete = () => mutateWork(state, t, id, 'complete_work', { ...ref, operationId: 'complete', result: 'ok' }, now);
+        const complete = () => mutateWork(state, t, id, 'complete_work', { ...ref, operationId: 'complete' + step, result: 'ok' }, now);
         const receipt = complete();
         if (fault === 'duplicate') { record(fault); expect(complete()).toEqual(receipt); }
         completed.add(key);
@@ -217,7 +235,7 @@ function exercise(initial: number, handoff: boolean) {
           record(fault); crashed.add(name);
           releaseWorkClaims(state, now, 'lost acknowledgement', t.taskId, id, true);
           finish(t, true);
-        } else finish(t);
+        } else if (!mixed || pick(4) === 0) finish(t);
       });
       check();
     }
@@ -235,8 +253,9 @@ describe('seeded swarm fault traces', () => {
   const seeds = Array.from({ length: count }, (_, i) => seed + i);
   // Regression: both workers took items that became available after their dispatch.
   if (!process.env.SWARM_CHAOS_SEED && !process.env.SWARM_CHAOS_RUNS) seeds.push(81);
-  it.each(seeds)('replays seed %i, then drains after faults cease', initial => exercise(initial, false));
-  it.each(seeds)('preserves every job through failed handoffs and lost replies, seed %i', initial => exercise(initial, true));
+  it.each(seeds)('replays seed %i, then drains after faults cease', initial => exercise(initial, 'transient'));
+  it.each(seeds)('preserves every job through failed handoffs and lost replies, seed %i', initial => exercise(initial, 'handoff'));
+  it.each(seeds)('drains shared queues across restarts and competing long turns, seed %i', initial => exercise(initial, 'mixed'));
 });
 
 // A successful turn says nothing about whether the item was completed. With no healthy
@@ -590,5 +609,162 @@ describe('replaying a failed consumer after the producer closed the queue', () =
     await h.until(() => expect(h.state().script?.status).toBe('result_ready'));
     expect(h.swarm().stop).toBe('quiet');
     expect(h.item('job')).toMatchObject({ status: 'completed', generation: fault === 'idle' ? 1 : 3 });
+  });
+});
+
+describe('adversarial ordering across consumers', () => {
+  it('rotates to a healthy member even if it already finished more work than its peers', () => {
+    const names = ['a', 'b', 'good'];
+    const h = harness([swarm('s', names.map(name => member(name, { queue: 'q' })), { maxTurns: 30 })], [], 1, 40);
+    for (let i = 0; i < 10; i++) {
+      h.tx(() => enqueueWork(h.state, { key: 'done' + i, title: 'Warm up', queue: 'q', assignee: 'good' }, 1000));
+      h.pump();
+      const task = h.queued()[0]!;
+      h.start(task);
+      h.complete(task, h.claim(task));
+      h.finish(task);
+    }
+    h.tx(() => enqueueWork(h.state, { key: 'job', title: 'Job', queue: 'q', maxAttempts: 1 }, 1000));
+    for (let i = 0; i < 6; i++) {
+      const name = h.pump().turns.at(-1);
+      const task = h.queued()[0]!;
+      h.start(task);
+      const grant = h.claim(task);
+      if (name === 'good') h.complete(task, grant);
+      else h.tx(() => mutateWork(h.state, task, task.attempts[0]!.attemptId, 'fail_work',
+        { operationId: 'fail', claimId: grant.claimId, generation: grant.generation, error: 'broken' }, 1000));
+      h.finish(task);
+      if (name === 'good') break;
+    }
+    expect(h.state.workQueue!.items.at(-1)).toMatchObject({ key: 'job', doneBy: 'good', generation: 3 });
+  });
+
+  it('does not turn a long-running consumer back into a first-time claimant after archiving receipts', () => {
+    const h = harness([swarm('s', [member('hot', { queue: 'hot' }), member('cold', { queue: 'cold' })])],
+      [item('old', { queue: 'cold' }), ...[1, 2, 3, 4].map(i => item('hot' + i, { queue: 'hot' }))], 1);
+    h.pump();
+    const hot = h.queued()[0]!;
+    h.start(hot);
+    for (let i = 0; i < 4; i++) h.complete(hot, h.claim(hot));
+    h.tx(() => {
+      archiveRecords(h.state, 1000, 0, 1);
+      enqueueWork(h.state, { key: 'fresh', title: 'Fresh', queue: 'hot' }, 1000);
+    });
+    expect(h.state.workQueue!.claims).toHaveLength(0);
+    expect(h.take(hot)).toBeNull();
+    h.finish(hot);
+    expect(h.pump().turns).toEqual(['hot', 'cold']);
+  });
+
+  it.each(['failure', 'return'] as const)('reaches the healthy third swarm after repeated %s handoffs', fault => {
+    const names = ['a', 'b', 'good'];
+    const h = harness(names.map(name => swarm(name, [member(name, { queue: 'q' })], { maxTurns: 40 })),
+      [item('job', { queue: 'q' })], 1, 32);
+    h.tx(() => closeWorkQueue(h.state, 1000, 'q'));
+    const seen: string[] = [];
+    for (let i = 0; i < 26; i++) {
+      h.pump();
+      const task = h.queued()[0]!;
+      const name = h.state.agents!.find(a => a.agentId === task.agentId)!.key;
+      seen.push(name);
+      h.start(task);
+      const grant = h.claim(task);
+      if (name === 'good') h.complete(task, grant);
+      else h.tx(() => mutateWork(h.state, task, task.attempts[0]!.attemptId, fault === 'failure' ? 'fail_work' : 'release_claim', {
+        operationId: 'handoff', claimId: grant.claimId, generation: grant.generation,
+        ...(fault === 'failure' ? { error: 'fault' } : { reason: 'no progress' }),
+      }, 1000));
+      h.finish(task);
+      if (name === 'good') break;
+    }
+    expect(seen).toEqual(fault === 'failure' ? ['a', 'b', 'good'] : ['a', 'a', 'a', 'b', 'good']);
+    expect(h.state.workQueue!.items[0]).toMatchObject({ status: 'completed', doneBy: 'good' });
+    h.pump();
+    expect(h.state.swarms!.every(g => g.stop === 'quiet')).toBe(true);
+  });
+
+  it.each(['failure', 'return'] as const)('does not bounce the same job between two live attempts after %s', fault => {
+    const h = harness([swarm('s', ['a', 'b', 'good'].map(name => member(name, { queue: 'q' })))],
+      [item('job', { queue: 'q' }), item('setup', { queue: 'q', assignee: 'b', priority: 1 })], 2);
+    h.pump();
+    const tasks = h.queued();
+    for (const task of tasks) h.start(task);
+    const setup = h.claim(tasks[1]!);
+    expect(setup.item.key).toBe('setup');
+    h.complete(tasks[1]!, setup);
+    let count = 0;
+    for (; count < 30; count++) {
+      const t = tasks[count % 2]!;
+      const grant = h.take(t);
+      if (!grant) break;
+      expect(grant.item.key).toBe('job');
+      h.tx(() => mutateWork(h.state, t, t.attempts[0]!.attemptId, fault === 'failure' ? 'fail_work' : 'release_claim', {
+        operationId: 'handoff' + count, claimId: grant.claimId, generation: grant.generation,
+        ...(fault === 'failure' ? { error: 'fault' } : { reason: 'no progress' }),
+      }, 1000));
+    }
+    expect(count).toBe(fault === 'failure' ? 2 : 4);
+    h.finish(tasks[count % 2]!);
+    h.pump();
+    const healthy = h.queued()[0]!;
+    h.start(healthy);
+    h.complete(healthy, h.claim(healthy));
+    expect(h.state.workQueue!.items[0]).toMatchObject({ status: 'completed', doneBy: 'good' });
+  });
+
+  it.each(['retry', 'amend', 'restart'])('allows unrelated work and reopens a handoff on %s', action => {
+    const h = harness([swarm('s', [member('worker', { queue: 'q' })])],
+      [item('job', { queue: 'q', resources: ['x'] }), item('other', { queue: 'q', resources: ['x'] })], 1);
+    h.pump();
+    let task = h.queued()[0]!;
+    h.start(task);
+    const job = h.claim(task);
+    expect(job.item.key).toBe('job');
+    h.tx(() => mutateWork(h.state, task, task.attempts[0]!.attemptId, 'fail_work',
+      { operationId: 'fail', claimId: job.claimId, generation: job.generation, error: 'fault' }, 1000));
+    const other = h.claim(task);
+    expect(other.item.key).toBe('other');
+    h.complete(task, other);
+    h.tx(() => archiveRecords(h.state, 1000, 0, 1));
+    expect(h.take(task)).toBeNull();
+    if (action === 'restart') {
+      h.replay(task);
+      h.pump();
+      task = h.queued()[0]!;
+      h.start(task);
+    } else h.tx(() => {
+      if (action === 'retry') retryWork(h.state, { key: 'job' }, 1000);
+      else updateWork(h.state, { key: 'job', title: 'Revised job' }, 1000);
+    });
+    const next = h.claim(task);
+    expect(next).toMatchObject({ item: { key: 'job' }, generation: 2 });
+    h.complete(task, next);
+    expect(h.state.workQueue!.items[0]).toMatchObject({ status: 'completed', failures: 1 });
+  });
+
+  it('keeps mail-triggered first claims from repeatedly overtaking an older resource offer', () => {
+    const h = harness([swarm('s', [member('hot', { queue: 'hot' }), member('cold', { queue: 'cold', workspace: 'tree' })], { maxTurns: 24 })],
+      [item('old', { queue: 'cold', resources: ['x'] }), ...[1, 2, 3, 4].map(i => item('hot' + i, { queue: 'hot' }))], 2, 64);
+    h.pump(['tree']);
+    const init = h.queued()[0]!;
+    h.start(init);
+    for (let i = 0; i < 4; i++) h.complete(init, h.claim(init));
+    h.finish(init);
+    for (let i = 0; i < 16; i++) {
+      h.tx(() => sendMessage(h.state, 'hot', 'notice ' + i, 1000));
+      h.pump();
+      const [cold, hot] = h.queued();
+      h.start(cold!);
+      h.start(hot!);
+      h.tx(() => enqueueWork(h.state, { key: 'fresh' + i, title: 'Fresh', queue: 'hot', resources: ['x'] }, 1000));
+      const newer = h.take(hot!);
+      const older = h.take(cold!);
+      if (newer) h.complete(hot!, newer);
+      if (older) h.complete(cold!, older);
+      h.finish(hot!);
+      h.finish(cold!);
+      if (older) break;
+    }
+    expect(h.state.workQueue!.items[0]).toMatchObject({ status: 'completed', doneBy: 'cold' });
   });
 });

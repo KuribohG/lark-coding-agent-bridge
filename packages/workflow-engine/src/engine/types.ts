@@ -81,6 +81,8 @@ export interface DurableAgent {
   checkpointRef?: string;
   lastTurnId?: string;
   activeTurnId?: string;
+  /** Workflow grant number of this member's latest pickup, across turns and queues. */
+  lastGrant?: number;
   wait?: WaitState;
   /** Posts the board held when the member's latest turn was scheduled. */
   boardSeq?: number;
@@ -440,7 +442,7 @@ export interface WorkflowWorkItem {
   idleClaims?: number;
   /**
    * A voluntary release lowers this attempt's preference until the item ages.
-   * A failure handoff or repeated unchanged return excludes the same attempt. A grant or planner edit clears the marker.
+   * The last return guides dispatch. Each live attempt remembers its own handoffs separately.
    */
   handedBack?: { by: string; attempt: string; failed?: boolean };
   /** Number of grants across the workflow when this item most recently entered the queue. */
@@ -757,11 +759,15 @@ export interface TextRef {
 }
 
 /**
- * The kernel's own shape of a workflow. It differs from the public WorkflowState only in keeping artifact texts and
- * task prompts by reference; the kernel resolves them when it hands a state to a host.
+ * The kernel keeps task prompts and artifact texts by reference and tracks live claim attempts.
+ * It resolves text references when handing a state to a host.
  */
 export type StoredArtifact = Omit<WorkflowArtifact, 'text'> & { chars: number };
-export type StoredTask = Omit<AgentTurn, 'objective'> & { objective: TextRef };
+export type StoredTask = Omit<AgentTurn, 'objective'> & {
+  objective: TextRef;
+  /** Present after the first grant or adoption. Survives archival of the claim receipts. */
+  workAttempt?: { handedOff: string[] };
+};
 export type WorkflowData = Omit<WorkflowState, 'tasks' | 'artifacts'> & { tasks: StoredTask[]; artifacts: StoredArtifact[] };
 
 export type Immutable<T> = T extends (...args: never[]) => unknown ? T

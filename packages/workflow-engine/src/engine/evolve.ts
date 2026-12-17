@@ -150,7 +150,7 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       found.status = event.pending ? 'cancelling' : 'cancelled';
       return;
     }
-    case 'task_interrupted': { const found = task(state, event.taskId); found.status = 'interrupted'; found.error = event.error; return; }
+    case 'task_interrupted': { const found = task(state, event.taskId); delete found.workAttempt; found.status = 'interrupted'; found.error = event.error; return; }
     case 'task_script_cancelled': task(state, event.taskId).scriptCancelled = true; return;
     case 'task_message_turn_marked': task(state, event.taskId).consumerMessageTurn = true; return;
     case 'task_child_requested': {
@@ -168,6 +168,7 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
     case 'attempt_started': {
       const found = task(state, event.taskId);
       found.status = 'starting'; found.attempts.push(event.attempt);
+      delete found.workAttempt;
       delete found.retryAt;
       return;
     }
@@ -196,6 +197,7 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
     case 'attempt_ended': {
       const found = task(state, event.taskId);
       const attempt = found.attempts.at(-1)!;
+      delete found.workAttempt;
       attempt.endedAt = event.at; attempt.result = event.result; attempt.stopReason = event.stopReason;
       if (event.failureKind !== undefined) attempt.failureKind = event.failureKind;
       found.status = event.status;
@@ -449,7 +451,7 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
     case 'work_retried': {
       const found = item(state, event.itemId);
       found.maxAttempts = event.maxAttempts; found.status = 'pending'; found.error = undefined; found.updatedAt = event.at;
-      found.handedBack = undefined;
+      clearHandoffs(state, found);
       return;
     }
     case 'work_cancelled':
@@ -481,7 +483,7 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       // say nothing of the item as it is now.
       if (event.amend || event.assignee || event.dependsOn !== undefined) found.idleClaims = undefined;
       // Nor does it stay behind the other work of the member that handed it back: when it is due has been said anew.
-      if (event.amend || event.assignee || event.dependsOn !== undefined || event.priority !== undefined) found.handedBack = undefined;
+      if (event.amend || event.assignee || event.dependsOn !== undefined || event.priority !== undefined) clearHandoffs(state, found);
       if (event.settled) {
         found.status = 'completed'; found.result = event.settled.result; found.settledBy = event.settled.by;
         found.error = undefined; found.hold = undefined; found.held = undefined; found.landing = undefined;
@@ -497,6 +499,9 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       work.claims.push(granted);
       work.grants = (work.grants ?? 0) + 1;
       work.turnsWithoutClaim = 0;
+      const agent = state.agents?.find(a => a.agentId === granted.agentId);
+      if (agent) agent.lastGrant = work.grants;
+      trackClaim(state, granted);
       found.generation = granted.generation; found.claimId = granted.id; found.status = 'claimed';
       found.updatedAt = granted.createdAt; found.error = undefined; found.handedBack = undefined;
       return;
@@ -519,6 +524,7 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       const adopted = claim(state, event.claimId);
       adopted.taskId = event.by.taskId; adopted.attemptId = event.by.attemptId;
       delete adopted.heldUntil;
+      trackClaim(state, adopted);
       return;
     }
     case 'claim_ended': {
@@ -549,6 +555,14 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
         const worker = state.agents?.find(agent => agent.agentId === ended.agentId)?.key;
         if (worker) found.handedBack = { by: worker, attempt: ended.attemptId, failed: true };
         found.assignee = undefined;
+      }
+      // The next grant replaces handedBack. Keep the exclusion on the live attempt
+      // so two workers cannot erase one another's handoffs by alternating claims.
+      if (!ended.landing && (handoff || spinning)) {
+        const owner = byId(state.tasks, entry => entry.taskId, ended.taskId);
+        if (owner?.workAttempt && owner.attempts.at(-1)?.attemptId === ended.attemptId) {
+          owner.workAttempt.handedOff.push(found.id);
+        }
       }
       if (handoff || found.status === 'failed') settled(state, found, ended.agentId, event.at, 'failed');
       return;
@@ -602,6 +616,23 @@ export function byId<T>(items: readonly T[], id: (item: T) => string, wanted: st
   if (!index) indexes.set(items, index = { size: 0, ids: new Map() });
   for (; index.size < items.length; index.size++) index.ids.set(id(items[index.size]!), items[index.size]);
   return index.ids.get(wanted) as T | undefined;
+}
+
+function trackClaim(state: WorkflowData, claim: { taskId: string; attemptId: string }): void {
+  const owner = byId(state.tasks, entry => entry.taskId, claim.taskId);
+  if (owner?.attempts.at(-1)?.attemptId === claim.attemptId) owner.workAttempt ??= { handedOff: [] };
+}
+
+/** A planner retry or a change of direction reopens the item for live attempts. */
+function clearHandoffs(state: WorkflowData, item: WorkflowWorkItem): void {
+  item.handedBack = undefined;
+  if (!item.generation) return;
+  for (const task of state.tasks) {
+    const excluded = task.workAttempt?.handedOff;
+    if (!excluded?.length) continue;
+    const index = excluded.indexOf(item.id);
+    if (index !== -1) excluded.splice(index, 1);
+  }
 }
 
 function task(state: WorkflowData, id: string): StoredTask {
