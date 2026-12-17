@@ -37,6 +37,14 @@ def cases():
         ("clean-selected", ("stash", "push", "--", "dir/q")),
     ):
         rows.append(("ita-" + suffix, "ita", "", command))
+    for kind in ("ita-empty", "ita-deleted", "ita-link", "ita-exec"):
+        rows.append((kind, kind, "", ("stash", "push")))
+    rows.append(("ita-deleted-only", "ita-deleted-only", "", ("stash", "push")))
+    for suffix, cmd in (("implicit", ("stash",)), ("keep", ("stash", "push", "--keep-index")),
+                        ("selected", ("stash", "push", "--", "f")),
+                        ("missing-selected", ("stash", "push", "--", "new")),
+                        ("keep-selected", ("stash", "push", "--keep-index", "--", "f"))):
+        rows.append(("ita-deleted-" + suffix, "ita-deleted", "", cmd))
     for kind in ("distant", "insert", "delete", "close", "overlap", "local", "mode", "binary", "conflict", "work-conflict", "insert-hunk", "delete-hunk",
                  "two-hunks", "no-newline", "multi-refusal", "already-one"):
         for action in ("apply", "pop"):
@@ -49,15 +57,24 @@ def cases():
 def setup(p, exe, kind, upstream):
     def git(*args):
         return run(p, exe, *args)
-    if kind in ("add", "ita", "protect-ita"):
+    if kind == "add" or kind.startswith("ita") or kind == "protect-ita":
         (p / "f").write_text("staged f\n")
         git("add", "f")
         (p / "f").write_text("later f\n")
         (p / "dir/q").write_text("q edit\n" if kind == "add" else "q\n")
         (p / "ignored.tmp").write_text("ignored\n")
         if kind != "add":
-            (p / "new").write_text("only local contents\n")
+            if kind == "ita-link":
+                (p / "new").symlink_to("f")
+            else:
+                (p / "new").write_text("" if kind == "ita-empty" else "only local contents\n")
+            if kind == "ita-exec":
+                (p / "new").chmod(0o755)
             git("add", "--intent-to-add", "new")
+            if kind.startswith("ita-deleted"):
+                (p / "new").unlink()
+            if kind == "ita-deleted-only":
+                git("restore", "--staged", "--worktree", "f")
         return
     if kind == "protect-clean":
         (p / "f").unlink()

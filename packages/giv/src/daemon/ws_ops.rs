@@ -2780,11 +2780,23 @@ pub(crate) fn op_ws_stash_push(shared: &Shared, req: &Value) -> io::Result<Value
     if selected_work.is_empty() {
         return Ok(json!({ "stashed": false, "message": "no local changes to save" }));
     }
-    // Even a path-limited stash saves the complete index. Intent-to-add
-    // cannot be represented by its tree, including outside the pathspec.
-    if staged.values().any(|se| matches!(se, StagedEntry::Intent { .. })) {
-        return Err(bad("cannot stash intent-to-add entries; stage or unstage them first"));
+    // A live intent-to-add cannot be represented in the complete saved
+    // index, even outside the pathspec. A deleted intent has no bytes to
+    // save and is omitted from that tree, as in Git's temporary index.
+    let mut missing_intents = BTreeSet::new();
+    {
+        let _gate = ws.gate.read().unwrap();
+        let view = ws.view.read().unwrap();
+        for (path, se) in &staged {
+            if matches!(se, StagedEntry::Intent { .. }) {
+                if view.find(&ctx, path.as_bytes())?.is_some() {
+                    return Err(bad("cannot stash intent-to-add entries; stage or unstage them first"));
+                }
+                missing_intents.insert(path.clone());
+            }
+        }
     }
+    let empty_patch = paths.is_some() && selected_work.iter().all(|p| missing_intents.contains(*p));
     let work_paths = Some(SnapshotPaths::TrackedChanges(selected_work));
     let mut snap = ws.build_snapshot_filtered_in_tx(&ctx, Some(format!("stash: {message}")), true, work_paths, true)?;
     let index = ws.build_snapshot_staged_in_tx(&ctx, Some(format!("stash index: {message}")))?;
@@ -2820,16 +2832,16 @@ pub(crate) fn op_ws_stash_push(shared: &Shared, req: &Value) -> io::Result<Value
                 kind: se.kind().unwrap(),
                 data: *oid,
             },
-            Some(StagedEntry::Intent { .. }) => return Err(bad("cannot stash intent-to-add entries")),
+            Some(StagedEntry::Intent { .. }) => OverlayOp::Delete { path },
             Some(StagedEntry::Delete) => OverlayOp::Delete { path },
             None => OverlayOp::RevertToLower { path },
         };
         plan.files.push(op);
-        if !keep_index {
+        if !keep_index || missing_intents.contains(p) {
             staged.remove(p);
         }
     }
-    if !keep_index {
+    if !keep_index || missing_intents.iter().any(|p| filter.matches(p)) {
         plan.index = Some(staged);
     }
     // Overlay the selected captured paths onto the full index, in that
@@ -2947,6 +2959,7 @@ pub(crate) fn op_ws_stash_push(shared: &Shared, req: &Value) -> io::Result<Value
         "stash": stash,
         "changed_files": changed_paths,
         "keep_index_error": keep_index_error,
+        "empty_patch": empty_patch,
         "ms": ms(started),
     }))
 }

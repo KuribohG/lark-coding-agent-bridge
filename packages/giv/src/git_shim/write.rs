@@ -1132,6 +1132,10 @@ pub(super) fn handle_stash(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
                     } else {
                         println!("No local changes to save");
                     }
+                    if v["empty_patch"].as_bool() == Some(true) {
+                        eprintln!("error: No valid patches in input; stash retained");
+                        return 128;
+                    }
                     if let Some(path) = v["keep_index_error"].as_str() {
                         eprintln!(
                             "error: pathspec '{path}' did not match any files in the saved index; stash retained"
