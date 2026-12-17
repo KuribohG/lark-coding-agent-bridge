@@ -1716,6 +1716,7 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
         checkout: None,
         generation: None,
         overlay: None,
+        cleanup_dirs: Default::default(),
         install: Some(setbase::IndexPlan {
             commit: Some(setbase::CommitRecord {
                 change_id: change_id.clone(),

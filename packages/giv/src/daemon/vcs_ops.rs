@@ -298,6 +298,7 @@ fn publish_stack_revision(
                 install: None,
                 generation: None,
                 overlay: None,
+                cleanup_dirs: Default::default(),
             };
             setbase::publish_intent(
                 shared,

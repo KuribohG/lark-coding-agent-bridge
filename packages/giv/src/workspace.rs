@@ -859,7 +859,11 @@ impl View {
     }
 
     pub fn upper_is_empty(&self, dir: &[u8]) -> bool {
-        self.upper.get(dir).is_none_or(BTreeMap::is_empty)
+        self.upper_child_count(dir) == 0
+    }
+
+    pub(crate) fn upper_child_count(&self, dir: &[u8]) -> usize {
+        self.upper.get(dir).map_or(0, BTreeMap::len)
     }
 
     pub fn whites(&self) -> Vec<Vec<u8>> {

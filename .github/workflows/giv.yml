@@ -29,7 +29,7 @@ jobs:
       - name: Install Linux dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y fuse3 libfuse3-dev
+          sudo apt-get install -y fuse3 libfuse3-dev strace
           rustup toolchain install 1.93.0 --profile minimal
           rustup override set 1.93.0
       - name: Run Rust tests
@@ -61,6 +61,7 @@ jobs:
           for wb in 0 1; do
             GIV_WRITEBACK="$wb" timeout 180s python3 tests/sequences.py 2>&1 | tee "$RUNNER_TEMP/giv-sequences.log"
             GIV_WRITEBACK="$wb" timeout 180s python3 tests/transactions.py 2>&1 | tee "$RUNNER_TEMP/giv-transactions.log"
+            GIV_WRITEBACK="$wb" timeout 180s python3 tests/replay_io.py 2>&1 | tee "$RUNNER_TEMP/giv-replay.log"
             GIV_WRITEBACK="$wb" timeout 180s python3 tests/maintenance.py 2>&1 | tee "$RUNNER_TEMP/giv-maintenance.log"
             GIV_WRITEBACK="$wb" timeout 360s python3 tests/chaos.py --rounds "$rounds" --seed "$((17 + wb))" 2>&1 | tee "$RUNNER_TEMP/giv-chaos.log"
             echo "GIV_WRITEBACK=$wb rounds=$rounds writers=$writers"
@@ -69,7 +70,7 @@ jobs:
       - name: Summarize failures
         if: failure()
         run: |
-          for log in "$RUNNER_TEMP"/giv-{tests,build,mounts,sequences,transactions,maintenance,chaos,durability}.log; do
+          for log in "$RUNNER_TEMP"/giv-{tests,build,mounts,sequences,transactions,replay,maintenance,chaos,durability}.log; do
             [[ -s "$log" ]] || continue
             {
               echo "### $(basename "$log")"

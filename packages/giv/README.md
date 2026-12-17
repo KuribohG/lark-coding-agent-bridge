@@ -175,6 +175,8 @@ For `git restore`, `giv restore`, `giv resolve` and conflict resolution with `gi
 
 Recovery checks the file objects before installation and reads each file as needed. Memory still depends on the largest file, the object cache and the number of paths. The daemon checks directory syncs for the journal and the installed edits before advancing the recovery generation. Keep matched backups and verify storage durability on your target filesystem.
 
+Before publishing a reset or commit, givd checks access to the directories where it plans to remove files or prune empty directories. If the preflight reports `cannot edit directory`, fix the permissions through the mount and retry. A later removal or sync error can leave a pending installation. Restart the upgraded writer after fixing storage. It uses the saved parent directories to finish cleanup and syncs them even when the removed files are already gone. Keep the same version through recovery.
+
 With a workspace selected, `stash apply`, `pop` and `drop` resolve the default entry, numeric positions and `stash@{N}` against that workspace's list. An empty list or an out-of-range position fails. An explicit GIV stash ID (`stash_...`) still selects that record across workspaces.
 
 For a whole-workspace `git stash push --keep-index` with every file staged for deletion, the shim follows Git 2.56. It leaves HEAD's files in the worktree and index. The stash still records the deletions for `git stash pop --index`.
@@ -278,7 +280,7 @@ cargo test --release --offline --locked
 cargo build --release --offline --locked
 GIV="$CARGO_TARGET_DIR/release/giv" bash tests/smoke.sh
 
-# Linux with /dev/fuse, fusermount3, native Git and a mountable local TMPDIR
+# Linux with /dev/fuse, fusermount3, native Git, strace and a mountable local TMPDIR
 for copy in 0 1; do
   for wb in 0 1; do
     GIV="$CARGO_TARGET_DIR/release/giv" GIV_TEST_COPY="$copy" GIV_WRITEBACK="$wb" python3 tests/reliability.py || exit 1
@@ -287,6 +289,7 @@ done
 for wb in 0 1; do
   GIV="$CARGO_TARGET_DIR/release/giv" GIV_WRITEBACK="$wb" python3 tests/sequences.py || exit 1
   GIV="$CARGO_TARGET_DIR/release/giv" GIV_WRITEBACK="$wb" python3 tests/transactions.py || exit 1
+  GIV="$CARGO_TARGET_DIR/release/giv" GIV_WRITEBACK="$wb" python3 tests/replay_io.py || exit 1
   GIV="$CARGO_TARGET_DIR/release/giv" GIV_WRITEBACK="$wb" python3 tests/maintenance.py || exit 1
   GIV="$CARGO_TARGET_DIR/release/giv" GIV_WRITEBACK="$wb" python3 tests/chaos.py --rounds 3 --seed "$((17 + wb))" || exit 1
   GIV="$CARGO_TARGET_DIR/release/giv" GIV_WRITEBACK="$wb" python3 tests/durability.py --rounds 25 --writers 8 || exit 1
@@ -301,6 +304,8 @@ npx vitest run packages/workflow-engine/tests/giv-workspaces.test.ts
 The Linux chaos test runs independent workspaces against disposable native Git copies. It rotates through killing the test daemon during concurrent writes, blocking a workspace metadata installation and limiting file size to inject short writes. Some rounds compact the stopped repository before recovery. A successful command must survive restart. A command with a lost reply must leave either the complete old state or the complete new state. The test checks file contents and modes, symlink targets, index entries, committed trees, branch tips and stash recovery, then makes a new commit and restarts again.
 
 Use `tests/chaos.py --seed 17 --rounds 25 --files 64` for a longer run. The seed reproduces operation selection and file layouts. The exact interruption point depends on scheduling. To test a separate backing filesystem, add `--storage-dir /path/to/scratch`. The test creates temporary directories there and keeps its mount and control socket under local `TMPDIR`.
+
+`tests/replay_io.py` uses Linux strace with `--kill-on-exit` and fault injection on its own child daemon. It interrupts a reset, a commit and a snapshot commit, compacts the stopped repository, then fails selected sync calls during recovery. It verifies that each failed attempt keeps the pending record and generation intact and that the next successful restart preserves later edits without publishing again.
 
 The GIV workflow compares two seeded sequences against native Git for each writeback setting. It checks command success, working files, the index and the HEAD tree after each step and restarts the daemon every 32 steps. Use `tests/sequences.py --steps 384 --seeds 17 31` with the same environment to extend a run or reproduce a failure.
 

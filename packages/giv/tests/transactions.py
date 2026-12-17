@@ -1,12 +1,14 @@
 """Publication and installation failures on disposable Linux FUSE mounts."""
 
 import json
+import os
 from pathlib import Path
 import resource
 import tempfile
 
 from durability import mounted
 from overlay_checks import (
+    compact,
     conflict_creation,
     index_paths,
     overlay_paths,
@@ -143,6 +145,81 @@ def publication_gap(repo):
         repo.rpc("ws_sync", "name=local", "mode=reset")
         assert not repo.git(local, "diff", "--cached")
         assert (local / "new").read_text() == "only copy"
+
+
+def reset_cleanup(repo):
+    with mounted(repo.root):
+        w = repo.create("cleanup", "cleanup")
+        outer = w / "outer"
+        outer.mkdir()
+        target = outer / "file"
+        target.write_text("tracked")
+        repo.git(w, "add", "-A")
+        repo.git(w, "commit", "-m", "nested")
+        state = repo.state / w.name
+        pending = state / "pending.json"
+        if os.geteuid() != 0:
+            for shape in ("file", "empty", "subtree"):
+                (w / "f").write_text("staged")
+                repo.git(w, "add", "f")
+                (w / "f").write_text("later")
+                target.unlink()
+                if shape == "file":
+                    target.write_text("edit")
+                else:
+                    target.mkdir()
+                    if shape == "subtree":
+                        (target / "only").write_text("mine")
+                before = repo.git(w, "ls-files", "-s")
+                outer.chmod(0o555)
+                try:
+                    result = run(w, repo.shim, "reset", "--hard", check=False)
+                    assert (
+                        result.returncode and b"cannot edit directory" in result.stderr
+                    ), result
+                    assert (
+                        not pending.exists() and not (state / "prepared.json").exists()
+                    )
+                    assert repo.git(w, "ls-files", "-s") == before
+                    assert (w / "f").read_text() == "later"
+                    if shape == "file":
+                        assert target.read_text() == "edit"
+                    elif shape == "subtree":
+                        assert (target / "only").read_text() == "mine"
+                    else:
+                        assert target.is_dir()
+                finally:
+                    # Preflight must leave the workspace writable through FUSE.
+                    outer.chmod(0o755)
+                repo.git(w, "reset", "--hard")
+                assert target.read_text() == "tracked"
+                assert (w / "f").read_text() == "base\n"
+
+        # A backing entry unknown to the live view makes rmdir fail *after*
+        # the staged addition was unlinked. The empty directory has no HEAD
+        # entry, and the original index will already be gone during replay.
+        new = w / "new"
+        new.mkdir()
+        (new / "added").write_text("staged")
+        repo.git(w, "add", "new/added")
+        (w / "unrelated").write_text("mine")
+        late = state / "upper/new/late"
+        late.write_text("unseen")
+        assert (new / "added").read_text() == "staged"
+        result = run(w, repo.shim, "reset", "--hard", check=False)
+        assert result.returncode and b"cannot prune" in result.stderr, result
+        assert not (new / "added").exists() and late.read_text() == "unseen"
+        assert pending.is_file()
+        late.unlink()
+    compact(repo)
+    with mounted(repo.root):
+        assert not new.exists() and not pending.exists()
+        assert (w / "unrelated").read_text() == "mine"
+        assert not repo.git(w, "diff", "--cached")
+        repo.git(w, "add", "unrelated")
+        repo.git(w, "commit", "-m", "resumed")
+    with mounted(repo.root):
+        assert repo.git(w, "show", "HEAD:unrelated") == b"mine"
 
 
 def interrupted_abort(repo):
@@ -332,6 +409,7 @@ if __name__ == "__main__":
         repo = Repo(Path(directory))
         for check in (
             publication_gap,
+            reset_cleanup,
             interrupted_abort,
             interrupted_rebase,
             stack_publication,

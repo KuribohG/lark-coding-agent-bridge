@@ -39,6 +39,10 @@ pub(crate) struct PendingBase {
     pub generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay: Option<Box<OverlayPlan>>,
+    // After a crash the unlinked names can already be absent. Replay must
+    // still prune newly empty parents and sync surviving directories.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub cleanup_dirs: BTreeSet<Vec<u8>>,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -383,6 +387,7 @@ pub(crate) fn sync_base(
         install: (mode == SyncMode::Reset).then(IndexPlan::default),
         generation: None,
         overlay: overlay.map(Box::new),
+        cleanup_dirs: BTreeSet::new(),
     };
     set_base_inner(shared, ws, intent, redo, None, false)
 }
@@ -541,6 +546,7 @@ pub(crate) fn publish_move(
         install,
         generation: None,
         overlay: None,
+        cleanup_dirs: BTreeSet::new(),
     };
     let publish = publication.map(|p| {
         Box::new(move |receipt: &Receipt| shared.meta.publish_move(p, to_commit, &ws.name, receipt)) as Publish<'_>
@@ -669,7 +675,7 @@ impl IndexPlan {
         ws: &Workspace,
         view: &mut crate::workspace::View,
         preserve_edits: bool,
-    ) -> io::Result<()> {
+    ) -> io::Result<Vec<String>> {
         ws.persist_index(&self.index)?;
         *ws.staged.write().unwrap() = self.index;
         let markers: &[&str] = if let Some(record) = self.commit {
@@ -698,15 +704,45 @@ impl IndexPlan {
                         ws.materialize_rel(&ctx, &low, path, true, ws.modified(path))?;
                         view.add_upper(path, false);
                     }
-                    None if matches!(lookup_hit(&shared.store, &view.root, path)?, Hit::None) => {
+                    None if !view.has_white(path)
+                        && matches!(lookup_hit(&shared.store, &view.root, path)?, Hit::None) =>
+                    {
                         ws.prepare_whiteouts(Some(path), None)?.commit(view);
                     }
                     _ => {}
                 }
             }
+            return Ok(self.preserve);
         }
-        Ok(())
+        Ok(Vec::new())
     }
+}
+
+// Plan rmdir before publishing or unlinking anything. A parent can only
+// disappear if every direct child is also being removed. Reverse byte order
+// visits children before parents, including newly emptied ancestors.
+fn plan_prunes(
+    view: &crate::workspace::View,
+    dropped: &[(Vec<u8>, bool)],
+    mut candidates: BTreeMap<Vec<u8>, usize>,
+) -> Vec<Vec<u8>> {
+    fn removing(counts: &mut BTreeMap<Vec<u8>, usize>, path: &[u8]) {
+        let parent = split(path).0;
+        if !parent.is_empty() {
+            *counts.entry(parent.to_vec()).or_default() += 1;
+        }
+    }
+    for (path, _) in dropped {
+        removing(&mut candidates, path);
+    }
+    let mut prunes = Vec::new();
+    while let Some((dir, removed)) = candidates.pop_last() {
+        if view.upper_child_count(&dir) == removed {
+            removing(&mut candidates, &dir);
+            prunes.push(dir);
+        }
+    }
+    prunes
 }
 
 fn set_base_inner(
@@ -770,9 +806,13 @@ fn set_base_inner(
                 // Record both before installation changes the live view.
                 let ctx = shared.read_ctx();
                 let mut preserve = Vec::new();
+                let mut checked = BTreeSet::new();
                 for path in std::mem::take(&mut plan.preserve) {
                     match view.find(&ctx, path.as_bytes())? {
-                        Some(Found::Lower(low)) if !low.kind.is_dir() => preserve.push(path),
+                        Some(Found::Lower(low)) if !low.kind.is_dir() && low.kind != EntryKind::Module => {
+                            overlay::check_parent(ws, &view, path.as_bytes(), &mut checked)?;
+                            preserve.push(path);
+                        }
                         None if matches!(lookup_hit(store, &old_root, path.as_bytes())?, Hit::None) => {
                             preserve.push(path)
                         }
@@ -904,7 +944,12 @@ fn set_base_inner(
 
     // Also identify any empty upper directories that should be pruned (either shadowed by a non-dir in
     // `new_root` or left empty in Reset mode when tracked in old/new trees).
-    let mut candidate_empty_dirs: Vec<(Vec<u8>, bool)> = Vec::new();
+    let mut candidate_empty_dirs = BTreeMap::new();
+    for dir in &intent.cleanup_dirs {
+        if !dir.is_empty() && view.has_dir(dir) {
+            candidate_empty_dirs.insert(dir.clone(), 0);
+        }
+    }
     for dir in &upper_dirs {
         let new_hit = lookup_hit(store, &new_root, dir)?;
         let old_hit = lookup_hit(store, &old_root, dir)?;
@@ -917,16 +962,17 @@ fn set_base_inner(
             && (!matches!(old_hit, Hit::None | Hit::InSubmodule)
                 || !matches!(new_hit, Hit::None | Hit::InSubmodule));
         if conflicts_with_file || reset_tracked {
-            let new_is_dir = matches!(new_hit, Hit::Entry(low) if low.kind.is_dir());
-            candidate_empty_dirs.push((dir.clone(), new_is_dir));
+            candidate_empty_dirs.insert(dir.clone(), 0);
         }
     }
 
+    let to_prune = plan_prunes(&view, &dropped, candidate_empty_dirs);
+    for path in dropped.iter().map(|(p, _)| p).chain(&to_prune) {
+        overlay::check_parent(ws, &view, path, &mut intent.cleanup_dirs)?;
+    }
     let had_whites = mode == SyncMode::Reset && !view.whites().is_empty();
-    let needs_overlay_mutation = !dropped.is_empty()
-        || !restored.is_empty()
-        || !candidate_empty_dirs.is_empty()
-        || (mode == SyncMode::Reset && had_whites);
+    let needs_overlay_mutation =
+        !dropped.is_empty() || !restored.is_empty() || !to_prune.is_empty() || (mode == SyncMode::Reset && had_whites);
 
     let journal = recovering
         || needs_overlay_mutation
@@ -943,88 +989,63 @@ fn set_base_inner(
     } else {
         None
     };
-    if let Some(plan) = intent.install {
-        plan.install(shared, ws, &mut view, old_root != new_root && mode == SyncMode::Keep)?;
-    }
+    let preserved = match intent.install {
+        Some(plan) => plan.install(shared, ws, &mut view, old_root != new_root && mode == SyncMode::Keep)?,
+        None => Vec::new(),
+    };
 
     let moved_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as u64);
 
-    // Drop upper files that now belong to the commit and prune emptied upper dirs.
-    let mut emptied: BTreeMap<usize, HashSet<Vec<u8>>> = BTreeMap::new();
-    let depth = |dir: &[u8]| dir.iter().filter(|&&b| b == b'/').count() + 1;
-    for (path, _) in &dropped {
-        crate::longpath::unlink(&ws.upper_dir, ws.upper_fd().raw(), path)?;
-        view.remove_upper(path);
-        ws.nodes.lock().unwrap().unlink_alias(path);
-        let dir = split(path).0;
-        if !dir.is_empty() {
-            emptied.entry(depth(dir)).or_default().insert(dir.to_vec());
+    // Even if cleanup fails partway through, invalidate every successful
+    // edit before returning the error and leaving the workspace fenced.
+    let cleanup = (|| -> io::Result<()> {
+        for (path, still) in &dropped {
+            crate::longpath::unlink(&ws.upper_dir, ws.upper_fd().raw(), path)?;
+            view.remove_upper(path);
+            ws.nodes.lock().unwrap().unlink_alias(path);
+            touched_files.push(natural(path));
+            if *still {
+                changes.content(path);
+            } else {
+                changes.retype(path, false);
+            }
         }
-    }
-    for (dir, _) in &candidate_empty_dirs {
-        emptied.entry(depth(dir)).or_default().insert(dir.clone());
-    }
-    let mut pruned = Vec::new();
-    while let Some((_, level)) = emptied.pop_last() {
-        for dir in level {
+        for dir in to_prune {
+            // Index installation may have materialized an edit under this directory.
             if view.has_dir(&dir) && view.upper_is_empty(&dir) {
-                if ws.remove_dir(&dir).is_ok() {
-                    view.remove_upper(&dir);
-                    let above = split(&dir).0;
-                    if !above.is_empty() {
-                        emptied.entry(depth(above)).or_default().insert(above.to_vec());
-                    }
-                    pruned.push(dir);
+                ws.remove_dir(&dir).map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!("cannot prune {:?}: {e}", String::from_utf8_lossy(&dir)),
+                    )
+                })?;
+                view.remove_upper(&dir);
+                match lookup_hit(store, &new_root, &dir).unwrap_or(Hit::None) {
+                    Hit::Entry(low) if low.kind.is_dir() => changes.content(&dir),
+                    _ => changes.retype(&dir, false),
                 }
             }
         }
-    }
-
-    let whites_changed = if mode == SyncMode::Reset {
+        for path in &restored {
+            touched_files.push(natural(path));
+            changes.name(path, false);
+        }
         if had_whites {
             view.clear_whites();
-            true
         } else {
-            false
+            for path in &restored {
+                view.remove_white(path);
+            }
         }
-    } else if !restored.is_empty() {
-        for p in &restored {
-            view.remove_white(p);
+        if had_whites || !restored.is_empty() {
+            ws.rewrite_whites(&view)?;
         }
-        true
-    } else {
-        false
-    };
-    if whites_changed {
-        ws.rewrite_whites(&view)?;
-    }
-
-    for (p, still) in &dropped {
-        touched_files.push(natural(p));
-        if *still {
-            changes.content(p);
-        } else {
-            changes.retype(p, false);
-        }
-    }
-    for p in &restored {
-        touched_files.push(natural(p));
-        changes.name(p, false);
-    }
-    for dir in &pruned {
-        match lookup_hit(store, &new_root, dir).unwrap_or(Hit::None) {
-            Hit::Entry(low) if low.kind.is_dir() => changes.content(dir),
-            _ => changes.retype(dir, false),
-        }
-    }
-
-    let mut time_updates: Vec<(u64, u64)> = touched_files.into_iter().map(|k| (k, moved_at)).collect();
-    time_updates.extend(unchanged_times);
-    if !time_updates.is_empty() {
-        ws.retime(&time_updates)?;
-    }
+        let mut time_updates: Vec<_> = touched_files.into_iter().map(|k| (k, moved_at)).collect();
+        time_updates.extend(unchanged_times);
+        ws.retime(&time_updates)
+    })();
 
     // A base switch may change a lower inode's size/type. A kept regular
     // upper, however, still represents the same live file after publication.
@@ -1063,7 +1084,8 @@ fn set_base_inner(
     // A base reset (rewind or a paused rebase) and its overlay share one
     // generation. Notify the kernel even if only a prefix was installed.
     let result = (|| -> io::Result<()> {
-        if let Some(plan) = intent.overlay {
+        cleanup?;
+        if let Some(plan) = &intent.overlay {
             overlay::apply_locked(
                 shared,
                 ws,
@@ -1073,8 +1095,13 @@ fn set_base_inner(
                 &mut changes,
                 &mut orphaned_inodes,
             )?;
-            overlay::sync_files(ws, &view, &plan.files, &dropped, &pruned)?;
+        }
+        let files = intent.overlay.as_ref().map_or(&[][..], |plan| plan.files.as_slice());
+        overlay::sync_files(ws, &view, files, &intent.cleanup_dirs, &preserved)?;
+        if let Some(plan) = intent.overlay {
             plan.install_metadata(shared, ws)?;
+        }
+        if journal {
             // The generation is the replay cutoff. Persist metadata removals
             // as well as replacements before publishing that cutoff.
             transaction::sync_dir(&ws.dir)?;
