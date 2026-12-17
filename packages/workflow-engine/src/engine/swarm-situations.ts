@@ -1,6 +1,6 @@
 import { askSituations } from './asks';
 import { answersFor, leadsAbove, plannedBy, quoted, type ItemView } from './swarm';
-import { canResume, coordinates } from './swarm-member';
+import { canRevive, canTakeTurn, coordinates, isStaffed } from './swarm-member';
 import { running, survey, type Survey } from './swarm-schedule';
 import { holderOf, IDLE_DEFER_MINUTES, openTodos, type Situation, todosOf, todoView } from './todos';
 import type { Immutable, WorkflowTodo, WorkflowView } from './types';
@@ -50,7 +50,7 @@ const brief = (text: string | undefined, max = 120) => (text ?? '').replace(/\s+
  */
 export function situations(state: WorkflowView, surveys: readonly Survey[], now: number): Map<string, Situation> {
   const found: Array<Situation & { swarm?: string }> = [...askSituations(state, now)];
-  for (const each of surveys) found.push(...dry(state, each), ...stopped(each), ...unstaffed(state, each));
+  for (const each of surveys) found.push(...dry(state, each), ...stopped(state, each), ...unstaffed(state, each));
   found.push(...waits(state, surveys, now));
   // A swarm that has gone idle is told to its lead only when nobody else is on the hook for something in it.
   const table = new Map((state.todos?.open ?? []).map(todo => [todo.subject, todo]));
@@ -74,9 +74,9 @@ function dry(state: WorkflowView, { swarm, queues, work, busy, turnsLeft }: Surv
   if (swarm.finish || !swarm.lead) return [];
   return queues.flatMap(name => {
     const answers = answersFor(swarm, name);
-    const consumers = swarm.members.filter(member => member.queue === name && !member.stopped && turnsLeft(member));
+    const consumers = swarm.members.filter(member => member.queue === name && isStaffed(member) && turnsLeft(member));
     const idle = consumers.filter(member => !busy(member)).length;
-    if (!answers || answers.stopped || (work.get(name)?.slots ?? 1) > 0 || idle < Math.max(1, Math.ceil(consumers.length * DRY_SHARE))) return [];
+    if (!answers || !isStaffed(answers) || (work.get(name)?.slots ?? 1) > 0 || idle < Math.max(1, Math.ceil(consumers.length * DRY_SHARE))) return [];
     const blocked = blockedFacts(work.get(name)!.standing());
     return [{ swarm: swarm.id, subject: `dry:${swarm.id}:${name}`, kind: 'dry' as const, chain: chainOf(state, answers.name),
       en: `Queue "${name}" has run dry: ${idle} of its ${consumers.length} members are idle and it has no item they can claim${blocked ? ` (${blocked.en})` : ''}.`,
@@ -90,30 +90,33 @@ function dry(state: WorkflowView, { swarm, queues, work, busy, turnsLeft }: Surv
 }
 
 /** A member that failed and has stopped, after the retry the engine gives it. Whoever can replace it answers for it. */
-function stopped({ swarm }: Survey): Array<Situation & { swarm: string }> {
+function stopped(state: WorkflowView, { swarm }: Survey): Array<Situation & { swarm: string }> {
   if (swarm.finish) return [];
-  const lead = swarm.members.find(member => member.name === swarm.lead && !member.stopped);
+  const lead = swarm.members.find(member => member.name === swarm.lead && isStaffed(member));
   return swarm.members.filter(member => member.stopped === 'failed').map(member => {
+    const recoverable = canRevive(state, member);
     const what = member.name === swarm.lead ? ' (the lead)' : member.leads?.length ? ` (lead of ${quoted(member.leads)})` : member.queue ? ` of queue "${member.queue}"` : '';
     return { swarm: swarm.id, subject: `member:${swarm.id}:${member.name}`, kind: 'member' as const, chain: lead && lead !== member ? [lead.name, 'main'] : ['main'],
       en: `Member "${member.name}"${what} failed and has stopped: ${brief(member.detail, 300)}. An item it had claimed is back in its queue.`
         + (!member.cleaned && member.renewed ? ' The engine had already given it a new session, which failed before it finished a turn: look at what fills or breaks a session at once before you replace it again.' : ''),
       act: member.cleaned ? 'The worktree was cleaned. Use staff_swarm to add a replacement under a new name if the work is still needed.'
+        : !recoverable ? 'The original turn is missing. Use staff_swarm to replace the session or add a new member.'
         : `staff_swarm({revive: ["${member.name}"]}) lets it retry its last turn in the session it had, replace gives it a new session under its name when the session is what fails, add brings another member, and retire gives it up when the work does not need it.`,
-      zh: `swarm "${swarm.key}" 的成员 ${member.name}${member.name === swarm.lead ? '（lead）' : ''} 失败并已停止${member.cleaned ? '' : '（已自动重试一次）'}：${brief(member.detail, 200)}。`
+      zh: `swarm "${swarm.key}" 的成员 ${member.name}${member.name === swarm.lead ? '（lead）' : ''} 失败并已停止${recoverable ? '（已自动重试一次）' : ''}：${brief(member.detail, 200)}。`
         + (!member.cleaned && member.renewed ? '引擎已自动给它换过一次新会话，新会话没完成一轮就又失败；再 replace 之前先查清是什么一上来就撑满或弄坏会话。' : '')
         + (member.cleaned ? '工作区已清理。如仍需人手，用 staff_swarm 的 add 以新名字补人。'
+          : !recoverable ? '原任务缺失。用 staff_swarm 的 replace 换会话，或用 add 补人。'
           : 'staff_swarm 的 revive 让它在原会话重试，replace 给它换新会话（原会话本身有问题时），add 补人，retire 表示不再需要它。') };
   });
 }
 
 /** A queue that has work to claim and no member left that could be woken for it. Without a lead the swarm ends instead (see `schedule`). */
-function unstaffed(state: WorkflowView, { swarm, busy, work }: Survey): Array<Situation & { swarm: string }> {
-  const lead = swarm.members.find(member => member.name === swarm.lead && !member.stopped);
+function unstaffed(state: WorkflowView, { swarm, activity, work }: Survey): Array<Situation & { swarm: string }> {
+  const lead = swarm.members.find(member => member.name === swarm.lead && isStaffed(member));
   if (swarm.finish || !lead) return [];
   const names = [...new Set(swarm.members.flatMap(member => member.queue ? [member.queue] : []))];
   return names.flatMap(name => {
-    if (swarm.members.some(member => member.queue === name && !member.stopped && (busy(member) || canResume(swarm, member)))) return [];
+    if (swarm.members.some(member => member.queue === name && canTakeTurn(activity(member)))) return [];
     const open = work.get(name)?.claimable ?? availableWork(state, name).length;
     if (!open) return [];
     return [{ swarm: swarm.id, subject: `unstaffed:${swarm.id}:${name}`, kind: 'unstaffed' as const, chain: [lead.name, 'main'],
@@ -128,7 +131,7 @@ function unstaffed(state: WorkflowView, { swarm, busy, work }: Survey): Array<Si
  * to say whether the goal is met; it does not end by going quiet. Once told, it stands while the lead looks into it.
  */
 function idle(state: WorkflowView, { swarm, queues, busy, stirring }: Survey, hooked: boolean, table: ReadonlyMap<string, Immutable<WorkflowTodo>>): Situation[] {
-  const lead = swarm.members.find(member => member.name === swarm.lead && !member.stopped);
+  const lead = swarm.members.find(member => member.name === swarm.lead && isStaffed(member));
   if (swarm.finish || !lead || hooked) return [];
   // What members handed to the landing queue is still being worked on, by the queue.
   if (submittedWork(state, queues)) return [];
@@ -161,9 +164,9 @@ function waits(state: WorkflowView, surveys: readonly Survey[], now: number): Ar
     let found = planners.get(key);
     if (!found) {
       const queue = item.queue ?? 'default';
-      const swarm = swarms.find(each => !each.finish && each.members.some(member => !member.stopped && (member.queue === queue || member.leads?.includes(queue) || member.name === item.by)));
+      const swarm = swarms.find(each => !each.finish && each.members.some(member => isStaffed(member) && (member.queue === queue || member.leads?.includes(queue) || member.name === item.by)));
       const to = swarm && plannedBy(swarm, item);
-      planners.set(key, found = { name: to && !to.stopped ? to.name : 'main', ...(swarm ? { swarm: swarm.id } : {}) });
+      planners.set(key, found = { name: to && isStaffed(to) ? to.name : 'main', ...(swarm ? { swarm: swarm.id } : {}) });
     }
     return found;
   };
@@ -198,7 +201,7 @@ function waits(state: WorkflowView, surveys: readonly Survey[], now: number): Ar
     if (now < at) continue;
     const by = item.held?.by;
     const setter = by === 'main' ? { name: 'main', ...(planner(item).swarm ? { swarm: planner(item).swarm } : {}) }
-      : by !== undefined && swarms.some(each => each.members.some(member => member.name === by && !member.stopped && coordinates(each, member))) ? { name: by, ...(planner(item).swarm ? { swarm: planner(item).swarm } : {}) } : planner(item);
+      : by !== undefined && swarms.some(each => each.members.some(member => member.name === by && isStaffed(member) && coordinates(each, member))) ? { name: by, ...(planner(item).swarm ? { swarm: planner(item).swarm } : {}) } : planner(item);
     add(aside, setter, { item, at });
   }
   const gates: Group<{ item: ItemView; waiters: number }> = new Map();

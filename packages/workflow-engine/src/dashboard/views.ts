@@ -1,6 +1,7 @@
 import { boardTopics } from '../engine/board';
 import type { WorkflowArchive } from '../engine/kernel-store';
 import { BOARD_DEFAULT_TOPIC } from '../engine/limits';
+import { isStaffed, memberState } from '../engine/swarm-member';
 import { deferredUntil } from '../engine/todos';
 import { queueControl, queueNames } from '../engine/work-routing';
 import type {
@@ -331,7 +332,7 @@ export function summarize(state: WorkflowState, now: number): WorkflowSummary {
     scope: state.root.scopeId, profile: state.root.profile, agent: state.root.agentKind,
     ...(settings.model ? { model: settings.model } : {}), ...(settings.reasoningEffort ? { effort: settings.reasoningEffort } : {}),
     cwd: state.root.cwdRealpath, createdAt: state.createdAt, deadlineAt: state.deadlineAt, version: state.stateVersion,
-    members: { total: Math.max(state.agents?.length ?? 0, seats.length), running: running.size, stopped: seats.filter(seat => seat.stopped).length },
+    members: { total: Math.max(state.agents?.length ?? 0, seats.length), running: running.size, stopped: seats.filter(seat => !isStaffed(seat)).length },
     turns: {
       total: state.tasks.length + (state.archived?.tasks ?? 0), running: count(active), slot: count(slot), waiting: count(task => WAITING.has(task.status)),
       queued: count(task => task.status === 'queued'), failed: count(task => task.status === 'failed') + (state.archived?.statuses.failed ?? 0),
@@ -353,12 +354,12 @@ function queueViews(state: WorkflowState): QueueView[] {
   return queueNames(state).map(name => {
     const mine = items.filter(item => (item.queue ?? 'default') === name);
     const consumers = seats.filter(({ member }) => member.queue === name);
-    const lead = seats.find(({ member }) => member.leads?.includes(name))?.member.name
+    const lead = seats.find(({ member }) => isStaffed(member) && member.leads?.includes(name))?.member.name
       ?? seats.find(({ swarm, member }) => swarm.lead && member.queue === name)?.swarm.lead;
     const dry = (state.swarms ?? []).map(swarm => swarm.dry?.[name]).find(Boolean);
     return {
       name, open: queueControl(state, name)?.closedAt === undefined, ...(lead ? { lead } : {}),
-      consumers: consumers.map(({ member }) => member.name), staffed: consumers.filter(({ member }) => !member.stopped).length,
+      consumers: consumers.map(({ member }) => member.name), staffed: consumers.filter(({ member }) => isStaffed(member)).length,
       counts: workCounts(state, name), held: mine.filter(item => item.hold && !TERMINAL_ITEM.has(item.status)).length,
       blocked: mine.filter(item => item.status === 'pending' && item.dependsOn?.some(key => !done.get(key))).length,
       ...(dry ? { dry } : {}),
@@ -387,7 +388,7 @@ export function overview(state: WorkflowState, now: number): OverviewView {
     swarms: (state.swarms ?? []).map(swarm => ({
       key: swarm.key, status: swarm.status, ...(swarm.stop ? { stop: swarm.stop } : {}), ...(swarm.reason ? { reason: compact(swarm.reason, 400) } : {}),
       ...(swarm.lead ? { lead: swarm.lead } : {}), task: clip(swarm.task, 6000).text, maxTurns: swarm.maxTurns, members: swarm.members.length,
-      stopped: swarm.members.filter(member => member.stopped).length, turns: swarm.turns.length + (swarm.archivedTurns ?? 0), results: swarm.results?.length ?? 0,
+      stopped: swarm.members.filter(member => !isStaffed(member)).length, turns: swarm.turns.length + (swarm.archivedTurns ?? 0), results: swarm.results?.length ?? 0,
       ...(swarm.finish ? { finish: clip(swarm.finish.result, 6000).text } : {}),
     })),
     queues: queueViews(state),
@@ -467,8 +468,9 @@ function memberView(state: WorkflowState, seat: { swarm: WorkflowSwarm; member: 
   const session = agent && index.sessions.get(agent.sessionRef);
   const execution = member?.execution ?? session?.execution;
   const receipt = agent?.wait && index.receipts.get(agent.wait.receiptId);
+  const current = seat && memberState(seat.swarm, seat.member, index.tasks.get(seat.member.taskId ?? ''));
   const phase: MemberPhase = agent?.activeTurnId && task ? phaseOf(task)
-    : member?.stopped ? member.stopped
+    : current?.kind === 'stopped' ? current.reason
     : seat?.swarm.status === 'running' ? (agent ? 'idle' : 'unstarted')
     : agent?.wait?.kind === 'event' || receipt?.status === 'waiting' ? 'waiting'
     : receipt?.status === 'ready' ? 'ready'

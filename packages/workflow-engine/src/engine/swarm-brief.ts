@@ -1,6 +1,6 @@
 import { BOARD_ANNOUNCE_TOPIC, BOARD_NOTICED_TOPIC } from './limits';
 import { answersFor, leadsAbove, quoted, superior, type ItemView } from './swarm';
-import { coordinates } from './swarm-member';
+import { coordinates, isStaffed } from './swarm-member';
 import type { Situation } from './todos';
 import type { Immutable, MemberView, SwarmView, WorkflowTodo, WorkflowView } from './types';
 
@@ -60,7 +60,7 @@ function leadRules(swarm: SwarmView, member: MemberView): string[] {
   const whole = member.name === swarm.lead;
   const led = member.leads ?? [];
   const boss = superior(swarm, member)?.name ?? swarm.lead;
-  const delegates = swarm.members.filter(item => !item.stopped && item.leads?.length && superior(swarm, item) === member);
+  const delegates = swarm.members.filter(item => isStaffed(item) && item.leads?.length && superior(swarm, item) === member);
   const part = whole ? 'the goal' : 'your part';
   return [
     whole ? '- You are the lead. You turn the goal into work for the members, judge what comes back, deal with what waits on you and decide when the swarm is done.'
@@ -159,7 +159,7 @@ function rules(state: WorkflowView, swarm: SwarmView, member: MemberView): strin
 function roster(swarm: SwarmView): string {
   const lines = new Map<string, string[]>();
   for (const item of swarm.members) {
-    if (item.stopped) continue;
+    if (!isStaffed(item)) continue;
     const above = item.leads?.length ? superior(swarm, item) : undefined;
     const standing = (item.name === swarm.lead ? ' (lead)' : item.leads?.length ? ` (leads ${quoted(item.leads)}${above && above.name !== swarm.lead ? ' under @' + above.name : ''})` : item.queue ? ` (queue "${item.queue}")` : '') + (item.role ? ' — ' + item.role : '');
     lines.set(standing, [...lines.get(standing) ?? [], '@' + item.name]);
@@ -280,7 +280,7 @@ function standing(swarm: SwarmView, member: MemberView, facts: BriefFacts, openi
     ...(lead && facts.noticed ? [`${facts.noticed} new note${facts.noticed > 1 ? 's' : ''} in topic "${BOARD_NOTICED_TOPIC}".`] : []),
     ...(review ? [reviewSteps(swarm, member)] : []),
     ...(lead && !review && !opening ? ['Judge what came back by how far the goal has moved, then leave each queue'
-      + (swarm.members.some(item => !item.stopped && item.leads?.length && superior(swarm, item) === member) ? ' that has no lead of its own' : whole ? '' : ' of yours')
+      + (swarm.members.some(item => isStaffed(item) && item.leads?.length && superior(swarm, item) === member) ? ' that has no lead of its own' : whole ? '' : ' of yours')
       + ' with the work the goal still needs, what you know and what has to be found out. Idle members are not a reason to add items.'] : []),
     ...(member.queue ? [facts.claimable ? `Queue "${member.queue}" has ${facts.claimable} item${facts.claimable > 1 ? 's' : ''} you can claim`
       + (facts.own ? `, ${facts.own} of them kept for you (claim_work hands those out first; item.origin names the delivered item one is about)` : '') + ': take them with claim_work until it returns null.'

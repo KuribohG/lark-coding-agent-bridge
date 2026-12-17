@@ -2,8 +2,7 @@ import { workflowDigest } from './digest';
 import { availableMessages } from './durable-agents';
 import { taskById } from './kernel-state';
 import { chainAbove, plannedBy, type ItemView } from './swarm';
-import { MEMBER_BUSY, memberBusy } from './swarm-lifecycle';
-import { coordinates, hasWakeups, nextTurnKind } from './swarm-member';
+import { canTakeTurn, coordinates, hasWakeups, isStaffed, MEMBER_BUSY, memberBusy, memberState, type MemberState } from './swarm-member';
 import { toldSince } from './todos';
 import type { AgentView, MemberView, SwarmView, TaskView, WorkflowSwarm, WorkflowView } from './types';
 import { indexQueues, itemsByKey, keptFor, type QueueStanding, submittedWork, unfinishedWork, workItem } from './work-queue';
@@ -44,6 +43,7 @@ export interface Survey {
   /** The members whose worktree is still being written (see `unready`); none of them is woken. */
   waiting: ReadonlySet<string>;
   busy(member: MemberView): boolean;
+  activity(member: MemberView): MemberState;
   unread(member: MemberView): boolean;
   turnsLeft(member: MemberView): boolean;
   hasWork(member: MemberView): boolean;
@@ -93,19 +93,24 @@ function offers(state: WorkflowView, queues: readonly string[]): Map<string, Off
 
 export function survey(state: WorkflowView, swarm: SwarmView, now: number, waiting: ReadonlySet<string> = new Set()): Survey {
   const busy = (member: MemberView) => memberBusy(state, member);
+  const activity = (member: MemberView) => memberState(swarm, member, taskById(state, member.taskId));
   // Looked up for every member on every pass, so indexed once rather than searched.
   const agents = new Map((state.agents ?? []).map(agent => [agent.key, agent]));
   const unread = (member: MemberView) => { const agent = agents.get(member.name); return Boolean(agent && availableMessages(state, agent.agentId).length); };
   const turnsLeft = (member: MemberView) => hasWakeups(swarm, member);
-  const queues = [...new Set(swarm.members.flatMap(member => member.queue && !member.stopped ? [member.queue] : []))];
+  const queues = [...new Set(swarm.members.flatMap(member => member.queue && isStaffed(member) ? [member.queue] : []))];
   const work = offers(state, queues);
   const hasWork = (member: MemberView) => {
     const found = member.queue ? work.get(member.queue) : undefined;
     return Boolean(found && (found.slots > 0 || found.kept.has(member.name)) && member.lastWake !== found.wake(member));
   };
-  const stirring = (member: MemberView) => !member.stopped && (busy(member) || Boolean(member.retryPending)
-    || turnsLeft(member) && (member.wakeAt !== undefined || unread(member) || hasWork(member) || toldSince(state, member.name, member.briefedAt ?? 0, now)));
-  return { swarm, queues, work, waiting, agents, busy, unread, turnsLeft, hasWork, stirring };
+  const stirring = (member: MemberView) => {
+    const current = activity(member);
+    if (!canTakeTurn(current)) return false;
+    return current.kind === 'busy' || current.kind === 'retry' || member.wakeAt !== undefined || unread(member) || hasWork(member)
+      || toldSince(state, member.name, member.briefedAt ?? 0, now);
+  };
+  return { swarm, queues, work, waiting, agents, busy, activity, unread, turnsLeft, hasWork, stirring };
 }
 
 /** The claim that waits for a member's next turn: the one of the turn that failed in the session the engine replaced, or that a restart cut short. */
@@ -126,7 +131,7 @@ export function idleOutcome(state: WorkflowView, { swarm, queues, work, turnsLef
   if (lead?.stopped === 'failed') return { stop: 'failed', reason: 'The lead failed: ' + (lead.detail ?? '') };
   if (swarm.finish) return { stop: 'finished' };
   // A lead gives the verdict. Until then, an idle swarm has a to-do, even if every queue is closed.
-  if (lead || swarm.members.some(member => !member.stopped && member.wakeAt !== undefined && turnsLeft(member))
+  if (lead || swarm.members.some(member => isStaffed(member) && member.wakeAt !== undefined && turnsLeft(member))
     || submittedWork(state, queues)) return;
   if (queues.some(name => work.get(name)!.claimable)) {
     return { stop: 'failed', reason: 'No member can take the available work: its consumers have stopped or used their wake-ups; inspect member failures and explicitly replay' };
@@ -138,7 +143,7 @@ export function idleOutcome(state: WorkflowView, { swarm, queues, work, turnsLef
     return { stop: 'failed', reason: 'Swarm went idle with failed or unclaimable work items; inspect /workflow work, retry them, then explicitly replay' };
   }
   if (swarm.members.some(member => member.stopped === 'failed')) return { stop: 'failed' };
-  return { stop: swarm.members.some(member => !member.stopped && !turnsLeft(member) && unread(member)) ? 'max_turns' : 'quiet' };
+  return { stop: swarm.members.some(member => isStaffed(member) && !turnsLeft(member) && unread(member)) ? 'max_turns' : 'quiet' };
 }
 
 type Outcome = { item: ItemView; worker: string };
@@ -157,7 +162,7 @@ function routeResults(state: WorkflowView, swarm: SwarmView) {
     const key = `${item.by ?? ''}\n${item.queue ?? 'default'}`;
     if (!planners.has(key)) planners.set(key, plannedBy(swarm, item));
     const to = planners.get(key);
-    if (!to || to.stopped || to.name === worker) { dropped.push(id); continue; }
+    if (!to || !isStaffed(to) || to.name === worker) { dropped.push(id); continue; }
     const list = owed.get(to.name);
     if (list) list.push({ item, worker }); else owed.set(to.name, [{ item, worker }]);
   }
@@ -182,7 +187,7 @@ export interface Turn {
 export function planTurns(state: WorkflowView, found: Survey, now: number) {
   const { swarm, agents, busy, unread, hasWork } = found;
   const { owed, dropped } = routeResults(state, swarm);
-  const live = swarm.members.filter(member => !member.stopped);
+  const live = swarm.members.filter(isStaffed);
   function gathered(member: MemberView): boolean {
     if (!owed.has(member.name)) return false;
     const count = member.name === swarm.lead ? live.length : Math.max(1, live.filter(other => chainAbove(swarm, other).includes(member)).length);
@@ -192,18 +197,19 @@ export function planTurns(state: WorkflowView, found: Survey, now: number) {
   }
 
   function next(member: MemberView): Turn | undefined {
-    const kind = nextTurnKind(swarm, member);
-    if (!kind || busy(member)) return;
-    const fresh = kind === 'first';
-    const opening = fresh || kind === 'takeover';
-    const retry = kind === 'retry' ? taskById(state, member.taskId) : undefined;
+    if (swarm.finish) return;
+    const current = found.activity(member);
+    if (!canTakeTurn(current) || current.kind === 'busy') return;
+    const fresh = current.kind === 'first';
+    const opening = fresh || current.kind === 'takeover';
+    const retry = current.kind === 'retry' ? current.task : undefined;
     const agent = agents.get(member.name);
     const timed = !retry && !fresh && member.wakeAt !== undefined && member.wakeAt <= now;
     const receive = !retry && !fresh && unread(member);
     // A new session can resume a claim from the old session without consuming new queue demand.
     const carried = Boolean(member.takeover && keptClaim(state, agent?.agentId));
     const starts = opening && (coordinates(swarm, member) || !member.queue || carried);
-    const due = kind === 'retry' || starts || timed || receive || hasWork(member)
+    const due = retry || starts || timed || receive || hasWork(member)
       || toldSince(state, member.name, member.briefedAt ?? 0, now) || !fresh && gathered(member);
     if (!due) return;
     const queue = member.queue ? found.work.get(member.queue) : undefined;

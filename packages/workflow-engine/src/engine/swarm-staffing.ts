@@ -8,7 +8,7 @@ import { BOARD_ANNOUNCE_TOPIC, MAX_CONCURRENT_WORKERS, SWARM_MAX_TURNS } from '.
 import { boundedInteger, scriptText } from './script-contract';
 import { assertRoomFor, leadSwarm, ledQueues, likeMember, memberName, nameTaken, queueLead, quoted, role } from './swarm';
 import { changeMember } from './swarm-lifecycle';
-import { canRevive, coordinates } from './swarm-member';
+import { canRevive, coordinates, isStaffed } from './swarm-member';
 import { applyCleanup, cleanWorkspaces, selectCleanup, staffWorkspaces, workspaceOptions, type CleanupPlan } from './swarm-workspaces';
 import type { SwarmView, WorkerExecution, WorkerExecutionPolicy, WorkerExecutionSelection, WorkflowData, WorkflowView } from './types';
 import { openQueue, unfinishedWork } from './work-queue';
@@ -186,7 +186,7 @@ function adjustLimits({ state, swarm, lead, plan: { input }, record, result }: S
 function changeMembers({ state, swarm, lead, plan, preview, result }: StaffingChange): void {
   const { input } = plan;
   if (input.revive !== undefined) {
-    const names = input.revive === 'failed' ? swarm.members.filter(canRevive).map(member => member.name)
+    const names = input.revive === 'failed' ? swarm.members.filter(member => canRevive(state, member)).map(member => member.name)
       : Array.isArray(input.revive) ? input.revive.map(name => scriptText(name, 'member name', 100)) : undefined;
     if (!names) throw new Error('revive is "failed" or an array of member names');
     for (const name of names) changeMember(state, swarm, name, { kind: 'revive' }, preview, plan.cleaning);
@@ -223,7 +223,7 @@ function moveMembers({ state, swarm, plan: { input }, record, result }: Staffing
   for (const name of input.move.map(name => scriptText(name, 'member name', 100))) {
     const member = swarm.members.find(item => item.name === name);
     if (!member) throw new Error('Unknown swarm member: ' + name);
-    if (member.stopped) throw new Error(`Member ${name} has stopped`);
+    if (!isStaffed(member)) throw new Error(`Member ${name} has stopped`);
     if (!member.queue || coordinates(swarm, member)) throw new Error(`Member ${name} does not consume a work queue; move takes the members of one queue to the work of another`);
     if (member.queue !== to) moving.set(name, member.queue);
   }
@@ -232,7 +232,7 @@ function moveMembers({ state, swarm, plan: { input }, record, result }: Staffing
   for (const name of moving.keys()) record(state, { type: 'swarm_member_moved', swarmId: swarm.id, member: name, queue: to, ...(described === undefined ? {} : { role: described }) });
   result.moved = [...moving.keys()];
   // A queue that lost its last member keeps its unfinished items, which nobody will take until one is moved back.
-  const unconsumed = [...new Set(moving.values())].filter(name => !swarm.members.some(member => member.queue === name && !member.stopped) && unfinishedWork(state, name));
+  const unconsumed = [...new Set(moving.values())].filter(name => !swarm.members.some(member => member.queue === name && isStaffed(member)) && unfinishedWork(state, name));
   if (unconsumed.length) result.unconsumed = unconsumed;
 }
 
@@ -257,7 +257,7 @@ function addMembers(change: StaffingChange): void {
   // The lead the new lead answers to, when that is not the lead of the swarm.
   const under = input.under === undefined ? undefined : scriptText(input.under, 'under', 100).replace(/^@/, '');
   if (under !== undefined && !led) throw new Error('under names the lead a new lead answers to; give it with leads');
-  if (under !== undefined && !swarm.members.some(member => member.name === under && !member.stopped && member.leads?.length)) {
+  if (under !== undefined && !swarm.members.some(member => member.name === under && isStaffed(member) && member.leads?.length)) {
     throw new Error(`under names a running member that leads queues; "${under.slice(0, 60)}" is not one (a lead answers to the swarm lead when it names none)`);
   }
   // A member that leads queues takes over the binding of the member it is added like, but neither its queue nor its role.

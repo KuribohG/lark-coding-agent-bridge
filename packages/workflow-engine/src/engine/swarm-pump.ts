@@ -5,8 +5,8 @@ import { callCount, readArtifact } from './kernel-state';
 import { emit, readText } from './kernel-store';
 import { openingPrompt, turnBrief, type BriefFacts } from './swarm-brief';
 import { plansQueue, queueLead, takesTurns, turnCount } from './swarm';
-import { failMember, MEMBER_BUSY, settleMembers } from './swarm-lifecycle';
-import { canResume, coordinates } from './swarm-member';
+import { failMember, settleMembers } from './swarm-lifecycle';
+import { coordinates, isStaffed, MEMBER_BUSY } from './swarm-member';
 import { idleOutcome, keptClaim, planTurns, reserve, running, survey, wantedWorktrees, type Survey, type Turn } from './swarm-schedule';
 import { situations } from './swarm-situations';
 import { clearTodos, deferredOf, reconcileTodos, type Situation, todosOf } from './todos';
@@ -84,12 +84,12 @@ function leftBehind(state: WorkflowView, agent: NonNullable<WorkflowView['agents
 }
 
 /** How the queues a lead answers for stand: what can be claimed against the members with nothing to do. */
-function standing(state: WorkflowView, { swarm, queues, work, waiting, busy }: Survey, member: MemberView, now: number): string | undefined {
+function standing(state: WorkflowView, { swarm, queues, work, waiting, busy, activity }: Survey, member: MemberView, now: number): string | undefined {
   if (!coordinates(swarm, member)) return;
   return queues.filter(name => plansQueue(swarm, member, name)).map(name => {
-    const consumers = swarm.members.filter(other => other.queue === name && !other.stopped);
+    const consumers = swarm.members.filter(other => other.queue === name && isStaffed(other));
     const idle = consumers.filter(other => !busy(other));
-    const capped = idle.filter(other => !canResume(swarm, other)).length;
+    const capped = idle.filter(other => activity(other).kind === 'max_turns').length;
     const lead = queueLead(swarm, name);
     const own = lead === member ? undefined : lead;
     const { slots, kept, standing } = work.get(name)!;

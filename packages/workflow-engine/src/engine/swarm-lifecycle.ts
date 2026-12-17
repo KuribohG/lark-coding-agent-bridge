@@ -1,8 +1,8 @@
 import { memberCursor } from './durable-agents';
 import { callCount, taskById } from './kernel-state';
 import { emit } from './kernel-store';
-import { canRevive, hasWakeups, inRunningSwarm } from './swarm-member';
-import type { AgentView, MemberView, SwarmView, TaskView, WorkflowTask, WorkflowView, WorktreeStanding } from './types';
+import { canRevive, cleanedMessage, hasWakeups, inRunningSwarm, isStaffed, MEMBER_BUSY, memberBusy, memberState, revivalError } from './swarm-member';
+import type { AgentView, MemberView, SwarmView, TaskView, WorkflowView, WorktreeStanding } from './types';
 import { queueControl } from './work-routing';
 
 /**
@@ -10,14 +10,8 @@ import { queueControl } from './work-routing';
  * a wake-up when its first turn starts. Retirement leaves an in-flight turn alone. Cleanup is permanent.
  * The journal records the decisions, so replaying old events never has to re-evaluate today's eligibility rules.
  */
-export const MEMBER_BUSY = new Set<WorkflowTask['status']>(['queued', 'starting', 'running', 'cancelling', 'waiting_workflow']);
 const AUTO_REVIVES = 1;
 const SESSION_RENEWALS = 1;
-
-export function memberBusy(state: WorkflowView, member: MemberView): boolean {
-  const task = taskById(state, member.taskId);
-  return Boolean(task && MEMBER_BUSY.has(task.status));
-}
 
 export function failMember(state: WorkflowView, swarm: SwarmView, member: MemberView, detail: string): void {
   emit(state, { type: 'swarm_member_stopped', swarmId: swarm.id, member: member.name, reason: 'failed', detail: detail.slice(0, 500) });
@@ -25,9 +19,10 @@ export function failMember(state: WorkflowView, swarm: SwarmView, member: Member
 
 /** Automatic and explicit revival reuse the same turn. Replay defers its retry until the scheduler has a slot. */
 function revive(state: WorkflowView, swarm: SwarmView, member: MemberView, source: 'auto' | 'staff' | 'replay', record = emit): void {
-  if (member.cleaned) throw new Error(cleanedMessage(member));
+  const task = taskById(state, member.taskId);
+  const error = revivalError(member, task);
+  if (error) throw new Error(error);
   if (source !== 'replay') {
-    const task = taskById(state, member.taskId);
     if (task && MEMBER_BUSY.has(task.status)) throw new Error(`Member ${member.name} is still stopping; try again shortly`);
     if (task && task.status !== 'result_ready') {
       record(state, { type: 'task_requeued', taskId: task.taskId, runId: state.script!.runId });
@@ -45,7 +40,7 @@ export function settleMembers(state: WorkflowView, swarm: SwarmView, worktree?: 
   let changed = false;
   const waiting = new Set<string>();
   if (worktree) for (const member of swarm.members) {
-    if (member.stopped || !member.workspace || memberBusy(state, member)) continue;
+    if (!isStaffed(member) || !member.workspace || memberBusy(state, member)) continue;
     const standing = worktree(member.workspace);
     if (standing === 'preparing') waiting.add(member.name);
     else if (standing !== 'ready') {
@@ -55,16 +50,16 @@ export function settleMembers(state: WorkflowView, swarm: SwarmView, worktree?: 
   }
   for (const member of swarm.members) {
     if (member.stopped) continue;
-    // Older controllers could rejoin a failed member after its worktree was removed. Leave its journal intact
-    // and stop it once, before scheduling any retry from that replay.
-    if (member.cleaned) {
-      failMember(state, swarm, member, cleanedMessage(member));
+    const task = taskById(state, member.taskId);
+    const current = memberState(swarm, member, task);
+    // A stale replay can describe an impossible turn. Repair it once, without rewriting the old events.
+    if (current.kind === 'stopped' && current.detail) {
+      failMember(state, swarm, member, current.detail);
       changed = true;
       continue;
     }
-    if (member.retryPending) continue;
-    const task = taskById(state, member.taskId);
-    if (!task || MEMBER_BUSY.has(task.status) || task.status === 'result_ready') continue;
+    if (current.kind === 'retry' || current.kind === 'busy') continue;
+    if (!task || task.status === 'result_ready') continue;
     if (task.status === 'failed' && !swarm.finish && (member.autoRevived ?? 0) < AUTO_REVIVES) revive(state, swarm, member, 'auto');
     else failMember(state, swarm, member, task.error ?? `turn is ${task.status}`);
     changed = true;
@@ -83,20 +78,16 @@ export function rejoinSwarm(state: WorkflowView, swarm: SwarmView, cleaning?: Re
   const reopened = swarm.status === 'done' && swarm.stop === 'failed' && !swarm.finish;
   if (reopened) {
     for (const member of swarm.members) {
-      if (canRevive(member) && !(member.workspace && cleaning?.has(member.workspace))) revive(state, swarm, member, 'replay');
+      if (canRevive(state, member) && !(member.workspace && cleaning?.has(member.workspace))) revive(state, swarm, member, 'replay');
     }
     for (const name of new Set(swarm.members.flatMap(member => member.queue ? [member.queue] : []))) {
       if (queueControl(state, name)?.closedAt !== undefined) emit(state, { type: 'work_queue_reopened', name });
     }
   }
-  const retryPending = swarm.members.filter(member => !member.stopped && !member.cleaned && member.taskId
+  const retryPending = swarm.members.filter(member => isStaffed(member) && member.taskId
     && taskById(state, member.taskId)?.status !== 'result_ready').map(member => member.name);
   emit(state, { type: 'swarm_rebound', swarmId: swarm.id, runId: script.runId, retryPending,
     ...(archivedCalls ? { archivedCalls } : {}), ...(reopened ? { reopened: true } : {}) });
-}
-
-function cleanedMessage(member: MemberView): string {
-  return `Member ${member.name}'s worktree was cleaned; add a replacement instead`;
 }
 
 /** Abandon only the unfinished turn. A staffing preview has no archive, and never commits the cursor it computes. */

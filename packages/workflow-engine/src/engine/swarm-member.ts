@@ -1,7 +1,21 @@
-import type { MemberView as Member, SwarmRole, SwarmView as Swarm } from './types';
+import { taskById } from './kernel-state';
+import type { MemberView as Member, SwarmRole, SwarmView as Swarm, TaskView, WorkflowTask, WorkflowView } from './types';
+
+/** Occupancy outlives retirement: an in-flight turn still holds its worker slot and worktree. */
+export const MEMBER_BUSY: ReadonlySet<WorkflowTask['status']> = new Set(['queued', 'starting', 'running', 'cancelling', 'waiting_workflow']);
+
+export function memberBusy(state: WorkflowView, member: Member): boolean {
+  const task = taskById(state, member.taskId);
+  return Boolean(task && MEMBER_BUSY.has(task.status));
+}
+
+/** Older journals could revive a cleaned member. Exclude it even before the scheduler records its failure. */
+export function isStaffed(member: Member): boolean {
+  return !member.stopped && !member.cleaned;
+}
 
 export function inRunningSwarm(swarm: Swarm, member: Member, runId: string | undefined): boolean {
-  return swarm.status === 'running' && swarm.runId === runId && !swarm.finish && !member.stopped && !member.cleaned;
+  return swarm.status === 'running' && swarm.runId === runId && !swarm.finish && isStaffed(member);
 }
 
 export function roleOf(swarm: Swarm, member: Member): SwarmRole {
@@ -18,20 +32,38 @@ export function hasWakeups(swarm: Swarm, member: Member): boolean {
   return coordinates(swarm, member) || member.turns < swarm.maxTurns;
 }
 
-/** Retrying an interrupted turn reuses its wake-up, including the last one. */
-export function canResume(swarm: Swarm, member: Member): boolean {
-  return Boolean(member.retryPending) || hasWakeups(swarm, member);
+/** A cleaned workspace or a lost retry target cannot be restored by reviving the same session. */
+export function revivalError(member: Member, task: Pick<WorkflowTask, 'status'> | undefined): string | undefined {
+  if (member.cleaned) return cleanedMessage(member);
+  if ((member.taskId || member.retryPending) && !task) return 'The interrupted turn is missing. Replace the session or add a new member.';
 }
 
-// Both bulk revival and replay may restore a failed member only while its workspace still belongs to it.
-export function canRevive(member: Member): boolean {
-  return member.stopped === 'failed' && !member.cleaned;
+export function canRevive(state: WorkflowView, member: Member): boolean {
+  return member.stopped === 'failed' && !revivalError(member, taskById(state, member.taskId));
 }
 
-/** Which kind of turn could start once the prior one has settled and there is demand. A retry reuses its original turn. */
-export function nextTurnKind(swarm: Swarm, member: Member): 'first' | 'takeover' | 'retry' | 'continue' | undefined {
-  if (swarm.finish || member.stopped || member.cleaned) return;
-  if (member.retryPending) return 'retry';
-  if (!member.taskId && !member.takeover) return 'first';
-  if (hasWakeups(swarm, member)) return member.taskId ? 'continue' : 'takeover';
+/** Derived from the journal on each read. A retry must carry the original task; it cannot spend a new wake-up. */
+export type MemberState<T = TaskView> =
+  | { kind: 'stopped'; reason: 'failed' | 'retired'; detail?: string }
+  | { kind: 'busy' | 'first' | 'continue' | 'takeover' | 'max_turns' }
+  | { kind: 'retry'; task: T };
+
+export function memberState<T extends Pick<WorkflowTask, 'status'>>(swarm: Swarm, member: Member, task: T | undefined): MemberState<T> {
+  if (member.stopped) return { kind: 'stopped', reason: member.stopped, detail: member.detail };
+  const detail = revivalError(member, task);
+  if (detail) return { kind: 'stopped', reason: 'failed', detail };
+  if (task && MEMBER_BUSY.has(task.status)) return { kind: 'busy' };
+  if (member.retryPending && task) return { kind: 'retry', task };
+  if (!member.taskId && !member.takeover) return { kind: 'first' };
+  if (!hasWakeups(swarm, member)) return { kind: 'max_turns' };
+  return { kind: member.taskId ? 'continue' : 'takeover' };
+}
+
+/** Includes work a member can finish or retry even when it cannot start another turn. */
+export function canTakeTurn(current: MemberState): boolean {
+  return current.kind !== 'stopped' && current.kind !== 'max_turns';
+}
+
+export function cleanedMessage(member: Member): string {
+  return `Member ${member.name}'s worktree was cleaned; add a replacement instead`;
 }

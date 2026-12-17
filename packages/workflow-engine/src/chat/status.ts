@@ -1,6 +1,6 @@
 import { boardTopics } from '../engine/board';
 import { BOARD_DEFAULT_TOPIC } from '../engine/limits';
-import { canResume } from '../engine/swarm-member';
+import { isStaffed, memberState } from '../engine/swarm-member';
 import { queueControl, queueNames } from '../engine/work-routing';
 import type { DurableAgent, WorkflowState, WorkflowTask, WorkflowWorkItem } from '../engine/types';
 
@@ -51,19 +51,28 @@ function currentTask(state: WorkflowState, member: DurableAgent): WorkflowTask |
   return state.tasks.find(task => task.taskId === (member.activeTurnId ?? member.lastTurnId));
 }
 
+function swarmPhase(state: WorkflowState, name: string, agent?: DurableAgent): string | undefined {
+  for (const swarm of state.swarms ?? []) {
+    const seat = swarm.members.find(member => member.name === name);
+    if (!seat) continue;
+    const task = seat.taskId ? state.tasks.find(item => item.taskId === seat.taskId) : undefined;
+    const current = memberState(swarm, seat, task);
+    if (current.kind === 'stopped') return current.reason === 'failed' ? '已失败并停止' : '已退出';
+    if (!agent) return '尚未开始首轮';
+    if (swarm.status !== 'running') return;
+    if (current.kind === 'max_turns') return '唤醒次数已用完（用 staff_swarm 提高 maxTurns）';
+    return seat.queue ? '等待队列任务或留言板点名（不占 worker 进程）' : '等待留言板点名（不占 worker 进程）';
+  }
+}
+
 function memberLines(state: WorkflowState, member: DurableAgent, detail: boolean, now: number): string[] {
   const task = currentTask(state, member);
   const receipt = state.mailbox?.receipts.find(item => item.id === member.wait?.receiptId);
   const checkpoint = state.checkpoints?.find(item => item.ref === member.checkpointRef);
-  const swarm = state.swarms?.find(item => item.members.some(found => found.name === member.key));
-  const seat = swarm?.members.find(found => found.name === member.key);
-  const phase = member.activeTurnId && task ? taskStatus(task)
-    : seat?.stopped ? (seat.stopped === 'failed' ? '已失败并停止' : '已退出')
-    : swarm?.status === 'running' && seat && !canResume(swarm, seat) ? '唤醒次数已用完（用 staff_swarm 提高 maxTurns）'
-    : swarm?.status === 'running' ? (seat!.queue ? '等待队列任务或留言板点名（不占 worker 进程）' : '等待留言板点名（不占 worker 进程）')
-    : member.wait?.kind === 'event' ? '等待消息或其它事件（不占 worker 进程）'
-    : receipt?.status === 'waiting' ? '等待消息' : receipt?.status === 'ready' ? '消息已到，待开始下一轮'
-      : task ? taskStatus(task) : '尚未开始';
+  const phase = member.activeTurnId && task ? taskStatus(task) : swarmPhase(state, member.key, member)
+    ?? (member.wait?.kind === 'event' ? '等待消息或其它事件（不占 worker 进程）'
+      : receipt?.status === 'waiting' ? '等待消息' : receipt?.status === 'ready' ? '消息已到，待开始下一轮'
+      : task ? taskStatus(task) : '尚未开始');
   const lines = [`- 成员 ${compact(member.key, 100)}：${phase}，${execution(state, member.sessionRef)}`];
   if (task) lines.push(`  任务：${compact(task.scriptKey ?? task.taskKey, 100)}，尝试 ${task.attempts.length} 次`);
   const timing = task && member.activeTurnId ? attemptTiming(task, now) : undefined;
@@ -122,7 +131,7 @@ function queueLines(state: WorkflowState, limit: number, member?: DurableAgent):
   }
   for (const swarm of state.swarms ?? []) {
     const consumers = swarm.members.filter(found => found.queue);
-    if (consumers.length) lines.push(`Swarm ${compact(swarm.key, 80)} 的队列成员：${consumers.slice(0, 8).map(found => `${compact(found.name, 50)}（${compact(found.queue!, 64)}${found.stopped ? '，已停止' : ''}）`).join('、')}`);
+    if (consumers.length) lines.push(`Swarm ${compact(swarm.key, 80)} 的队列成员：${consumers.slice(0, 8).map(found => `${compact(found.name, 50)}（${compact(found.queue!, 64)}${isStaffed(found) ? '' : '，已停止'}）`).join('、')}`);
   }
   const order = { claimed: 0, failed: 1, pending: 2, completed: 3, cancelled: 4 };
   const selected = items.filter(item => !member || state.workQueue?.claims.some(claim => claim.id === item.claimId && claim.agentId === member.agentId))
@@ -285,8 +294,11 @@ export function renderWorkflowStatus(state: WorkflowState, memberKey?: string, l
   }
   if (memberKey) {
     const member = state.agents?.find(item => item.key === memberKey);
-    if (!member && state.swarms?.some(swarm => swarm.members.some(found => found.name === memberKey))) return bounded([...lines, `成员 ${compact(memberKey, 100)} 属于 swarm，尚未开始首轮。`]);
-    if (!member) return bounded([...lines, `未找到成员：${compact(memberKey, 100)}。用 /workflow status 查看成员列表。`]);
+    if (!member) {
+      const phase = swarmPhase(state, memberKey);
+      if (!phase) return bounded([...lines, `未找到成员：${compact(memberKey, 100)}。用 /workflow status 查看成员列表。`]);
+      return bounded([...lines, `成员 ${compact(memberKey, 100)} 属于 swarm，${phase}。`]);
+    }
     lines.push(...memberLines(state, member, true, now));
     lines.push(...queueLines(state, 1, member));
   } else {

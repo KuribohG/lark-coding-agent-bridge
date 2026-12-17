@@ -5,8 +5,8 @@ import { boardTotal, BUSY as TASK_BUSY, readArtifact, taskById } from './kernel-
 import { emit } from './kernel-store';
 import { SWARM_DECLARED_MEMBERS, SWARM_MAX_LIVE_MEMBERS, SWARM_MAX_MEMBERS, SWARM_MAX_TURNS, WAKE_MAX_MINUTES } from './limits';
 import { boundedInteger, parseScriptAgentCall, scriptText } from './script-contract';
-import { memberBusy, rejoinSwarm } from './swarm-lifecycle';
-import { canResume, coordinates, hasWakeups, inRunningSwarm } from './swarm-member';
+import { rejoinSwarm } from './swarm-lifecycle';
+import { coordinates, hasWakeups, inRunningSwarm, isStaffed, memberBusy, memberState } from './swarm-member';
 import { indexQueues, openQueue, workFlow, workStatus, type WorkAuthority } from './work-queue';
 import { MEMBER_NAME, queueName } from './work-routing';
 import type { Immutable, MemberView, SwarmView, WorkerExecution, WorkerExecutionPolicy, WorkflowSwarm, WorkflowView, WorkflowWorkItem } from './types';
@@ -33,7 +33,7 @@ export function plansWork(state: WorkflowView, name: string | undefined): boolea
 }
 
 /** The member a queue's own work is planned by, while that member runs. */
-export const queueLead = (swarm: SwarmView, queue: string) => swarm.members.find(member => !member.stopped && member.leads?.includes(queue));
+export const queueLead = (swarm: SwarmView, queue: string) => swarm.members.find(member => isStaffed(member) && member.leads?.includes(queue));
 
 /** Who answers for a queue: its own lead while there is one, the swarm's lead otherwise. */
 export const answersFor = (swarm: SwarmView, queue: string | undefined) => (queue ? queueLead(swarm, queue) : undefined) ?? swarm.members.find(member => member.name === swarm.lead);
@@ -125,10 +125,10 @@ export function superior(swarm: SwarmView, member: MemberView): MemberView | und
     seen.add(name);
     const found = swarm.members.find(item => item.name === name);
     if (!found) break;
-    if (!found.stopped) return found;
+    if (isStaffed(found)) return found;
     name = found.under;
   }
-  const head = swarm.members.find(item => item.name === swarm.lead && !item.stopped);
+  const head = swarm.members.find(item => item.name === swarm.lead && isStaffed(item));
   return head && head !== member ? head : undefined;
 }
 
@@ -136,7 +136,7 @@ export function superior(swarm: SwarmView, member: MemberView): MemberView | und
 export function chainAbove(swarm: SwarmView, member: MemberView): MemberView[] {
   const above: MemberView[] = [];
   let next = member.queue ? answersFor(swarm, member.queue) : coordinates(swarm, member) ? superior(swarm, member) : undefined;
-  while (next && next !== member && !next.stopped && !above.includes(next)) { above.push(next); next = superior(swarm, next); }
+  while (next && next !== member && isStaffed(next) && !above.includes(next)) { above.push(next); next = superior(swarm, next); }
   return above;
 }
 
@@ -183,7 +183,9 @@ function availability(state: WorkflowView, name: string, later: boolean): Availa
   }
   const member = swarm.members.find(item => item.name === name)!;
   if (!inRunningSwarm(swarm, member, script.runId)) return undefined;
-  return { status: memberBusy(state, member) ? 'busy' : canResume(swarm, member) ? 'idle' : 'max_turns',
+  const { kind } = memberState(swarm, member, taskById(state, member.taskId));
+  if (kind === 'stopped') return undefined;
+  return { status: kind === 'busy' || kind === 'max_turns' ? kind : 'idle',
     hasWakeups: hasWakeups(swarm, member), hasInbox: Boolean(agent) };
 }
 
@@ -208,7 +210,7 @@ export function nameTaken(state: WorkflowView, name: string): boolean {
  * members do not block replacements; the lifetime count keeps the member records in the state bounded.
  */
 export function assertRoomFor(swarm: Pick<SwarmView, 'members'>, names: readonly string[]): void {
-  const live = swarm.members.filter(member => !member.stopped).length;
+  const live = swarm.members.filter(isStaffed).length;
   if (live + names.length > SWARM_MAX_LIVE_MEMBERS) {
     throw new Error(`A swarm runs at most ${SWARM_MAX_LIVE_MEMBERS} live members; retire members, clean their worktrees, or revive fewer before adding more`);
   }
@@ -275,6 +277,7 @@ export function setMemberTimer(state: WorkflowView, caller: string, input: Recor
     if (member.wakeAt !== undefined) emit(state, { type: 'swarm_member_timer_set', swarmId: swarm.id, member: caller });
     return { wakeAt: null };
   }
+  if (!isStaffed(member)) throw new Error(`Member ${caller} has stopped`);
   if (!hasWakeups(swarm, member)) throw new Error('You have no wake-ups left; say what remains in the result of your item, or in a note');
   const note = input.note === undefined ? undefined : scriptText(input.note, 'note', 500).trim() || undefined;
   const at = now + minutes * 60_000;
@@ -287,7 +290,7 @@ export function setMemberTimer(state: WorkflowView, caller: string, input: Recor
  * else the swarm's lead. It is also who answers for what keeps the item from being handed out.
  */
 export function plannedBy(swarm: SwarmView, item: ItemView): MemberView | undefined {
-  const author = swarm.members.find(member => member.name === item.by && !member.stopped);
+  const author = swarm.members.find(member => member.name === item.by && isStaffed(member));
   return (author && coordinates(swarm, author) ? author : undefined) ?? answersFor(swarm, item.queue ?? 'default');
 }
 
@@ -298,7 +301,7 @@ export function plannedBy(swarm: SwarmView, item: ItemView): MemberView | undefi
 export function workAuthority(state: WorkflowView, caller: string): WorkAuthority {
   const swarm = ownerOf(state, caller);
   const member = swarm?.members.find(item => item.name === caller);
-  const runs = Boolean(swarm && member && !member.stopped && swarm.status === 'running' && swarm.runId === state.script?.runId);
+  const runs = Boolean(swarm && member && isStaffed(member) && swarm.status === 'running' && swarm.runId === state.script?.runId);
   return item => runs && plansQueue(swarm!, member!, item.queue ?? 'default') ? 'plans' : item.by === caller ? 'added' : undefined;
 }
 
@@ -309,7 +312,7 @@ export function workAuthority(state: WorkflowView, caller: string): WorkAuthorit
 export function tellTarget(state: WorkflowView, caller: string, target: unknown): { member: string; standing: 'swarm' | 'queue' } {
   const swarm = ownerOf(state, caller);
   const from = swarm?.members.find(item => item.name === caller);
-  if (!swarm || !from || from.stopped || swarm.status !== 'running' || swarm.runId !== state.script?.runId || !coordinates(swarm, from)) {
+  if (!swarm || !from || !isStaffed(from) || swarm.status !== 'running' || swarm.runId !== state.script?.runId || !coordinates(swarm, from)) {
     throw new Error('tell_worker is for the lead of a running swarm and the leads of its queues; ask the member with ask({to, text}) instead');
   }
   const name = scriptText(target, 'target', 200).replace(/^@/, '');
@@ -330,14 +333,16 @@ export function finishSwarm(state: WorkflowView, caller: string, input: Record<s
 }
 
 function memberSummary(state: WorkflowView, swarm: SwarmView, member: MemberView) {
-  const status = member.stopped ?? (memberBusy(state, member) ? 'running' : swarm.status === 'running' ? 'waiting' : !hasWakeups(swarm, member) ? 'max_turns' : 'idle');
+  const current = memberState(swarm, member, taskById(state, member.taskId));
+  const status = current.kind === 'stopped' ? current.reason : current.kind === 'busy' ? 'running'
+    : swarm.status === 'running' ? 'waiting' : !hasWakeups(swarm, member) ? 'max_turns' : 'idle';
   const usual = likeMember(swarm, undefined).execution;
   const model = member.execution.modelSettings.model;
   return { name: member.name, ...(member.name === swarm.lead ? { lead: true } : {}), ...(member.leads?.length ? { leads: member.leads } : {}), ...(member.queue ? { queue: member.queue } : {}), ...(member.added ? { added: true } : {}), ...(member.sessions ? { sessions: member.sessions } : {}), ...(member.cleaned ? { cleaned: true } : {}),
     // Only the members bound unlike the rest carry their binding, which keeps a large swarm's summary short.
     ...(member.execution.agentKind !== usual.agentKind ? { harness: member.execution.agentKind } : {}),
     ...(model && (model !== usual.modelSettings.model || member.execution.agentKind !== usual.agentKind) ? { model } : {}), turns: member.turns, status,
-    ...(status === 'waiting' && !canResume(swarm, member) ? { wakeBlocked: 'max_turns' } : {}),
+    ...(status === 'waiting' && current.kind === 'max_turns' ? { wakeBlocked: 'max_turns' } : {}),
     ...(member.itemsDone ? { itemsDone: member.itemsDone } : {}), ...(member.itemsFailed ? { itemsFailed: member.itemsFailed } : {}),
     ...(member.wakeAt !== undefined ? { wakeAt: member.wakeAt } : {}), ...(member.detail ? { error: member.detail } : {}) };
 }
@@ -349,13 +354,13 @@ function memberSummary(state: WorkflowView, swarm: SwarmView, member: MemberView
  * its members sat idle with nothing to claim (`dry`).
  */
 function queueSummary(state: WorkflowView, swarm: SwarmView, now?: number): Record<string, unknown> | undefined {
-  const names = [...new Set(swarm.members.flatMap(member => member.queue && !member.stopped ? [member.queue] : []))];
+  const names = [...new Set(swarm.members.flatMap(member => member.queue && isStaffed(member) ? [member.queue] : []))];
   if (!names.length) return undefined;
   const queue = indexQueues(state);
   return Object.fromEntries(names.map(name => {
     const { items, standing } = queue(name);
     const { claimable, blocked, onHold, heldReady, stuck, gates } = standing();
-    const members = swarm.members.filter(member => member.queue === name && !member.stopped);
+    const members = swarm.members.filter(member => member.queue === name && isStaffed(member));
     const idle = members.filter(member => !memberBusy(state, member));
     const own = queueLead(swarm, name);
     const flow = now === undefined ? undefined : workFlow(state, name, now);
