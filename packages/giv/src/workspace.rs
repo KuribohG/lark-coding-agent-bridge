@@ -2984,6 +2984,9 @@ impl Workspace {
                 tv_nsec: (mtime_nanos % 1_000_000_000) as _,
             };
             let _ = longpath::utimens(&self.upper_dir, ufd, &tmp_rel, &[ts, ts]);
+            // Once upper/ is published it is authoritative after restart.
+            // Directory fsync alone does not persist the copied file bytes.
+            longpath::open_file(&self.upper_dir, ufd, &tmp_rel, libc::O_RDONLY, 0)?.sync_all()?;
             longpath::rename_rel(&self.upper_dir, ufd, &tmp_rel, rel, 0)?;
             Ok(())
         }
@@ -3042,6 +3045,7 @@ impl Workspace {
         crate::sys::set_permissions_mode(&tmp, mode)?;
         // Set mtime to match lower file timestamp.
         crate::sys::set_mtime_nanos(&tmp, mtime_nanos as i128);
+        File::open(&tmp)?.sync_all()?;
         crate::sys::atomic_replace(&tmp, dest)?;
         Ok(())
     }

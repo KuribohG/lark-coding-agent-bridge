@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 /* Exact paths, only in the explicitly preloaded disposable daemon. A missed
@@ -95,7 +96,17 @@ int fsync(int fd) {
     char proc[64], path[PATH_MAX + 1];
     snprintf(proc, sizeof(proc), "/proc/self/fd/%d", fd);
     ssize_t n = readlink(proc, path, sizeof(path) - 1);
-    if (n > 0) {
+    struct stat st;
+    int eligible = !getenv("GIV_BARRIER_REGULAR") || (fstat(fd, &st) == 0 && S_ISREG(st.st_mode));
+    const char *bytes = getenv("GIV_BARRIER_BYTES");
+    if (bytes && eligible) {
+        char data[256];
+        size_t size = strlen(bytes);
+        ssize_t got = pread(fd, data, sizeof(data), 0);
+        if (size <= sizeof(data) && got == (ssize_t)size && !memcmp(data, bytes, size)) {
+            if (barrier("fsync", AT_FDCWD, getenv("GIV_BARRIER_TARGET"))) return -1;
+        }
+    } else if (n > 0 && eligible) {
         path[n] = 0;
         if (barrier("fsync", AT_FDCWD, path)) return -1;
     }
