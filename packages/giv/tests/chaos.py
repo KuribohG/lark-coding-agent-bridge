@@ -26,6 +26,10 @@ COMMANDS = {
 }
 
 
+class FaultNotHit(AssertionError):
+    """The requested interruption did not leave any transaction to recover."""
+
+
 def state(root, exe):
     def query(*args):
         return run(root, exe, *args).stdout
@@ -165,6 +169,8 @@ def interrupt(repo, daemon, cases, fault):
             daemon.wait(timeout=10)
             errors = [reply.result()[1] for reply in replies]
             outcomes = [client.returncode for client in clients]
+    if fault == "cut" and not any(path.exists() for path in pending):
+        raise FaultNotHit(f"cut fault missed: no pending transaction; exit={outcomes}")
     if fault == "install":
         assert (
             outcomes[0] and (repo.state / cases[0][0].name / "pending.json").exists()

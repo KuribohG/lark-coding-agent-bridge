@@ -44,6 +44,14 @@ fn stale() -> Errno {
     Errno::from_i32(libc::ESTALE)
 }
 
+fn missing_upper(error: io::Error) -> Errno {
+    if error.kind() == io::ErrorKind::NotFound {
+        Errno::EIO
+    } else {
+        Errno::from(error)
+    }
+}
+
 const MAX_SLOT: u64 = (1u64 << (64 - HASH_BITS)) - 1;
 
 #[derive(Default)]
@@ -72,7 +80,14 @@ impl Table {
     }
 }
 
-type OpenMap = HashMap<u64, (Arc<File>, bool, u64)>;
+struct OpenFile {
+    file: Arc<File>,
+    writable: bool,
+    used: u64,
+    identity: (u64, u64),
+}
+
+type OpenMap = HashMap<u64, OpenFile>;
 
 #[derive(Default)]
 struct OpenCache {
@@ -84,20 +99,20 @@ struct OpenCache {
 
 impl OpenCache {
     fn hit(&mut self, id: u64, write: bool) -> Option<Arc<File>> {
-        let (file, writable, used) = self.files.get_mut(&id)?;
-        if write && !*writable {
+        let entry = self.files.get_mut(&id)?;
+        if write && !entry.writable {
             return None;
         }
-        self.by_age.remove(used);
+        self.by_age.remove(&entry.used);
         self.tick += 1;
-        *used = self.tick;
-        self.by_age.insert(*used, id);
-        Some(file.clone())
+        entry.used = self.tick;
+        self.by_age.insert(entry.used, id);
+        Some(entry.file.clone())
     }
 
-    fn remove(&mut self, id: u64) -> Option<(Arc<File>, bool, u64)> {
+    fn remove(&mut self, id: u64) -> Option<OpenFile> {
         let entry = self.files.remove(&id)?;
-        self.by_age.remove(&entry.2);
+        self.by_age.remove(&entry.used);
         Some(entry)
     }
 }
@@ -189,7 +204,7 @@ impl Files {
             }
             Err(e) => return Err(e),
         };
-        Ok(self.put(id, file, writable, late_times, dirty_mtime))
+        self.put(id, file, writable, late_times, dirty_mtime)
     }
 
     fn get_rel(
@@ -244,7 +259,7 @@ impl Files {
             }
             Err(e) => return Err(e),
         };
-        Ok(self.put(id, file, writable, late_times, dirty_mtime))
+        self.put(id, file, writable, late_times, dirty_mtime)
     }
 
     fn put(
@@ -254,14 +269,24 @@ impl Files {
         writable: bool,
         late_times: bool,
         dirty_mtime: &Mutex<HashSet<u64>>,
-    ) -> Arc<File> {
+    ) -> io::Result<Arc<File>> {
+        let meta = file.metadata()?;
+        let identity = (meta.dev(), meta.ino());
         let file = Arc::new(file);
         let (replaced, evicted) = {
             let mut open = self.open.lock().unwrap();
             let replaced = open.remove(id);
             open.tick += 1;
             let tick = open.tick;
-            open.files.insert(id, (file.clone(), writable, tick));
+            open.files.insert(
+                id,
+                OpenFile {
+                    file: file.clone(),
+                    writable,
+                    used: tick,
+                    identity,
+                },
+            );
             open.by_age.insert(tick, id);
             let evicted = if open.files.len() > OPEN_FILES {
                 let oldest = *open.by_age.first_key_value().unwrap().1;
@@ -272,14 +297,18 @@ impl Files {
             (replaced, evicted)
         };
         if late_times {
-            if let Some((ev_id, (ev_file, _, _))) = evicted {
+            if let Some((ev_id, ev)) = evicted {
                 if dirty_mtime.lock().unwrap().remove(&ev_id) {
-                    let _ = ev_file.sync_all();
+                    let _ = ev.file.sync_all();
                 }
             }
         }
         drop(replaced);
-        file
+        Ok(file)
+    }
+
+    fn identity(&self, id: u64) -> Option<(u64, u64)> {
+        self.open.lock().unwrap().files.get(&id).map(|entry| entry.identity)
     }
 
     pub fn close(&self, id: u64) {
@@ -287,7 +316,7 @@ impl Files {
     }
 
     pub fn sync_if_open(&self, id: u64) {
-        let file = self.open.lock().unwrap().files.get(&id).map(|(f, _, _)| f.clone());
+        let file = self.open.lock().unwrap().files.get(&id).map(|entry| entry.file.clone());
         if let Some(f) = file {
             let _ = f.sync_all();
         }
@@ -700,6 +729,7 @@ impl Shared {
         let ctx = self.read_ctx();
         ws.materialize_rel(&ctx, low, path, true, ws.modified(path))?;
         ws.view.write().unwrap().add_upper(path, false);
+        ws.track_upper(path)?;
         Ok(())
     }
 
@@ -918,7 +948,53 @@ impl Shared {
         Ok(Data::Blob(ctx.blob(low.store_id, &low.oid)?))
     }
 
-    fn file(&self, ws: &Workspace, id: u64, write: bool) -> Res<Data> {
+    fn verify_node(&self, ws: &Workspace, id: u64, expected: Option<(u64, u64)>) -> Res<()> {
+        let Some((path, orphan)) = ws.nodes.lock().unwrap().at(id) else {
+            return Ok(());
+        };
+        let check = |actual: (u64, u64)| {
+            if expected.is_some_and(|expected| expected != actual) {
+                Err(Errno::EIO)
+            } else {
+                Ok(())
+            }
+        };
+        match orphan {
+            Some(Orphan::File(kept)) => {
+                let st = longpath::lstat(&kept, None, b"").map_err(missing_upper)?;
+                check((st.st_dev as u64, st.st_ino as u64))
+            }
+            Some(Orphan::Blob(_) | Orphan::Gone) => Ok(()),
+            None => {
+                if !ws.view.read().unwrap().has_upper(&path) {
+                    return Ok(());
+                }
+                let st = if longpath::needs_dirfd(&ws.upper_dir, &path) {
+                    ws.check_upper_dir(&ws.view.read().unwrap(), b"")?;
+                    longpath::lstat(&ws.upper_dir, ws.upper_fd().raw(), &path).map_err(missing_upper)?
+                } else {
+                    longpath::lstat(&ws.upper_dir, None, &path).map_err(missing_upper)?
+                };
+                check((st.st_dev as u64, st.st_ino as u64))
+            }
+        }
+    }
+
+    fn verify_cached_path(&self, ws: &Workspace, id: u64, file: &File) -> Res<()> {
+        let expected = self
+            .files
+            .identity(id)
+            .or_else(|| file.metadata().ok().map(|meta| (meta.dev(), meta.ino())));
+        // Normal rename/unlink changes the node after moving the backing file.
+        // Only validate while no such mutation owns the copy lock.
+        if let Ok(_stable) = ws.copy.try_lock() {
+            self.verify_node(ws, id, expected)?;
+        }
+        Ok(())
+    }
+
+    fn file(&self, ws: &Workspace, id: u64, access: FileAccess) -> Res<Data> {
+        let write = access == FileAccess::Write;
         if write && ws.write_blocked() {
             return Err(Errno::EROFS);
         }
@@ -960,12 +1036,30 @@ impl Shared {
                 },
             };
             match opened {
-                Ok(f) => return Ok(Data::File(f)),
+                Ok(f) => {
+                    if access.verify() {
+                        self.verify_cached_path(ws, id, &f)?;
+                    }
+                    return Ok(Data::File(f));
+                }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e.into()),
             }
         }
-        Err(Errno::ENOENT)
+        Err(Errno::EIO)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileAccess {
+    Read,
+    Write,
+    Sync,
+}
+
+impl FileAccess {
+    fn verify(self) -> bool {
+        self != Self::Read
     }
 }
 
@@ -1255,11 +1349,14 @@ impl Mount {
         ws.ensure_dirs(split(&path).0)?;
         let opened = build(&ws, &path)?;
         ws.view.write().unwrap().add_upper(&path, dir);
+        if !dir {
+            ws.track_upper(&path)?;
+        }
         let attr = shared.entered(&ws, &path)?;
         if let Some(f) = opened {
             shared
                 .files
-                .put(attr.ino.0, f, true, shared.late_times, &shared.dirty_mtime);
+                .put(attr.ino.0, f, true, shared.late_times, &shared.dirty_mtime)?;
         }
         ws.record_created_path(&path);
         ws.mark_dirty();
@@ -1308,41 +1405,20 @@ impl Mount {
                 Ok(())
             }
             Found::Upper { under, .. } => {
+                ws.ensure_dirs(split(&path).0)?;
                 let white = ws.prepare_whiteouts(under.is_some().then_some(path.as_slice()), None)?;
                 let upper = ws.upper_fd();
-                let ufd = upper.raw();
-                let disk_multi_link = !dir
-                    && longpath::lstat(&ws.upper_dir, ufd, &path)
-                        .is_ok_and(|st| st.st_nlink > 1);
-                let has_remaining_alias = !dir && ws.nodes.lock().unwrap().unlink_alias(&path);
-                if has_remaining_alias || disk_multi_link {
-                    longpath::unlink(&ws.upper_dir, ufd, &path)?;
-                    let mut view = ws.view.write().unwrap();
-                    view.remove_upper(&path);
-                    white.commit(&mut view);
-                    ws.record_removed_path(&path);
-                    ws.mark_dirty();
-                    return Ok(());
-                }
-                let kept = match ws.nodes.lock().unwrap().peek(&path) {
-                    Some(id) if !dir => Some((id, Arc::new(ws.orphan_path(id)))),
-                    _ => None,
-                };
-                match &kept {
-                    Some((id, _)) => {
-                        let orph_rel = ws.orphan_rel(*id);
-                        longpath::rename_rel(&ws.upper_dir, ufd, &path, &orph_rel, 0)?;
-                    }
-                    None if dir => ws.remove_dir(&path)?,
-                    None => longpath::unlink(&ws.upper_dir, ufd, &path)?,
-                }
                 let mut view = ws.view.write().unwrap();
-                view.remove_upper(&path);
+                if dir {
+                    ws.remove_dir(&path)?;
+                    view.remove_upper(&path);
+                    ws.nodes.lock().unwrap().orphan(&path, Orphan::Gone);
+                } else {
+                    // Do not hold upper_fd across a possible directory rebuild.
+                    drop(upper);
+                    ws.unlink_upper_file(&mut view, &path)?;
+                }
                 white.commit(&mut view);
-                ws.nodes
-                    .lock()
-                    .unwrap()
-                    .orphan(&path, kept.map_or(Orphan::Gone, |(_, p)| Orphan::File(p)));
                 ws.record_removed_path(&path);
                 ws.mark_dirty();
                 Ok(())
@@ -1387,7 +1463,7 @@ impl Mount {
                 src_dir
             }
         };
-        let (_rg, _wg) = if moves_dir {
+        let (_rg, _wg) = if moves_dir || is_exchange {
             (None, Some(ws.gate.write().unwrap()))
         } else {
             (Some(ws.gate.read().unwrap()), None)
@@ -1413,8 +1489,6 @@ impl Mount {
             return Err(Errno::EROFS);
         }
         ws.check_upper_dir(&ws.view.read().unwrap(), b"")?;
-        let upper = ws.upper_fd();
-        let ufd = upper.raw();
         let covered = |f: &Found| matches!(f, Found::Lower(_) | Found::Upper { under: Some(_), .. });
 
         // Copy up at the source before recording a deletion. A failed copy
@@ -1427,6 +1501,7 @@ impl Mount {
                     ws.ensure_dirs(split(side_path).0)?;
                     ws.materialize_rel(&ctx, low, side_path, true, ws.modified(side_path))?;
                     ws.view.write().unwrap().add_upper(side_path, false);
+                    ws.track_upper(side_path)?;
                 }
                 Found::Lower(_)
                 | Found::Upper {
@@ -1476,9 +1551,11 @@ impl Mount {
                             ws.ensure_dirs(split(&p).0)?;
                             ws.materialize_rel(&ctx, &low, &p, true, ws.modified(&p))?;
                             ws.view.write().unwrap().add_upper(&p, false);
+                            ws.track_upper(&p)?;
                         }
                     }
                 }
+                Found::Upper { dir: true, under: None } => ws.ensure_dirs(side_path)?,
                 _ => {}
             }
             Ok(())
@@ -1499,24 +1576,9 @@ impl Mount {
                 covered(&source).then_some(from.as_slice()),
                 covered(&target).then_some(to.as_slice()),
             )?;
-
-            if let Err(e) = longpath::rename_rel(&ws.upper_dir, ufd, &from, &to, libc::RENAME_EXCHANGE) {
-                if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::EOPNOTSUPP)) {
-                    let tmp = format!(".giv-tmp-exch-{}-{}", std::process::id(), now()).into_bytes();
-                    longpath::rename_rel(&ws.upper_dir, ufd, &from, &tmp, 0)?;
-                    if let Err(e2) = longpath::rename_rel(&ws.upper_dir, ufd, &to, &from, 0) {
-                        let _ = longpath::rename_rel(&ws.upper_dir, ufd, &tmp, &from, 0);
-                        return Err(e2.into());
-                    }
-                    if let Err(e3) = longpath::rename_rel(&ws.upper_dir, ufd, &tmp, &to, 0) {
-                        let _ = longpath::rename_rel(&ws.upper_dir, ufd, &from, &to, 0);
-                        let _ = longpath::rename_rel(&ws.upper_dir, ufd, &tmp, &from, 0);
-                        return Err(e3.into());
-                    }
-                } else {
-                    return Err(e.into());
-                }
-            }
+            // The exclusive gate also covers the journaled fallback on backing
+            // filesystems without atomic exchange support.
+            ws.rename_upper_recorded(&from, &to, libc::RENAME_EXCHANGE)?;
             let mut view = ws.view.write().unwrap();
             view.exchange_upper(&from, source.is_dir(), &to, target.is_dir());
             whites.commit(&mut view);
@@ -1554,7 +1616,7 @@ impl Mount {
                 covered(&source).then_some(from.as_slice()),
                 target.as_ref().is_some_and(covered).then_some(to.as_slice()),
             )?;
-            longpath::rename_rel(&ws.upper_dir, ufd, &from, &to, 0)?;
+            ws.rename_upper_recorded(&from, &to, 0)?;
             let mut view = ws.view.write().unwrap();
             view.remove_upper(&to);
             view.rename_tree(&from, &to);
@@ -1575,6 +1637,8 @@ impl Mount {
                 let nodes = ws.nodes.lock().unwrap();
                 matches!((nodes.peek(&from), nodes.peek(&to)), (Some(a), Some(b)) if a == b)
             };
+            let upper = ws.upper_fd();
+            let ufd = upper.raw();
             let same_disk = same_node
                 || match (
                     longpath::lstat(&ws.upper_dir, ufd, &from),
@@ -1589,6 +1653,8 @@ impl Mount {
         }
         ws.ensure_dirs(split(&to).0)?;
         materialize_side(&from, &source)?;
+        let upper = ws.upper_fd();
+        let ufd = upper.raw();
         let white = ws.prepare_whiteouts(covered(&source).then_some(from.as_slice()), None)?;
         let mut target_had_alias = false;
         let mut replaced_orph_rel: Option<Vec<u8>> = None;
@@ -1617,10 +1683,11 @@ impl Mount {
             Some(Found::Lower(low)) => Some(Orphan::Blob(*low)),
             _ => None,
         };
-        let move_res = longpath::rename_rel(&ws.upper_dir, ufd, &from, &to, 0);
+        drop(upper);
+        let move_res = ws.rename_upper_recorded(&from, &to, 0);
         if let Err(e) = move_res {
             if let Some(ref orph_rel) = replaced_orph_rel {
-                let _ = longpath::unlink(&ws.upper_dir, ufd, orph_rel);
+                let _ = longpath::unlink(&ws.upper_dir, ws.upper_fd().raw(), orph_rel);
             }
             return Err(e.into());
         }
@@ -1668,6 +1735,7 @@ impl Mount {
                 let ctx = shared.read_ctx();
                 ws.materialize_rel(&ctx, &low, &src_path, true, ws.modified(&src_path))?;
                 ws.view.write().unwrap().add_upper(&src_path, false);
+                ws.track_upper(&src_path)?;
             }
             Found::Upper { .. } => {}
         }
@@ -1676,6 +1744,7 @@ impl Mount {
         let ufd = upper.raw();
         longpath::hard_link(&ws.upper_dir, ufd, &src_path, &dst_path)?;
         ws.view.write().unwrap().add_upper(&dst_path, false);
+        ws.track_upper(&dst_path)?;
         let gen = ws
             .nodes
             .lock()
@@ -2090,7 +2159,7 @@ impl Filesystem for Mount {
                 ws.record_read_file(&path);
             }
         }
-        match self.0.file(&ws, id.0, false) {
+        match self.0.file(&ws, id.0, FileAccess::Read) {
             Ok(Data::Range(oid)) => match self.0.store.blob_range(&oid, offset, size as usize) {
                 Ok(data) => reply.data(&data),
                 Err(e) => reply.error(e.into()),
@@ -2140,7 +2209,7 @@ impl Filesystem for Mount {
             }
             reply.error(err);
         };
-        match self.0.file(&ws, id.0, true) {
+        match self.0.file(&ws, id.0, FileAccess::Write) {
             Ok(Data::File(file)) => {
                 let resolved = Instant::now();
                 let result = file.write_all_at(data, offset);
@@ -2163,9 +2232,15 @@ impl Filesystem for Mount {
         }
     }
 
-    fn flush(&self, _req: &Request, _id: INodeNo, _fh: FileHandle, _owner: LockOwner, reply: ReplyEmpty) {
+    fn flush(&self, _req: &Request, id: INodeNo, _fh: FileHandle, _owner: LockOwner, reply: ReplyEmpty) {
         if self.0.writeback && !self.0.daemon_readonly {
-            reply.ok();
+            let ws = enter!(self.0, id.0, reply);
+            let _gate = ws.gate.read().unwrap();
+            // Wait for a cooperating rename or unlink before checking the
+            // path whose inode the kernel is closing.
+            let _stable = ws.copy.lock().unwrap();
+            let expected = self.0.files.identity(id.0);
+            answer!(self.0.verify_node(&ws, id.0, expected), reply, |()| reply.ok())
         } else {
             reply.error(Errno::ENOSYS);
         }
@@ -2189,7 +2264,7 @@ impl Filesystem for Mount {
         let ws = enter!(self.0, id.0, reply);
         let _gate = ws.gate.read().unwrap();
         let entered = Instant::now();
-        match self.0.file(&ws, id.0, false) {
+        match self.0.file(&ws, id.0, FileAccess::Sync) {
             Ok(Data::File(file)) => {
                 let resolved = Instant::now();
                 let r = if data_only { file.sync_data() } else { file.sync_all() };
@@ -2239,8 +2314,27 @@ impl Filesystem for Mount {
         answer!(r, reply, |()| reply.ok())
     }
 
-    fn fsyncdir(&self, _req: &Request, _id: INodeNo, _fh: FileHandle, _data_only: bool, reply: ReplyEmpty) {
-        reply.ok();
+    fn fsyncdir(&self, _req: &Request, id: INodeNo, _fh: FileHandle, _data_only: bool, reply: ReplyEmpty) {
+        if id.0 == 1 {
+            return answer!(
+                crate::transaction::sync_dir(&self.0.state).map_err(Errno::from),
+                reply,
+                |()| reply.ok()
+            );
+        }
+        let ws = enter!(self.0, id.0, reply);
+        let _gate = ws.gate.read().unwrap();
+        let result = (|| -> Res<()> {
+            let path = self.0.path(&ws, id.0)?;
+            let view = ws.view.read().unwrap();
+            if !ws.readonly && view.has_dir(&path) {
+                ws.check_upper_dir(&view, &path)?;
+                let (real, _parent) = ws.upper_path(&path)?;
+                crate::transaction::sync_dir(&real)?;
+            }
+            Ok(())
+        })();
+        answer!(result, reply, |()| reply.ok())
     }
 
     fn statfs(&self, _req: &Request, _id: INodeNo, reply: ReplyStatfs) {

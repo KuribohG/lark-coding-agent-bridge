@@ -673,9 +673,9 @@ pub fn detect_renames(
     let mut deletes: Vec<&TreeDiffEntry> = Vec::new();
     let mut adds: Vec<&TreeDiffEntry> = Vec::new();
     for e in entries {
-        if e.status == "D" && is_regular_mode(e.old_mode) && e.old_oid.is_some() {
+        if e.status == "D" && e.old_mode.is_some() && e.old_oid.is_some() {
             deletes.push(e);
-        } else if e.status == "A" && is_regular_mode(e.new_mode) && e.new_oid.is_some() {
+        } else if e.status == "A" && e.new_mode.is_some() && e.new_oid.is_some() {
             adds.push(e);
         }
     }
@@ -688,13 +688,16 @@ pub fn detect_renames(
     let mut out = Vec::new();
 
     // Pass 1: O(N) exact OID matches (zero blob reads), preferring matching basename first.
-    let mut del_by_oid: HashMap<Oid, Vec<usize>> = HashMap::new();
+    let mut del_by_oid: HashMap<(Oid, u32), Vec<usize>> = HashMap::new();
     for (i, d) in deletes.iter().enumerate() {
-        del_by_oid.entry(d.old_oid.unwrap()).or_default().push(i);
+        del_by_oid
+            .entry((d.old_oid.unwrap(), d.old_mode.unwrap() & 0o170000))
+            .or_default()
+            .push(i);
     }
     for (j, a) in adds.iter().enumerate() {
         let a_oid = a.new_oid.unwrap();
-        let Some(cands) = del_by_oid.get(&a_oid) else {
+        let Some(cands) = del_by_oid.get(&(a_oid, a.new_mode.unwrap() & 0o170000)) else {
             continue;
         };
         let a_base = path_basename(&a.path);
@@ -725,8 +728,16 @@ pub fn detect_renames(
     // Pass 2: bounded content similarity matching for modified renames.
     const SIM_LIMIT: usize = 256;
     const MAX_SIM_BLOB: usize = 1 << 20;
-    let rem_dels: Vec<usize> = (0..deletes.len()).filter(|&i| !used_del[i]).take(SIM_LIMIT).collect();
-    let rem_adds: Vec<usize> = (0..adds.len()).filter(|&j| !used_add[j]).take(SIM_LIMIT).collect();
+    // Git only scores regular-file content. Links and gitlinks can be exact
+    // renames, but similar target bytes do not imply a rename.
+    let rem_dels: Vec<usize> = (0..deletes.len())
+        .filter(|&i| !used_del[i] && is_regular_mode(deletes[i].old_mode))
+        .take(SIM_LIMIT)
+        .collect();
+    let rem_adds: Vec<usize> = (0..adds.len())
+        .filter(|&j| !used_add[j] && is_regular_mode(adds[j].new_mode))
+        .take(SIM_LIMIT)
+        .collect();
     if rem_dels.is_empty() || rem_adds.is_empty() {
         return Ok(out);
     }

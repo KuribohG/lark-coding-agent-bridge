@@ -18,6 +18,17 @@ fn unsupported(arg: &str) -> i32 {
 
 // Git only interprets a tree path relative to the caller if it starts with ./ or ../.
 pub(super) fn object_spec(prefix: &str, spec: &str) -> String {
+    if let Some(tail) = spec.strip_prefix(':') {
+        let (stage, path) = match tail.split_once(':') {
+            Some((s @ ("0" | "1" | "2" | "3"), p)) => (format!("{s}:"), p),
+            _ => (String::new(), tail),
+        };
+        return if path.starts_with("./") || path.starts_with("../") {
+            format!(":{stage}{}", qualify(prefix, path))
+        } else {
+            spec.to_owned()
+        };
+    }
     match spec.split_once(':') {
         Some((rev, path)) if path.starts_with("./") || path.starts_with("../") => {
             format!("{rev}:{}", qualify(prefix, path))
@@ -182,6 +193,56 @@ fn collapse_untracked_dirs(
     out.into_iter().collect()
 }
 
+fn staged_renames(
+    marker: &WorkspaceMarker,
+    rows: &[(char, char, String)],
+) -> std::collections::BTreeMap<String, String> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let deleted: BTreeSet<&str> = rows
+        .iter()
+        .filter(|(x, _, _)| *x == 'D')
+        .map(|(_, _, path)| path.as_str())
+        .collect();
+    let added: BTreeSet<&str> = rows
+        .iter()
+        .filter(|(x, _, _)| *x == 'A')
+        .map(|(_, _, path)| path.as_str())
+        .collect();
+    let mut renames = BTreeMap::new();
+    if deleted.is_empty() || added.is_empty() {
+        return renames;
+    }
+    let Ok(response) = call(
+        marker,
+        json!({
+            "op": "diff",
+            "workspace": marker.workspace,
+            "mode": "name_status",
+            "staged": true,
+            "renames": true,
+        }),
+    ) else {
+        return renames;
+    };
+    for entry in response["entries"].as_array().into_iter().flatten() {
+        let status = entry["status"].as_str().unwrap_or("");
+        if !status.starts_with('R') {
+            continue;
+        }
+        let Some(old) = entry["old_path"].as_str() else {
+            continue;
+        };
+        let Some(new) = entry["path"].as_str() else {
+            continue;
+        };
+        if deleted.contains(old) && added.contains(new) {
+            renames.insert(new.to_string(), old.to_string());
+        }
+    }
+    renames
+}
+
 pub(super) fn handle_status(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i32 {
     let mut porcelain = false;
     let mut show_branch = false;
@@ -307,11 +368,13 @@ pub(super) fn handle_status(marker: &WorkspaceMarker, rel_prefix: &str, args: &[
             .map(|(_, _, p)| p.as_str())
             .collect();
         let mut collapsed = collapse_untracked_dirs(&untracked_paths, &non_empty_dirs);
-        collapsed.retain(|p| !p.strip_suffix('/').is_some_and(|d| missing_files.contains(d)));
+        collapsed.retain(|p| !p.match_indices('/').any(|(end, _)| missing_files.contains(&p[..end])));
         collapsed
     } else {
         untracked_paths
     };
+    let renames = staged_renames(marker, &tracked_rows);
+    let renamed_old: std::collections::HashSet<&str> = renames.values().map(String::as_str).collect();
 
     if porcelain {
         let mut out = io::stdout().lock();
@@ -327,6 +390,19 @@ pub(super) fn handle_status(marker: &WorkspaceMarker, rel_prefix: &str, args: &[
             }
         }
         for (x, y, p) in &tracked_rows {
+            if *x == 'D' && renamed_old.contains(p.as_str()) {
+                continue;
+            }
+            if *x == 'A' {
+                if let Some(old) = renames.get(p) {
+                    if nul {
+                        let _ = write!(out, "R{y} {p}\0{old}\0");
+                    } else {
+                        let _ = writeln!(out, "R{y} {old} -> {p}");
+                    }
+                    continue;
+                }
+            }
             if nul {
                 let _ = write!(out, "{x}{y} {p}\0");
             } else {
@@ -366,8 +442,8 @@ pub(super) fn handle_status(marker: &WorkspaceMarker, rel_prefix: &str, args: &[
         println!("nothing to commit, working tree clean");
     } else {
         let mut conflicted = Vec::new();
-        let mut staged = Vec::new();
-        let mut unstaged = Vec::new();
+        let mut staged: Vec<(&str, String)> = Vec::new();
+        let mut unstaged: Vec<(&str, String)> = Vec::new();
         for (x, y, p) in &tracked_rows {
             if matches!((x, y), ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D')) {
                 let lbl = match (x, y) {
@@ -381,14 +457,20 @@ pub(super) fn handle_status(marker: &WorkspaceMarker, rel_prefix: &str, args: &[
                 };
                 conflicted.push((lbl, p.as_str()));
             } else {
-                if matches!(x, 'M' | 'A' | 'D' | 'T') {
+                if *x == 'A' {
+                    if let Some(old) = renames.get(p) {
+                        staged.push(("renamed:", format!("{old} -> {p}")));
+                    } else {
+                        staged.push(("new file:", p.clone()));
+                    }
+                } else if matches!(x, 'M' | 'D' | 'T') && !(*x == 'D' && renamed_old.contains(p.as_str())) {
                     let lbl = match x {
                         'A' => "new file:",
                         'D' => "deleted:",
                         'T' => "typechange:",
                         _ => "modified:",
                     };
-                    staged.push((lbl, p.as_str()));
+                    staged.push((lbl, p.clone()));
                 }
                 if matches!(y, 'M' | 'D' | 'T') {
                     let lbl = match y {
@@ -396,7 +478,7 @@ pub(super) fn handle_status(marker: &WorkspaceMarker, rel_prefix: &str, args: &[
                         'T' => "typechange:",
                         _ => "modified:",
                     };
-                    unstaged.push((lbl, p.as_str()));
+                    unstaged.push((lbl, p.clone()));
                 }
             }
         }
@@ -1303,15 +1385,12 @@ pub(super) fn handle_show(marker: &WorkspaceMarker, rel_prefix: &str, args: &[St
     }
 
     if let Some((rev, path)) = spec.split_once(':') {
-        let resp = match call(
-            marker,
-            json!({
-                "op": "show_path",
-                "workspace": marker.workspace,
-                "rev": if rev.is_empty() { "HEAD" } else { rev },
-                "path": path,
-            }),
-        ) {
+        let request = if rev.is_empty() {
+            json!({ "op": "cat_file", "workspace": marker.workspace, "spec": spec, "data": true })
+        } else {
+            json!({ "op": "show_path", "workspace": marker.workspace, "rev": rev, "path": path })
+        };
+        let resp = match call(marker, request) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("fatal: {e}");

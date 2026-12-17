@@ -180,6 +180,14 @@ Before publishing a reset or commit, givd checks access to the directories where
 
 With a workspace selected, `stash apply`, `pop` and `drop` resolve the default entry, numeric positions and `stash@{N}` against that workspace's list. An empty list or an out-of-range position fails. An explicit GIV stash ID (`stash_...`) still selects that record across workspaces.
 
+A path-limited `git stash push -- PATHS` saves the complete index. Its saved worktree includes the selected working files and the staged versions outside the selection; later unstaged edits outside the selection remain local. Selected paths are rolled back, including necessary changes to conflicting parent entries in the index. Unselected child data is preserved. `apply/pop --index` checks the saved index before changing files and retains the stash on an index conflict. An already-matching index is recognized by its entire tree, not by individual matching paths. When a saved tracked parent blocks untracked descendants, apply/pop reports failure and keeps the stash, including those descendants. Path-limited `--keep-index` can report an unmatched saved-index path after saving the stash and cleaning the selected files, as Git does. Older stash records remain readable, but upgrading cannot recover content an older writer omitted from a path-limited stash.
+
+Unresolved index stages count as changes in `git diff --cached`, including `--quiet`, path filters and the `U` diff filter. Unstaged queries retain the unmerged indication even when the working file matches stage 2. Use `git ls-files -u` to inspect the stages. Resolving a conflict removes the `U` entry from cached queries. Conflict patch output uses an unmerged marker and per-path unified diffs; Git's combined `diff --cc` patch format is not implemented.
+
+Stash application merges against the current index and preserves unrelated unstaged edits. It refuses before publication when checkout would overwrite local changes. Index restoration is conservative: if a saved delta's current index entry differs from its original base, `--index` refuses and retains the entire state. This includes some disjoint edits in the same file that native Git can apply using patch context; GIV does not relocate those patches. A plain `stash apply` can be used to merge the working version while keeping the stash for explicit staging.
+
+Some protective refusals intentionally differ from native Git: worktree-only restore of an intent-to-add entry preserves its local bytes, and clean preserves a recreated file whose deletion is staged. Unmatched add paths and intent-to-add stash can return status 1 where Git 2.56.1 returns 128. Treat both as failure and inspect the retained state; diagnostic wording is not a compatibility guarantee.
+
 For a whole-workspace `git stash push --keep-index` with every file staged for deletion, the shim follows Git 2.56. It leaves HEAD's files in the worktree and index. The stash still records the deletions for `git stash pop --index`.
 
 If a staged addition is a file but the saved worktree contains a directory at the same path, use `git stash pop --index` to restore both versions. A plain pop stops before applying edits and keeps the stash. You can also use `git stash apply` to restore only the working copy and retain the stash.
@@ -222,9 +230,19 @@ FUSE can read a requested window directly from raw records and these aligned del
 
 Keep `--state` private to givd. If a live workspace loses its `upper/` directory, run `giv status` inside that workspace. The running daemon can recreate the directory tree when its in-memory index shows that no files were lost. Creating a file or copying a tracked file up for editing also triggers this check. This preserves the workspace identity, base and deletion records. Recreated directories use default permissions.
 
-If givd reports lost upper files, stop writing and recover the affected workspace from a matched backup. Cached reads can still return old bytes. Moving or replacing `upper/` does not count as a deletion. On Linux, givd checks the original open directory directly, including on filesystems where the link count cannot identify a removed directory. After a restart the live index is gone, so a missing persistent `upper/` still stops startup.
+If givd reports lost upper files, stop writing and recover the affected workspace from a matched backup. Cached reads can still return old bytes. Moving or replacing `upper/` does not count as a deletion. On Linux, givd checks the original open directory directly, including on filesystems where the link count cannot identify a removed directory. A missing persistent `upper/` still stops startup. Upgraded writable workspaces also keep an append-only `upper-inventory.jsonl`: if a recorded file or symlink disappears, including through a lost child directory, restart stops instead of exposing the old lower contents as clean. Restore the missing data from a matched backup before restarting. The inventory detects missing names; it is not a content backup or checksum. Normal file writes still require the usual `fsync` contract for power-loss durability.
 
 Writable workspace clones are built in scratch storage and published after copying the selected files and metadata. An unreadable or missing source file aborts the clone. The daemon applies directory permissions after copying their contents, so a read-only directory can contain edits. An interrupted copy in scratch storage is discarded on restart.
+
+A namespace mutation records permission to remove or move only its selected names. Recovery checks every other recorded name, accepts the old or new layout of an interrupted atomic rename, then checkpoints the observed namespace. A failed inventory or rename-directory sync blocks further writes in that workspace until restart. A complete malformed inventory record or a missing inventory in an upgraded workspace stops startup; an incomplete final record is repaired under the state lock. An older workspace without the inventory flag is imported once from its existing upper tree, which cannot retrospectively detect files lost before the upgrade.
+
+Copy-up syncs file data and mode before publishing an upper inode, including the dirfd path for names exceeding PATH_MAX. This prevents a durable directory entry from shadowing committed data with an empty file after a power cut.
+
+Workspace creation and clone prepare metadata, file data and directories under the owned scratch root, establish branch references, then publish a complete directory. A failed sync after publication retains a fenced table entry so neither its name nor branch can be reused before recovery. Unacknowledged creation can leave an unused branch or a complete workspace, but never a partial published workspace.
+
+Clean uses one selection and preflight plan under the workspace gate. Dry-run and execution select the same names. An I/O failure after some deletions leaves those deletions visible; it does not replay the original selection on restart, because new files at those names belong to the user. Open file descriptors retain ordinary unlink behavior, including read, write and fsync after successful clean. On backing filesystems without atomic exchange, GIV holds an exclusive workspace gate and journals the two inode identities before moving either name. The kept inode lives beside upper/, outside disposable temporary-file cleanup. Startup completes this journal before scanning files; missing data or a mismatched inode stops recovery. Every intermediate rename syncs both parents, and failed journal or directory syncs fence writes.
+
+The inventory syncs the parent directories and its log when a file first enters upper, and records deletion and rename intents. Repeated writes to an already recorded file do not add inventory syncs. Checkpoint cost scales with the number of upper files; compaction occurs after more than `2 * files + 1024` records. Many tiny creates/deletes on high-latency backing storage can therefore be slower. Measure the intended storage and workload before making throughput claims.
 
 ### Garbage collection and snapshot retention
 
@@ -277,8 +295,10 @@ It uses a local `.giv-src` symlink, which affects source spellings in diagnostic
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"
 export CARGO_TARGET_DIR="/tmp/giv-build-$(id -u)"
-cargo test --release --offline --locked
-cargo build --release --offline --locked
+cargo test --offline --locked -j 6
+cargo test --release --offline --locked -j 6
+cargo build --release --offline --locked -j 6
+cargo clippy --all-targets --offline --locked -j 6
 GIV="$CARGO_TARGET_DIR/release/giv" bash tests/smoke.sh
 
 # Linux with /dev/fuse, fusermount3, native Git, strace and a mountable local TMPDIR
@@ -313,3 +333,39 @@ The GIV workflow compares two seeded sequences against native Git for each write
 The concurrent publication test runs three rounds with four writers per writeback setting on relevant pushes and pull requests. A manual run uses 25 rounds with eight writers. Each round races staged commits on a shared branch, kills the daemon after it replies, then checks the winning commit, every losing index and all later edits. The test also limits the disposable daemon's file size to force a short journal write.
 
 After metadata compaction, the test shuts the daemon down, copies the self-contained `--copy` repository and state directory to a new location and checks every workspace again with the original paths unavailable. For a Git-backed repository, preserve the backing Git repository as well. Power-loss durability, sustained throughput and restoration from operational backups require separate validation on the deployment storage.
+### Model and persistence regressions
+
+Use a separate `CARGO_TARGET_DIR`, a disposable local `TMPDIR`, native Git 2.45+ (CI pins 2.56.1), and the candidate binary. These tests never need an existing user repository. Do not run Python with `-O`.
+
+```bash
+export GIV="$CARGO_TARGET_DIR/release/giv"
+python3 tests/startup_recovery.py
+python3 tests/state_model.py --backend native --depth 2 --steps 64 --seeds 17 31
+for wb in 0 1; do
+  export GIV_WRITEBACK="$wb"
+  python3 tests/index_fsync.py --artifact-dir "$ARTIFACTS/index-$wb" || exit 1
+  python3 tests/namespace_contract.py --artifact-dir "$ARTIFACTS/namespace-$wb" || exit 1
+  python3 tests/mount_lifecycle.py || exit 1
+  python3 tests/upper_inventory.py || exit 1
+  python3 tests/copyup_durability.py --artifact-dir "$ARTIFACTS/copyup-$wb" || exit 1
+  python3 tests/workspace_publication.py --artifact-dir "$ARTIFACTS/publication-$wb" || exit 1
+  python3 tests/exchange_recovery.py --artifact-dir "$ARTIFACTS/exchange-$wb" || exit 1
+  python3 tests/git_transition_cases.py || exit 1
+  python3 tests/index_objects.py --artifact-dir "$ARTIFACTS/index-objects-$wb" || exit 1
+  python3 tests/stash_index.py --artifact-dir "$ARTIFACTS/stash-index-$wb" || exit 1
+  python3 tests/stash_index_recovery.py --repeats 2 --artifact-dir "$ARTIFACTS/stash-recovery-$wb" || exit 1
+  python3 tests/state_model.py --depth 2 --steps 64 --seeds 17 31 --failure-file "$ARTIFACTS/model-$wb.json" || exit 1
+  python3 tests/chaos_recovery.py --rounds 1 --repeats 2 || exit 1
+done
+python3 tests/check_changed_format.py --base "$BASE" --candidate "$CANDIDATE"
+```
+
+`state_model.py` independently predicts HEAD, index, working files, file modes, symlinks, parent/child collisions and partial selection. It enumerates short traces and then runs seeded sequences, checking every step and actual restarts. It does not derive expected state from daemon metadata. The same model is checked against native Git. GIV permits pruning empty former tracked parents; the model enumerates that bounded set of allowed outcomes before observing the daemon. It does not predict stash, conflicts, intent-to-add, racing branches or I/O failures; differential and fault tests cover those separately. A mutation self-check prints the shortest trace for the historical deleted-pathspec validation bug. Runtime failures save their shortest failing prefix, environment and hashes for `--replay TRACE.json`; this is not a claim of globally minimal subsequences.
+
+`index_objects.py` compares `show`, `cat-file` and `rev-parse` for stage-zero and unmerged index object specifications, including relative paths, symlinks, deletion, intent-to-add and restart. These index queries read the selected stage, never substitute HEAD.
+
+`stash_index.py` compares partial stash, complete-index restoration/refusal, excluded paths, modes, symlinks, file/directory replacements, cached conflict queries and restarts with native Git. It checks exact exit codes and observable state after every command and stores raw failure repositories. CI runs it with both debug/release binaries and both writeback modes. `stash_index_recovery.py` repeatedly fails and kills recovery while syncing the selected and excluded staged files' directories, checks each injection hit, then verifies the full index, retained older stash, parent commit and another writable restart. Extended CI raises each consecutive failure count from two to four.
+
+`index_fsync.py` checks that post-replacement directory-sync failures return errors and fence both commands and existing write handles. `namespace_contract.py` holds actual syscalls to race create/switch/clone against branch deletion, checks clean with open descriptors against Git, and fails or kills a partial clean. `upper_inventory.py` checks missing child data, legal unlink/rename, transaction cleanup, migration, malformed/torn records, two consecutive injected rename-sync failures and a later successful commit. `copyup_durability.py` requires file-fsync fault hits before upper publication on both short and long paths, then checks data and executable mode across restart. `workspace_publication.py` cuts create and both clone modes before metadata publication, during clone data sync and after namespace publication. `exchange_recovery.py` tests every exchange-journal cut, two consecutive failed recoveries, open handles, directories and symlinks, forcing the unsupported-exchange path with counted hits. `chaos_recovery.py` requires at least two failed replays per intent and rejects missed fault points. Missing tools, missed injections and timeouts are failures, not skips.
+
+Relevant push/PR CI runs debug and release Rust tests/builds, Clippy, formatting on changed Rust lines, the four copy/writeback reliability combinations, both writeback settings for transactions, replay, maintenance, sequences, durability, chaos and the regressions above. Manual dispatch with `extended=true` increases durability to 25 rounds/eight writers, model seeds to 17/31/97/211 with 256 steps, and repeated recovery to five rounds/four failures per intent. Command exits, versions, source SHA, binary hashes, logs, traces and model failures are retained as Actions artifacts. A local pass or an Actions run is evidence for that candidate; production signoff still requires independent review, an identical final SHA, upgrade/backup checks and storage-specific durability/performance validation.

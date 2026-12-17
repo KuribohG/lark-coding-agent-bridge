@@ -2050,7 +2050,7 @@ impl ObjectStore {
         if let Some(w) = writer.as_ref() {
             w.file.sync_data()?;
         }
-        Ok(())
+        crate::transaction::sync_dir(&self.objects_dir)
     }
 
     pub fn seal_on_shutdown(&self) -> io::Result<()> {

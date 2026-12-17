@@ -154,6 +154,15 @@ def stash_recovery(repo):
         ) == staged
         repo.git(w, "stash", "push")
         (w / "f").write_text("independent\n")
+        saved = stashes(w)
+        error = run(w, repo.shim, "stash", "pop", check=False)
+        assert error.returncode == 128 and b"local changes" in error.stderr, error
+        assert stashes(w) == saved and not repo.git(w, "ls-files", "-u")
+        assert (w / "f").read_text() == "independent\n"
+        assert not (repo.state / w.name / "pending.json").exists()
+        # A real merge conflict requires a changed index; unstaged bytes
+        # above must be protected before any replay intent is published.
+        repo.git(w, "add", "f")
         interrupt(repo, w, "conflicts.json", repo.shim, "stash", "pop")
     with mounted(repo.root):
         assert len(stashes(w)) == 1 and repo.git(w, "ls-files", "-u")
