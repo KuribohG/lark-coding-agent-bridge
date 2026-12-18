@@ -40,6 +40,15 @@ Authority == [][\A w \in Workers :
     /\ (w \in revoked /\ q'.running[w] # 0 => w \in revoked')
     /\ (q.running[w] = 0 /\ q'.running[w] # 0 => w \in present \cap present')
     ]_system
+\* Check the source of the marks used by retry order and collection.
+\* A timeout consumes this worker's hint. Only departure or host failure
+\* can revoke an occupied slot. Cancellation fences the key separately.
+WorkerEvidence == [][
+    /\ \A w \in missed' \ missed :
+        ~online' \/ w \in present \ present' \/ w \in awake \ awake'
+    /\ \A w \in revoked' \ revoked :
+        q.running[w] # 0 /\ (~online' \/ w \in present \ present')
+    ]_system
 
 \* Churn is unrestricted. Fairness only covers work the host controls.
 Support == Host /\ RepliesHandled /\ WF_system(Contact)

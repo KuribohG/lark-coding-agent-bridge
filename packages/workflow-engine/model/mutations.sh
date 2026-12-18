@@ -19,7 +19,7 @@ lineage_invariants="Exact"
 lineage_properties="Finishable"
 priority_properties="Preferred Debt Picked Finished"
 combined_invariants="Linked Exclusive"
-combined_properties="HistoryOK RankEdit Protected Priority QuietPool Pickup Turns Finish Chain Progress RetryState WakeCoverage WakeResolved JustifiedEmpty"
+combined_properties="HistoryOK RankEdit Protected Priority QuietPool Pickup Turns Finish Chain Progress RetryState WakeCoverage WakeResolved JustifiedEmpty WorkerEvidence"
 
 # Case, model fault, expected target.
 mutants=(
@@ -77,6 +77,8 @@ mutants=(
     "roster-lose-success  LoseSuccess   Completes"
     "lineage-forget       ForgetNeeds   Exact"
     "lineage-stale        OldCancel     Finishable"
+    "combined-miss-peers   MissPeers     WorkerEvidence"
+    "combined-revoke-peers RevokePeers   WorkerEvidence"
     "combined-omit         Omit          WakeCoverage"
     "combined-defer        Defer         WakeResolved"
     "combined-reserve      ReservePeer   JustifiedEmpty"
@@ -265,7 +267,7 @@ evolution_case() {
         combined)
             [[ $size == 5 ]] || size=4
             case "$name" in
-                combined-split|combined-skip) uses=Split ;;
+                combined-split|combined-skip|combined-revoke-peers) uses=Split ;;
                 combined-unlocked) uses=NoLocks ;;
                 combined-contended) uses=Contended ;;
                 *) uses=Both ;;
@@ -289,7 +291,7 @@ evolution_case() {
                 *) membership=$fault ;;
             esac
             invariants="$invariants $concurrent_invariants"
-            properties="$properties Durable Reentry RetryOrder RetryState ClaimOnly Authorized Returned SlotSafety Drained"
+            properties="$properties Durable Reentry RetryOrder RetryState ClaimOnly Authorized Returned SlotSafety Drained WorkerEvidence"
             ;;
         lineage)
             [[ $size == 6 ]] || size=5

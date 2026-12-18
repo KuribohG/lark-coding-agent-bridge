@@ -535,6 +535,21 @@ model tracks revocation separately to check authority even when a fault
 changes the response marks. A heartbeat or a new session with the same
 worker ID cannot authorize an old result.
 
+**Check why a worker lost its turn or authority.** Both the roster and
+combined models check `WorkerEvidence` on every step. A new missed mark
+requires that worker's hint to clear, that worker to leave, or the host to
+go down. A new revocation requires an occupied slot and either its owner's
+departure or a host outage. Cancelling or replacing a key invalidates that
+key through `Fenced`. Other workers keep their status.
+
+Suppose A fails stream 3, then takes the parent. B is next for the retry.
+The parent is cancelled and A reports a late stop. If this marks B as
+unresponsive, A can immediately take stream 3 again. With disjoint resources,
+B can instead have a successful report awaiting collection when the late
+stop arrives. A spurious revocation makes collection discard B's success.
+Both errors can happen just once and leave all future progress intact.
+`RetryOrder` and `Returned` alone would trust the corrupted marks.
+
 **Check the worker as well as the job.** Suppose only stream 3 remains.
 A can repeatedly collect successful work while B never gets a hint, has
 a hint stuck forever, or gets an empty reply even on a valid first pull.
@@ -694,6 +709,7 @@ TLAV=/absolute/path/to/tlav ./check.sh /path/to/results combined-evolve-all
 ./check.sh /path/to/results combined-local combined-skip combined-churn
 ./check.sh /path/to/results pull-forget-turn combined-forget-turn combined-inherit
 ./check.sh /path/to/results combined-omit combined-defer combined-reserve
+./check.sh /path/to/results combined-miss-peers combined-revoke-peers
 TLAV=/absolute/path/to/tlav ./check.sh /path/to/results combined-unlocked combined-contended combined-four
 ./check.sh /path/to/results combined-trio
 TLAV=/absolute/path/to/tlav ./check.sh /path/to/results combined-stress
@@ -911,6 +927,8 @@ parse failures, unrelated violations and unexpected successes as failures.
 | priority-ignore | Use ordinary order even when preference is due | Preferred |
 | priority-first | Put blocked urgent jobs ahead of runnable urgent jobs | Preferred |
 | priority-greedy | Skip worker rotation on retry | Finished |
+| combined-miss-peers | A late stop for a fenced key marks idle peers as unresponsive | WorkerEvidence |
+| combined-revoke-peers | A late stop for a fenced key revokes a peer's pending success on a disjoint resource | WorkerEvidence |
 | combined-omit | Repeatedly notify only one idle worker on fresh stream work | WakeCoverage |
 | combined-defer | Disable a worker's poll whenever a peer also has a hint for fresh work | WakeResolved |
 | combined-reserve | Return empty because another worker has a hint, even though that worker has no claim | JustifiedEmpty |

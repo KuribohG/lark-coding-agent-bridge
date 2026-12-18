@@ -33,11 +33,15 @@
 
 重启后可以重发唤醒通知。队列顺序、占用中的执行、重试记录、优先级和队首保护位则要保留。否则一次重启就能让刚被保护的任务再次被插队。
 
-### 两个容易漏掉的细节
+### 容易漏掉的细节
 
 **改优先级也能导致互相等待。** 甲轮到重试 A，乙轮到重试 C。C 紧急时，甲先来会让给乙。乙来之前把 C 降级，乙又让给甲。反复切换，两人都响应却谁也领不到。规约要求可用任务降级时保护队首，并在需要时重新唤醒。保护期间继续记录优先级变化，避免反复发送无效通知。
 
 **改别的任务不能清掉我的重试记录。** 甲执行 C 失败后，如果取消 A 顺手清掉了 C 的记录，甲就可能被当作首次领取者，再次拿到 C。只检查领取时的顺序会漏掉这个错误。现在分别检查首次入队、失败回队、等待期间的记录和实际领取。新 key 不继承旧任务的失败记录。
+
+**旧任务的停止报告不能影响其他人。** 甲执行 C 失败，轮到乙重试。甲随后接手 A，A 被取消。假如处理甲的迟到报告时把乙也标成未响应，甲就能跳过乙，再次领到 C。再看两个任务资源互不冲突的情况。乙已经报告成功，正等调度器回收。如果甲的迟到报告撤销了乙的提交资格，乙做完的任务就会被当成失败重新排队。
+
+这两种错误只发生一次，之后的任务仍能顺利完成。`WorkerEvidence` 逐步检查标记的来源。新增未响应标记时，必须能看到该成员的唤醒结束、该成员离开或主机宕机。撤销执行的提交资格要求该成员持有执行槽，且成员离开或主机宕机。取消和替换单独使旧任务失效。
 
 ## 任务都在完成，调度就一定正确吗？
 
@@ -70,13 +74,14 @@
 
 ## 如何复现
 
-在本目录按[检查说明](README.md#run-the-checks)配置工具，把 `OUT` 设为仓库外的结果目录。第一行检查正常行为，中间两行分别注入重试和唤醒错误，最后一行扩大资源和 worker 组合。
+在本目录按[检查说明](README.md#run-the-checks)配置工具，把 `OUT` 设为仓库外的结果目录。第一行检查正常行为，中间三行分别注入重试、唤醒和迟到报告错误，最后一行扩大资源和 worker 组合。
 
 ```sh
 ./check.sh "$OUT" combined-live combined-evolve combined-recovery
 ./check.sh "$OUT" pull-forget-turn combined-forget-turn combined-inherit
 ./check.sh "$OUT" combined-omit combined-defer combined-reserve
+./check.sh "$OUT" combined-miss-peers combined-revoke-peers
 TLAV=/absolute/path/to/tlav ./check.sh "$OUT" combined-contended combined-unlocked combined-four
 ```
 
-重试故障应报告 `reproduced RetryState`。三个唤醒故障应依次触发 `WakeCoverage`、`WakeResolved`、`JustifiedEmpty`。只有命中对应的预设错误才算通过。`combined-recovery` 证明指定的恢复路径确实可达。其余正常用例会遍历各自配置内的可达状态。
+重试故障应报告 `reproduced RetryState`。三个唤醒故障应依次触发 `WakeCoverage`、`WakeResolved`、`JustifiedEmpty`。两个迟到报告故障都应触发 `WorkerEvidence`。只有命中对应的预设错误才算通过。`combined-recovery` 证明指定的恢复路径确实可达。其余正常用例会遍历各自配置内的可达状态。

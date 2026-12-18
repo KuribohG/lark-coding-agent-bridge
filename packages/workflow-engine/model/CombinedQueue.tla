@@ -12,7 +12,8 @@ ASSUME Urgent \subseteq Keys /\ Editable \subseteq Keys
 ASSUME Refill /\ Membership = "Fair" /\ Streams \in {{3}, {3,4}} /\ Size \notin Streams
 ASSUME Policy \in {"Fair", "Churn", "Early", "Blocked", "Stale", "Local", "SkipHead",
                    "Cascade", "Leak", "Switch", "Passive", "EditSpin", "Reset", "Short",
-                   "ForgetTurn", "Inherit", "Omit", "Defer", "ReservePeer"}
+                   "ForgetTurn", "Inherit", "Omit", "Defer", "ReservePeer",
+                   "MissPeers", "RevokePeers"}
 Both == [j \in Keys |-> CASE j \in Versions -> {1,2} [] j = 3 -> {1} [] OTHER -> {2}]
 Split == [j \in Keys |-> IF j \in Versions THEN {1} ELSE {2}]
 NoLocks == [j \in Keys |-> {}]
@@ -94,12 +95,22 @@ Pull(w) ==
     /\ UNCHANGED <<present, high>>
     /\ owed' = IF q.running[w] = q'.running[w] THEN owed
                ELSE (Urgent # {} \/ Editable # {}) /\ q'.running[w] # First(Ready)
+
+\* Fault controls. A late stop corrupts the status of unrelated workers.
+BadStop(w) ==
+    /\ Policy \in {"MissPeers", "RevokePeers"} /\ q.running[w] \in Fenced(q)
+    /\ Report(w, FALSE)
+    /\ missed' = IF Policy = "MissPeers" THEN missed \cup IdleWorkers ELSE missed
+    /\ revoked' = IF Policy = "RevokePeers"
+                  THEN revoked \cup {v \in Workers : reports[v] = 2 /\ q.running[v] \notin Fenced(q)}
+                  ELSE revoked
+    /\ UNCHANGED <<durable, awake, online, scan>>
 Move ==
     \/ ChangeParent \/ Reprioritize \/ Wake \/ \E w \in Workers : Pull(w)
     \/ /\ \E w \in Workers : Join(w) \/ Leave(w)
        /\ owed' = (owed /\ Policy # "Churn") /\ UNCHANGED high
     \/ /\ UNCHANGED <<present, owed>>
-       /\ (Crash \/ Restart \/ \E w \in Workers : Stop(w) \/ Collect(w))
+       /\ (Crash \/ Restart \/ \E w \in Workers : Stop(w) \/ Collect(w) \/ BadStop(w))
        /\ high' = IF Policy = "Reset" /\ ~online THEN Urgent ELSE high
 Run == Batch /\ [][Move]_state
 
