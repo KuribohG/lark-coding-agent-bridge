@@ -224,7 +224,7 @@ dependency edits, explicit cancellations, replacements, grants and outcomes in
 a bounded key space. It starts empty. Each key can be admitted once. One execution
 slot isolates the ordering of graph changes and the old writer's final result.
 [QueueGraph.tla](QueueGraph.tla) defines the transformations shared with the
-storage model below.
+storage and concurrent models below.
 
 * New dependencies must name current keys. An edit can change a waiting job's
   prerequisites without moving its queue position. A new prerequisite cannot
@@ -269,16 +269,61 @@ replacement write, restart, publication, a second crash before acknowledgement,
 retry and a historical duplicate after the child completes. It uses the same
 transitions as the unrestricted storage checks.
 
+## Concurrent edits, workers and recovery
+
+[ConcurrentQueue.tla](ConcurrentQueue.tla) puts two workers and one editor on
+the same durable queue. The editor links child 2 to parent 1, optionally cancels
+the parent, then replaces it with a fresh key. The four-key cases start with
+independent work on key 3 and admit the child while service is live. An edit
+can lose its race. Linking a child that has left the queue or replacing a
+successful parent records a rejection. The editor can advance after either
+decision.
+
+* Both workers may select the same waiter. At the durable grant, check the
+  oldest runnable job again against current dependencies and occupied
+  resources. Key 1 and its replacement share a resource. Even a revoked
+  writer reserves its slot until stop is confirmed and collected.
+* A graph edit stages the queue, edges and receipt in order. Any intervening
+  grant or collection invalidates its snapshot, including a round trip back
+  to the same queue contents. After a conflicting publication, serialize one
+  retry. A worker can still stop during that retry. Without this rule, repeated
+  failures and reclaims can keep invalidating every publication forever.
+* A crash may leave any prefix of staging. Recovery discards it, retains the
+  committed queue and unacknowledged decision, and revokes all occupied slots.
+  Worker commits must preserve a pending edit receipt. A successful report
+  needs authority **at collection**. A cancelled or superseded attempt only
+  releases the slot. A failed or revoked attempt on a still-current,
+  uncancelled job returns it to the tail, even if a revoked worker reports
+  success.
+
+The safety checks include conservation across transitions, resource exclusion,
+edge redirection, edit isolation, durable receipts and authority to commit results.
+Progress assumes eventual uptime and weak fairness for each enabled editor step.
+Even a failed publication counts as a step. With fair stop confirmation and
+collection, each slot drains. With fair offer selection as a whole and grant
+processing per worker, every continuously eligible job is eventually claimed
+or explicitly cancelled or replaced, even under permanent execution failure.
+A new unmet dependency suspends eligibility. Eventual completion additionally
+assumes that execution faults end. The edit sequence repairs a cancelled parent.
+
+[ConcurrentJourney.tla](ConcurrentJourney.tla) observes a single execution
+through a publication conflict, a partial replacement write that crashes with
+both slots busy, a successful old report pending across replacement, discard
+of that report, a second crash before acknowledgement and completion of all
+current jobs. It uses the unrestricted transitions. This witness checks that
+the races can occur together.
+
 ## Checking the checks
 
-`./check.sh /path/to/results mutations` runs both healthy baselines, the recovery
-witness and the fault matrix in [mutations.sh](mutations.sh). Each mutant runs
-against its named guarantee in isolation. The runner requires a matching violation
+`./check.sh /path/to/results mutations` runs the healthy graph, journal and
+concurrent cases, both recovery witnesses and the fault matrix in
+[mutations.sh](mutations.sh). Each mutant runs against its named guarantee
+in isolation. The runner requires a matching violation
 and trace, including a loop or stuttering step for a liveness counterexample.
 A surviving mutant, missing target, duplicate fault, unrelated error or missing
 trace fails the run. Successful detections are recorded in `detected.tsv`.
 
-When adding a graph or journal guarantee, declare it in the corresponding
+When adding a guarantee to these models, declare it in the corresponding
 invariant or property list and add a fault that violates it. The runner checks
 coverage before launching the checker. The default suite includes these cases.
 [Queue model checks](../../../.github/workflows/queue-model.yml) runs the focused
@@ -297,6 +342,7 @@ export JAVA=/absolute/path/to/java
 ./check.sh /path/to/results lease-journey lease-turnover skip-busy
 ./check.sh /path/to/results monitor-failover silent-retry expired-stream
 ./check.sh /path/to/results mutations
+./check.sh /path/to/results concurrent-wide concurrent-repair-wide concurrent-journey
 ./check.sh /path/to/results graph-wide
 ./check.sh /path/to/results wide lease-parallel lease-shared
 ./check.sh /path/to/results lease-pipeline
@@ -347,6 +393,8 @@ the finite resource, eligibility and capability assignments.
 | monitor-shared, monitor-parallel, monitor-pipeline | Repeat the corresponding lease cases with independent supervision and arbitrary agent silence |
 | graph, graph-wide | Live edits, replacement and cancellation with three or four distinct keys |
 | journal | Partial graph commits, replay across generations and eventual acknowledgement |
+| concurrent, concurrent-repair | Two workers race with dependency edits and replacement, with and without prior cancellation |
+| concurrent-wide, concurrent-repair-wide | Add the child during service while a third job competes for the two slots |
 | wide | Three workers, two queues, two streams and a specialist per job, with arbitrary moves and restarts |
 
 The negative controls must produce the expected counterexample. The runner treats
@@ -409,16 +457,34 @@ parse failures, unrelated violations and unexpected successes as failures.
 | journal-early | Send a response before publication | NoEarlyAck |
 | journal-latest | Return the newest graph to a historical request | OriginalReply |
 | journal-wait | Require prior acknowledgement before re-reading a lost receipt | Acknowledged |
+| concurrent-duplicate | Grant two offers for the same job without rechecking | Unique |
+| concurrent-overlap | Start the replacement while the old worker still holds its resource | Exclusion |
+| concurrent-stale | Grant an old offer after a new dependency blocks the job | Coherent |
+| concurrent-torn | Publish a replacement with the old dependency graph | Coherent |
+| concurrent-discard | Erase a failed job from the queue and admission history | Retained |
+| concurrent-edge | Silently drop the dependency during replacement | Rewired |
+| concurrent-overwrite | Publish a snapshot invalidated by a worker commit | EditIsolation |
+| concurrent-promote, concurrent-forget | Recover an unpublished queue fragment or lose a committed decision | Durable |
+| concurrent-clobber | Clear the pending edit receipt during a worker commit | ReceiptStable |
+| concurrent-late, concurrent-unfence | Commit success after replacement or revocation on crash | Authorized |
+| concurrent-spin | Keep retrying optimistically under continuous interference | Edited |
+| concurrent-strand | Never collect a revoked worker | Drained |
+| concurrent-bypass | Repeatedly choose a younger job over a ready head | Picked |
+| concurrent-fail | Permit execution failures after recovery | Finished |
 
 ## Limits and later implementation work
 
 The checkers explore finite instances. Worker identities, permission sets, routing
 and resources are fixed. The lease models vary membership and service availability
-with fixed dependencies. The dynamic graph uses one execution slot. The journal
-follows a single client and a fixed command sequence. Combining all of these
-dimensions, priority, real time, multi-client commit ordering, physical storage
-durability and external side effects remain outside these checks. The combined
-model tracks a checkpoint milestone and one arbitrarily retained grant for job 1.
+with fixed dependencies. The general dynamic graph uses one execution slot.
+The concurrent model bounds graph edits to a single ordered client and three
+or four keys. It assumes atomic worker commits and atomic publication of a
+complete generation, and tracks one outstanding edit receipt. Arbitrary
+fragment order and historical retries are checked separately in the journal.
+Multiple editors, priority, real time, physical storage durability and external
+side effects remain outside these checks.
+
+The lease model tracks a checkpoint milestone and one arbitrarily retained grant for job 1.
 Other jobs participate in dispatch, execution and resource contention. Key values
 encode equality with the retained key. Real identities must stay unique while
 messages can still arrive. The checks give no guarantee of exactly-once external

@@ -5,6 +5,8 @@ graph_invariants="Accounted Acyclic InOrder"
 graph_properties="Identity SlotHeld Frozen Replacement ExplicitCancel NoLateResult Drain Pickup Progress"
 journal_invariants="WholeImage Receipted NoEarlyAck OriginalReply"
 journal_properties="Durable ReadOnlyRetry Acknowledged"
+concurrent_invariants="Unique Exclusion Coherent"
+concurrent_properties="Retained Rewired EditIsolation Durable ReceiptStable Authorized Edited Drained Picked Finished"
 
 # Case, model fault, expected target.
 mutants=(
@@ -28,12 +30,29 @@ mutants=(
     "journal-early       EarlyReply    NoEarlyAck"
     "journal-latest      Latest        OriginalReply"
     "journal-wait        WaitForAck    Acknowledged"
+    "concurrent-duplicate StaleOffer    Unique"
+    "concurrent-overlap   Overlap       Exclusion"
+    "concurrent-stale     StaleNeeds    Coherent"
+    "concurrent-torn      Torn          Coherent"
+    "concurrent-discard   Discard       Retained"
+    "concurrent-edge      DropEdge      Rewired"
+    "concurrent-overwrite Overwrite     EditIsolation"
+    "concurrent-promote   Promote       Durable"
+    "concurrent-forget    Forget        Durable"
+    "concurrent-clobber   Clobber       ReceiptStable"
+    "concurrent-late      Late          Authorized"
+    "concurrent-unfence   Unfence       Authorized"
+    "concurrent-spin      Spin          Edited"
+    "concurrent-strand    Strand        Drained"
+    "concurrent-bypass    Bypass        Picked"
+    "concurrent-fail      Fail          Finished"
 )
 
 mutation_profile() {
     case "$1" in
-        graph)   module=DynamicQueue; invariants=$graph_invariants; properties=$graph_properties ;;
-        journal) module=GraphJournal; invariants=$journal_invariants; properties=$journal_properties ;;
+        graph)      module=DynamicQueue; invariants=$graph_invariants; properties=$graph_properties ;;
+        journal)    module=GraphJournal; invariants=$journal_invariants; properties=$journal_properties ;;
+        concurrent) module=ConcurrentQueue; invariants=$concurrent_invariants; properties=$concurrent_properties ;;
         *) echo "Unknown model family: $1" >&2; exit 2 ;;
     esac
 }
@@ -41,7 +60,8 @@ mutation_profile() {
 mutation_plan() {
     local row name family fault target module invariants properties
     local covered=" " seen=" "
-    suite=(graph journal journal-journey)
+    suite=(graph journal journal-journey concurrent concurrent-repair
+           concurrent-wide concurrent-repair-wide concurrent-journey)
     for row in "${mutants[@]}"; do
         read -r name fault target <<< "$row"
         family=${name%%-*}
@@ -56,7 +76,7 @@ mutation_plan() {
         seen+="$family/$fault "
         covered+="$family/$target "
     done
-    for family in graph journal; do
+    for family in graph journal concurrent; do
         mutation_profile "$family"
         for target in $invariants $properties; do
             if [[ $covered != *" $family/$target "* ]]; then
@@ -68,11 +88,14 @@ mutation_plan() {
 }
 
 evolution_case() {
-    local name=$1 size=3 fault=Normal spec=Spec target= row key module invariants properties
+    local name=$1 size=3 repair=FALSE fault=Normal spec=Spec target= row key module invariants properties
     mutation_profile "${name%%-*}"
     case "$name" in
-        graph|journal) ;;
-        graph-wide) size=4 ;;
+        graph|journal|concurrent) ;;
+        graph-wide|concurrent-wide) size=4 ;;
+        concurrent-repair) repair=TRUE ;;
+        concurrent-repair-wide) size=4; repair=TRUE ;;
+        concurrent-journey) size=4; module=ConcurrentJourney; spec=Journey; target=Unreached; invariants=Unreached ;;
         journal-journey) module=JournalJourney; spec=Journey; target=Unreached; invariants=Unreached ;;
         *)
             for row in "${mutants[@]}"; do
@@ -86,6 +109,7 @@ evolution_case() {
     {
         echo "SPECIFICATION $spec"
         echo "CONSTANTS Size = $size Fault = \"$fault\""
+        if [[ $name == concurrent* ]]; then echo "          Repair = $repair"; fi
         if [[ -z $target ]]; then
             echo "INVARIANTS $invariants"
             echo "PROPERTIES $properties"
