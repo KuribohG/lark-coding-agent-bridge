@@ -43,6 +43,19 @@
 
 [旧执行卡住时的规约](StalledQueue.tla)允许 A 一直不释放资源，要求 C 和 D 反复被领取。前提是卡住的成员已退出重试轮转，其余成员能响应并结束每次执行。如果仍把卡住的人视为可接单，重试就可能一直等它。把成员移出轮转和确认旧执行停止是两件事，只有后者才能释放资源。要进一步保证 C 和 D 最终成功，还要有其他能做成它们的成员。
 
+## Agent 永久失效时，队列怎么知道？
+
+[永久失效规约](AgentFailure.tla)把实际故障和系统确认故障分开。甲可能彻底失联，也可能还在领任务，但每次执行都失败。调度器只有在主管进程确认这个实例永久失效时，才记录一次 **`AgentFailed` 事件**。单次超时、执行失败、临时离队都不足以做出这个判断。
+
+事件记录失效的实例 `agent`、确认时仍持有的任务 `job`（空闲时为 0）和是否需要补人 `needsStaff`。即使甲已经离队，确认后也要补记事件。重启保留记录，重复通知不会重复记账，原实例不能重新加入。
+
+1. **甲还没领取。** 撤掉未处理的唤醒，从重试顺序中跳过甲。任务继续排队。
+2. **甲正在执行。** 立即撤销提交资格，继续保留资源。主管进程确认执行停止并回收后，未取消、未替换的任务回到队尾，乙可以接手。
+3. **甲已经报告成功。** 以提交顺序为准。成功先提交就保留结果。永久失效先提交，迟到的成功只能确认执行停止。
+4. **最后一个实例也失效。** 当次事件就带上 `needsStaff = TRUE`，不用等旧执行停止。回收后未完成的任务仍在队列，等新实例接手。
+
+这里假设主管进程最终能拿到可靠的失效证据。仅凭连续失败或长时间沉默，无法区分暂时故障和永久失效。模型里的实例集合固定，尚未模拟补人过程或实际通知投递。
+
 ## 容易漏掉的细节
 
 **改优先级也能导致互相等待。** 甲轮到重试 A，乙轮到重试 C。C 紧急时，甲先来会让给乙。乙来之前把 C 降级，乙又让给甲。反复切换，两人都响应却谁也领不到。规约要求可用任务降级时保护队首，并在需要时重新唤醒。保护期间继续记录优先级变化，避免反复发送无效通知。
@@ -84,11 +97,13 @@
 
 ## 如何复现
 
-在本目录按[检查说明](README.md#run-the-checks)配置工具，把 `OUT` 设为仓库外的结果目录。前两行检查正常行为，接着分别注入调度、重试、唤醒和迟到报告错误，最后一行扩大资源和 worker 组合。
+在本目录按[检查说明](README.md#run-the-checks)配置工具，把 `OUT` 设为仓库外的结果目录。前三行检查正常行为和指定路径，接着注入故障，最后一行扩大资源和 worker 组合。
 
 ```sh
 ./check.sh "$OUT" combined-live combined-evolve combined-recovery
 ./check.sh "$OUT" stalled-pair stalled stalled-apart
+./check.sh "$OUT" agent agent-solo agent-journey
+./check.sh "$OUT" agent-transient agent-absent agent-revive agent-credit agent-strand
 ./check.sh "$OUT" stalled-any stalled-local stalled-serial
 ./check.sh "$OUT" pull-forget-turn combined-forget-turn combined-inherit
 ./check.sh "$OUT" combined-omit combined-defer combined-reserve
@@ -96,4 +111,4 @@
 TLAV=/absolute/path/to/tlav ./check.sh "$OUT" combined-contended combined-unlocked combined-four
 ```
 
-前两个调度故障应触发 `IndependentPickup`，第三个触发 `JustifiedEmpty`。重试故障应报告 `reproduced RetryState`。三个唤醒故障应依次触发 `WakeCoverage`、`WakeResolved`、`JustifiedEmpty`。两个迟到报告故障都应触发 `WorkerEvidence`。只有命中对应的预设错误才算通过。`combined-recovery` 证明指定的恢复路径确实可达。其余正常用例会遍历各自配置内的可达状态。
+`agent-journey` 检查甲持有任务时失效、乙接手成功、随后全员失效且后继任务仍在排队的路径。`combined-recovery` 检查指定的恢复路径。其余正常用例会遍历各自配置内的可达状态。故障用例只有命中[对应的预设错误](README.md#run-the-checks)才算通过。

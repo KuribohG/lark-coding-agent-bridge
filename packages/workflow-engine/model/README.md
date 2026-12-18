@@ -639,6 +639,57 @@ while job 5 waits, then 5 completes and unlocks job 2. The witness checks
 reachability. `combined-evolve` checks the properties without imposing
 that sequence.
 
+## Permanent agent failure
+
+[AgentFailure.tla](AgentFailure.tla) extends the combined scheduler.
+An ID identifies one agent incarnation. Each failure has two points in time.
+
+1. `LoseAgent(w)` is an environmental change. A silent agent stops answering
+   hints. A broken agent can still request work and return failures. Neither
+   can produce a new authorized success. The scheduler cannot inspect
+   `lost` to predict an outcome. A loss can occur during a host outage.
+2. `AgentFailed(w)` commits the supervisor's terminal decision. It appends
+   one durable event and removes the agent from the roster and retry order
+   atomically. A previous departure does not suppress the event. Replaying
+   evidence cannot append another event, and the old ID cannot rejoin.
+
+| Event field | Meaning at commit |
+| --- | --- |
+| `agent` | The failed incarnation, also the deduplication key |
+| `job` | Its occupied slot's job key, or 0 for no current job |
+| `needsStaff` | True on the event that exhausts the fixed set of agent IDs |
+
+A failed attempt, a missed wake and a temporary departure each leave
+room for recovery. None can establish a permanent loss on its own.
+`Reported` assumes eventual host uptime and fair processing of terminal
+evidence for every lost incarnation. That assumption requires a supervisor
+that can obtain the evidence after a restart. The model does not infer
+permanence from a retry count or prescribe a timeout.
+
+**Result ordering.** Collection can still commit an already reported
+success before the failure decision. If the failure decision wins, the
+occupied slot loses authority immediately. A delayed success can confirm
+termination but cannot complete the job. Resources stay held until
+collection. The unfinished job returns to the tail unless explicitly
+cancelled or replaced. Committed successes remain final.
+
+**Recovery.** `Journal` checks the append, identity, job, exhaustion flag
+and preservation of earlier events. `Isolated` checks membership and
+revocation. `NoDeadCredit` checks the outcome of collection.
+`Reclaimed` needs fair stop confirmation and collection. With those
+assumptions and fair scans and pulls, `Handoff` requires pickup when a
+responsive survivor remains. `Recovered` additionally requires a survivor
+capable of finishing the particular job. It excludes failed agents even
+if they never reported a failure on that job.
+
+The last event requests staff immediately, even if a writer has yet to
+stop. Once cleanup is possible, `AllDown` requires empty slots and all
+unfinished current work back in the queue. `agent-journey` witnesses a
+failed owner of job 1, successful takeover, loss of the second agent and
+job 2 still queued. These checks cover a fixed population. Allocating a
+new incarnation, delivering notifications to people and guaranteeing
+physical termination are outside the model.
+
 ## Optimistic concurrency reference
 
 This alternative explores speculative grants, editor snapshots and conflicts.
@@ -693,7 +744,7 @@ It uses the unrestricted transitions to check that these races can occur togethe
 ## Checking the checks
 
 `./check.sh /path/to/results mutations` runs the healthy graph, journal,
-concurrent, pull, roster, lineage, priority, combined and stalled cases, their
+concurrent, pull, roster, lineage, priority, combined, stalled and agent cases, their
 default witnesses and the fault matrix in [mutations.sh](mutations.sh). Each mutant runs against its named guarantee
 in isolation. The runner requires a matching violation
 and trace, including a loop or stuttering step for a liveness counterexample.
@@ -741,6 +792,9 @@ TLAV=/absolute/path/to/tlav ./check.sh /path/to/results combined-evolve-all
 ./check.sh /path/to/results combined-miss-peers combined-revoke-peers
 ./check.sh /path/to/results stalled-pair stalled stalled-apart
 ./check.sh /path/to/results stalled-any stalled-local stalled-serial
+./check.sh /path/to/results agent agent-solo agent-journey
+./check.sh /path/to/results agent-transient agent-absent agent-revive agent-credit agent-strand
+TLAV=/absolute/path/to/tlav ./check.sh /path/to/results agent-live agent-trio
 TLAV=/absolute/path/to/tlav ./check.sh /path/to/results combined-unlocked combined-contended combined-four
 ./check.sh /path/to/results combined-trio
 TLAV=/absolute/path/to/tlav ./check.sh /path/to/results combined-stress
@@ -759,7 +813,7 @@ directory. For comparisons use identical copies of the model and configuration,
 check the final state counts and temporal checks, and measure elapsed time and peak
 resident memory separately.
 
-Twenty-four additional cases are opt-in, including `pull-stream`, `pull-repair`,
+Twenty-six additional cases are opt-in, including `agent-live`, `agent-trio`, `pull-stream`, `pull-repair`,
 `pull-four`, `pull-trio-shared`, `combined-wide`, `combined-fifo-wide`,
 `combined-mixed`, `combined-trio`, `combined-stress`, `combined-evolve`,
 `combined-evolve-all`, `combined-recovery`, `combined-unlocked`,
@@ -771,6 +825,7 @@ are 6 GiB for `pull-shared`, `combined-wide`, `combined-fifo-wide`,
 `pull-trio-shared`, `combined-stress`, `combined-evolve-all`, `combined-unlocked`,
 `combined-contended` and `combined-four`, and 48 GiB for `lease-trio`. The three corresponding `monitor-` cases use the same
 limits as their `lease-` counterparts.
+The runner allows 8 GiB for `agent-live` and 32 GiB for `agent-trio`.
 All other cases use a 2 GiB heap. These limits apply only to the Java
 heap. Allow extra memory for the process and ample disk for the state graph.
 
@@ -833,6 +888,9 @@ the finite resource, eligibility and capability assignments.
 | combined-stress | Three workers and both streams with arbitrary roster changes, crashes and repair |
 | stalled-pair, stalled | A departed writer retains its lock while one or two peers serve two streams sharing another lock |
 | stalled-apart | Two peers retry streams on disjoint resources while the old writer drains indefinitely |
+| agent, agent-solo | A silent failure with or without a peer that can permanently fail while still responding |
+| agent-journey | An agent fails holding the parent, a peer completes it, then every agent is lost |
+| agent-live, agent-trio | Permanent loss during stream priority changes, or with three agent identities |
 | wide | Three workers, two queues, two streams and a specialist per job, with arbitrary moves and restarts |
 
 The negative controls must produce the expected counterexample. The runner treats
@@ -963,6 +1021,18 @@ parse failures, unrelated violations and unexpected successes as failures.
 | stalled-any | Let one recurring job repeatedly pass an older alternative behind a blocked head | IndependentPickup |
 | stalled-local | Pick the caller's first alternative even when it blocks an older retry assigned to a peer | IndependentPickup |
 | stalled-serial | Deny independent work while a peer has the retry turn for an older alternative | JustifiedEmpty |
+| agent-transient | Treat a missed response as proof of permanent failure | Journal |
+| agent-duplicate | Record a terminal notification twice | Journal |
+| agent-forget | Lose the failure journal on restart | Journal |
+| agent-job | Report an occupied slot as idle | Journal |
+| agent-no-signal | Suppress the request for staff on the last failure | Journal |
+| agent-revive | Allow a failed incarnation to rejoin | Isolated |
+| agent-absent | Ignore terminal evidence after a departure | Reported |
+| agent-wait | Require a failed agent to confirm its own termination | Reclaimed |
+| agent-credit | Accept a failed owner's success after revocation | NoDeadCredit |
+| agent-skip | Keep waiting for the failed agent's retry turn | Handoff |
+| agent-requeue | Return a survivor's successful job to the queue | Recovered |
+| agent-strand | Never collect revoked slots after the last failure | AllDown |
 | combined-miss-peers | A late stop for a fenced key marks idle peers as unresponsive | WorkerEvidence |
 | combined-revoke-peers | A late stop for a fenced key revokes a peer's pending success on a disjoint resource | WorkerEvidence |
 | combined-omit | Repeatedly notify only one idle worker on fresh stream work | WakeCoverage |

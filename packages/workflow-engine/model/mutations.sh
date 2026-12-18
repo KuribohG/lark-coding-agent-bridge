@@ -20,6 +20,8 @@ lineage_properties="Finishable"
 priority_properties="Preferred Debt Picked Finished"
 combined_invariants="Linked Exclusive"
 stalled_properties="IndependentPickup JustifiedEmpty"
+agent_invariants="Isolated"
+agent_properties="Journal NoDeadCredit Reported Reclaimed Handoff Recovered AllDown"
 combined_properties="HistoryOK RankEdit Protected Priority QuietPool Pickup Turns Finish Chain Progress RetryState WakeCoverage WakeResolved JustifiedEmpty WorkerEvidence"
 
 # Case, model fault, expected target.
@@ -81,6 +83,18 @@ mutants=(
     "stalled-any           AnySpare      IndependentPickup"
     "stalled-local         LocalSpare    IndependentPickup"
     "stalled-serial        SerialSpare   JustifiedEmpty"
+    "agent-transient       Transient     Journal"
+    "agent-duplicate       Duplicate     Journal"
+    "agent-forget          Forget        Journal"
+    "agent-job             WrongJob      Journal"
+    "agent-no-signal       NoSignal      Journal"
+    "agent-revive          Revive        Isolated"
+    "agent-absent          Absent        Reported"
+    "agent-wait            WaitAgent     Reclaimed"
+    "agent-credit          Unfence       NoDeadCredit"
+    "agent-skip            WaitPeer      Handoff"
+    "agent-requeue         LoseSuccess   Recovered"
+    "agent-strand          Strand        AllDown"
     "combined-miss-peers   MissPeers     WorkerEvidence"
     "combined-revoke-peers RevokePeers   WorkerEvidence"
     "combined-omit         Omit          WakeCoverage"
@@ -150,6 +164,7 @@ mutation_profile() {
         lineage)  module=LineageQueue; invariants=$lineage_invariants; properties=$lineage_properties ;;
         combined) module=CombinedQueue; invariants=$combined_invariants; properties=$combined_properties ;;
         stalled) module=StalledQueue; invariants=""; properties=$stalled_properties ;;
+        agent) module=AgentFailure; invariants=$agent_invariants; properties=$agent_properties ;;
         priority) module=PriorityQueue; invariants=""; properties=$priority_properties ;;
         *) echo "Unknown model family: $1" >&2; exit 2 ;;
     esac
@@ -166,7 +181,7 @@ mutation_plan() {
            roster roster-trio lineage lineage-diamond lineage-journey
            priority priority-background priority-retry priority-chain
            combined combined-split combined-fifo combined-child combined-live combined-journey
-           stalled stalled-pair stalled-apart)
+           stalled stalled-pair stalled-apart agent agent-solo agent-journey)
     for row in "${mutants[@]}"; do
         read -r name fault target <<< "$row"
         family=${name%%-*}
@@ -174,6 +189,7 @@ mutation_plan() {
         if [[ " ${suite[*]} " == *" $name "* || "$name" == graph-wide ||
               "$name" == pull-stream || "$name" == pull-repair ||
               "$name" == pull-four || "$name" == pull-trio-shared ||
+              "$name" == agent-live || "$name" == agent-trio ||
               "$name" == combined-fifo-wide || "$name" == combined-mixed ||
               "$name" == combined-evolve || "$name" == combined-evolve-all || "$name" == combined-recovery ||
               "$name" == combined-unlocked || "$name" == combined-contended || "$name" == combined-four ||
@@ -187,7 +203,7 @@ mutation_plan() {
         seen+="$family/$fault "
         covered+="$family/$target "
     done
-    for family in graph journal concurrent pull roster lineage priority combined stalled; do
+    for family in graph journal concurrent pull roster lineage priority combined stalled agent; do
         mutation_profile "$family"
         for target in $invariants $properties; do
             if [[ $covered != *" $family/$target "* ]]; then
@@ -202,12 +218,17 @@ evolution_case() {
     local name=$1 size=3 commands=Forward fault=Normal spec=Spec target= row key module invariants properties
     local programs=Solo refill=FALSE workers=2 family=${1%%-*}
     local membership=Fair mode=Normal policy=Fair preference=Fair
-    local urgent="Urgent <- Streams"
+    local urgent="Urgent <- Streams" defect=Normal
     local uses=BothSides requires=Empty pool=1,2,3 jobs=1,2,3 streams=2,3
     mutation_profile "$family"
     case "$name" in
         graph|journal|concurrent|pull|roster|lineage|priority|priority-background|priority-retry|priority-chain) ;;
         combined|combined-split|stalled|stalled-pair|stalled-apart) ;;
+        agent) ;;
+        agent-solo) workers=1 ;;
+        agent-journey) target=Unreached; invariants=Unreached ;;
+        agent-live) urgent="Urgent = {} Editable <- OneStream" ;;
+        agent-trio) workers=3 ;;
         combined-fifo) urgent="Urgent = {}" ;;
         combined-child) urgent="Urgent = {2}" ;;
         combined-fifo-wide) size=5; urgent="Urgent = {}" ;;
@@ -256,6 +277,8 @@ evolution_case() {
                 if [[ $key == "$name" ]]; then break; fi
             done
             case "$name" in
+                agent-transient|agent-forget|agent-job|agent-no-signal|agent-revive|agent-absent|agent-wait|agent-credit|agent-strand)
+                    workers=1 ;;
                 concurrent-old-key) commands=OldRequests ;;
                 pull-cross-reply|pull-bias) programs=Pair ;;
                 combined-switch|combined-passive|combined-edit-spin|combined-reset)
@@ -270,6 +293,16 @@ evolution_case() {
             ;;
     esac
     case "$family" in
+        agent)
+            spec=FailureSpec; size=4; uses=Both
+            case "$fault" in
+                Unfence|WaitPeer|LoseSuccess|Strand) mode=$fault ;;
+                *) defect=$fault ;;
+            esac
+            invariants="$invariants $combined_invariants MembershipOK Unique Coherent"
+            properties="$properties HistoryOK Authority WorkerEvidence Durable Reentry ClaimOnly RetryOrder RetryState"
+            properties="$properties Authorized Returned SlotSafety Rewired Protected Priority JustifiedEmpty RankEdit"
+            ;;
         stalled)
             spec=Steady; size=5; workers=3; uses=Split; urgent="Urgent = {}"
             case "$name" in
@@ -338,9 +371,10 @@ evolution_case() {
     {
         echo "SPECIFICATION $spec"
         case "$family" in
-            combined|stalled)
+            combined|stalled|agent)
                 echo "CONSTANTS Size = $size WorkerCount = $workers Programs <- NoChanges Refill = TRUE"
-                echo "          Membership = \"Fair\" Fault = \"$mode\" Uses <- $uses Policy = \"$policy\" $urgent" ;;
+                echo "          Membership = \"Fair\" Fault = \"$mode\" Uses <- $uses Policy = \"$policy\" $urgent"
+                if [[ $family == agent ]]; then echo "          Silent = {1} Defect = \"$defect\""; fi ;;
             roster)
                 echo "CONSTANTS Size = 3 WorkerCount = $workers Programs <- NoChanges Refill = FALSE"
                 echo "          Fault = \"$mode\" Membership = \"$membership\"" ;;
@@ -361,7 +395,7 @@ evolution_case() {
         esac
         if [[ -z $target ]]; then
             case "$family" in
-                pull|roster|combined) properties="$properties RetryStartsClear" ;;
+                pull|roster|combined|agent) properties="$properties RetryStartsClear" ;;
             esac
             echo "INVARIANTS $invariants"
             echo "PROPERTIES $properties"
