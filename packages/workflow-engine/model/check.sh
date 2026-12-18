@@ -91,6 +91,53 @@ CFG
     check "$name" ClaimRelease "$expected"
 }
 
+# The small fault cases need just one job and one worker. Use the same
+# protocol for the unrestricted cases and the two focused executions.
+lease_case() {
+    local name=$1 scenario=$2 fault=${3:-Normal} expected=${4:-}
+    local module=LeaseProtocol spec=Protocol workers=1 jobs=1 streams=
+    local uses=Empty deps=Empty capable=All route=OneQueue limit=1
+    case "$scenario" in
+        single)   ;;
+        failure)  capable=Empty ;;
+        handoff)  workers=1,2; capable=Specialists; limit=2 ;;
+        chain)    jobs=1,2; deps=Chain ;;
+        shared)   workers=1,2; jobs=1,2; streams=2; uses=Mutex; route=TwoQueues; capable=Specialists ;;
+        parallel) workers=1,2; jobs=1,2 ;;
+        turnover) workers=1,2; jobs=1,2; capable=Empty; module=LeaseCases; spec=Turnover ;;
+        journey)  workers=1,2; module=LeaseCases; spec=Journey; expected=Unreached ;;
+        *) echo "Unknown lease scenario: $scenario" >&2; exit 2 ;;
+    esac
+    mkdir "$out/$name"
+    cat > "$out/$name/case.cfg" <<CFG
+SPECIFICATION $spec
+CONSTANTS
+    Workers = {$workers}
+    Jobs = {$jobs}
+    Streams = {$streams}
+    Uses <- $uses
+    Requires <- $deps
+    Eligible <- All
+    CanFinish <- $capable
+    Policy = "Fair"
+    Route <- $route
+    Limit = $limit
+    Mode = "Normal"
+    Fault = "$fault"
+CFG
+    if [[ $spec == Journey ]]; then
+        echo 'INVARIANT Unreached' >> "$out/$name/case.cfg"
+    else
+        cat >> "$out/$name/case.cfg" <<CFG
+INVARIANTS BoundWriters SoundStop JournalOK Conservation Exclusion Representation Accounting
+PROPERTIES LegalHistory Admission CrashDurable CrashSafe Fence DebitOnce FencedRelease
+           ExpiredFence JournalStep Handoff AuthorizedStart OriginalReply ReplaySafe
+           Released Picked Started Completed Batch
+CFG
+    fi
+    check "$name" "$module" "$expected"
+}
+
 commit_case() {
     mkdir "$out/$1"
     cat > "$out/$1/case.cfg" <<CFG
@@ -114,7 +161,10 @@ CFG
 
 check() (
     local name=$1 module=$2 expected=$3 rc=0 heap=2g
-    if [[ $name == wide ]]; then heap=12g; fi
+    case "$name" in
+        wide) heap=12g ;;
+        lease-parallel|lease-shared) heap=8g ;;
+    esac
     cd "$out/$name"
     cp "$here"/*.tla .
     "$java" -Djava.io.tmpdir="$PWD" "-Xmx$heap" -cp "$TLA2TOOLS" tlc2.TLC \
@@ -127,7 +177,11 @@ check() (
             exit 0
         fi
     elif [[ $rc == 12 ]] && grep -qF "Error: Invariant $expected is violated." tlc.log; then
-        echo "$name reproduced $expected"
+        if [[ $expected == Unreached ]]; then
+            echo "$name reached the handoff witness"
+        else
+            echo "$name reproduced $expected"
+        fi
         exit 0
     elif [[ $rc == 13 ]] && grep -qF "Error: Action property $expected is violated." tlc.log; then
         echo "$name reproduced $expected"
@@ -146,7 +200,10 @@ if [[ $# == 0 ]]; then
     set -- solo specialists contention dependency mixed failures unstaffed fence \
         rotation pressure transfers flapping replenish unavailable release exhausted commit \
         drop greedy bypass recycle early queue-bias premature keep-rank rejoin mint coverage \
-        orphan stuck-claim lost-record double-save zero-retry stale-reply
+        orphan stuck-claim lost-record double-save zero-retry stale-reply \
+        lease-failure lease-handoff lease-chain lease-turnover lease-journey \
+        expire-offer skip-busy charge-retry debit-again release-early skip-fence \
+        old-stop trust-receipt forget-save rewind forget-receipt reply-latest accept-expired
 fi
 for name in "$@"; do
     case "$name" in
@@ -185,6 +242,26 @@ for name in "$@"; do
         double-save) commit_case "$name" ApplyTwice Consistent ;;
         stale-reply) commit_case "$name" Latest OriginalReply ;;
         zero-retry)  commit_case "$name" BudgetFirst Recovered ;;
+        lease-failure)    lease_case "$name" failure ;;
+        lease-handoff)    lease_case "$name" handoff ;;
+        lease-chain)      lease_case "$name" chain ;;
+        lease-turnover)   lease_case "$name" turnover ;;
+        lease-journey)    lease_case "$name" journey ;;
+        lease-parallel)   lease_case "$name" parallel ;;
+        lease-shared)     lease_case "$name" shared ;;
+        expire-offer)     lease_case "$name" failure  ExpireOffer   Started ;;
+        skip-busy)        lease_case "$name" turnover SkipBusy      Started ;;
+        charge-retry)     lease_case "$name" single   ChargeRetry   Released ;;
+        debit-again)      lease_case "$name" single   DebitAgain    DebitOnce ;;
+        release-early)    lease_case "$name" single   ReleaseEarly  BoundWriters ;;
+        skip-fence)       lease_case "$name" single   SkipFence     FencedRelease ;;
+        old-stop)         lease_case "$name" single   OldStop       SoundStop ;;
+        trust-receipt)    lease_case "$name" single   TrustReceipt  ReplaySafe ;;
+        forget-save)      lease_case "$name" single   ForgetSave    CrashDurable ;;
+        rewind)           lease_case "$name" single   Rewind        Handoff ;;
+        forget-receipt)   lease_case "$name" single   ForgetReceipt CrashDurable ;;
+        reply-latest)     lease_case "$name" single   ReplyLatest   OriginalReply ;;
+        accept-expired)   lease_case "$name" single   AcceptExpired ExpiredFence ;;
         *) echo "Unknown case: $name" >&2; exit 2 ;;
     esac
 done

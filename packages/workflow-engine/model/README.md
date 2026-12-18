@@ -124,6 +124,52 @@ requires eventual uptime, weak fairness for processing a request, and strong fai
 for sending the next request and delivering each repeatedly offered response. This
 allows arbitrary finite losses while ruling out permanent suppression by duplicates.
 
+## Scheduling, persistence and lease recovery together
+
+[LeaseProtocol.tla](LeaseProtocol.tla) runs the service scheduler with a durable
+grant journal and a host that may outlive the controller. A committed reservation and
+a process that actually started are two observable events. The model reuses the
+service's admission, reassignment, cancellation, restart and settlement rules. It
+generalizes the serial receipt example and the watched-key technique to repeated
+grants in the same state graph.
+
+| Transition | Obligation |
+| --- | --- |
+| Publish | Commit the reservation, debit and receipt together. A handoff includes the last committed checkpoint. |
+| Lose, Launch | Recover a lost response from the existing grant, even at zero credits. The host must still have authority to start it. |
+| Expire, Confirm | Start the execution lease at launch. On expiry the writer loses commit authority but retains its resource. The host must confirm it has stopped or that a pending launch can no longer run. |
+| Collect | Only after confirmation may the controller commit a result, return the job or complete an explicit cancellation. |
+| PowerLoss | Keep the journal and any live writer. Revoke outstanding grants and obtain fresh stop confirmations after restart. |
+| ReadArchive, Delayed | A historical request gets its original receipt. Delayed messages cannot start or stop a newer attempt, even with the same worker and job. |
+
+Two counterexamples explain the policy. An offer that expires before launch can
+circulate forever, with every grant followed by reclamation and no actual work.
+A different failure occurs with two independent jobs. A resident worker's writer
+times out while a second worker repeatedly leaves before starting the other job.
+Excluding the resident from rotation on each timeout can keep assigning that job to
+the departing worker. The resident keeps its turn but stays busy until collection.
+A worker that actually changes queues stays excluded while its old writer drains.
+
+The combined checks use weak fairness for each enabled host launch, stop confirmation
+and collection, plus eventual controller uptime. They check `Released` even without
+new grants or any capable worker. They never assume abstract settlement is fair.
+With recurring credits and weak fairness for global dispatch, `Picked` requires a
+reservation under continuous effective staffing. With one continuously assigned
+eligible worker, `Started` also requires an actual launch. Both allow explicit
+cancellation. Neither assumes successful execution. A host that cannot accept a
+launch must eventually be withdrawn from the roster or recover. Delivery can be
+retried with the same identity. Endless silence from a worker that stays listed
+violates the host assumption. `Completed` and `Batch` additionally require an end
+to transient faults and continuously assigned capability.
+
+[LeaseCases.tla](LeaseCases.tla) narrows the turnover example and supplies a
+reachability test. `lease-journey` asks TLC to violate `Unreached` by taking 15 real
+protocol steps. Worker 1 saves a checkpoint, the controller crashes with its writer
+live, and the host confirms termination after restart. Worker 2 inherits the work,
+loses the last-credit response, starts on retry, receives an old message and finishes.
+This is a witness that the path exists. The unrestricted cases check the obligations
+across all reachable interleavings of their finite instances.
+
 ## Run the checks
 
 Use Java 17 and the TLA+ tools jar (tested with TLC from tla2tools 1.8.0).
@@ -134,14 +180,16 @@ export TLA2TOOLS=/absolute/path/to/tla2tools.jar
 export JAVA=/absolute/path/to/java
 ./check.sh /path/to/results
 ./check.sh /path/to/results flapping keep-rank commit zero-retry
-./check.sh /path/to/results wide
+./check.sh /path/to/results lease-journey lease-turnover skip-busy
+./check.sh /path/to/results wide lease-parallel lease-shared
 ```
 
 The runner uses 16 TLC workers per case and writes a fresh directory with the source,
-configuration, exit code and log for each case. The default suite runs all cases except
-`wide`, which uses a 12 GiB Java heap and can take several minutes. The other cases use
-a 2 GiB heap each. The general queue cases start from every initial order and the
-service cases also vary the initial roster and budget. The focused `flapping` scenario
+configuration, exit code and log for each case. Three larger cases are opt-in and can
+take several minutes. `wide` uses a 12 GiB heap. `lease-parallel` and `lease-shared`
+each use an 8 GiB heap. The default cases each use a 2 GiB heap. The general queue
+cases start from every initial order and the service cases also vary the initial
+roster and budget. The focused `flapping` scenario
 starts from a single order and roster. [QueueCases.tla](QueueCases.tla) defines
 the finite resource, eligibility and capability assignments.
 
@@ -158,6 +206,9 @@ the finite resource, eligibility and capability assignments.
 | release | Each claim resolves even after the entire roster leaves |
 | exhausted | Two outstanding claims can drain without another credit |
 | commit | Checkpoint handoff, duplicate requests, crash recovery and lost replies |
+| lease-failure, lease-handoff | Failed attempts with no capable worker, then worker rotation with two credits |
+| lease-chain, lease-turnover | A dependent job and a permanently staffed worker alongside a departing worker |
+| lease-parallel, lease-shared | Concurrent writers on independent jobs, then two queues competing for one resource under continuous arrivals |
 | wide | Three workers, two queues, two streams and a specialist per job, with arbitrary moves and restarts |
 
 The negative controls must produce the expected counterexample. The runner treats
@@ -182,15 +233,30 @@ parse failures, unrelated violations and unexpected successes as failures.
 | double-save | Apply a retried checkpoint twice | Consistent |
 | zero-retry | Check the cost of a claim before looking up its receipt | Recovered |
 | stale-reply | Return the latest state for a historical request | OriginalReply |
+| expire-offer | Expire an undelivered offer | Started |
+| skip-busy | Skip the resident worker after a timeout | Started |
+| charge-retry | Require a positive balance to deliver an existing grant | Released |
+| debit-again | Charge a second credit on retry | DebitOnce |
+| release-early | Release a reservation with its writer still live | BoundWriters |
+| skip-fence | Reclaim a lost grant before the host has fenced it | FencedRelease |
+| old-stop | Accept an old stop by worker name alone | SoundStop |
+| trust-receipt | Use a historical receipt to start a new attempt | ReplaySafe |
+| forget-save, forget-receipt | Lose a checkpoint or a retained receipt on crash | CrashDurable |
+| rewind | Omit saved progress from a new grant | Handoff |
+| reply-latest | Return the current grant for a retired identity | OriginalReply |
+| accept-expired | Commit a success after lease expiry | ExpiredFence |
 
 ## Limits and later implementation work
 
 TLC exhausts finite instances. Worker identities, permission sets, dependencies,
 routing and resources are fixed within an instance. Membership and service availability
 can change indefinitely. Priority, real time, multi-client commit ordering, physical
-storage durability and external side effects remain outside the model. The receipt,
-claim-fencing and scheduling models are checked separately. Their composition and
-the bridge implementation still need independent verification.
+storage durability and external side effects remain outside the model. The combined
+model tracks a checkpoint milestone and one arbitrarily retained grant for job 1.
+Other jobs participate in dispatch, execution and resource contention. Key values
+encode equality with the retained key. Real identities must stay unique while
+messages can still arrive. The checks give no guarantee of exactly-once external
+effects or conformance of the current bridge implementation.
 
 A later implementation must identify which committed events correspond to the
 public steps. Only an explicit external request can introduce a cancellation.

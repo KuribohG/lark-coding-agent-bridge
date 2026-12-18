@@ -69,10 +69,14 @@ Restart ==
 
 \* Resolution includes confirmed termination. An interrupted claim keeps
 \* the worker slot and all its resources until this transition.
-Settle(w) ==
-    /\ online /\ EndAttempt(w, revoked)
+\* A timed-out writer loses its authority to commit. Its worker can still
+\* belong to the same queue and keep its place in the retry rotation.
+SettleWith(w, expired) ==
+    /\ online /\ EndAttempt(w, revoked \cup expired)
     /\ revoked' = {j \in revoked : owner[j] # w}
     /\ UNCHANGED <<roster, credits, online>>
+
+Settle(w) == SettleWith(w, {})
 
 Step ==
     \/ Admit \/ Refill \/ Crash \/ Restart
