@@ -194,7 +194,9 @@ check() (
         lease-parallel|monitor-parallel) heap=16g ;;
         lease-pipeline|monitor-pipeline) heap=24g ;;
         lease-trio) heap=48g ;;
-        graph-wide) heap=8g ;;
+        pull-shared) heap=6g ;;
+        graph-wide|pull-stream|pull-repair) heap=8g ;;
+        pull-trio-shared) heap=24g ;;
     esac
     cd "$out/$name"
     cp "$here"/*.tla .

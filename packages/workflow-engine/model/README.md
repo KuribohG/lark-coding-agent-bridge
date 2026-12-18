@@ -289,14 +289,27 @@ parallel. The model needs no separate writer process or durable dispatch queue.
 | --- | --- |
 | Notify | Signal idle consumers when eligible work has a free resource. A hint carries no key and confers no ownership. Duplicate hints coalesce. |
 | Pull | Recheck the current queue at the call. Atomically claim one item and its resource, or return empty. Another consumer or a graph edit may have won the race. |
-| Timeout before a pull | Record a missed response and request another scan. A peer can now retry work previously returned by that peer. No claim needs releasing. |
+| Timeout before a pull | Record a missed response and request another scan. Skip the silent worker in retry order until it calls again. No claim needs releasing. |
 | Stop after a claim | Keep the resource until the host confirms the attempt has stopped. Collect an authorized success or return unfinished work to the tail. A cancelled or replaced attempt only releases its slot. |
 
-A retry normally goes to the other worker. Strict alternation can strand a
-ready job if the preferred worker never calls. The timeout makes this preference
-yield until that worker polls again. Always allowing the previous worker to take
-the job can starve a capable peer. `pull-wait-peer` and `pull-greedy` exercise
-these two failures.
+The first claim can go to any caller. After a failure, start immediately
+after the last worker in cyclic ID order. Skip workers whose wake expired.
+The current caller counts as responsive even if it missed an earlier wake.
+A busy worker keeps its place while its attempt drains. The only durable
+retry state is the ID of the last worker to fail this job.
+
+With two workers, excluding the previous worker suffices while both respond.
+With three, A and B can trade failures forever while C always arrives just
+too late. Even a C that would always succeed gets no chance. In cyclic order,
+A followed by B puts C first. A timeout at C lets another worker retry.
+The scheduler never needs to know who can succeed.
+
+The reason for the cyclic order is simple. Fix a worker whose timeout mark
+has cleared and whose future wakes receive a response. Each failed retry by
+another worker moves the cursor strictly closer to this worker in cyclic
+order. At most `WorkerCount - 1` such retries can pass it on the same job.
+This counts claims after a failure. It gives no wall-clock bound. Eventual
+contact, job pickup and release of occupied slots are separate obligations.
 
 One volatile bit requests a scan at startup, after recovery, after a queue
 change or after a missed response. An ordinary empty pull consumes its hint
@@ -310,18 +323,27 @@ and must drain before their resources can be reused.
 operation. The model allows arbitrary interleavings. It assumes no fixed
 service order or bound on how many operations precede an edit.
 
-* Safety, including `ClaimOnly`, needs no fairness. `Drained` requires eventual
-  uptime and fair stop confirmation and collection per slot. Agent silence can
-  end in a host-confirmed failure.
+* Safety needs no fairness. An addition goes to the tail. Linking leaves the
+  order intact. A claim removes only the selected job. A stop report requires
+  a previously occupied slot and stays fixed until collection or crash.
+  `Drained` requires eventual uptime and fair stop confirmation and collection
+  per slot. Agent silence can end in a host-confirmed failure.
 * With fair rescanning and resolution of each outstanding hint by a call or
-  timeout, `Renotify` excludes permanent loss of contact while work and capacity
-  remain available. Even both workers timing out forever cannot erase work.
+  timeout, `Renotify` gives each persistently idle worker repeated chances
+  whenever free work recurs. This covers a single job cycling between failure
+  and retry even though the queue empties on every claim. All workers may
+  remain silent forever without erasing work.
   `Quiet` checks that empty calls settle when the queue stops changing and
   timeout marks eventually stay clear, even with a stuck owner.
-* `Picked` additionally requires that the two consumers do not both remain
-  marked unresponsive forever. They may alternate availability and every
+* `Picked` additionally requires that the entire pool does not remain
+  marked unresponsive forever. Workers may alternate availability and every
   attempt may fail. Each continuously ready wait ends in a claim, cancellation
   or replacement. Adding an unmet dependency interrupts readiness.
+* `Rotation` gives each eventually responsive worker a turn on a persistently
+  failing ready job, even if nobody can finish it. Responsiveness means that
+  future wakes eventually stop timing out. Checking the timeout events matters.
+  A worker that timed out once and never gets another wake cannot clear its
+  old timeout mark. Requiring the mark to clear would hide that starvation.
 * `Specialist` requires just one worker per ordinary job that eventually
   stops timing out before a pull and stops failing that job when assigned.
   It does not assume that worker is selected. `Finished` checks settlement
@@ -337,14 +359,14 @@ intervening dependency edit and an empty pull. Two editors then compete to
 replace the running parent. A crash preserves the winning decision, the
 other request is rejected, and both the replacement and its child finish.
 
-**Scope.** This model uses two workers, up to two editors, three or four
-keys, one possible dependency edge and one resource per job. A wake abstracts
-a chance to pull, including the next call within a running turn. Signalling
-both idle workers explores contention and makes no requirement to launch
-both. A timeout represents a supervised opportunity that ended without a
-call. Timing, the actual bridge's handoff threshold, priority, budget,
-workspaces and late messages need separate checks against implementation
-traces. The lease, service and journal models cover some of these boundaries
+**Scope.** The checked-in cases use one to four workers, up to two editors,
+three or four keys, one possible dependency edge and one resource per job.
+Worker IDs are fixed for a run. A wake abstracts a chance to pull, including
+the next call within a running turn. Signalling all idle workers explores
+contention without requiring simultaneous launches. A timeout represents a
+supervised opportunity that ended without a call. Timing, the actual
+bridge's handoff threshold, priority, budget, workspaces and late messages
+need separate checks against implementation traces. The lease, service and journal models cover some of these boundaries
 independently.
 
 ## Optimistic concurrency reference
@@ -428,6 +450,8 @@ export JAVA=/absolute/path/to/java
 ./check.sh /path/to/results monitor-failover silent-retry expired-stream
 ./check.sh /path/to/results mutations
 ./check.sh /path/to/results pull pull-race pull-shared pull-journey
+./check.sh /path/to/results pull-one pull-trio pull-four pull-trio-shared
+./check.sh /path/to/results pull-any-peer pull-partial pull-skip-retry pull-prepend pull-instant
 ./check.sh /path/to/results pull-stream pull-repair pull-wait-peer pull-lost-wake pull-spin
 ./check.sh /path/to/results concurrent-wide concurrent-repair-wide concurrent-journey
 ./check.sh /path/to/results concurrent-cancel concurrent-obsolete concurrent-arrivals
@@ -446,11 +470,13 @@ directory. For comparisons use identical copies of the model and configuration,
 check the final state counts and temporal checks, and measure elapsed time and peak
 resident memory separately.
 
-Eleven larger cases are opt-in, including `pull-stream` and `pull-repair`.
-TLC heap limits are 8 GiB for `graph-wide` and `lease-shared`, 12 GiB for
-`wide`, 16 GiB for `lease-parallel`, 24 GiB for `lease-pipeline` and 48 GiB for
-`lease-trio`. The three corresponding `monitor-` cases use the same limits as their
-`lease-` counterparts. Default cases use a 2 GiB heap. These limits apply only to the Java
+Thirteen larger cases are opt-in, including `pull-stream`, `pull-repair`,
+`pull-four` and `pull-trio-shared`. TLC heap limits are 6 GiB for `pull-shared`,
+8 GiB for `graph-wide`, `lease-shared`, `pull-stream` and `pull-repair`, 12 GiB for
+`wide`, 16 GiB for `lease-parallel`, 24 GiB for `lease-pipeline` and
+`pull-trio-shared`, and 48 GiB for `lease-trio`. The three corresponding
+`monitor-` cases use the same limits as their `lease-` counterparts.
+All other cases use a 2 GiB heap. These limits apply only to the Java
 heap. Allow extra memory for the process and ample disk for the state graph.
 
 The general queue cases start from every initial order and the service cases also
@@ -490,6 +516,9 @@ the finite resource, eligibility and capability assignments.
 | concurrent-arrivals | Request a link before admission, repeat admission, then link and replace |
 | concurrent-cancel-first | Repeat cancellation, then link to the cancelled parent and repair it |
 | pull | Two consumers, one editor, timeouts before a claim and recovery after a claim |
+| pull-one, pull-trio | Retry alone or rotate across three workers while an editor links and replaces |
+| pull-four | Four workers and two initial jobs without edits |
+| pull-trio-shared | Three workers, two editors and a stream sharing the parent's resource |
 | pull-race | Two editors request the same replacement |
 | pull-shared | Two editors and a continuous stream sharing the parent's resource |
 | pull-stream, pull-repair | Two editors and an independent stream with alternative request orderings |
@@ -574,6 +603,11 @@ parse failures, unrelated violations and unexpected successes as failures.
 | concurrent-strand | Never collect a revoked worker | Drained |
 | concurrent-bypass | Repeatedly choose a younger job over a ready head | Picked |
 | concurrent-fail | Permit execution failures after recovery | Finished |
+| pull-any-peer | Let two workers alternate retries forever and bypass a third | Rotation |
+| pull-partial | Contact just one worker after everyone times out | Renotify |
+| pull-skip-retry | Omit timed-out workers whenever only one waiting job remains and a peer is responsive | Renotify |
+| pull-prepend | Insert a new job ahead of pending work | EditIsolation |
+| pull-instant | Manufacture a success report in the claim step | SlotSafety |
 | pull-auto | Grant ownership during notification | ClaimOnly |
 | pull-wait-peer | Keep waiting for a consumer that never calls | Picked |
 | pull-lost-wake | Omit the rescan after pre-claim timeout | Renotify |
@@ -607,8 +641,8 @@ The concurrent model uses a finite command sequence, one editor, three or
 four keys and one possible dependency edge. It assumes atomic worker commits and atomic publication of a
 complete generation, and tracks one outstanding edit receipt. Arbitrary
 fragment order and historical retries are checked separately in the journal.
-The pull model adds a second editor and a recurring stream. Arbitrary
-editor counts, unbounded edit programs in the two-worker models, job priorities,
+The pull model varies the worker count and adds a second editor and a recurring
+stream. Arbitrary editor counts, unbounded edit programs, job priorities,
 real time, physical storage durability and external side effects remain outside
 these checks.
 

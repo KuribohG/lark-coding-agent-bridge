@@ -3,10 +3,11 @@ EXTENDS QueueGraph
 
 \* Shared work and host state. The controller chooses how to serialize
 \* requests. Safety is checked at the public transition, under either policy.
-CONSTANT Fault
+CONSTANT Fault, WorkerCount
+ASSUME WorkerCount \in Nat \ {0}
 VARIABLES q, online, reports, revoked
 core == <<q, online, reports, revoked>>
-Workers == {1, 2}
+Workers == 1..WorkerCount
 Idle == [w \in Workers |-> 0]
 Empty == [EmptyGraph EXCEPT !.running = Idle]
 Initial == Insert(Insert(Empty, 1, {}), IF Size = 3 THEN 2 ELSE 3, {})
@@ -44,7 +45,9 @@ Begin ==
 Decide(snapshot, cmd, reply) ==
     LET accept == Allowed(snapshot, cmd)
         image == IF accept THEN Transform(snapshot, cmd) ELSE snapshot
-    IN /\ q' = CASE Fault = "Torn" /\ cmd = "replace" ->
+    IN /\ q' = CASE Fault = "Prepend" /\ accept /\ cmd = "add" ->
+                        [image EXCEPT !.line = <<2>> \o snapshot.line]
+                  [] Fault = "Torn" /\ cmd = "replace" ->
                         [image EXCEPT !.deps = snapshot.deps]
                   [] Fault = "DropEdge" /\ accept /\ cmd = "replace" ->
                         [image EXCEPT !.deps[2] = {}]
@@ -93,7 +96,7 @@ ResumeHost ==
     /\ ~online /\ online' = TRUE
     /\ revoked' = IF Fault = "Amnesia" THEN {} ELSE revoked
 
-Unique == q.running[1] = 0 \/ q.running[1] # q.running[2]
+Unique == Cardinality(Active(q)) = Cardinality({w \in Workers : q.running[w] # 0})
 Exclusion == \A j, k \in Active(q) : j = k \/ Resource(j) # Resource(k)
 Coherent == AccountedFor(q, Active(q)) /\ InDependencyOrder(q, Active(q))
 Rewired == [][Redirects(q, q')]_core
@@ -115,14 +118,18 @@ DecisionOK(cmd, reply) ==
     /\ reply = IF Rejectable(cmd) THEN "rejected" ELSE "ok"
     /\ (reply = "rejected" => q' = q)
     /\ (reply = "ok" =>
-        CASE cmd = "add" -> 2 \in Queued(q')
-          [] cmd = "link" -> q'.deps[2] = {1}
-          [] cmd = "cancel" -> 1 \in q'.cancelled
+        CASE cmd = "add" -> q'.line = Append(q.line, 2) /\ q'.deps[2] = {}
+          [] cmd = "link" -> q'.deps[2] = {1} /\ q'.line = q.line
+          [] cmd = "cancel" -> 1 \in q'.cancelled /\ q'.line = Remove(q.line, 1)
           [] cmd = "replace" -> 1 \in Retired(q') /\ Size \in Queued(q'))
 
 \* The authorization check alone cannot detect a lost revocation bit.
 SlotSafety == [][\A w \in Workers :
     /\ (~online' /\ q'.running[w] # 0 => w \in revoked')
+    \* Only a previously occupied slot can report. The first result stands
+    \* until collection or a crash, even when that slot has been revoked.
+    /\ (reports'[w] # 0 => online /\ online' /\ q.running[w] # 0 /\ q'.running[w] # 0)
+    /\ (reports[w] # 0 /\ online' /\ q'.running[w] # 0 => reports'[w] = reports[w])
     /\ (q.running[w] # 0 =>
         IF q'.running[w] = 0 THEN reports[w] # 0
         ELSE q'.running[w] = q.running[w] /\ (w \in revoked => w \in revoked'))

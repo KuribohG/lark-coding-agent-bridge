@@ -14,8 +14,10 @@ ASSUME /\ Size \in {3, 4} /\ Refill \in BOOLEAN /\ (Refill => Size = 4)
                       "Greedy", "Overlap", "Discard", "Front", "Unfence",
                       "DropEdge", "Bypass", "Strand", "LoseSuccess",
                       "Auto", "NoRetry", "WaitPeer", "Spin", "Double", "Cut",
-                      "Torn", "BadAck", "NoAck", "StopRefill"}
+                      "Torn", "BadAck", "NoAck", "StopRefill", "AnyPeer",
+                      "Prepend", "Instant", "Partial", "SkipRetry"}
 
+NoChanges == <<NoEdits>>
 Solo == <<Forward>>
 Pair == << Load \o <<"link">>, <<"cancel", "replace">> >>
 Race == << Load \o <<"link", "replace">>, <<"replace">> >>
@@ -52,19 +54,29 @@ Apply(e) ==
 \* No item identity in a wake. A scan can notify several idle consumers.
 \* Repeated hints coalesce. The bridge can repeat a scan after a lost wake.
 IdleWorkers == {w \in Workers : q.running[w] = 0}
+Targets ==
+    CASE Fault = "Partial" /\ missed = Workers -> awake \cup {1}
+      [] Fault = "SkipRetry" /\ Len(q.line) = 1 /\ Active(q) = {} /\ missed # Workers ->
+             awake \cup (IdleWorkers \ missed)
+      [] OTHER -> IdleWorkers
 Notify ==
-    /\ online /\ scan /\ Positions # {} /\ IdleWorkers \ awake # {}
-    /\ awake' = IdleWorkers /\ scan' = (Fault = "Spin")
+    /\ online /\ scan /\ Positions # {} /\ Targets \ awake # {}
+    /\ awake' = Targets /\ scan' = (Fault = "Spin")
     /\ IF Fault = "Auto" THEN \E w \in IdleWorkers, j \in Choices : Reserve(w, j)
        ELSE UNCHANGED q
     /\ UNCHANGED <<ack, box, last, missed, online, reports, revoked>>
 
 \* Recompute the head in claim_work. A timeout before a call grants no
 \* authority. A live peer may retry if the preferred consumer went silent.
+\* Start after the last failed worker and wrap once. A caller is
+\* responsive now, even if its last wake expired. Busy peers keep their
+\* place until they drain, so two fast failures cannot bypass a third.
+Distance(prev, w) == (w + WorkerCount - prev - 1) % WorkerCount
 CanTake(w, j) ==
-    \/ last[j] # w
-    \/ Fault = "Greedy"
-    \/ (Fault # "WaitPeer" /\ Workers \ {w} \subseteq missed)
+    \/ last[j] = 0 \/ Fault = "Greedy"
+    \/ (Fault = "AnyPeer" /\ w # last[j])
+    \/ \A k \in (IF Fault = "WaitPeer" THEN Workers ELSE Workers \ missed) :
+           Distance(last[j], w) <= Distance(last[j], k)
 Take(w) ==
     /\ missed' = missed \ {w}
     /\ LET heads == IF Fault = "Cut" THEN {q.line[i] : i \in Positions} ELSE Choices
@@ -82,7 +94,8 @@ Respond(w) ==
     /\ (\/ /\ Take(w) /\ scan' = (scan \/ q' # q)
         \/ /\ missed' = missed \cup {w} /\ UNCHANGED <<q, last>>
            /\ scan' = (scan \/ Fault # "NoRetry"))
-    /\ UNCHANGED <<ack, box, online, reports, revoked>>
+    /\ reports' = IF Fault = "Instant" /\ q' # q THEN [reports EXCEPT ![w] = 2] ELSE reports
+    /\ UNCHANGED <<ack, box, online, revoked>>
 
 CommitEdit ==
     /\ online
@@ -112,7 +125,8 @@ ClaimOnly == [][
     /\ (awake' \ awake # {} => UNCHANGED durable)
     /\ (missed' \ missed # {} => UNCHANGED durable)
     /\ \A w \in Workers : (q.running[w] = 0 /\ q'.running[w] # 0) =>
-           w \in awake \ awake' /\ w \notin missed'
+           /\ w \in awake \ awake' /\ w \notin missed'
+           /\ q'.line = SelectSeq(q.line, LAMBDA j : j # q'.running[w])
     ]_vars
 
 Published(e) == box[e] = "pending" /\ box'[e] \in Replies
@@ -149,10 +163,10 @@ Service == Host /\ WF_vars(Notify) /\ RepliesHandled
 \* Even with a stuck owner, empty pulls alone cannot keep waking workers.
 Quiet == (Uptime /\ RepliesHandled /\ <>[](missed = {}) /\ <>[][UNCHANGED q]_vars)
          => <>[](awake = {})
-\* Even total silence must lead to renewed contact whenever work stays
-\* available. For actual pickup it suffices that the two workers do not
-\* both remain timed out forever. They may take turns being unavailable.
-Renotify == Service => []<>(Positions = {} \/ IdleWorkers = {} \/ awake # {})
+\* A failed attempt can briefly empty the queue on every cycle. Check
+\* recurring opportunities, even if no job stays free continuously.
+Renotify == Service /\ []<>(Positions # {}) =>
+    \A w \in Workers : []<>(w \notin IdleWorkers \/ w \in awake)
 Staffed == Service /\ []<>(missed # Workers)
 Complete == \A e \in Editors : ack[e] = Len(Programs[e])
 Answered == (Uptime /\ WF_vars(CommitEdit)) =>
@@ -160,7 +174,17 @@ Answered == (Uptime /\ WF_vars(CommitEdit)) =>
 Edited == (Uptime /\ WF_vars(CommitEdit) /\ \A e \in Editors : WF_vars(Client(e))) => <>Complete
 Drained == Host => SlotsDrain
 Picked == Staffed => WaitersServed
-Reliable(j) == \E w \in Workers : <>[](w \notin missed /\ (q.running[w] = j => reports[w] # 1))
+\* Observe future timeouts directly. Requiring a stale missed bit to
+\* clear first would excuse a scheduler that never tries that worker again.
+Responsive(w) == <>[][(online' /\ w \in awake \ awake') => w \notin missed']_vars
+\* A continuously responsive worker gets a turn on every persistently
+\* failing job. No capability assumption, even for the other workers.
+Rotation == Service => \A w \in Workers : Responsive(w) =>
+    \A j \in Keys : (j \in Queued(q) /\ Eligible(q, j)) ~>
+        (q.running[w] = j \/ j \in q.done \cup Fenced(q) \/ ~Eligible(q, j)
+         \/ (j \in Streams /\ \E u \in Workers : q.running[u] = j /\ Succeeded(u)))
+Reliable(j) == \E w \in Workers :
+    Responsive(w) /\ <>[](q.running[w] = j => reports[w] # 1)
 Specialist == Service => \A j \in Keys \ Streams :
     Reliable(j) => ((j \in Queued(q) /\ Eligible(q, j)) ~>
         (j \in q.done \/ j \in Fenced(q) \/ ~Eligible(q, j)))

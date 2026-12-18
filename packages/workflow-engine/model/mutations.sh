@@ -9,7 +9,7 @@ concurrent_invariants="Unique Exclusion Coherent"
 concurrent_properties="Retained Rewired EditIsolation Durable ReceiptStable SlotSafety GrantOrder Authorized Edited Drained Picked Finished"
 
 pull_invariants=$concurrent_invariants
-pull_properties="$concurrent_properties Answered Replenished Returned Specialist ClaimOnly Quiet Renotify"
+pull_properties="$concurrent_properties Answered Replenished Returned Specialist ClaimOnly Quiet Renotify Rotation"
 
 # Case, model fault, expected target.
 mutants=(
@@ -54,6 +54,11 @@ mutants=(
     "concurrent-strand    Strand        Drained"
     "concurrent-bypass    Bypass        Picked"
     "concurrent-fail      Fail          Finished"
+    "pull-any-peer        AnyPeer       Rotation"
+    "pull-skip-retry      SkipRetry     Renotify"
+    "pull-partial         Partial       Renotify"
+    "pull-prepend         Prepend       EditIsolation"
+    "pull-instant         Instant       SlotSafety"
     "pull-auto            Auto          ClaimOnly"
     "pull-wait-peer       WaitPeer      Picked"
     "pull-lost-wake       NoRetry       Renotify"
@@ -96,13 +101,14 @@ mutation_plan() {
            concurrent-wide concurrent-repair-wide concurrent-journey
            concurrent-cancel concurrent-obsolete concurrent-arrivals
            concurrent-cancel-first concurrent-empty
-           pull pull-race pull-shared pull-journey)
+           pull pull-race pull-shared pull-one pull-trio pull-journey)
     for row in "${mutants[@]}"; do
         read -r name fault target <<< "$row"
         family=${name%%-*}
         mutation_profile "$family"
         if [[ " ${suite[*]} " == *" $name "* || "$name" == graph-wide ||
               "$name" == pull-stream || "$name" == pull-repair ||
+              "$name" == pull-four || "$name" == pull-trio-shared ||
               "$seen" == *" $family/$fault "* || "$fault" == Normal ||
               " $invariants $properties " != *" $target "* ]]; then
             echo "Invalid mutation: $row" >&2
@@ -125,11 +131,15 @@ mutation_plan() {
 
 evolution_case() {
     local name=$1 size=3 commands=Forward fault=Normal spec=Spec target= row key module invariants properties
-    local programs=Solo refill=FALSE
+    local programs=Solo refill=FALSE workers=2
     mutation_profile "${name%%-*}"
     case "$name" in
         graph|journal|concurrent|pull) ;;
         pull-race) programs=Race ;;
+        pull-one) workers=1 ;;
+        pull-trio) workers=3 ;;
+        pull-four) workers=4; programs=NoChanges ;;
+        pull-trio-shared) workers=3; programs=Pair; size=4; refill=TRUE ;;
         pull-shared|pull-stream) programs=Pair; size=4; refill=TRUE ;;
         pull-repair) programs=RepairPair; size=4; refill=TRUE ;;
         pull-journey) programs=Race; module=PullJourney; spec=Journey; target=Unreached; invariants=Unreached ;;
@@ -151,7 +161,9 @@ evolution_case() {
             case "$name" in
                 concurrent-old-key) commands=OldRequests ;;
                 pull-cross-reply|pull-bias) programs=Pair ;;
-                pull-stop-refill) size=4; refill=TRUE ;;
+                pull-any-peer) workers=3; programs=NoChanges ;;
+                pull-skip-retry) programs=NoChanges ;;
+                pull-prepend|pull-stop-refill) size=4; refill=TRUE ;;
             esac
             if [[ $key != "$name" ]]; then echo "Unknown case: $name" >&2; exit 2; fi
             ;;
@@ -160,10 +172,11 @@ evolution_case() {
     {
         echo "SPECIFICATION $spec"
         echo "CONSTANTS Size = $size Fault = \"$fault\""
+        if [[ $name == concurrent* || $name == pull* ]]; then echo "          WorkerCount = $workers"; fi
         if [[ $name == concurrent* ]]; then echo "          Commands <- $commands"; fi
         if [[ $name == pull* ]]; then
             echo "          Programs <- $programs Refill = $refill"
-            if [[ $name == pull-shared ]]; then echo "          Resource <- SharedResource"; fi
+            if [[ $name == pull-shared || $name == pull-trio-shared ]]; then echo "          Resource <- SharedResource"; fi
         fi
         if [[ -z $target ]]; then
             echo "INVARIANTS $invariants"
