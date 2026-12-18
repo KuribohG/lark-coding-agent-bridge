@@ -2,11 +2,12 @@
 EXTENDS RosterPull
 
 \* 1 is the parent of 2. Size is reserved for its replacement. The other
-\* keys refill at high priority. Every attempt keeps all resources until
+\* keys refill independently of priority. Every attempt keeps all resources until
 \* collection, including a revoked writer on a retired version.
-CONSTANT Uses, Policy
+CONSTANT Uses, Policy, Urgent
+ASSUME Urgent \subseteq Keys
 ASSUME Refill /\ Membership = "Fair"
-ASSUME Policy \in {"Fair", "Churn", "Early", "Blocked", "Stale", "Local", "SkipHead", "Cascade"}
+ASSUME Policy \in {"Fair", "Churn", "Early", "Blocked", "Stale", "Local", "SkipHead", "Cascade", "Leak"}
 Both == [j \in Keys |-> CASE j \in {1, Size} -> {1,2} [] j = 3 -> {1} [] OTHER -> {2}]
 Split == [j \in Keys |-> IF j \in {1, Size} THEN {1} ELSE {2}]
 VARIABLE owed
@@ -38,22 +39,26 @@ Wake ==
     /\ Available # {} /\ Signal(IdleWorkers \cap present)
     /\ UNCHANGED <<present, owed>>
 
-\* Compute each retry turn once. A busy worker keeps its turn, so only
-\* jobs whose turn belongs to an idle worker can affect priority.
+\* Protect the oldest ready job. Other work may use disjoint resources
+\* only while that job cannot start. This rule has no priority state.
+FairChoices(head, pool) ==
+    IF head \in pool THEN {head} ELSE {j \in pool : Uses[j] \cap Uses[head] = {}}
+
+\* Only runnable urgent work can override the fair choice. Filter by
+\* caller last, so an empty pull cannot steal a peer's turn.
 Offers(w) ==
     LET turn == [j \in Available |-> Turn(w, j)]
         jobs == {j \in DOMAIN turn : turn[j] = w}
         pool == {j \in DOMAIN turn : turn[j] \in IdleWorkers}
-        urgent == (IF Policy = "Local" THEN jobs ELSE pool) \cap Streams
+        priority == IF Policy = "Leak" THEN Streams ELSE Urgent
+        fast == (IF Policy = "Local" THEN jobs ELSE pool) \cap priority
     IN IF jobs = {} THEN {}
-       ELSE IF ~owed /\ urgent # {} THEN {First(urgent)} \cap jobs
-       ELSE LET head == First(Ready) IN
-            IF head \in (IF Policy = "SkipHead" THEN jobs ELSE pool) THEN {head} \cap jobs
-            ELSE {j \in jobs : Uses[j] \cap Uses[head] = {}}
+       ELSE jobs \cap (IF ~owed /\ fast # {} THEN {First(fast)}
+                       ELSE FairChoices(First(Ready), IF Policy = "SkipHead" THEN jobs ELSE pool))
 Pull(w) ==
     /\ RespondTo(w, Offers(w)) /\ UNCHANGED present
     /\ owed' = IF q.running[w] = q'.running[w] THEN owed
-               ELSE q'.running[w] # First(Ready)
+               ELSE Urgent # {} /\ q'.running[w] # First(Ready)
 Move ==
     \/ ChangeParent \/ Wake \/ \E w \in Workers : Pull(w)
     \/ /\ \E w \in Workers : Join(w) \/ Leave(w)
@@ -69,27 +74,26 @@ Linked ==
 Exclusive == \A j,k \in Active(q) : j = k \/ Uses[j] \cap Uses[k] = {}
 \* Observe availability independently of the selection order. Missing
 \* workers are skipped, except for the one who is actually making the call.
-Distance(prev, w) == (w + WorkerCount - prev - 1) % WorkerCount
 Possible(w, j) ==
+    /\ q.deps[j] \subseteq q.done
     /\ \A k \in Active(q) : Uses[j] \cap Uses[k] = {}
     /\ \E v \in Workers :
         /\ q.running[v] = 0 /\ v \in present /\ (v = w \/ v \notin missed)
-        /\ (last[j] = 0 \/ \A k \in (Workers \ missed) \cup {w} :
-                Distance(last[j], v) <= Distance(last[j], k))
+        /\ NextInOrder(v, j, (Workers \ missed) \cup {w})
 StartsClear == ~owed
 Protected == [][LET granted == Active(q') \ Active(q) IN
     IF granted = {} THEN UNCHANGED owed
     ELSE \A i \in DOMAIN q.line :
         (Eligible(q, q.line[i]) /\ \A h \in 1..(i-1) : ~Eligible(q, q.line[h])) =>
-            /\ owed' = (q.line[i] \notin granted)
-            /\ ((owed \/ granted \cap Streams = {}) /\ q.line[i] \notin granted =>
+            /\ owed' = (Urgent # {} /\ q.line[i] \notin granted)
+            /\ ((owed \/ granted \cap Urgent = {}) /\ q.line[i] \notin granted =>
                  \A w \in IdleWorkers : q'.running[w] # 0 =>
                      ~Possible(w, q.line[i]) /\ Uses[q'.running[w]] \cap Uses[q.line[i]] = {})
     ]_state
 Priority == [][~owed => \A w \in IdleWorkers : q'.running[w] # 0 =>
     \A i \in DOMAIN q.line :
-        (q.line[i] \in Streams /\ Possible(w, q.line[i])) =>
-           \E h \in 1..i : q.line[h] = q'.running[w] /\ q.line[h] \in Streams
+        (q.line[i] \in Urgent /\ Possible(w, q.line[i])) =>
+           \E h \in 1..i : q.line[h] = q'.running[w] /\ q.line[h] \in Urgent
     ]_state
 
 HistoryOK == [][

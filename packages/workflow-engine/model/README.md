@@ -6,9 +6,10 @@ Start with [waking workers and claiming work](#waking-workers-and-claiming-work)
 for the pull protocol and [the combined model](#when-these-policies-interact)
 for the interaction between membership, dependencies, priority and resources.
 
-In the combined model, only a pull can grant work. A wake invites a call,
-and collection settles the claim. The other models test assumptions or
-compare alternatives, including speculative grants.
+Only a pull grants work in the combined model. A wake invites a call,
+and collection settles the claim. Start with `combined-fifo` to check
+fair service alone. `combined` adds urgent work to the same workload.
+The other models isolate assumptions or compare alternatives.
 
 ## Guarantees
 
@@ -354,6 +355,9 @@ service order or bound on how many operations precede an edit.
   future wakes eventually stop timing out. Checking the timeout events matters.
   A worker that timed out once and never gets another wake cannot clear its
   old timeout mark. Requiring the mark to clear would hide that starvation.
+  `RetryOrder` also checks each grant against the cyclic distance from
+  the last failed worker. Traversing the ring backwards can still give
+  everyone a turn. Three workers let the check distinguish the directions.
 * `Specialist` requires just one worker per ordinary job that eventually
   stops timing out before a pull and stops failing that job when assigned.
   It does not assume that worker is selected. `Finished` checks settlement
@@ -446,7 +450,20 @@ that can leave, return or time out at any step. Job 2 needs parent 1. An
 external request may cancel the parent, replace it directly or repair a
 cancellation with a fresh key. The parent and its replacement use the same
 resources. An old attempt keeps those resources until the host collects its
-stop report. One or two urgent streams compete for the resources indefinitely.
+stop report. One or two streams keep supplying work indefinitely.
+
+**Fair service.** `FairChoices` selects the oldest dependency-ready job
+if someone can start it. While that job waits for a worker or resources,
+only jobs using disjoint resources may proceed. This rule needs the queue
+order and the pool of runnable jobs. It carries no priority history.
+
+**Optional priority.** `Urgent` is a fixed set of job keys. `Streams`
+determines which jobs refill on success. These sets are independent.
+A high-priority child must still wait for its parent. A replacement has
+its own key and priority. For a custom config, set `Urgent <- Streams`
+to keep the original behavior. Set `Urgent = {}` to run fair service alone
+with the protection bit fixed at false. Both configurations check the
+same safety and progress properties.
 
 **Choose the job across the pool before granting it to the caller.** Suppose
 A fails an urgent job, B is idle and next in retry order, and A calls again
@@ -461,23 +478,27 @@ A pull recomputes the following decisions in a single transition.
    the current caller. If the first worker in that order is busy, wait.
    Compute this turn once per available job. The caller's choices and the
    pool's runnable jobs both follow from those turns.
-2. Without protection, prefer the oldest urgent job someone in that pool
-   can start. Otherwise give the oldest dependency-ready job its turn.
-   While that job waits for a worker or resources, allow disjoint work.
+2. If priority is enabled and no protection is owed, the oldest runnable
+   urgent job takes precedence. Otherwise use `FairChoices`.
 3. If the chosen job belongs to another worker's retry turn, the caller
    returns empty. The other worker gets no reservation. It must pull again
    against the then-current state. A timeout or departure triggers a scan.
-4. Record whether a grant skipped the oldest ready job. Keep this bit
-   through empty pulls, roster changes, edits and restarts. Resetting it
-   on rejoin can starve the parent while urgent work keeps finishing.
+4. With priority enabled, record whether a grant skipped the oldest ready
+   job. Keep this bit through empty pulls, roster changes, edits and
+   restarts. Resetting it on rejoin can starve the parent.
+
+While the same job stays at the head, at most one conflicting urgent
+grant can pass it. After that grant the fair rule protects the head, and
+disjoint grants leave protection in place. This bounds interference from
+priority. It gives no time bound on worker responses or resource release.
 
 **Which state matters?** Publish the last failed worker for each queued
-retry and one protection bit atomically with the queue and slots. For example,
-with order `1, 2, 3`, a successful urgent job 3 can return the queue to
-exactly that order with all slots free. The next grant should favor 1,
-whereas the first grant favored 3. `StartsClear` checks the initial bit.
-`Protected` checks how each grant updates it. The priority checks compute
-cyclic distances independently of the selector.
+retry atomically with the queue and slots. Priority adds one protection
+bit to that same commit. With order `1, 2, 3`, a successful urgent job 3
+can return the queue to exactly that order with all slots free. Job 1 should
+now go first, even though job 3 went first initially. `StartsClear` checks
+the initial bit. `Protected` checks how each grant updates it. The priority
+checks compute cyclic distances independently of the selector.
 
 Hints, response marks and the request to scan can be rebuilt on recovery.
 In this protocol only idle workers can answer a hint. An occupied slot
@@ -598,9 +619,11 @@ export JAVA=/absolute/path/to/java
 ./check.sh /path/to/results roster roster-trio roster-eager
 ./check.sh /path/to/results lineage lineage-diamond lineage-journey lineage-forget
 ./check.sh /path/to/results priority priority-background priority-retry priority-chain
-./check.sh /path/to/results combined combined-split combined-journey
+./check.sh /path/to/results combined-fifo combined combined-child
+./check.sh /path/to/results combined-fifo-wide combined-mixed combined-wide
+./check.sh /path/to/results combined-split combined-journey
 ./check.sh /path/to/results combined-local combined-skip combined-churn
-./check.sh /path/to/results combined-wide combined-trio
+./check.sh /path/to/results combined-trio
 TLAV=/absolute/path/to/tlav ./check.sh /path/to/results combined-stress
 ./check.sh /path/to/results graph-wide
 ./check.sh /path/to/results wide lease-parallel lease-shared
@@ -617,10 +640,11 @@ directory. For comparisons use identical copies of the model and configuration,
 check the final state counts and temporal checks, and measure elapsed time and peak
 resident memory separately.
 
-Sixteen larger cases are opt-in, including `pull-stream`, `pull-repair`,
-`pull-four`, `pull-trio-shared`, `combined-wide`, `combined-trio` and
-`combined-stress`. TLC heap limits are 6 GiB for `pull-shared`, `combined-wide`
-and `combined-trio`,
+Eighteen larger cases are opt-in, including `pull-stream`, `pull-repair`,
+`pull-four`, `pull-trio-shared`, `combined-wide`, `combined-fifo-wide`,
+`combined-mixed`, `combined-trio` and `combined-stress`. TLC heap limits
+are 6 GiB for `pull-shared`, `combined-wide`, `combined-fifo-wide`,
+`combined-mixed` and `combined-trio`,
 8 GiB for `graph-wide`, `lease-shared`, `pull-stream` and `pull-repair`, 12 GiB for
 `wide`, 16 GiB for `lease-parallel`, 24 GiB for `lease-pipeline`,
 `pull-trio-shared` and `combined-stress`, and 48 GiB for `lease-trio`. The three corresponding
@@ -675,6 +699,8 @@ the finite resource, eligibility and capability assignments.
 | lineage, lineage-diamond | Two replacements in a chain or diamond, with cancellation and late reports |
 | priority, priority-background | Urgent streams competing for both resources, then one competing and one disjoint stream |
 | priority-retry, priority-chain | Two workers with specialist retries, then a dependency and resource conflicts |
+| combined-fifo, combined-child | One recurring stream with no priority, then with only the dependent child marked urgent |
+| combined-fifo-wide, combined-mixed | Two recurring streams with neither urgent, then only stream 3 urgent |
 | combined, combined-split | Two workers with a replaceable parent, its child and one urgent stream competing with the parent or the child |
 | combined-trio, combined-wide | Three workers with one urgent stream, then two workers with two streams contending for opposite sides of a two-resource request |
 | combined-stress | Three workers and both streams with arbitrary roster changes, crashes and repair |
@@ -764,6 +790,7 @@ parse failures, unrelated violations and unexpected successes as failures.
 | pull-skip-retry | Omit timed-out workers whenever only one waiting job remains and a peer is responsive | Renotify |
 | pull-prepend | Insert a new job ahead of pending work | EditIsolation |
 | pull-instant | Manufacture a success report in the claim step | SlotSafety |
+| pull-reverse | Rotate backwards after failure with three workers | RetryOrder |
 | pull-warm | Treat all workers as responsive on recovery without new calls | Reentry |
 | pull-auto | Grant ownership during notification | ClaimOnly |
 | pull-wait-peer | Keep waiting for a consumer that never calls | Picked |
@@ -803,6 +830,7 @@ parse failures, unrelated violations and unexpected successes as failures.
 | priority-ignore | Use ordinary order even when preference is due | Preferred |
 | priority-first | Put blocked urgent jobs ahead of runnable urgent jobs | Preferred |
 | priority-greedy | Skip worker rotation on retry | Finished |
+| combined-leak | Give a recurring stream priority when the urgent set is empty | Protected |
 | combined-cascade | Cancel the child with its parent | HistoryOK |
 | combined-local | Consider only the caller when deciding urgent preference | Priority |
 | combined-skip | Ignore a protected job that a different worker can start | Protected |
@@ -828,7 +856,8 @@ The pull model varies the worker count and adds a second editor and a recurring
 stream. The focused extensions check roster changes without graph edits,
 two successive replacements with one slot, and two priority classes with a
 fixed pool. The combined model adds arbitrary membership changes and up to
-two urgent streams to a single parent-child dependency with one replacement.
+two recurring streams to a single parent-child dependency with one replacement.
+Priority is fixed per key for the entire execution.
 It abstracts the external edit as one atomic operation. Repeated replacement,
 multi-editor commit recovery and supervision budgets are checked separately.
 Arbitrary editor counts,

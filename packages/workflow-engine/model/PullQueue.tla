@@ -16,7 +16,7 @@ ASSUME /\ Size \in {3, 4, 5} /\ Refill \in BOOLEAN /\ (Refill => Size >= 4)
                       "DropEdge", "Bypass", "Strand", "LoseSuccess",
                       "Auto", "NoRetry", "WaitPeer", "Spin", "Double", "Cut",
                       "Torn", "BadAck", "NoAck", "StopRefill", "AnyPeer",
-                      "Prepend", "Instant", "Partial", "SkipRetry", "Warm"}
+                      "Prepend", "Instant", "Partial", "SkipRetry", "Warm", "Reverse"}
 
 NoChanges == <<NoEdits>>
 Solo == <<Forward>>
@@ -76,7 +76,8 @@ Notify == Positions # {} /\ Signal(Targets)
 \* place until they drain, so two fast failures cannot bypass a third.
 Turn(w, j) ==
     IF last[j] = 0 \/ Fault = "Greedy" THEN w
-    ELSE LET ring == [i \in Workers |-> 1 + ((last[j] + i - 1) % WorkerCount)]
+    ELSE LET step(i) == IF Fault = "Reverse" THEN WorkerCount - i ELSE i
+             ring == [i \in Workers |-> 1 + ((last[j] + step(i) - 1) % WorkerCount)]
          IN SelectSeq(ring, LAMBDA v : v = w \/ v \notin missed \/ Fault = "WaitPeer")[1]
 Take(w, jobs) ==
     /\ missed' = missed \ {w}
@@ -128,6 +129,13 @@ Restart ==
 Next == Notify \/ CommitEdit \/ Crash \/ Restart \/ (\E e \in Editors : Client(e))
         \/ (\E w \in Workers : Respond(w) \/ Stop(w) \/ Collect(w))
 Spec == Init /\ [][Next]_vars
+
+\* Check the actual grant by cyclic distance, independently of Turn.
+Distance(prev, w) == (w + WorkerCount - prev - 1) % WorkerCount
+NextInOrder(w, j, peers) ==
+    last[j] = 0 \/ \A v \in peers : Distance(last[j], w) <= Distance(last[j], v)
+RetryOrder == [][\A w \in IdleWorkers :
+    LET j == q'.running[w] IN j # 0 => NextInOrder(w, j, Workers \ missed)]_vars
 
 Reentry == [][
     /\ (~online' => missed' = Workers)

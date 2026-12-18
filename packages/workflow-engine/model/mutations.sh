@@ -9,7 +9,7 @@ concurrent_invariants="Unique Exclusion Coherent"
 concurrent_properties="Retained Rewired EditIsolation Durable ReceiptStable SlotSafety GrantOrder Authorized Edited Drained Picked Finished"
 
 pull_invariants=$concurrent_invariants
-pull_properties="$concurrent_properties Answered Replenished Returned Specialist ClaimOnly Quiet Renotify Rotation Reentry"
+pull_properties="$concurrent_properties Answered Replenished Returned Specialist ClaimOnly Quiet Renotify Rotation Reentry RetryOrder"
 
 # The focused models also run their parents' safety checks. Only new
 # obligations need their own negative control in the matrix below.
@@ -78,6 +78,7 @@ mutants=(
     "lineage-forget       ForgetNeeds   Exact"
     "lineage-stale        OldCancel     Finishable"
     "combined-cascade      Cascade       HistoryOK"
+    "combined-leak         Leak          Protected"
     "combined-local        Local         Priority"
     "combined-skip         SkipHead      Protected"
     "combined-early        Early         Exclusive"
@@ -95,6 +96,7 @@ mutants=(
     "priority-ignore      NoPriority    Preferred"
     "priority-first       FirstOnly     Preferred"
     "priority-greedy      Greedy        Finished"
+    "pull-reverse         Reverse       RetryOrder"
     "pull-warm            Warm          Reentry"
     "pull-auto            Auto          ClaimOnly"
     "pull-wait-peer       WaitPeer      Picked"
@@ -145,7 +147,7 @@ mutation_plan() {
            pull pull-race pull-shared pull-one pull-trio pull-journey
            roster roster-trio lineage lineage-diamond lineage-journey
            priority priority-background priority-retry priority-chain
-           combined combined-split combined-journey)
+           combined combined-split combined-fifo combined-child combined-journey)
     for row in "${mutants[@]}"; do
         read -r name fault target <<< "$row"
         family=${name%%-*}
@@ -153,6 +155,7 @@ mutation_plan() {
         if [[ " ${suite[*]} " == *" $name "* || "$name" == graph-wide ||
               "$name" == pull-stream || "$name" == pull-repair ||
               "$name" == pull-four || "$name" == pull-trio-shared ||
+              "$name" == combined-fifo-wide || "$name" == combined-mixed ||
               "$name" == combined-wide || "$name" == combined-trio || "$name" == combined-stress ||
               "$seen" == *" $family/$fault "* || "$fault" == Normal ||
               " $invariants $properties " != *" $target "* ]]; then
@@ -178,11 +181,16 @@ evolution_case() {
     local name=$1 size=3 commands=Forward fault=Normal spec=Spec target= row key module invariants properties
     local programs=Solo refill=FALSE workers=2 family=${1%%-*}
     local membership=Fair mode=Normal policy=Fair preference=Fair
+    local urgent="Urgent <- Streams"
     local uses=BothSides requires=Empty pool=1,2,3 jobs=1,2,3 streams=2,3
     mutation_profile "$family"
     case "$name" in
         graph|journal|concurrent|pull|roster|lineage|priority|priority-background|priority-retry|priority-chain) ;;
         combined|combined-split) ;;
+        combined-fifo) urgent="Urgent = {}" ;;
+        combined-child) urgent="Urgent = {2}" ;;
+        combined-fifo-wide) size=5; urgent="Urgent = {}" ;;
+        combined-mixed) size=5; urgent="Urgent = {3}" ;;
         combined-trio) workers=3 ;;
         combined-wide) size=5 ;;
         combined-stress) workers=3; size=5 ;;
@@ -216,7 +224,8 @@ evolution_case() {
             case "$name" in
                 concurrent-old-key) commands=OldRequests ;;
                 pull-cross-reply|pull-bias) programs=Pair ;;
-                pull-any-peer) workers=3; programs=NoChanges ;;
+                combined-leak) urgent="Urgent = {}" ;;
+                pull-any-peer|pull-reverse) workers=3; programs=NoChanges ;;
                 pull-skip-retry) programs=NoChanges ;;
                 pull-prepend|pull-stop-refill) size=4; refill=TRUE ;;
             esac
@@ -236,7 +245,7 @@ evolution_case() {
             if [[ $spec != Journey ]]; then
                 spec=Run
                 invariants="$invariants MembershipOK Unique Coherent"
-                properties="$properties StartsClear Authority Durable Reentry ClaimOnly Authorized Returned SlotSafety Drained Rewired"
+                properties="$properties StartsClear Authority Durable Reentry RetryOrder ClaimOnly Authorized Returned SlotSafety Drained Rewired"
             fi
             ;;
         roster)
@@ -247,7 +256,7 @@ evolution_case() {
                 *) membership=$fault ;;
             esac
             invariants="$invariants $concurrent_invariants"
-            properties="$properties Durable Reentry ClaimOnly Authorized Returned SlotSafety Drained"
+            properties="$properties Durable Reentry RetryOrder ClaimOnly Authorized Returned SlotSafety Drained"
             ;;
         lineage)
             [[ $size == 6 ]] || size=5
@@ -280,7 +289,7 @@ evolution_case() {
         case "$family" in
             combined)
                 echo "CONSTANTS Size = $size WorkerCount = $workers Programs <- NoChanges Refill = TRUE"
-                echo "          Membership = \"Fair\" Fault = \"$mode\" Uses <- $uses Policy = \"$policy\"" ;;
+                echo "          Membership = \"Fair\" Fault = \"$mode\" Uses <- $uses Policy = \"$policy\" $urgent" ;;
             roster)
                 echo "CONSTANTS Size = 3 WorkerCount = $workers Programs <- NoChanges Refill = FALSE"
                 echo "          Fault = \"$mode\" Membership = \"$membership\"" ;;

@@ -194,7 +194,7 @@ check() (
         lease-parallel|monitor-parallel) heap=16g ;;
         lease-pipeline|monitor-pipeline) heap=24g ;;
         lease-trio) heap=48g ;;
-        pull-shared|combined-wide|combined-trio) heap=6g ;;
+        pull-shared|combined-wide|combined-trio|combined-fifo-wide|combined-mixed) heap=6g ;;
         combined-stress) heap=24g ;;
         graph-wide|pull-stream|pull-repair) heap=8g ;;
         pull-trio-shared) heap=24g ;;
