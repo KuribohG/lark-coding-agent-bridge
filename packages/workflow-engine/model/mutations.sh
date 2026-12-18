@@ -127,6 +127,8 @@ mutants=(
     "combined-leak         Leak          Protected"
     "combined-local        Local         Priority"
     "combined-skip         SkipHead      Protected"
+    "combined-first-free   FirstFree     Pickup"
+    "combined-skip-busy    SkipBusy      Turns"
     "combined-early        Early         Exclusive"
     "combined-stale        Stale         Linked"
     "combined-spin         Spin          QuietPool"
@@ -310,7 +312,8 @@ evolution_case() {
                 combined-switch|combined-passive|combined-edit-spin|combined-reset)
                     urgent="Urgent = {} Editable <- OneStream" ;;
                 combined-short) size=5; urgent="Urgent = {} Editable <- OneStream Streams <- OneStream" ;;
-                combined-leak) urgent="Urgent = {}" ;;
+                combined-first-free) size=5; urgent="Urgent = {}" ;;
+                combined-leak|combined-skip-busy) urgent="Urgent = {}" ;;
                 pull-any-peer|pull-reverse) workers=3; programs=NoChanges ;;
                 pull-skip-retry) programs=NoChanges ;;
                 pull-prepend|pull-stop-refill) size=4; refill=TRUE ;;
@@ -359,7 +362,7 @@ evolution_case() {
                 *) uses=Both ;;
             esac
             case "$fault" in
-                Greedy|LoseSuccess|StopRefill|Spin) mode=$fault ;;
+                Greedy|LoseSuccess|StopRefill|Spin|SkipBusy) mode=$fault ;;
                 Normal) ;;
                 *) policy=$fault ;;
             esac

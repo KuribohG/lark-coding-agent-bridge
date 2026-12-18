@@ -13,17 +13,16 @@ Contact == Positions # {} /\ Signal(IdleWorkers \cap present) /\ UNCHANGED prese
 Join(w) ==
     /\ online /\ w \notin present
     /\ present' = present \cup {w}
-    /\ missed' = IF Membership = "Eager" THEN missed \ {w} ELSE missed
-    /\ revoked' = IF Membership = "Rejoin" THEN revoked \ {w} ELSE revoked
+    /\ missed' = IF (Membership = "Eager" /\ w \in IdleWorkers)
+                      \/ (Membership = "Rejoin" /\ w \in revoked)
+                  THEN missed \ {w} ELSE missed
     /\ scan' = TRUE
     /\ UNCHANGED <<durable, online, reports, awake>>
 Leave(w) ==
     /\ online /\ w \in present
     /\ present' = present \ {w}
-    /\ missed' = missed \cup {w} /\ awake' = awake \ {w}
-    /\ scan' = (scan \/ Membership # "NoScan")
-    /\ revoked' = IF q.running[w] = 0 \/ Membership = "Ghost"
-                  THEN revoked ELSE revoked \cup {w}
+    /\ missed' = IF Membership = "Ghost" /\ q.running[w] # 0 THEN missed ELSE missed \cup {w}
+    /\ awake' = awake \ {w} /\ scan' = (scan \/ Membership # "NoScan")
     /\ UNCHANGED <<durable, online, reports>>
 Step ==
     \/ Contact
@@ -35,7 +34,6 @@ Live == Start /\ [][Step]_system
 MembershipOK ==
     /\ awake \subseteq present \cap IdleWorkers
     /\ Workers \ present \subseteq missed
-    /\ \A w \in Workers \ present : q.running[w] = 0 \/ w \in revoked
 Authority == [][\A w \in Workers :
     /\ (w \in revoked /\ q'.running[w] # 0 => w \in revoked')
     /\ (q.running[w] = 0 /\ q'.running[w] # 0 => w \in present \cap present')

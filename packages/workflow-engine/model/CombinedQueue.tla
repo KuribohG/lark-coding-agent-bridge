@@ -13,7 +13,7 @@ ASSUME Refill /\ Membership = "Fair" /\ Streams \in {{3}, {3,4}} /\ Size \notin 
 ASSUME Policy \in {"Fair", "Churn", "Early", "Blocked", "Stale", "Local", "SkipHead",
                    "Cascade", "Leak", "Switch", "Passive", "EditSpin", "Reset", "Short",
                    "ForgetTurn", "Inherit", "Omit", "Defer", "ReservePeer",
-                   "MissPeers", "RevokePeers", "AnySpare", "LocalSpare", "SerialSpare"}
+                   "MissPeers", "RevokePeers", "AnySpare", "LocalSpare", "SerialSpare", "FirstFree"}
 Both == [j \in Keys |-> CASE j \in Versions -> {1,2} [] j = 3 -> {1} [] OTHER -> {2}]
 Split == [j \in Keys |-> IF j \in Versions THEN {1} ELSE {2}]
 NoLocks == [j \in Keys |-> {}]
@@ -26,7 +26,7 @@ state == <<system, owed, high>>
 Parent == IF q.known = Seed THEN 1 ELSE Cardinality(q.known)
 BatchWith(team) ==
     /\ q = [Empty EXCEPT !.known = Seed, !.line = [j \in Seed |-> j], !.deps[2] = {1}]
-    /\ online = TRUE /\ reports = Idle /\ revoked = {} /\ InitCallsWith(Workers \ team)
+    /\ online = TRUE /\ reports = Idle /\ InitCallsWith(Workers \ team)
     /\ present = team /\ owed = FALSE /\ high = Urgent
 Batch == BatchWith(Workers)
 
@@ -44,10 +44,10 @@ ChangeParent ==
                        [last EXCEPT ![Parent] = 0, ![q'.successor[Parent]] = last[Parent]]
                   [] OTHER -> [last EXCEPT ![Parent] = 0]
     /\ scan' = TRUE
-    /\ UNCHANGED <<ack, box, online, present, awake, missed, reports, revoked, owed, high>>
+    /\ UNCHANGED <<ack, box, online, present, awake, missed, reports, owed, high>>
 
 Ready == {j \in Queued(q) : Eligible(q, j)}
-First(jobs) == SelectSeq(q.line, LAMBDA j : j \in jobs)[1]
+First(jobs) == FirstIn(q.line, jobs)
 Available == {j \in Ready :
     /\ ~(Policy = "Blocked" /\ j = 2 /\ 1 \in q.cancelled)
     /\ \A k \in Active(q) :
@@ -71,20 +71,18 @@ Reprioritize ==
         /\ owed' = (owed \/ (Policy # "Switch" /\ j \in high \cap Available))
         /\ scan' = (scan \/ Policy = "EditSpin" \/
                     (Policy # "Passive" /\ ~owed /\ j \in Available))
-    /\ UNCHANGED <<durable, present, online, reports, revoked, awake, missed>>
+    /\ UNCHANGED <<durable, present, online, reports, awake, missed>>
 
-\* When the head cannot start, protect the oldest runnable alternative
-\* across the pool. A caller can still take work disjoint from both.
+\* Fault controls for ignoring the head or bypassing a peer's turn.
 FairChoices(head, pool, jobs) ==
-    IF head \in pool THEN {head}
-    ELSE LET spare == {j \in pool : Uses[j] \cap Uses[head] = {}}
-             mine == spare \cap jobs
-         IN IF mine = {} \/ Policy = "AnySpare" THEN mine
-            ELSE LET first == First(spare)
-                     allowed == {j \in mine : j = first \/ Uses[j] \cap Uses[first] = {}}
-                 IN CASE Policy = "LocalSpare" -> {First(mine)}
-                      [] Policy = "SerialSpare" -> {first}
-                      [] OTHER -> IF allowed = {} THEN {} ELSE {First(allowed)}
+    CASE Policy = "FirstFree" -> {First(pool)} \cap jobs
+      [] Policy = "SkipHead" \/ (Policy = "LocalSpare" /\ head \notin pool) ->
+           FifoChoice(q.line, Uses, head, jobs, jobs)
+      [] Policy \in {"AnySpare", "SerialSpare"} /\ head \notin pool ->
+           LET spare == DisjointFrom(Uses, pool, head)
+           IN IF Policy = "AnySpare" \/ spare = {} THEN jobs \cap spare
+              ELSE jobs \cap {First(spare)}
+      [] OTHER -> FifoChoice(q.line, Uses, head, pool, jobs)
 
 \* Only runnable urgent work can override the fair choice. Filter by
 \* caller last, so an empty pull cannot steal a peer's turn.
@@ -95,8 +93,8 @@ Offers(w) ==
         priority == IF Policy = "Leak" THEN Streams ELSE high
         fast == (IF Policy = "Local" THEN jobs ELSE pool) \cap priority
     IN IF jobs = {} THEN {}
-       ELSE jobs \cap (IF ~owed /\ fast # {} THEN {First(fast)}
-                       ELSE FairChoices(First(Ready), IF Policy = "SkipHead" THEN jobs ELSE pool, jobs))
+       ELSE IF ~owed /\ fast # {} THEN jobs \cap {First(fast)}
+            ELSE FairChoices(First(Ready), pool, jobs)
 WaitForPeer(w) == w = 2 /\ 1 \in awake /\ FreshStream
 Pull(w) ==
     /\ ~(Policy = "Defer" /\ WaitForPeer(w))
@@ -109,10 +107,8 @@ Pull(w) ==
 BadStop(w) ==
     /\ Policy \in {"MissPeers", "RevokePeers"} /\ q.running[w] \in Fenced(q)
     /\ Report(w, FALSE)
-    /\ missed' = IF Policy = "MissPeers" THEN missed \cup IdleWorkers ELSE missed
-    /\ revoked' = IF Policy = "RevokePeers"
-                  THEN revoked \cup {v \in Workers : reports[v] = 2 /\ q.running[v] \notin Fenced(q)}
-                  ELSE revoked
+    /\ missed' = missed \cup (IF Policy = "MissPeers" THEN IdleWorkers
+                   ELSE {v \in Workers : reports[v] = 2 /\ q.running[v] \notin Fenced(q)})
     /\ UNCHANGED <<durable, awake, online, scan>>
 Move ==
     \/ ChangeParent \/ Reprioritize \/ Wake \/ \E w \in Workers : Pull(w)
@@ -176,7 +172,7 @@ Priority == [][~owed => \A w \in IdleWorkers : q'.running[w] # 0 =>
 
 RankEdit == [][high # high' =>
     LET changed == (high \ high') \cup (high' \ high) IN
-    /\ online /\ UNCHANGED <<durable, present, online, reports, revoked, awake, missed>>
+    /\ online /\ UNCHANGED <<durable, present, online, reports, awake, missed>>
     /\ Cardinality(changed) = 1
     /\ changed \subseteq (Editable \cap Current(q)) \ (q.done \cup q.cancelled)
     ]_state

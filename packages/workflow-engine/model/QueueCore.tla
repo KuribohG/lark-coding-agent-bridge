@@ -5,9 +5,13 @@ EXTENDS QueueGraph
 \* requests. Safety is checked at the public transition, under either policy.
 CONSTANT Fault, WorkerCount
 ASSUME WorkerCount \in Nat \ {0}
-VARIABLES q, online, reports, revoked
-core == <<q, online, reports, revoked>>
+VARIABLES q, online, reports, missed
+core == <<q, online, reports, missed>>
 Workers == 1..WorkerCount
+IdleWorkers == {w \in Workers : q.running[w] = 0}
+\* Only idle workers can renew contact. A missed owner therefore
+\* stays fenced until collection, even across a rejoin or restart.
+revoked == missed \ IdleWorkers
 Idle == [w \in Workers |-> 0]
 Empty == [EmptyGraph EXCEPT !.running = Idle]
 Initial == Insert(Insert(Empty, 1, {}), IF Size = 3 THEN 2 ELSE 3, {})
@@ -39,7 +43,7 @@ Transform(s, cmd) ==
       [] cmd = "replace" -> Replace(s, 1, Size, {})
 
 Begin ==
-    /\ q = Initial /\ online = TRUE /\ reports = Idle /\ revoked = {}
+    /\ q = Initial /\ online = TRUE /\ reports = Idle
 
 \* A rejection is also a durable decision. Only the caller installs its receipt.
 Decide(snapshot, cmd, reply) ==
@@ -87,14 +91,12 @@ Resolve(w, streams) ==
                  [] Fault = "Discard" /\ reports[w] = 1 /\ j \notin Fenced(q) ->
                        [q EXCEPT !.running = slots, !.known = @ \ {j}]
                  [] OTHER -> [updated EXCEPT !.running = slots]
-    /\ reports' = [reports EXCEPT ![w] = 0] /\ revoked' = revoked \ {w}
+    /\ reports' = [reports EXCEPT ![w] = 0]
 
-PowerLoss ==
-    /\ online /\ online' = FALSE /\ reports' = Idle
-    /\ revoked' = {w \in Workers : q.running[w] # 0}
+PowerLoss == online /\ online' = FALSE /\ reports' = Idle
 ResumeHost ==
     /\ ~online /\ online' = TRUE
-    /\ revoked' = IF Fault = "Amnesia" THEN {} ELSE revoked
+    /\ missed' = IF Fault = "Amnesia" THEN missed \cap IdleWorkers ELSE missed
 
 Unique == Cardinality(Active(q)) = Cardinality({w \in Workers : q.running[w] # 0})
 Exclusion == \A j, k \in Active(q) : j = k \/ Resource(j) # Resource(k)

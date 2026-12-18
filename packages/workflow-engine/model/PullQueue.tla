@@ -1,5 +1,5 @@
 ----------------------------- MODULE PullQueue ----------------------------
-EXTENDS QueueCore
+EXTENDS QueueCore, QueueChoice
 
 \* The bridge serializes queue changes. Each editor has one request
 \* identified by (producer, acknowledged count + 1). Execution stays parallel.
@@ -12,7 +12,7 @@ ASSUME /\ Size \in {3, 4, 5} /\ Refill \in BOOLEAN /\ (Refill => Size >= 4)
        /\ \A e \in Editors : \A i \in DOMAIN Programs[e] :
              Programs[e][i] \in {"add", "link", "cancel", "replace"}
        /\ Fault \in {"Normal", "Bias", "CrossReply", "Forget", "Amnesia",
-                      "Greedy", "Overlap", "Discard", "Front", "Unfence",
+                      "Greedy", "SkipBusy", "Overlap", "Discard", "Front", "Unfence",
                       "DropEdge", "Bypass", "Strand", "LoseSuccess",
                       "Auto", "NoRetry", "WaitPeer", "Spin", "Double", "Cut",
                       "Torn", "BadAck", "NoAck", "StopRefill", "AnyPeer",
@@ -25,9 +25,9 @@ Race == << Load \o <<"link", "replace">>, <<"replace">> >>
 RepairPair == << <<"add", "cancel">>, <<"link", "replace">> >>
 SharedResource(j) == IF j = 2 THEN 2 ELSE 1
 Replies == {"ok", "rejected"}
-VARIABLES ack, box, last, awake, missed, scan
+VARIABLES ack, box, last, awake, scan
 durable == <<q, ack, box, last>>
-vars == <<core, ack, box, last, awake, missed, scan>>
+vars == <<core, ack, box, last, awake, scan>>
 InitCallsWith(absent) ==
     /\ scan = TRUE /\ awake = {} /\ missed = absent /\ last = [j \in Keys |-> 0]
     /\ ack = [e \in Editors |-> 0] /\ box = [e \in Editors |-> "idle"]
@@ -44,7 +44,7 @@ Client(e) ==
        ELSE /\ box[e] \in Replies /\ Fault # "NoAck"
             /\ box' = [box EXCEPT ![e] = "idle"]
             /\ ack' = IF Fault = "BadAck" THEN ack ELSE [ack EXCEPT ![e] = @ + 1]
-    /\ UNCHANGED <<core, last, awake, missed, scan>>
+    /\ UNCHANGED <<core, last, awake, scan>>
 Command(e) == Programs[e][ack[e] + 1]
 Apply(e) ==
     /\ \E r \in Replies :
@@ -52,11 +52,10 @@ Apply(e) ==
          /\ box' = IF Fault = "CrossReply"
                    THEN [k \in Editors |-> IF box[k] = "pending" THEN r ELSE box[k]]
                    ELSE [box EXCEPT ![e] = r]
-    /\ UNCHANGED <<reports, revoked>>
+    /\ UNCHANGED reports
 
 \* No item identity in a wake. A scan can notify several idle consumers.
 \* Repeated hints coalesce. The bridge can repeat a scan after a lost wake.
-IdleWorkers == {w \in Workers : q.running[w] = 0}
 Targets ==
     CASE Fault = "Partial" /\ missed = Workers -> awake \cup {1}
       [] Fault = "SkipRetry" /\ Len(q.line) = 1 /\ Active(q) = {} /\ missed # Workers ->
@@ -67,19 +66,19 @@ Signal(targets) ==
     /\ awake' = targets /\ scan' = (Fault = "Spin")
     /\ IF Fault = "Auto" THEN \E w \in IdleWorkers, j \in Choices : Reserve(w, j)
        ELSE UNCHANGED q
-    /\ UNCHANGED <<ack, box, last, missed, online, reports, revoked>>
+    /\ UNCHANGED <<ack, box, last, missed, online, reports>>
 Notify == Positions # {} /\ Signal(Targets)
 
-\* Recompute the head in claim_work. A timeout before a call grants no
-\* authority. A live peer may retry if the preferred consumer went silent.
-\* Start after the last failed worker and wrap once. A caller is
-\* responsive now, even if its last wake expired. Busy peers keep their
-\* place until they drain, so two fast failures cannot bypass a third.
+\* Fault controls vary the caller's view of the retry ring.
 Turn(w, j) ==
-    IF last[j] = 0 \/ Fault = "Greedy" THEN w
-    ELSE LET step(i) == IF Fault = "Reverse" THEN WorkerCount - i ELSE i
-             ring == [i \in Workers |-> 1 + ((last[j] + step(i) - 1) % WorkerCount)]
-         IN SelectSeq(ring, LAMBDA v : v = w \/ v \notin missed \/ Fault = "WaitPeer")[1]
+    LET responsive == Workers \ missed
+    IN CASE Fault = "Greedy" -> w
+         [] Fault = "WaitPeer" -> RetryTurn(WorkerCount, last[j], w, Workers)
+         [] Fault = "SkipBusy" -> RetryTurn(WorkerCount, last[j], w, responsive \cap IdleWorkers)
+         [] Fault = "Reverse" /\ last[j] # 0 ->
+              FirstIn([i \in Workers |-> 1 + ((last[j] + WorkerCount - i - 1) % WorkerCount)],
+                      responsive \cup {w})
+         [] OTHER -> RetryTurn(WorkerCount, last[j], w, responsive)
 Take(w, jobs) ==
     /\ missed' = missed \ {w}
     /\ IF jobs = {} THEN UNCHANGED <<q, last>>
@@ -96,7 +95,7 @@ RespondTo(w, jobs) ==
         \/ /\ missed' = missed \cup {w} /\ UNCHANGED <<q, last>>
            /\ scan' = (scan \/ Fault # "NoRetry"))
     /\ reports' = IF Fault = "Instant" /\ q' # q THEN [reports EXCEPT ![w] = 2] ELSE reports
-    /\ UNCHANGED <<ack, box, online, revoked>>
+    /\ UNCHANGED <<ack, box, online>>
 
 Respond(w) ==
     LET heads == IF Fault = "Cut" THEN {q.line[i] : i \in Positions} ELSE Choices
@@ -118,14 +117,14 @@ Collect(w) ==
     /\ LET j == q.running[w] IN
        last' = [last EXCEPT ![j] = IF j \in Queued(q') /\ ~Succeeded(w) THEN w ELSE 0]
     /\ UNCHANGED <<ack, box, awake, missed, online>>
-Stop(w) == Report(w, FALSE) /\ UNCHANGED <<durable, awake, missed, online, revoked, scan>>
+Stop(w) == Report(w, FALSE) /\ UNCHANGED <<durable, awake, missed, online, scan>>
 \* Forget all evidence of responsiveness. Recovery can issue fresh hints
 \* immediately, but a peer must actually poll before it can delay a retry.
 Crash ==
     /\ PowerLoss /\ scan' = TRUE /\ awake' = {} /\ UNCHANGED durable
-    /\ missed' = IF Fault = "Warm" THEN {} ELSE Workers
+    /\ missed' = IF Fault = "Warm" THEN Workers \ IdleWorkers ELSE Workers
 Restart ==
-    /\ ResumeHost /\ UNCHANGED <<q, ack, reports, awake, missed, last, scan>>
+    /\ ResumeHost /\ UNCHANGED <<q, ack, reports, awake, last, scan>>
     /\ box' = IF Fault = "Forget" THEN [e \in Editors |->
                  IF box[e] \in Replies THEN "pending" ELSE box[e]] ELSE box
 Next == Notify \/ CommitEdit \/ Crash \/ Restart \/ (\E e \in Editors : Client(e))

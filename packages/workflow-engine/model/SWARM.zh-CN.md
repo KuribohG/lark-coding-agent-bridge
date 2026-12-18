@@ -2,7 +2,12 @@
 
 一个工作项可以经历多次执行。**一次执行失败，工作项仍然存在。** 调度器负责记住谁在做、谁该重试、哪些资源还不能释放。能否最终做成，还取决于有没有能完成它的 worker。
 
-下文先介绍 [TLA+ 组合规约](CombinedQueue.tla) 的目标行为，再对照当前 TypeScript 实现。这里讨论普通队列任务。负责人如何规划、消息如何投递、代码如何合入，见 [Workflow 文档](../../../docs/workflows.md)。
+先看[选取规则](QueueChoice.tla)。每次领取只回答两个问题。
+
+1. **轮到谁？** 新任务可以给当前来领的人。重试从上次失败者的下一位开始轮转，跳过失联者，保留仍在响应但暂时忙碌的成员的顺位。
+2. **能领哪一项？** 先看依赖已满足的最老任务。它暂时领不了时，给它留出资源，再保护其余可执行任务中最早的一项。当前成员可以领与两者都不冲突的任务。
+
+这两步只读当前快照，返回一个任务或空结果。队列负责原子领取和回收。[组合规约](CombinedQueue.tla)可以在选取前加优先级。永久失效、补人和告警由上层处理。下文用普通队列任务举例，最后对照当前 TypeScript 实现。工作流的规划、消息和合入见 [Workflow 文档](../../../docs/workflows.md)。
 
 ## 用一个例子看完整过程
 
@@ -31,7 +36,11 @@
 | 如何防止插队 | 一个保护位限制紧急任务连续抢占。队首暂时启动不了时，先排除与它争用资源的任务，再保护剩下可执行任务中排得最早的一个。 |
 | 哪份结果能生效 | 先报告停止和结果，再由调度器回收。离开、崩溃或被替换会让旧执行失去提交资格。资源保留到回收，失效的成功不计入完成。 |
 
-重启后可以重发唤醒通知。队列顺序、占用中的执行、重试记录、优先级和队首保护位则要保留。否则一次重启就能让刚被保护的任务再次被插队。
+**可以省掉独立的撤权标记。** 只有空闲成员才能响应唤醒。领取成功时会清掉未响应标记。执行期间如果成员离开或主机崩溃，就把成员标为未响应。此后即使重新加入，也要等旧执行回收后才能再次响应。因此只要看“执行槽仍被占用，且成员被标为未响应”，就能判断旧执行已失去提交资格。允许执行中续约的协议不能直接套用这个推导。
+
+**有两条规则不能省。** 假设 A 同时需要两个目录，C 和 D 各用一个目录并反复入队。如果总领眼下能执行的第一项，C 和 D 可以交替占用目录，A 永远等不到两个目录一起空闲。如果重试时跳过暂时忙碌的成员，它也可能每次都错过自己的顺位。这两个反例都不需要开启优先级。
+
+重启后可以重发唤醒通知。队列顺序、执行槽和重试记录需要保留。启用优先级时，还要保留优先级和队首保护位。
 
 ## 旧执行一直停不下来，其他任务还可以领吗？
 
@@ -111,13 +120,15 @@
 
 ## 如何复现
 
-在本目录按[检查说明](README.md#run-the-checks)配置工具，把 `OUT` 设为仓库外的结果目录。前四行检查正常行为和指定路径，接着注入故障，最后两行扩大实例和资源组合。
+在本目录按[检查说明](README.md#run-the-checks)配置工具，把 `OUT` 设为仓库外的结果目录。先跑 `combined-fifo`，再逐项加入优先级、旧执行卡住和成员失效。后面的故障用例检查删掉一条规则会发生什么。
 
 ```sh
+./check.sh "$OUT" combined-fifo
 ./check.sh "$OUT" combined-live combined-evolve combined-recovery
 ./check.sh "$OUT" stalled-pair stalled stalled-apart
 ./check.sh "$OUT" agent agent-solo agent-journey
 ./check.sh "$OUT" staff staff-journey
+./check.sh "$OUT" combined-first-free combined-skip-busy
 ./check.sh "$OUT" staff-alias staff-amnesia staff-once staff-speculate staff-mute
 ./check.sh "$OUT" agent-transient agent-absent agent-revive agent-credit agent-strand
 ./check.sh "$OUT" stalled-any stalled-local stalled-serial

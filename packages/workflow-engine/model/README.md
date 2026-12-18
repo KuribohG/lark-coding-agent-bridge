@@ -4,15 +4,22 @@
 
 This is a proposed contract for a scheduler. The models run independently of the bridge.
 Changing a scheduling policy should require a new check against the same contract.
-Start with [waking workers and claiming work](#waking-workers-and-claiming-work)
-for the pull protocol and [the combined model](#when-these-policies-interact)
-for the interaction between membership, dependencies, priority and resources.
+Start with [QueueChoice.tla](QueueChoice.tla) and run `combined-fifo`.
+The two decisions use a snapshot and keep no state of their own.
 
-Only a pull grants work in the combined model. A wake invites a call,
-and collection settles the claim. Start with `combined-fifo` to check
-fair service alone. `combined` adds fixed priority to the same workload.
-`combined-live` lets a stream change priority between any two pulls.
-The other models isolate assumptions or compare alternatives.
+1. `RetryTurn` assigns fresh work to the caller. For retries it walks the
+   responding workers in cyclic order after the last failure.
+2. `FifoChoice` returns one key or the empty set. Give the oldest ready
+   job the first opportunity. If it has to wait, protect its resources
+   and the oldest runnable alternative while allowing independent work.
+
+The [pull protocol](#waking-workers-and-claiming-work) owns the queue,
+claims, retries and wakes. Only a pull grants work. Collection settles
+the claim. The [combined model](#when-these-policies-interact) supplies
+the eligible jobs, resource checks and optional priority override.
+`combined` adds fixed priority and `combined-live` permits priority edits.
+Failure confirmation, staffing requests and capability warnings sit
+outside the selector.
 
 ## Guarantees
 
@@ -463,7 +470,7 @@ from 1 to 4 to 5. Each replacement redirects job 2 to the newest version.
 All versions use the same resources. An old attempt holds them until the
 host collects its stop report. One or two streams supply work indefinitely.
 
-**Fair service.** `FairChoices` selects the oldest dependency-ready job
+**Fair service.** `FifoChoice` selects the oldest dependency-ready job
 if someone can start it. While that job waits for a worker or resources,
 consider runnable jobs disjoint from the head. Protect the earliest of
 these across the pool. The caller takes its earliest job that is either
@@ -508,7 +515,7 @@ A pull recomputes the following decisions in a single transition.
    Compute this turn once per available job. The caller's choices and the
    pool's runnable jobs both follow from those turns.
 2. If priority is enabled and no protection is owed, the oldest runnable
-   urgent job takes precedence. Otherwise use `FairChoices`.
+   urgent job takes precedence. Otherwise use `FifoChoice`.
 3. If a peer has the retry turn for the selected job and the caller has
    no permitted alternative, return empty. The peer gets no reservation.
    It must pull again against the then-current state. A timeout or
@@ -531,12 +538,22 @@ the initial bit and priority set. `Protected` checks the bit on grants,
 edits and other steps. The priority checks compute cyclic distances
 independently of the selector.
 
-Hints, response marks and the request to scan can be rebuilt on recovery.
-In this protocol only idle workers can answer a hint. An occupied slot
-with an unconfirmed owner therefore represents a revoked attempt. The
-model tracks revocation separately to check authority even when a fault
-changes the response marks. A heartbeat or a new session with the same
-worker ID cannot authorize an old result.
+**One mark per worker.** In the pull protocol `revoked` is computed as
+`missed` minus the idle workers. A grant follows a real pull and clears the
+mark. While the slot is occupied, only departure or host failure can set
+it. Only an idle worker can poll again, so rejoining cannot restore an
+old claim. Collection clears the slot and leaves the mark in place until
+the next poll. Restart starts with all workers marked and no hints.
+A protocol that accepts renewals while busy would need a separate check
+of claim identity before using this simplification.
+
+**Why keep both ordering rules?** Let a parent need two resources, with a
+recurring stream using each one. Starting the first job that fits lets
+the streams alternate releases and reclaims so the parent never sees
+both resources free (`combined-first-free`). A separate failure occurs
+if a responsive worker loses its retry turn whenever busy. Other workers
+can take each retry while that worker finishes independent work
+(`combined-skip-busy`). These checks run with priority disabled.
 
 **Check why a worker lost its turn or authority.** Both the roster and
 combined models check `WorkerEvidence` on every step. A new missed mark
@@ -842,6 +859,7 @@ export JAVA=/absolute/path/to/java
 ./check.sh /path/to/results lineage lineage-diamond lineage-journey lineage-forget
 ./check.sh /path/to/results priority priority-background priority-retry priority-chain
 ./check.sh /path/to/results combined-fifo combined combined-child
+./check.sh /path/to/results combined-first-free combined-skip-busy
 ./check.sh /path/to/results combined-fifo-wide combined-mixed combined-wide
 ./check.sh /path/to/results combined-split combined-journey
 ./check.sh /path/to/results combined-live combined-evolve combined-recovery
@@ -1133,6 +1151,8 @@ parse failures, unrelated violations and unexpected successes as failures.
 | combined-cascade | Cancel the child with its parent | HistoryOK |
 | combined-local | Consider only the caller when deciding urgent preference | Priority |
 | combined-skip | Ignore a protected job that a different worker can start | Protected |
+| combined-first-free | Take the first runnable job even if it delays a blocked head forever | Pickup |
+| combined-skip-busy | Skip responsive workers in retry order while they are busy | Turns |
 | combined-early | Release resources on cancellation or replacement before the writer stops | Exclusive |
 | combined-stale | Keep the child dependent on the retired parent | Linked |
 | combined-spin | Keep scanning after empty polls on an unchanged queue and roster | QuietPool |

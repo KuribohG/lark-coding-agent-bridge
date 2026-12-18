@@ -43,7 +43,7 @@ Replay ==
         /\ q.running[fresh] = events[e].job /\ reports[fresh] = 0
         /\ reports' = IF Bug = "Alias" THEN [reports EXCEPT ![fresh] = 2] ELSE reports
     /\ late' = ~late
-    /\ UNCHANGED <<durable, online, revoked, awake, missed, scan, present,
+    /\ UNCHANGED <<durable, online, awake, missed, scan, present,
                    owed, high, lost, events, tickets, hires, alerts>>
 
 \* One durable warning per confirmed team revision for the watched key.
@@ -87,7 +87,7 @@ StaffHistory == [][
          /\ \A i \in DOMAIN hires : hires'[i] = hires[i]
          /\ hires'[Len(hires')] \in tickets
          /\ present' = present \cup {Seats + Len(hires')}
-         /\ UNCHANGED <<durable, missed, awake, revoked, reports, events, high, owed>>)
+         /\ UNCHANGED <<durable, missed, awake, reports, events, high, owed>>)
     ]_staffState
 NoAlias == [][late' # late =>
     UNCHANGED <<failureState, tickets, hires, alerts>>]_staffState

@@ -16,10 +16,10 @@ Count == Len(Commands)
 VARIABLES stable, ack, receipt, writing, base, exclusive, offers
 durable == <<q, ack, receipt>>
 draft == <<writing, base, exclusive>>
-host == <<offers, reports, revoked>>
+host == <<offers, reports, missed>>
 vars == <<durable, draft, online, host, stable>>
 Init ==
-    /\ Begin /\ stable = FALSE /\ ack = 0 /\ receipt = "none" /\ offers = Idle
+    /\ Begin /\ missed = {} /\ stable = FALSE /\ ack = 0 /\ receipt = "none" /\ offers = Idle
     /\ writing = FALSE /\ base = Empty /\ exclusive = FALSE
 
 \* GraphJournal checks fragment ordering. Here a draft is either absent,
@@ -54,7 +54,7 @@ Offer ==
     /\ \E w \in Workers, j \in Choices :
         /\ q.running[w] = 0 /\ offers[w] = 0
         /\ offers' = [offers EXCEPT ![w] = j]
-    /\ UNCHANGED <<durable, draft, reports, revoked, online, stable>>
+    /\ UNCHANGED <<durable, draft, reports, missed, online, stable>>
 Grant(w) ==
     /\ online /\ ~exclusive /\ offers[w] # 0
     /\ LET j == offers[w] IN
@@ -65,18 +65,18 @@ Grant(w) ==
             /\ Invalidate
        ELSE UNCHANGED <<durable, draft, online, stable>>
     /\ offers' = [offers EXCEPT ![w] = 0]
-    /\ UNCHANGED <<reports, revoked>>
+    /\ UNCHANGED <<reports, missed>>
 
 Stop(w) ==
     /\ Report(w, stable /\ Fault # "Fail")
-    /\ UNCHANGED <<durable, draft, online, offers, revoked, stable>>
+    /\ UNCHANGED <<durable, draft, online, offers, missed, stable>>
 Collect(w) ==
     /\ online /\ ~exclusive /\ CanCollect(w)
-    /\ Resolve(w, {})
+    /\ Resolve(w, {}) /\ missed' = missed \ {w}
     /\ UNCHANGED offers /\ Invalidate
 
 Crash ==
-    /\ PowerLoss
+    /\ PowerLoss /\ missed' = Workers \ IdleWorkers
     /\ writing' \in (IF writing THEN BOOLEAN ELSE {FALSE})
     /\ base' = IF writing' THEN base ELSE Empty
     /\ exclusive' = FALSE /\ offers' = Idle
