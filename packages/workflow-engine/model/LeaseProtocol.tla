@@ -8,7 +8,7 @@ ASSUME /\ 1 \in Jobs \ Streams
        /\ Fault \in {"Normal", "ChargeRetry", "ReleaseEarly", "OldStop",
                       "TrustReceipt", "ForgetSave", "Rewind", "ForgetReceipt",
                       "ExpireOffer", "ReplyLatest", "SkipBusy", "SkipFence",
-                      "DebitAgain", "AcceptExpired", "Rejudge"}
+                      "DebitAgain", "AcceptExpired", "AcceptStream", "Rejudge"}
 
 VARIABLES live, quiet, lost, expired, succeeded, saved, grant, archive, wire
 host == <<live, quiet, lost, expired, succeeded>>
@@ -56,13 +56,7 @@ Save ==
     /\ online /\ 1 \in live \ Retiring /\ ~saved /\ saved' = TRUE
     /\ UNCHANGED <<system, host, grant, archive, wire>>
 
-\* Expiry revokes authority. The host can still be writing. After recovery
-\* transient expiries stop, while moves and controller crashes remain possible.
-Expire(j) ==
-    /\ online /\ ~stable /\ j \in C!Active \ Retiring
-    \* Only a launched process has an execution lease. Expiring a pending
-    \* offer can starve a worker even with fair dispatch and delivery.
-    /\ j \in live \/ Fault = "ExpireOffer"
+Invalidate(j) ==
     \* Losing execution authority does not transfer the worker. Skipping
     \* it in the retry rotation can starve another job in the same queue.
     /\ IF Fault = "SkipBusy"
@@ -70,17 +64,29 @@ Expire(j) ==
        ELSE /\ expired' = expired \cup {j} /\ UNCHANGED revoked
     /\ UNCHANGED <<vars, roster, credits, online, live, quiet, lost, succeeded, journal, wire>>
 
+\* Expiry revokes authority. The host can still be writing. After recovery
+\* transient expiries stop, while moves and controller crashes remain possible.
+Expire(j) ==
+    /\ online /\ ~stable /\ j \in C!Active \ Retiring
+    \* Only a launched process has an execution lease. Expiring a pending
+    \* offer can starve a worker even with fair dispatch and delivery.
+    /\ j \in live \/ Fault = "ExpireOffer"
+    /\ Invalidate(j)
+
 \* The host either stopped a writer or fenced an undelivered launch.
 \* It can confirm this again after the controller loses the notification.
-Confirm(j) ==
+RecordStop(j, ok) ==
     /\ online /\ j \in C!Active \ quiet
+    /\ succeeded' = IF ok THEN succeeded \cup {j} ELSE succeeded
+    /\ live' = live \ {j} /\ quiet' = quiet \cup {j}
+    /\ UNCHANGED <<system, lost, expired, journal, wire>>
+
+Confirm(j) ==
     /\ j \in live \/ j \in Retiring
     \* Freeze the actual result before the controller can recover. A stop
     \* without a running process is never evidence of success.
     /\ \E ok \in (IF j \in live THEN Outcomes(j) ELSE {FALSE}) :
-        succeeded' = IF ok THEN succeeded \cup {j} ELSE succeeded
-    /\ live' = live \ {j} /\ quiet' = quiet \cup {j}
-    /\ UNCHANGED <<system, lost, expired, journal, wire>>
+        RecordStop(j, ok)
 
 Collect(j) ==
     /\ j \in C!Active
@@ -90,7 +96,9 @@ Collect(j) ==
     /\ ReleaseSlot(owner[j])
     /\ LET result == j \in succeeded \/
                   (Fault = "Rejudge" /\ stable /\ owner[j] \in CanFinish[j])
-           valid == j \notin revoked /\ (j \notin expired \/ Fault = "AcceptExpired")
+           valid == j \notin revoked /\
+                    (j \notin expired \/ Fault = "AcceptExpired" \/
+                     (Fault = "AcceptStream" /\ j \in Streams))
        IN ApplyOutcome(j, result /\ valid)
     /\ succeeded' = succeeded \ {j}
     /\ expired' = expired \ {j}
@@ -133,10 +141,11 @@ Admin ==
     /\ expired' = expired \ revoked'
     /\ UNCHANGED <<live, quiet, lost, succeeded, journal, wire>>
 
-ProtocolStep ==
+OrdinaryStep ==
     \/ ReadArchive \/ Delayed
     \/ Publish \/ PowerLoss \/ Admin \/ Save
-    \/ \E j \in Jobs : Launch(j) \/ Lose(j) \/ Expire(j) \/ Confirm(j) \/ Collect(j)
+    \/ \E j \in Jobs : Launch(j) \/ Lose(j) \/ Confirm(j) \/ Collect(j)
+ProtocolStep == OrdinaryStep \/ \E j \in Jobs : Expire(j)
 Protocol == Begin /\ [][ProtocolStep]_state
 
 \* Check both ownership and host state. A credit or a cached receipt can
@@ -148,6 +157,15 @@ ResultHistory == [][
     /\ succeeded \ succeeded' \subseteq quiet \ quiet'
     /\ \A j \in (C!Active \ C!Active') \ Retiring :
         (j \in succeeded) <=> (IF j \in Streams THEN last'[j] = 0 ELSE j \in done')
+    ]_state
+\* Both a stream replacement and a failed attempt put the job back in
+\* pending. Check the retry cursor and queue position independently.
+RetryHistory == [][
+    \A j \in (C!Active \ C!Active') \ requested :
+        IF j \in succeeded \ Retiring
+        THEN /\ last'[j] = 0
+             /\ (j \in Streams => line' = Append(line, j))
+        ELSE /\ last'[j] = owner[j] /\ line' = Append(line, j)
     ]_state
 DebitOnce == [][credits' < credits => C!Active' \ C!Active # {}]_state
 FencedRelease == [][C!Active \ C!Active' \subseteq quiet]_state
@@ -178,10 +196,12 @@ HostFair ==
     /\ \A j \in Jobs :
         WF_state(Launch(j)) /\ WF_state(Confirm(j)) /\ WF_state(Collect(j))
 DispatchFair == HostFair /\ WF_state(Publish) /\ []<>(credits > 0)
-Released == HostFair => \A j \in Jobs :
+AllReleased == \A j \in Jobs :
     (j \in C!Active) ~> (j \in pending \/ j \in done \/ j \in C!Cancelled)
-Picked == DispatchFair => \A j \in Jobs :
+AllPicked == \A j \in Jobs :
     Staffed(j) => ((j \in pending /\ C!Ready(j)) ~> (j \in C!Active \/ j \in C!Cancelled))
+Released == HostFair => AllReleased
+Picked == DispatchFair => AllPicked
 Started == DispatchFair => \A j \in Jobs :
     (\E w \in Eligible[j] : <>[](roster[w] = Route[j])) =>
         ((j \in pending /\ C!Ready(j)) ~> (j \in live \/ j \in C!Cancelled))

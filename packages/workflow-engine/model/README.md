@@ -147,7 +147,10 @@ grants in the same state graph.
 a capable worker can fail, transient faults can end, and the controller can then
 collect the report. That attempt still failed. Recovery affects future attempts.
 For a stream, success replaces the job and clears the retry cursor. A failed attempt
-keeps the previous worker in the cursor.
+keeps the previous worker in the cursor. Both outcomes append work at the tail.
+`RetryHistory` checks these details even when a grant expires or is revoked. A
+late success on a stream could otherwise reset the cursor without changing the
+public pending set or adding anything to the completed set.
 
 Two counterexamples explain the scheduling policy. An offer that expires before launch can
 circulate forever, with every grant followed by reclamation and no actual work.
@@ -182,6 +185,38 @@ loses the last-credit response, starts on retry, receives an old message and fin
 This is a witness that the path exists. The unrestricted cases check the obligations
 across all reachable interleavings of their finite instances.
 
+## When an agent never replies
+
+[LeaseSupervision.tla](LeaseSupervision.tla) checks a second operating environment.
+An agent can stay assigned forever and ignore every grant, hang after launch or
+lose every report. There is no fairness assumption on agent launch or reply.
+A deadline may fire before launch or during execution, including after recovery.
+It removes commit authority. The host must still prevent a delayed launch or
+stop the old process before the controller can release the slot and resources.
+The supervisor can confirm that stop independently of the agent.
+
+| Property | What must progress | What follows |
+| --- | --- | --- |
+| Reclaimed | The controller eventually stays up. Continuously enabled deadlines, host stops and collections eventually run. | Every active claim drains, even with no new credits and no agent response. |
+| Reoffered | Also require recurring credits, fair global dispatch and continuous effective staffing of this ready job. | Each wait ends with a reservation or cancellation, including every return after a failure. |
+| Launched | With the same control service, one eligible worker stays assigned and eventually avoids pre-launch timeouts on this job. | Each ready wait leads to a real launch or cancellation. Execution may still hang every time. |
+| Finished | Transient execution faults end and one continuously assigned capable worker eventually avoids both kinds of timeout on this job. | A ready ordinary job succeeds or is explicitly cancelled. Other workers can keep timing out. |
+| Independent | The completion conditions hold for the job and its transitive prerequisites. | The job eventually stays successful, cancelled or queued behind a cancelled ancestor. This obligation starts before the job is ready. |
+
+These timing conditions describe the environment. The scheduler cannot predict a
+worker's response. A reservation alone cannot guarantee execution. If every offer
+times out, a job can cycle through the queue forever without starting. If even the
+independent host cannot certify termination, retaining ownership is necessary for
+exclusion. Eventual release requires that host to recover.
+
+Two focused checks keep the progress assumptions testable. In `monitor-island`
+an unrelated third job can never succeed. The dependency chain still has its own
+completion obligation. In `monitor-failover` the silent worker spends the last
+credit before the capable worker joins. It may hang before or after launch. Only
+the second worker to arrive can report a result. Under weak fairness of the whole
+scenario step, every execution must reach success. Allowing the same silent worker
+to win every retry produces an infinite counterexample.
+
 ## Run the checks
 
 Use Java 17 and the TLA+ tools jar (tested with TLC from tla2tools 1.8.0).
@@ -193,10 +228,12 @@ export JAVA=/absolute/path/to/java
 ./check.sh /path/to/results
 ./check.sh /path/to/results flapping keep-rank commit zero-retry
 ./check.sh /path/to/results lease-journey lease-turnover skip-busy
+./check.sh /path/to/results monitor-failover silent-retry expired-stream
 ./check.sh /path/to/results wide lease-parallel lease-shared
 ./check.sh /path/to/results lease-pipeline
 TLAV=/absolute/path/to/tlav ./check.sh /path/to/results lease-pipeline
 TLAV=/absolute/path/to/tlav ./check.sh /path/to/results lease-trio
+TLAV=/absolute/path/to/tlav ./check.sh /path/to/results monitor-shared monitor-parallel monitor-pipeline
 ```
 
 The runner defaults to TLC. Setting `TLAV` selects a compatible native executable
@@ -206,9 +243,10 @@ directory. For comparisons use identical copies of the model and configuration,
 check the final state counts and temporal checks, and measure elapsed time and peak
 resident memory separately.
 
-Five larger cases are opt-in. TLC heap limits are 8 GiB for `lease-shared`, 12 GiB for
+Eight larger cases are opt-in. TLC heap limits are 8 GiB for `lease-shared`, 12 GiB for
 `wide`, 16 GiB for `lease-parallel`, 24 GiB for `lease-pipeline` and 48 GiB for
-`lease-trio`. Default cases use a 2 GiB heap. These limits apply only to the Java
+`lease-trio`. The three corresponding `monitor-` cases use the same limits as their
+`lease-` counterparts. Default cases use a 2 GiB heap. These limits apply only to the Java
 heap. Allow extra memory for the process and ample disk for the state graph.
 
 The general queue cases start from every initial order and the service cases also
@@ -234,6 +272,10 @@ the finite resource, eligibility and capability assignments.
 | lease-parallel, lease-shared | Concurrent writers on independent jobs, then two queues competing for one resource under continuous arrivals |
 | lease-pipeline | Two workers on two queues, a dependent pair and a background stream competing for one resource, with a single credit per refill and a specialist per job |
 | lease-trio | The same dependency and contention with three workers in one queue, each the only capable worker for one job |
+| monitor-silent, monitor-survivor | A worker that cannot succeed, then two workers with one specialist. Either can remain silent indefinitely. |
+| monitor-chain, monitor-island | A dependency chain alone and alongside an unrelated job nobody can finish |
+| monitor-failover | A silent first owner, independent fencing and handoff to a capable late arrival |
+| monitor-shared, monitor-parallel, monitor-pipeline | Repeat the corresponding lease cases with independent supervision and arbitrary agent silence |
 | wide | Three workers, two queues, two streams and a specialist per job, with arbitrary moves and restarts |
 
 The negative controls must produce the expected counterexample. The runner treats
@@ -272,6 +314,11 @@ parse failures, unrelated violations and unexpected successes as failures.
 | accept-expired | Commit a success after lease expiry | ExpiredFence |
 | rejudge | Recompute success at collection after an earlier failure | ResultHistory |
 | cancelled-parent | Require even a child of a cancelled job to finish or be cancelled | NoBlockedChildren |
+| expired-stream | Accept a late success from an expired stream writer and clear the retry cursor | RetryHistory |
+| no-start-timer, no-run-timer | Disable the deadline before launch or during execution | Reclaimed |
+| no-stop | Remove the supervisor's ability to confirm a stop independently | Reclaimed |
+| roster-only | Expect actual launch solely from continuous assignment despite unlimited pre-launch timeouts | RosterAlone |
+| silent-retry | Allow the silent worker to take every retry after the capable worker joins | FailoverDone |
 
 ## Limits and later implementation work
 

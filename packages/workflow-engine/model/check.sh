@@ -95,14 +95,19 @@ CFG
     check "$name" ClaimRelease "$expected"
 }
 
-# The small fault cases need just one job and one worker. Use the same
-# protocol for the unrestricted cases and the two focused executions.
+# All lease models share the queue, journal and host safety checks. The
+# optional monitor selects the separate progress assumptions for silent agents.
 lease_case() {
     local name=$1 scenario=$2 fault=${3:-Normal} expected=${4:-}
     local module=LeaseProtocol spec=Protocol workers=1 jobs=1 streams= batch=Batch
+    local monitor=${5:-} policy=Fair progress
     local uses=Empty deps=Empty capable=All route=OneQueue limit=1
     case "$scenario" in
         single)   ;;
+        stream)   jobs=1,2; streams=2; uses=Mutex ;;
+        survivor|failover) workers=1,2; capable=Specialists ;;
+        greedy)   workers=1,2; capable=Specialists; policy=Greedy ;;
+        island)   jobs=1,2,3; deps=Chain; capable=Partial ;;
         failure)  capable=Empty ;;
         handoff)  workers=1,2; capable=Specialists; limit=2 ;;
         chain)    jobs=1,2; deps=Chain ;;
@@ -115,6 +120,18 @@ lease_case() {
         journey)  workers=1,2; module=LeaseCases; spec=Journey; expected=Unreached ;;
         *) echo "Unknown lease scenario: $scenario" >&2; exit 2 ;;
     esac
+    progress="Released Picked Started Completed $batch"
+    if [[ -n $monitor ]]; then
+        module=LeaseSupervision
+        spec=Supervised
+        progress="Reclaimed Reoffered Launched Finished Independent"
+        if [[ $scenario == failover || $scenario == greedy ]]; then
+            spec=Failover
+            progress=FailoverDone
+        fi
+        # Check each deliberately broken policy against its target alone.
+        if [[ -n $expected ]]; then progress=$expected; fi
+    fi
     mkdir "$out/$name"
     cat > "$out/$name/case.cfg" <<CFG
 SPECIFICATION $spec
@@ -126,12 +143,13 @@ CONSTANTS
     Requires <- $deps
     Eligible <- All
     CanFinish <- $capable
-    Policy = "Fair"
+    Policy = "$policy"
     Route <- $route
     Limit = $limit
     Mode = "Normal"
     Fault = "$fault"
 CFG
+    if [[ -n $monitor ]]; then echo "    Monitor = \"$monitor\"" >> "$out/$name/case.cfg"; fi
     if [[ $spec == Journey ]]; then
         echo 'INVARIANT Unreached' >> "$out/$name/case.cfg"
     else
@@ -139,7 +157,7 @@ CFG
 INVARIANTS BoundWriters SoundStop JournalOK Conservation Exclusion Representation Accounting
 PROPERTIES LegalHistory Admission CrashDurable CrashSafe Fence DebitOnce FencedRelease
            ExpiredFence ResultHistory JournalStep Handoff AuthorizedStart OriginalReply ReplaySafe
-           Released Picked Started Completed $batch
+           RetryHistory $progress
 CFG
     fi
     check "$name" "$module" "$expected"
@@ -170,9 +188,9 @@ check() (
     local name=$1 module=$2 expected=$3 rc=0 heap=2g
     case "$name" in
         wide) heap=12g ;;
-        lease-shared) heap=8g ;;
-        lease-parallel) heap=16g ;;
-        lease-pipeline) heap=24g ;;
+        lease-shared|monitor-shared) heap=8g ;;
+        lease-parallel|monitor-parallel) heap=16g ;;
+        lease-pipeline|monitor-pipeline) heap=24g ;;
         lease-trio) heap=48g ;;
     esac
     cd "$out/$name"
@@ -219,7 +237,9 @@ if [[ $# == 0 ]]; then
         orphan stuck-claim lost-record double-save zero-retry stale-reply \
         lease-failure lease-handoff lease-chain lease-turnover lease-journey \
         expire-offer skip-busy charge-retry debit-again release-early skip-fence \
-        old-stop trust-receipt forget-save rewind forget-receipt reply-latest accept-expired rejudge cancelled-parent
+        old-stop trust-receipt forget-save rewind forget-receipt reply-latest accept-expired rejudge cancelled-parent \
+        monitor-silent monitor-survivor monitor-chain monitor-island monitor-failover \
+        no-start-timer no-run-timer no-stop roster-only silent-retry expired-stream
 fi
 for name in "$@"; do
     case "$name" in
@@ -258,6 +278,20 @@ for name in "$@"; do
         double-save) commit_case "$name" ApplyTwice Consistent ;;
         stale-reply) commit_case "$name" Latest OriginalReply ;;
         zero-retry)  commit_case "$name" BudgetFirst Recovered ;;
+        monitor-silent)   lease_case "$name" failure  Normal "" Normal ;;
+        monitor-survivor) lease_case "$name" survivor Normal "" Normal ;;
+        monitor-chain)    lease_case "$name" chain    Normal "" Normal ;;
+        monitor-island)   lease_case "$name" island   Normal "" Normal ;;
+        monitor-failover) lease_case "$name" failover Normal "" Normal ;;
+        monitor-shared)   lease_case "$name" shared   Normal "" Normal ;;
+        monitor-parallel) lease_case "$name" parallel Normal "" Normal ;;
+        monitor-pipeline) lease_case "$name" pipeline Normal "" Normal ;;
+        no-start-timer)   lease_case "$name" failure Normal Reclaimed NoStartTimer ;;
+        no-run-timer)     lease_case "$name" failure Normal Reclaimed NoRunTimer ;;
+        no-stop)          lease_case "$name" failure Normal Reclaimed NoStop ;;
+        roster-only)      lease_case "$name" failure Normal RosterAlone Normal ;;
+        silent-retry)     lease_case "$name" greedy  Normal FailoverDone Normal ;;
+        expired-stream)   lease_case "$name" stream  AcceptStream RetryHistory ;;
         lease-failure)    lease_case "$name" failure ;;
         lease-handoff)    lease_case "$name" handoff ;;
         lease-chain)      lease_case "$name" chain ;;
