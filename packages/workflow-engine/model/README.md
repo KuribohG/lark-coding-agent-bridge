@@ -535,6 +535,30 @@ model tracks revocation separately to check authority even when a fault
 changes the response marks. A heartbeat or a new session with the same
 worker ID cannot authorize an old result.
 
+**Check the worker as well as the job.** Suppose only stream 3 remains.
+A can repeatedly collect successful work while B never gets a hint, has
+a hint stuck forever, or gets an empty reply even on a valid first pull.
+The stream still makes progress in all three cases.
+
+* `WakeCoverage` checks recurring opportunities independently of the
+  choice of worker. If dependency-ready work with free resources keeps
+  recurring, each continuously present worker must keep getting hints.
+  If the roster stays nonempty but its members keep changing, the pool
+  must still see hints. This check allows every hint to time out.
+* `WakeResolved` checks that each pending hint eventually clears. A call,
+  timeout, departure or crash can clear it. Only weak fairness of that
+  worker's poll is assumed. If an incorrect guard keeps disabling the
+  poll, weak fairness alone would permit the hint to stick forever.
+* `JustifiedEmpty` checks calls that consume a hint without a grant.
+  `ClaimDue` uses queue positions, occupied resources and cyclic distance
+  independently of `Offers`. A higher-ranked job assigned by retry order
+  to another worker can justify an empty response. Another outstanding
+  hint on its own cannot. A timeout or departure is not a call.
+
+These checks ensure opportunities to compete. They do not require an
+equal share of successful grants. The three fault cases keep the peer
+productive and target each obligation separately.
+
 `QuietPool` checks that empty polls stop when the queue and roster settle
 and no new timeouts occur after recovery. It allows a stuck owner and
 continued priority edits. To see why polls stop, count available jobs
@@ -547,9 +571,10 @@ so `Pickup` checks service separately.
 
 The model checks queue conservation, current dependencies, resource
 exclusion, claim authority and protection on every transition. Progress
-assumes eventual host uptime, fair scans, resolution of each outstanding
-wake by a pull or timeout, and eventual stop confirmation and collection.
+assumes eventual host uptime and weak fairness of scans, per-worker
+polls (including timeouts), stop confirmation and collection.
 `Pickup` also requires recurring escapes from the all-missed state.
+A nonempty roster alone allows every hint to expire forever.
 `Turns` checks rotation for each worker that eventually stays and responds.
 `Finish` and `Chain` need a worker that eventually succeeds for each relevant
 job. An unrepaired cancellation may leave the child queued. `Progress`
@@ -668,6 +693,7 @@ export JAVA=/absolute/path/to/java
 TLAV=/absolute/path/to/tlav ./check.sh /path/to/results combined-evolve-all
 ./check.sh /path/to/results combined-local combined-skip combined-churn
 ./check.sh /path/to/results pull-forget-turn combined-forget-turn combined-inherit
+./check.sh /path/to/results combined-omit combined-defer combined-reserve
 TLAV=/absolute/path/to/tlav ./check.sh /path/to/results combined-unlocked combined-contended combined-four
 ./check.sh /path/to/results combined-trio
 TLAV=/absolute/path/to/tlav ./check.sh /path/to/results combined-stress
@@ -885,6 +911,9 @@ parse failures, unrelated violations and unexpected successes as failures.
 | priority-ignore | Use ordinary order even when preference is due | Preferred |
 | priority-first | Put blocked urgent jobs ahead of runnable urgent jobs | Preferred |
 | priority-greedy | Skip worker rotation on retry | Finished |
+| combined-omit | Repeatedly notify only one idle worker on fresh stream work | WakeCoverage |
+| combined-defer | Disable a worker's poll whenever a peer also has a hint for fresh work | WakeResolved |
+| combined-reserve | Return empty because another worker has a hint, even though that worker has no claim | JustifiedEmpty |
 | combined-forget-turn | Clear unrelated retries on parent cancellation or replacement | RetryState |
 | combined-inherit | Copy a failed parent's retry record into its replacement | RetryState |
 | combined-switch | Rescan on priority changes but let the next promotion undo a demotion before a grant | Pickup |

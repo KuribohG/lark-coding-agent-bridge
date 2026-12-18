@@ -19,7 +19,7 @@ lineage_invariants="Exact"
 lineage_properties="Finishable"
 priority_properties="Preferred Debt Picked Finished"
 combined_invariants="Linked Exclusive"
-combined_properties="HistoryOK RankEdit Protected Priority QuietPool Pickup Turns Finish Chain Progress RetryState"
+combined_properties="HistoryOK RankEdit Protected Priority QuietPool Pickup Turns Finish Chain Progress RetryState WakeCoverage WakeResolved JustifiedEmpty"
 
 # Case, model fault, expected target.
 mutants=(
@@ -77,6 +77,9 @@ mutants=(
     "roster-lose-success  LoseSuccess   Completes"
     "lineage-forget       ForgetNeeds   Exact"
     "lineage-stale        OldCancel     Finishable"
+    "combined-omit         Omit          WakeCoverage"
+    "combined-defer        Defer         WakeResolved"
+    "combined-reserve      ReservePeer   JustifiedEmpty"
     "combined-forget-turn  ForgetTurn    RetryState"
     "combined-inherit      Inherit       RetryState"
     "combined-switch       Switch        Pickup"

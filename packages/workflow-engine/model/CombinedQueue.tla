@@ -12,7 +12,7 @@ ASSUME Urgent \subseteq Keys /\ Editable \subseteq Keys
 ASSUME Refill /\ Membership = "Fair" /\ Streams \in {{3}, {3,4}} /\ Size \notin Streams
 ASSUME Policy \in {"Fair", "Churn", "Early", "Blocked", "Stale", "Local", "SkipHead",
                    "Cascade", "Leak", "Switch", "Passive", "EditSpin", "Reset", "Short",
-                   "ForgetTurn", "Inherit"}
+                   "ForgetTurn", "Inherit", "Omit", "Defer", "ReservePeer"}
 Both == [j \in Keys |-> CASE j \in Versions -> {1,2} [] j = 3 -> {1} [] OTHER -> {2}]
 Split == [j \in Keys |-> IF j \in Versions THEN {1} ELSE {2}]
 NoLocks == [j \in Keys |-> {}]
@@ -50,8 +50,13 @@ Available == {j \in Ready :
     /\ ~(Policy = "Blocked" /\ j = 2 /\ 1 \in q.cancelled)
     /\ \A k \in Active(q) :
         (Policy = "Early" /\ k \in Fenced(q)) \/ Uses[j] \cap Uses[k] = {}}
+\* Fault controls isolate a fresh stream after the ordinary jobs finish.
+\* A successful peer can mask starvation of the other consumer.
+FreshStream == 2 \in q.done /\ last[3] = 0 /\ 1 \notin missed
 Wake ==
-    /\ Available # {} /\ Signal(IdleWorkers \cap present)
+    /\ Available # {}
+    /\ Signal(IF Policy = "Omit" /\ FreshStream /\ 1 \in IdleWorkers
+              THEN awake \cup {1} ELSE IdleWorkers \cap present)
     /\ UNCHANGED <<present, owed, high>>
 
 \* A promotion can change whose turn it is after a peer already polled.
@@ -82,8 +87,11 @@ Offers(w) ==
     IN IF jobs = {} THEN {}
        ELSE jobs \cap (IF ~owed /\ fast # {} THEN {First(fast)}
                        ELSE FairChoices(First(Ready), IF Policy = "SkipHead" THEN jobs ELSE pool))
+WaitForPeer(w) == w = 2 /\ 1 \in awake /\ FreshStream
 Pull(w) ==
-    /\ RespondTo(w, Offers(w)) /\ UNCHANGED <<present, high>>
+    /\ ~(Policy = "Defer" /\ WaitForPeer(w))
+    /\ RespondTo(w, IF Policy = "ReservePeer" /\ WaitForPeer(w) THEN {} ELSE Offers(w))
+    /\ UNCHANGED <<present, high>>
     /\ owed' = IF q.running[w] = q'.running[w] THEN owed
                ELSE (Urgent # {} \/ Editable # {}) /\ q'.running[w] # First(Ready)
 Move ==
@@ -110,6 +118,21 @@ Possible(w, j) ==
     /\ \E v \in Workers :
         /\ q.running[v] = 0 /\ v \in present /\ (v = w \/ v \notin missed)
         /\ NextInOrder(v, j, (Workers \ missed) \cup {w})
+\* Audit an empty reply by position and retry distance. A peer's hint
+\* alone never reserves a job. A busy retry owner can still block it.
+ClaimDue(w) ==
+    LET urgent == {i \in DOMAIN q.line : q.line[i] \in high /\ Possible(w, q.line[i])}
+        order == IF ~owed /\ urgent # {} THEN urgent
+                 ELSE {i \in DOMAIN q.line : Eligible(q, q.line[i])}
+    IN \E i \in order :
+        /\ \A h \in order : i <= h
+        /\ IF Possible(w, q.line[i]) THEN NextInOrder(w, q.line[i], Workers \ missed)
+           ELSE \E j \in Queued(q) :
+               /\ Unblocked(j) /\ Uses[j] \cap Uses[q.line[i]] = {}
+               /\ NextInOrder(w, j, Workers \ missed)
+JustifiedEmpty == [][\A w \in awake \ awake' :
+    w \notin missed' /\ q'.running[w] = 0 => ~ClaimDue(w)]_state
+
 StartsClear == ~owed /\ high = Urgent
 Protected == [][LET granted == Active(q') \ Active(q) IN
     IF granted = {} THEN
@@ -143,6 +166,14 @@ HistoryOK == [][
 \* Fairness covers supervision and resolving a wake by a pull or timeout.
 \* No individual job or successful call is assumed fair.
 Fair == Host /\ WF_state(Wake) /\ \A w \in Workers : WF_state(Pull(w))
+\* No response assumption on the pool. Even if every hint times out,
+\* recurring opportunities must reach idle residents and rotating staff.
+WakeCoverage == (Fair /\ []<>(\E j \in Queued(q) : Unblocked(j))) =>
+    /\ (<>[](present # {}) => []<>(awake # {}))
+    /\ \A w \in Workers : <>[](w \in present) => []<>(w \in awake)
+\* A flickering guard can evade weak fairness while a hint stays pending.
+WakeResolved == \A w \in Workers :
+    WF_state(Pull(w)) => ((w \in awake) ~> (w \notin awake))
 \* Do not assume cleanup here. Even with a stuck owner, empty polls
 \* must settle once the queue and membership stop changing.
 QuietPool == (Uptime /\ (\A w \in Workers : WF_state(Pull(w)) /\ Responsive(w))
