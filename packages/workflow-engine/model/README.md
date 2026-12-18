@@ -6,6 +6,10 @@ Start with [waking workers and claiming work](#waking-workers-and-claiming-work)
 for the pull protocol and [the combined model](#when-these-policies-interact)
 for the interaction between membership, dependencies, priority and resources.
 
+In the combined model, only a pull can grant work. A wake invites a call,
+and collection settles the claim. The other models test assumptions or
+compare alternatives, including speculative grants.
+
 ## Guarantees
 
 [QueueContract.tla](QueueContract.tla) observes a fixed batch of admitted jobs plus optional
@@ -296,8 +300,8 @@ parallel. The model needs no separate writer process or durable dispatch queue.
 The first claim can go to any caller. After a failure, start immediately
 after the last worker in cyclic ID order. Skip workers whose wake expired.
 The current caller counts as responsive even if it missed an earlier wake.
-A busy worker keeps its place while its attempt drains. The only durable
-retry state is the ID of the last worker to fail this job.
+A responsive busy worker keeps its place while its attempt drains. The only
+durable retry state is the ID of the last worker to fail this job.
 
 With two workers, excluding the previous worker suffices while both respond.
 With three, A and B can trade failures forever while C always arrives just
@@ -315,10 +319,15 @@ contact, job pickup and release of occupied slots are separate obligations.
 One volatile bit requests a scan at startup, after recovery, after a queue
 change or after a missed response. An ordinary empty pull consumes its hint
 without requesting another scan. Otherwise, while a preferred worker is busy,
-the other worker can wake and poll forever on an unchanged queue. A crash
-clears hints and timeout observations. Pending edits, unread decisions,
-ownership and retry positions survive. Old attempts lose commit authority
-and must drain before their resources can be reused.
+the other worker can wake and poll forever on an unchanged queue.
+
+After a crash, clear the hints and mark everyone unconfirmed. The next
+scan can wake every idle member. A real call, even one returning empty,
+restores the caller's place in retry order. `Reentry` checks both the
+reset and the event needed to clear a mark. Otherwise a worker could leave,
+rejoin silently and regain priority just because the host restarted.
+Pending edits, unread decisions, ownership and retry positions survive.
+Old attempts lose commit authority and must drain before reuse.
 
 **Progress assumptions.** Each edit, pull or collection is a separate atomic
 operation. The model allows arbitrary interleavings. It assumes no fixed
@@ -334,8 +343,8 @@ service order or bound on how many operations precede an edit.
   whenever free work recurs. This covers a single job cycling between failure
   and retry even though the queue empties on every claim. All workers may
   remain silent forever without erasing work.
-  `Quiet` checks that empty calls settle when the queue stops changing and
-  timeout marks eventually stay clear, even with a stuck owner.
+  `Quiet` checks that empty calls settle when the queue stops changing
+  and new timeouts cease, even if a stuck owner retains an old mark.
 * `Picked` additionally requires that the entire pool does not remain
   marked unresponsive forever. Workers may alternate availability and every
   attempt may fail. Each continuously ready wait ends in a claim, cancellation
@@ -447,8 +456,11 @@ protection is active. The checks keep both counterexamples.
 
 A pull recomputes the following decisions in a single transition.
 
-1. Include the caller and the other present idle workers whose wakes have
-   not expired. A busy worker retains its place in retry rotation.
+1. A fresh job can go to the caller. For a retry, walk once around the
+   worker IDs after the last failure, skipping unconfirmed peers. Include
+   the current caller. If the first worker in that order is busy, wait.
+   Compute this turn once per available job. The caller's choices and the
+   pool's runnable jobs both follow from those turns.
 2. Without protection, prefer the oldest urgent job someone in that pool
    can start. Otherwise give the oldest dependency-ready job its turn.
    While that job waits for a worker or resources, allow disjoint work.
@@ -458,6 +470,24 @@ A pull recomputes the following decisions in a single transition.
 4. Record whether a grant skipped the oldest ready job. Keep this bit
    through empty pulls, roster changes, edits and restarts. Resetting it
    on rejoin can starve the parent while urgent work keeps finishing.
+
+**Which state matters?** Publish the last failed worker for each queued
+retry and one protection bit atomically with the queue and slots. For example,
+with order `1, 2, 3`, a successful urgent job 3 can return the queue to
+exactly that order with all slots free. The next grant should favor 1,
+whereas the first grant favored 3. `StartsClear` checks the initial bit.
+`Protected` checks how each grant updates it. The priority checks compute
+cyclic distances independently of the selector.
+
+Hints, response marks and the request to scan can be rebuilt on recovery.
+In this protocol only idle workers can answer a hint. An occupied slot
+with an unconfirmed owner therefore represents a revoked attempt. The
+model tracks revocation separately to check authority even when a fault
+changes the response marks. A heartbeat or a new session with the same
+worker ID cannot authorize an old result.
+
+`QuietPool` checks that empty polls stop when the queue and roster settle
+and no new timeouts occur. It allows an owner to stay stuck indefinitely.
 
 The model checks queue conservation, current dependencies, resource
 exclusion, claim authority and protection on every transition. Progress
@@ -734,6 +764,7 @@ parse failures, unrelated violations and unexpected successes as failures.
 | pull-skip-retry | Omit timed-out workers whenever only one waiting job remains and a peer is responsive | Renotify |
 | pull-prepend | Insert a new job ahead of pending work | EditIsolation |
 | pull-instant | Manufacture a success report in the claim step | SlotSafety |
+| pull-warm | Treat all workers as responsive on recovery without new calls | Reentry |
 | pull-auto | Grant ownership during notification | ClaimOnly |
 | pull-wait-peer | Keep waiting for a consumer that never calls | Picked |
 | pull-lost-wake | Omit the rescan after pre-claim timeout | Renotify |
@@ -777,6 +808,7 @@ parse failures, unrelated violations and unexpected successes as failures.
 | combined-skip | Ignore a protected job that a different worker can start | Protected |
 | combined-early | Release resources on cancellation or replacement before the writer stops | Exclusive |
 | combined-stale | Keep the child dependent on the retired parent | Linked |
+| combined-spin | Keep scanning after empty polls on an unchanged queue and roster | QuietPool |
 | combined-churn | Clear protection on membership changes | Pickup |
 | combined-greedy | Let one worker keep taking retries | Turns |
 | combined-lost | Requeue successful ordinary jobs | Finish |

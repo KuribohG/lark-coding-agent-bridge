@@ -16,7 +16,7 @@ ASSUME /\ Size \in {3, 4, 5} /\ Refill \in BOOLEAN /\ (Refill => Size >= 4)
                       "DropEdge", "Bypass", "Strand", "LoseSuccess",
                       "Auto", "NoRetry", "WaitPeer", "Spin", "Double", "Cut",
                       "Torn", "BadAck", "NoAck", "StopRefill", "AnyPeer",
-                      "Prepend", "Instant", "Partial", "SkipRetry"}
+                      "Prepend", "Instant", "Partial", "SkipRetry", "Warm"}
 
 NoChanges == <<NoEdits>>
 Solo == <<Forward>>
@@ -74,12 +74,10 @@ Notify == Positions # {} /\ Signal(Targets)
 \* Start after the last failed worker and wrap once. A caller is
 \* responsive now, even if its last wake expired. Busy peers keep their
 \* place until they drain, so two fast failures cannot bypass a third.
-Distance(prev, w) == (w + WorkerCount - prev - 1) % WorkerCount
-CanTake(w, j) ==
-    \/ last[j] = 0 \/ Fault = "Greedy"
-    \/ (Fault = "AnyPeer" /\ w # last[j])
-    \/ \A k \in (IF Fault = "WaitPeer" THEN Workers ELSE Workers \ missed) :
-           Distance(last[j], w) <= Distance(last[j], k)
+Turn(w, j) ==
+    IF last[j] = 0 \/ Fault = "Greedy" THEN w
+    ELSE LET ring == [i \in Workers |-> 1 + ((last[j] + i - 1) % WorkerCount)]
+         IN SelectSeq(ring, LAMBDA v : v = w \/ v \notin missed \/ Fault = "WaitPeer")[1]
 Take(w, jobs) ==
     /\ missed' = missed \ {w}
     /\ IF jobs = {} THEN UNCHANGED <<q, last>>
@@ -100,7 +98,8 @@ RespondTo(w, jobs) ==
 
 Respond(w) ==
     LET heads == IF Fault = "Cut" THEN {q.line[i] : i \in Positions} ELSE Choices
-    IN RespondTo(w, {j \in heads : CanTake(w, j)})
+    IN RespondTo(w, {j \in heads :
+        Turn(w, j) = w \/ (Fault = "AnyPeer" /\ w # last[j])})
 
 CommitEdit ==
     /\ online
@@ -117,7 +116,11 @@ Collect(w) ==
        last' = [last EXCEPT ![j] = IF j \in Queued(q') /\ ~Succeeded(w) THEN w ELSE 0]
     /\ UNCHANGED <<ack, box, awake, missed, online>>
 Stop(w) == Report(w, FALSE) /\ UNCHANGED <<durable, awake, missed, online, revoked, scan>>
-Crash == PowerLoss /\ scan' = TRUE /\ awake' = {} /\ missed' = {} /\ UNCHANGED durable
+\* Forget all evidence of responsiveness. Recovery can issue fresh hints
+\* immediately, but a peer must actually poll before it can delay a retry.
+Crash ==
+    /\ PowerLoss /\ scan' = TRUE /\ awake' = {} /\ UNCHANGED durable
+    /\ missed' = IF Fault = "Warm" THEN {} ELSE Workers
 Restart ==
     /\ ResumeHost /\ UNCHANGED <<q, ack, reports, awake, missed, last, scan>>
     /\ box' = IF Fault = "Forget" THEN [e \in Editors |->
@@ -126,6 +129,10 @@ Next == Notify \/ CommitEdit \/ Crash \/ Restart \/ (\E e \in Editors : Client(e
         \/ (\E w \in Workers : Respond(w) \/ Stop(w) \/ Collect(w))
 Spec == Init /\ [][Next]_vars
 
+Reentry == [][
+    /\ (~online' => missed' = Workers)
+    /\ \A w \in missed \ missed' : online /\ online' /\ w \in awake \ awake'
+    ]_vars
 ClaimOnly == [][
     /\ (awake' \ awake # {} => UNCHANGED durable)
     /\ (missed' \ missed # {} => UNCHANGED durable)
@@ -165,8 +172,12 @@ Uptime == <>[]online
 Host == Uptime /\ \A w \in Workers : WF_vars(Stop(w)) /\ WF_vars(Collect(w))
 RepliesHandled == \A w \in Workers : WF_vars(Respond(w))
 Service == Host /\ WF_vars(Notify) /\ RepliesHandled
+\* Observe future timeouts directly. Requiring a stale missed bit to
+\* clear first would excuse a scheduler that never tries that worker again.
+Responsive(w) == <>[][(online' /\ w \in awake \ awake') => w \notin missed']_vars
 \* Even with a stuck owner, empty pulls alone cannot keep waking workers.
-Quiet == (Uptime /\ RepliesHandled /\ <>[](missed = {}) /\ <>[][UNCHANGED q]_vars)
+Quiet == (Uptime /\ RepliesHandled /\ (\A w \in Workers : Responsive(w))
+          /\ <>[][UNCHANGED q]_vars)
          => <>[](awake = {})
 \* A failed attempt can briefly empty the queue on every cycle. Check
 \* recurring opportunities, even if no job stays free continuously.
@@ -179,9 +190,6 @@ Answered == (Uptime /\ WF_vars(CommitEdit)) =>
 Edited == (Uptime /\ WF_vars(CommitEdit) /\ \A e \in Editors : WF_vars(Client(e))) => <>Complete
 Drained == Host => SlotsDrain
 Picked == Staffed => WaitersServed
-\* Observe future timeouts directly. Requiring a stale missed bit to
-\* clear first would excuse a scheduler that never tries that worker again.
-Responsive(w) == <>[][(online' /\ w \in awake \ awake') => w \notin missed']_vars
 \* A continuously responsive worker gets a turn on every persistently
 \* failing job. No capability assumption, even for the other workers.
 Rotation == Service => \A w \in Workers : Responsive(w) =>

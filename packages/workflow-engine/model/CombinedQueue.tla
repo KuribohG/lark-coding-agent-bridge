@@ -38,13 +38,12 @@ Wake ==
     /\ Available # {} /\ Signal(IdleWorkers \cap present)
     /\ UNCHANGED <<present, owed>>
 
-\* A pull adds its caller to the responsive pool even after a timeout.
-\* Respect retries other idle workers can take before choosing a job here.
-Runnable(w) ==
-    {j \in Available : \E v \in ((IdleWorkers \cap present) \ missed) \cup {w} : CanTake(v, j)}
+\* Compute each retry turn once. A busy worker keeps its turn, so only
+\* jobs whose turn belongs to an idle worker can affect priority.
 Offers(w) ==
-    LET jobs == {j \in Available : CanTake(w, j)}
-        pool == Runnable(w)
+    LET turn == [j \in Available |-> Turn(w, j)]
+        jobs == {j \in DOMAIN turn : turn[j] = w}
+        pool == {j \in DOMAIN turn : turn[j] \in IdleWorkers}
         urgent == (IF Policy = "Local" THEN jobs ELSE pool) \cap Streams
     IN IF jobs = {} THEN {}
        ELSE IF ~owed /\ urgent # {} THEN {First(urgent)} \cap jobs
@@ -59,9 +58,8 @@ Move ==
     \/ ChangeParent \/ Wake \/ \E w \in Workers : Pull(w)
     \/ /\ \E w \in Workers : Join(w) \/ Leave(w)
        /\ owed' = (owed /\ Policy # "Churn")
-    \/ /\ UNCHANGED owed
-       /\ (Outage \/ (UNCHANGED present /\
-              (Restart \/ \E w \in Workers : Stop(w) \/ Collect(w))))
+    \/ /\ UNCHANGED <<present, owed>>
+       /\ (Crash \/ Restart \/ \E w \in Workers : Stop(w) \/ Collect(w))
 Run == Batch /\ [][Move]_state
 
 Parent == IF Size \in q.known THEN Size ELSE 1
@@ -71,11 +69,14 @@ Linked ==
 Exclusive == \A j,k \in Active(q) : j = k \/ Uses[j] \cap Uses[k] = {}
 \* Observe availability independently of the selection order. Missing
 \* workers are skipped, except for the one who is actually making the call.
+Distance(prev, w) == (w + WorkerCount - prev - 1) % WorkerCount
 Possible(w, j) ==
     /\ \A k \in Active(q) : Uses[j] \cap Uses[k] = {}
     /\ \E v \in Workers :
         /\ q.running[v] = 0 /\ v \in present /\ (v = w \/ v \notin missed)
-        /\ CanTake(v, j)
+        /\ (last[j] = 0 \/ \A k \in (Workers \ missed) \cup {w} :
+                Distance(last[j], v) <= Distance(last[j], k))
+StartsClear == ~owed
 Protected == [][LET granted == Active(q') \ Active(q) IN
     IF granted = {} THEN UNCHANGED owed
     ELSE \A i \in DOMAIN q.line :
@@ -100,6 +101,10 @@ HistoryOK == [][
 \* Fairness covers supervision and resolving a wake by a pull or timeout.
 \* No individual job or successful call is assumed fair.
 Fair == Host /\ WF_state(Wake) /\ \A w \in Workers : WF_state(Pull(w))
+\* Do not assume cleanup here. Even with a stuck owner, empty polls
+\* must settle once the queue and membership stop changing.
+QuietPool == (Uptime /\ (\A w \in Workers : WF_state(Pull(w)) /\ Responsive(w))
+              /\ <>[][UNCHANGED <<q, present>>]_state) => <>[](awake = {})
 Pickup == (Fair /\ []<>(missed # Workers)) => WaitersServed
 \* A report is provisional until the host collects it. A departure or
 \* outage between the two steps revokes even a reported success.

@@ -25,14 +25,11 @@ Leave(w) ==
     /\ revoked' = IF q.running[w] = 0 \/ Membership = "Ghost"
                   THEN revoked ELSE revoked \cup {w}
     /\ UNCHANGED <<durable, online, reports>>
-Outage ==
-    /\ PowerLoss /\ scan' = TRUE /\ awake' = {} /\ missed' = Workers \ present
-    /\ UNCHANGED <<durable, present>>
 Step ==
-    \/ Contact \/ Outage
+    \/ Contact
     \/ \E w \in Workers : Join(w) \/ Leave(w)
     \/ /\ UNCHANGED present
-       /\ (Restart \/ \E w \in Workers : Respond(w) \/ Stop(w) \/ Collect(w))
+       /\ (Crash \/ Restart \/ \E w \in Workers : Respond(w) \/ Stop(w) \/ Collect(w))
 Live == Start /\ [][Step]_system
 
 MembershipOK ==

@@ -9,7 +9,7 @@ concurrent_invariants="Unique Exclusion Coherent"
 concurrent_properties="Retained Rewired EditIsolation Durable ReceiptStable SlotSafety GrantOrder Authorized Edited Drained Picked Finished"
 
 pull_invariants=$concurrent_invariants
-pull_properties="$concurrent_properties Answered Replenished Returned Specialist ClaimOnly Quiet Renotify Rotation"
+pull_properties="$concurrent_properties Answered Replenished Returned Specialist ClaimOnly Quiet Renotify Rotation Reentry"
 
 # The focused models also run their parents' safety checks. Only new
 # obligations need their own negative control in the matrix below.
@@ -19,7 +19,7 @@ lineage_invariants="Exact"
 lineage_properties="Finishable"
 priority_properties="Preferred Debt Picked Finished"
 combined_invariants="Linked Exclusive"
-combined_properties="HistoryOK Protected Priority Pickup Turns Finish Chain Progress"
+combined_properties="HistoryOK Protected Priority QuietPool Pickup Turns Finish Chain Progress"
 
 # Case, model fault, expected target.
 mutants=(
@@ -82,6 +82,7 @@ mutants=(
     "combined-skip         SkipHead      Protected"
     "combined-early        Early         Exclusive"
     "combined-stale        Stale         Linked"
+    "combined-spin         Spin          QuietPool"
     "combined-churn        Churn         Pickup"
     "combined-greedy       Greedy        Turns"
     "combined-lost         LoseSuccess   Finish"
@@ -94,6 +95,7 @@ mutants=(
     "priority-ignore      NoPriority    Preferred"
     "priority-first       FirstOnly     Preferred"
     "priority-greedy      Greedy        Finished"
+    "pull-warm            Warm          Reentry"
     "pull-auto            Auto          ClaimOnly"
     "pull-wait-peer       WaitPeer      Picked"
     "pull-lost-wake       NoRetry       Renotify"
@@ -227,14 +229,14 @@ evolution_case() {
             uses=Both
             if [[ $name == combined-split || $name == combined-skip ]]; then uses=Split; fi
             case "$fault" in
-                Greedy|LoseSuccess|StopRefill) mode=$fault ;;
+                Greedy|LoseSuccess|StopRefill|Spin) mode=$fault ;;
                 Normal) ;;
                 *) policy=$fault ;;
             esac
             if [[ $spec != Journey ]]; then
                 spec=Run
                 invariants="$invariants MembershipOK Unique Coherent"
-                properties="$properties Authority ClaimOnly Authorized Returned SlotSafety Drained Rewired"
+                properties="$properties StartsClear Authority Durable Reentry ClaimOnly Authorized Returned SlotSafety Drained Rewired"
             fi
             ;;
         roster)
@@ -245,7 +247,7 @@ evolution_case() {
                 *) membership=$fault ;;
             esac
             invariants="$invariants $concurrent_invariants"
-            properties="$properties ClaimOnly Authorized Returned SlotSafety Drained"
+            properties="$properties Durable Reentry ClaimOnly Authorized Returned SlotSafety Drained"
             ;;
         lineage)
             [[ $size == 6 ]] || size=5
