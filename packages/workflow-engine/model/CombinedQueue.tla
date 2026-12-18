@@ -1,33 +1,40 @@
 --------------------------- MODULE CombinedQueue --------------------------
 EXTENDS RosterPull
 
-\* 1 is the parent of 2. Size is reserved for its replacement. The other
-\* keys refill independently of priority. Every attempt keeps all resources until
-\* collection, including a revoked writer on a retired version.
+\* Keys after the initial batch are fresh versions of parent 1.
+\* Configurations can reserve two such keys and allow rank changes.
 CONSTANT Uses, Policy, Urgent
-ASSUME Urgent \subseteq Keys
-ASSUME Refill /\ Membership = "Fair"
-ASSUME Policy \in {"Fair", "Churn", "Early", "Blocked", "Stale", "Local", "SkipHead", "Cascade", "Leak"}
-Both == [j \in Keys |-> CASE j \in {1, Size} -> {1,2} [] j = 3 -> {1} [] OTHER -> {2}]
-Split == [j \in Keys |-> IF j \in {1, Size} THEN {1} ELSE {2}]
-VARIABLE owed
-state == <<system, owed>>
+Editable == {}
+OneStream == {3}
+Seed == {1,2} \cup Streams
+Versions == Keys \ (Streams \cup {2})
+ASSUME Urgent \subseteq Keys /\ Editable \subseteq Keys
+ASSUME Refill /\ Membership = "Fair" /\ Streams \in {{3}, {3,4}} /\ Size \notin Streams
+ASSUME Policy \in {"Fair", "Churn", "Early", "Blocked", "Stale", "Local", "SkipHead",
+                   "Cascade", "Leak", "Switch", "Passive", "EditSpin", "Reset", "Short"}
+Both == [j \in Keys |-> CASE j \in Versions -> {1,2} [] j = 3 -> {1} [] OTHER -> {2}]
+Split == [j \in Keys |-> IF j \in Versions THEN {1} ELSE {2}]
+VARIABLES owed, high
+state == <<system, owed, high>>
+\* Fresh keys are allocated consecutively, so the latest version follows
+\* from the admitted keys, independently of the child edge.
+Parent == IF q.known = Seed THEN 1 ELSE Cardinality(q.known)
 Batch ==
-    /\ q = [Empty EXCEPT !.known = 1..(Size-1), !.line = [j \in 1..(Size-1) |-> j],
-                         !.deps[2] = {1}]
+    /\ q = [Empty EXCEPT !.known = Seed, !.line = [j \in Seed |-> j], !.deps[2] = {1}]
     /\ online = TRUE /\ reports = Idle /\ revoked = {} /\ InitCalls
-    /\ present = Workers /\ owed = FALSE
+    /\ present = Workers /\ owed = FALSE /\ high = Urgent
 
 \* A cancellation can be repaired. Replacement transfers a queued
 \* position and redirects its child, even while the old writer drains.
 ChangeParent ==
-    /\ online /\ 1 \in Current(q) \ q.done
-    /\ (\/ /\ 1 \notin q.cancelled
-           /\ q' = IF Policy = "Cascade" THEN Cancel(Cancel(q, 1), 2) ELSE Cancel(q, 1)
-        \/ LET next == Replace(q, 1, Size, {})
-           IN q' = IF Policy = "Stale" THEN [next EXCEPT !.deps[2] = {1}] ELSE next)
-    /\ last' = [last EXCEPT ![1] = 0] /\ scan' = TRUE
-    /\ UNCHANGED <<ack, box, online, present, awake, missed, reports, revoked, owed>>
+    /\ online /\ q.known # Keys /\ Parent \notin q.done
+    /\ (\/ /\ Parent \notin q.cancelled
+           /\ q' = IF Policy = "Cascade" THEN Cancel(Cancel(q, Parent), 2) ELSE Cancel(q, Parent)
+        \/ LET next == Replace(q, Parent, Cardinality(q.known) + 1, {})
+           IN q' = IF Policy = "Stale" \/ (Policy = "Short" /\ Parent # 1)
+                 THEN [next EXCEPT !.deps[2] = {Parent}] ELSE next)
+    /\ last' = [last EXCEPT ![Parent] = 0] /\ scan' = TRUE
+    /\ UNCHANGED <<ack, box, online, present, awake, missed, reports, revoked, owed, high>>
 
 Ready == {j \in Queued(q) : Eligible(q, j)}
 First(jobs) == SelectSeq(q.line, LAMBDA j : j \in jobs)[1]
@@ -37,7 +44,19 @@ Available == {j \in Ready :
         (Policy = "Early" /\ k \in Fenced(q)) \/ Uses[j] \cap Uses[k] = {}}
 Wake ==
     /\ Available # {} /\ Signal(IdleWorkers \cap present)
-    /\ UNCHANGED <<present, owed>>
+    /\ UNCHANGED <<present, owed, high>>
+
+\* A promotion can change whose turn it is after a peer already polled.
+\* On demotion of available work, serve the oldest ready job before
+\* allowing another override. Further edits cannot rearm a protected scan.
+Reprioritize ==
+    /\ online
+    /\ \E j \in Editable \cap (Current(q) \ (q.done \cup q.cancelled)) :
+        /\ high' = IF j \in high THEN high \ {j} ELSE high \cup {j}
+        /\ owed' = (owed \/ (Policy # "Switch" /\ j \in high \cap Available))
+        /\ scan' = (scan \/ Policy = "EditSpin" \/
+                    (Policy # "Passive" /\ ~owed /\ j \in Available))
+    /\ UNCHANGED <<durable, present, online, reports, revoked, awake, missed>>
 
 \* Protect the oldest ready job. Other work may use disjoint resources
 \* only while that job cannot start. This rule has no priority state.
@@ -50,56 +69,67 @@ Offers(w) ==
     LET turn == [j \in Available |-> Turn(w, j)]
         jobs == {j \in DOMAIN turn : turn[j] = w}
         pool == {j \in DOMAIN turn : turn[j] \in IdleWorkers}
-        priority == IF Policy = "Leak" THEN Streams ELSE Urgent
+        priority == IF Policy = "Leak" THEN Streams ELSE high
         fast == (IF Policy = "Local" THEN jobs ELSE pool) \cap priority
     IN IF jobs = {} THEN {}
        ELSE jobs \cap (IF ~owed /\ fast # {} THEN {First(fast)}
                        ELSE FairChoices(First(Ready), IF Policy = "SkipHead" THEN jobs ELSE pool))
 Pull(w) ==
-    /\ RespondTo(w, Offers(w)) /\ UNCHANGED present
+    /\ RespondTo(w, Offers(w)) /\ UNCHANGED <<present, high>>
     /\ owed' = IF q.running[w] = q'.running[w] THEN owed
-               ELSE Urgent # {} /\ q'.running[w] # First(Ready)
+               ELSE (Urgent # {} \/ Editable # {}) /\ q'.running[w] # First(Ready)
 Move ==
-    \/ ChangeParent \/ Wake \/ \E w \in Workers : Pull(w)
+    \/ ChangeParent \/ Reprioritize \/ Wake \/ \E w \in Workers : Pull(w)
     \/ /\ \E w \in Workers : Join(w) \/ Leave(w)
-       /\ owed' = (owed /\ Policy # "Churn")
+       /\ owed' = (owed /\ Policy # "Churn") /\ UNCHANGED high
     \/ /\ UNCHANGED <<present, owed>>
        /\ (Crash \/ Restart \/ \E w \in Workers : Stop(w) \/ Collect(w))
+       /\ high' = IF Policy = "Reset" /\ ~online THEN Urgent ELSE high
 Run == Batch /\ [][Move]_state
 
-Parent == IF Size \in q.known THEN Size ELSE 1
 Linked ==
     /\ Current(q) = {Parent, 2} \cup Streams
+    /\ \A v \in Retired(q) : q.successor[v] = IF v = 1 THEN Cardinality(Seed) + 1 ELSE v + 1
     /\ \A j \in Current(q) : q.deps[j] = IF j = 2 THEN {Parent} ELSE {}
 Exclusive == \A j,k \in Active(q) : j = k \/ Uses[j] \cap Uses[k] = {}
 \* Observe availability independently of the selection order. Missing
 \* workers are skipped, except for the one who is actually making the call.
-Possible(w, j) ==
+Unblocked(j) ==
     /\ q.deps[j] \subseteq q.done
     /\ \A k \in Active(q) : Uses[j] \cap Uses[k] = {}
+Possible(w, j) ==
+    /\ Unblocked(j)
     /\ \E v \in Workers :
         /\ q.running[v] = 0 /\ v \in present /\ (v = w \/ v \notin missed)
         /\ NextInOrder(v, j, (Workers \ missed) \cup {w})
-StartsClear == ~owed
+StartsClear == ~owed /\ high = Urgent
 Protected == [][LET granted == Active(q') \ Active(q) IN
-    IF granted = {} THEN UNCHANGED owed
+    IF granted = {} THEN
+        owed' = (owed \/ \E j \in (high \ high') \cap Queued(q) : Unblocked(j))
     ELSE \A i \in DOMAIN q.line :
         (Eligible(q, q.line[i]) /\ \A h \in 1..(i-1) : ~Eligible(q, q.line[h])) =>
-            /\ owed' = (Urgent # {} /\ q.line[i] \notin granted)
-            /\ ((owed \/ granted \cap Urgent = {}) /\ q.line[i] \notin granted =>
+            /\ owed' = ((Urgent # {} \/ Editable # {}) /\ q.line[i] \notin granted)
+            /\ ((owed \/ granted \cap high = {}) /\ q.line[i] \notin granted =>
                  \A w \in IdleWorkers : q'.running[w] # 0 =>
                      ~Possible(w, q.line[i]) /\ Uses[q'.running[w]] \cap Uses[q.line[i]] = {})
     ]_state
 Priority == [][~owed => \A w \in IdleWorkers : q'.running[w] # 0 =>
     \A i \in DOMAIN q.line :
-        (q.line[i] \in Urgent /\ Possible(w, q.line[i])) =>
-           \E h \in 1..i : q.line[h] = q'.running[w] /\ q.line[h] \in Urgent
+        (q.line[i] \in high /\ Possible(w, q.line[i])) =>
+           \E h \in 1..i : q.line[h] = q'.running[w] /\ q.line[h] \in high
     ]_state
 
+RankEdit == [][high # high' =>
+    LET changed == (high \ high') \cup (high' \ high) IN
+    /\ online /\ UNCHANGED <<durable, present, online, reports, revoked, awake, missed>>
+    /\ Cardinality(changed) = 1
+    /\ changed \subseteq (Editable \cap Current(q)) \ (q.done \cup q.cancelled)
+    ]_state
 HistoryOK == [][
     /\ PreservesHistory(q, q')
-    /\ (q.cancelled # q'.cancelled => 1 \in Current(q) \ q.done /\ q' = Cancel(q, 1))
-    /\ (q.known # q'.known => 1 \in Current(q) \ q.done /\ q'.successor[1] = Size)
+    /\ (q.cancelled # q'.cancelled => Parent \notin q.done /\ q' = Cancel(q, Parent))
+    /\ (q.known # q'.known => Parent \notin q.done /\
+          q'.known \ q.known = {q'.successor[Parent]} /\ Retired(q') \ Retired(q) = {Parent})
     ]_state
 
 \* Fairness covers supervision and resolving a wake by a pull or timeout.

@@ -19,7 +19,7 @@ lineage_invariants="Exact"
 lineage_properties="Finishable"
 priority_properties="Preferred Debt Picked Finished"
 combined_invariants="Linked Exclusive"
-combined_properties="HistoryOK Protected Priority QuietPool Pickup Turns Finish Chain Progress"
+combined_properties="HistoryOK RankEdit Protected Priority QuietPool Pickup Turns Finish Chain Progress"
 
 # Case, model fault, expected target.
 mutants=(
@@ -77,6 +77,11 @@ mutants=(
     "roster-lose-success  LoseSuccess   Completes"
     "lineage-forget       ForgetNeeds   Exact"
     "lineage-stale        OldCancel     Finishable"
+    "combined-switch       Switch        Pickup"
+    "combined-passive      Passive       Pickup"
+    "combined-edit-spin    EditSpin      QuietPool"
+    "combined-reset        Reset         RankEdit"
+    "combined-short        Short         Linked"
     "combined-cascade      Cascade       HistoryOK"
     "combined-leak         Leak          Protected"
     "combined-local        Local         Priority"
@@ -147,7 +152,7 @@ mutation_plan() {
            pull pull-race pull-shared pull-one pull-trio pull-journey
            roster roster-trio lineage lineage-diamond lineage-journey
            priority priority-background priority-retry priority-chain
-           combined combined-split combined-fifo combined-child combined-journey)
+           combined combined-split combined-fifo combined-child combined-live combined-journey)
     for row in "${mutants[@]}"; do
         read -r name fault target <<< "$row"
         family=${name%%-*}
@@ -156,6 +161,7 @@ mutation_plan() {
               "$name" == pull-stream || "$name" == pull-repair ||
               "$name" == pull-four || "$name" == pull-trio-shared ||
               "$name" == combined-fifo-wide || "$name" == combined-mixed ||
+              "$name" == combined-evolve || "$name" == combined-evolve-all || "$name" == combined-recovery ||
               "$name" == combined-wide || "$name" == combined-trio || "$name" == combined-stress ||
               "$seen" == *" $family/$fault "* || "$fault" == Normal ||
               " $invariants $properties " != *" $target "* ]]; then
@@ -191,6 +197,13 @@ evolution_case() {
         combined-child) urgent="Urgent = {2}" ;;
         combined-fifo-wide) size=5; urgent="Urgent = {}" ;;
         combined-mixed) size=5; urgent="Urgent = {3}" ;;
+        combined-live) urgent="Urgent = {} Editable <- OneStream" ;;
+        combined-evolve|combined-recovery)
+            size=5; urgent="Urgent = {} Editable <- OneStream Streams <- OneStream"
+            if [[ $name == combined-recovery ]]; then
+                module=CombinedJourney; spec=Recovery; target=Unreached; invariants=Unreached
+            fi ;;
+        combined-evolve-all) size=5; urgent="Urgent = {} Editable <- Keys Streams <- OneStream" ;;
         combined-trio) workers=3 ;;
         combined-wide) size=5 ;;
         combined-stress) workers=3; size=5 ;;
@@ -224,6 +237,9 @@ evolution_case() {
             case "$name" in
                 concurrent-old-key) commands=OldRequests ;;
                 pull-cross-reply|pull-bias) programs=Pair ;;
+                combined-switch|combined-passive|combined-edit-spin|combined-reset)
+                    urgent="Urgent = {} Editable <- OneStream" ;;
+                combined-short) size=5; urgent="Urgent = {} Editable <- OneStream Streams <- OneStream" ;;
                 combined-leak) urgent="Urgent = {}" ;;
                 pull-any-peer|pull-reverse) workers=3; programs=NoChanges ;;
                 pull-skip-retry) programs=NoChanges ;;
@@ -242,7 +258,7 @@ evolution_case() {
                 Normal) ;;
                 *) policy=$fault ;;
             esac
-            if [[ $spec != Journey ]]; then
+            if [[ $module != CombinedJourney ]]; then
                 spec=Run
                 invariants="$invariants MembershipOK Unique Coherent"
                 properties="$properties StartsClear Authority Durable Reentry RetryOrder ClaimOnly Authorized Returned SlotSafety Drained Rewired"

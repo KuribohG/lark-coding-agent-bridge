@@ -8,7 +8,8 @@ for the interaction between membership, dependencies, priority and resources.
 
 Only a pull grants work in the combined model. A wake invites a call,
 and collection settles the claim. Start with `combined-fifo` to check
-fair service alone. `combined` adds urgent work to the same workload.
+fair service alone. `combined` adds fixed priority to the same workload.
+`combined-live` lets a stream change priority between any two pulls.
 The other models isolate assumptions or compare alternatives.
 
 ## Guarantees
@@ -448,22 +449,39 @@ uncancelled batch under the capability assumptions of the fixed pool.
 [CombinedQueue.tla](CombinedQueue.tla) uses the pull protocol with workers
 that can leave, return or time out at any step. Job 2 needs parent 1. An
 external request may cancel the parent, replace it directly or repair a
-cancellation with a fresh key. The parent and its replacement use the same
-resources. An old attempt keeps those resources until the host collects its
-stop report. One or two streams keep supplying work indefinitely.
+cancellation with a fresh key. With two fresh keys the parent can change
+from 1 to 4 to 5. Each replacement redirects job 2 to the newest version.
+All versions use the same resources. An old attempt holds them until the
+host collects its stop report. One or two streams supply work indefinitely.
 
 **Fair service.** `FairChoices` selects the oldest dependency-ready job
 if someone can start it. While that job waits for a worker or resources,
 only jobs using disjoint resources may proceed. This rule needs the queue
 order and the pool of runnable jobs. It carries no priority history.
 
-**Optional priority.** `Urgent` is a fixed set of job keys. `Streams`
-determines which jobs refill on success. These sets are independent.
-A high-priority child must still wait for its parent. A replacement has
-its own key and priority. For a custom config, set `Urgent <- Streams`
-to keep the original behavior. Set `Urgent = {}` to run fair service alone
-with the protection bit fixed at false. Both configurations check the
-same safety and progress properties.
+**Optional priority.** `Urgent` gives the initial high-priority keys.
+`Streams` determines which jobs refill on success. A high-priority child
+must still wait for its parent. A replacement has its own key and priority.
+With `Editable` empty (the default), use `Urgent <- Streams` for fixed
+urgent streams or `Urgent = {}` for fair service with protection always off.
+
+**Live edits.** An edit promotes or demotes one unfinished, current key
+in `Editable`, including blocked or running work. It changes no claim or
+queue position. A retry keeps the latest priority. `RankEdit` checks
+the scope of each change and rules out losing it on restart.
+
+Two retries can belong to different workers after just two failures.
+Suppose A is next for the oldest job and B for a younger urgent job.
+A polls and defers to B. Demote the younger job before B polls, and B
+defers to A. Promoting it again can repeat this cycle forever. Both
+workers keep answering. Without another scan they can also run out of
+hints before either gets a grant.
+
+If a queued job has its dependencies satisfied and its resources free,
+editing its priority requests a scan unless protection is already active.
+Demoting such a job also sets the existing protection bit. While protected,
+edits still take effect but cannot change selection or trigger scans.
+No assumption requires edits to stop.
 
 **Choose the job across the pool before granting it to the caller.** Suppose
 A fails an urgent job, B is idle and next in retry order, and A calls again
@@ -484,8 +502,8 @@ A pull recomputes the following decisions in a single transition.
    returns empty. The other worker gets no reservation. It must pull again
    against the then-current state. A timeout or departure triggers a scan.
 4. With priority enabled, record whether a grant skipped the oldest ready
-   job. Keep this bit through empty pulls, roster changes, edits and
-   restarts. Resetting it on rejoin can starve the parent.
+   job. Empty pulls, roster changes, edits and restarts cannot clear
+   protection. Resetting it on rejoin can starve the parent.
 
 While the same job stays at the head, at most one conflicting urgent
 grant can pass it. After that grant the fair rule protects the head, and
@@ -493,12 +511,13 @@ disjoint grants leave protection in place. This bounds interference from
 priority. It gives no time bound on worker responses or resource release.
 
 **Which state matters?** Publish the last failed worker for each queued
-retry atomically with the queue and slots. Priority adds one protection
-bit to that same commit. With order `1, 2, 3`, a successful urgent job 3
-can return the queue to exactly that order with all slots free. Job 1 should
+retry atomically with the queue and slots. Commit the protection bit
+and the current priorities with them. With order `1, 2, 3`, a successful
+urgent job 3 can return the queue to that order with all slots free. Job 1 should
 now go first, even though job 3 went first initially. `StartsClear` checks
-the initial bit. `Protected` checks how each grant updates it. The priority
-checks compute cyclic distances independently of the selector.
+the initial bit and priority set. `Protected` checks the bit on grants,
+edits and other steps. The priority checks compute cyclic distances
+independently of the selector.
 
 Hints, response marks and the request to scan can be rebuilt on recovery.
 In this protocol only idle workers can answer a hint. An occupied slot
@@ -508,7 +527,14 @@ changes the response marks. A heartbeat or a new session with the same
 worker ID cannot authorize an old result.
 
 `QuietPool` checks that empty polls stop when the queue and roster settle
-and no new timeouts occur. It allows an owner to stay stuck indefinitely.
+and no new timeouts occur after recovery. It allows a stuck owner and
+continued priority edits. To see why polls stop, count available jobs
+outside the urgent set and add one. Use zero when protected. Each edit
+that can request a scan decreases this count. A promotion removes a job
+from the count and a demotion sets protection. A scan consumes its
+request and each empty response consumes one hint. This argument needs
+no counter in the scheduler. Quiet alone would also allow stranded work,
+so `Pickup` checks service separately.
 
 The model checks queue conservation, current dependencies, resource
 exclusion, claim authority and protection on every transition. Progress
@@ -527,6 +553,13 @@ execution in which an urgent grant bypasses the parent, the parent starts,
 its worker leaves, and the parent is cancelled and replaced. The worker
 rejoins and reports a late success. Only the replacement unlocks the child.
 The child and an urgent job then run together on disjoint resources.
+
+The opt-in `combined-recovery` witness follows a running parent through
+two replacements with a promotion between them. After a crash and restart
+the host discards the original worker's late success. Stream 3 succeeds
+while job 5 waits, then 5 completes and unlocks job 2. The witness checks
+reachability. `combined-evolve` checks the properties without imposing
+that sequence.
 
 ## Optimistic concurrency reference
 
@@ -582,9 +615,8 @@ It uses the unrestricted transitions to check that these races can occur togethe
 ## Checking the checks
 
 `./check.sh /path/to/results mutations` runs the healthy graph, journal,
-concurrent, pull, roster, lineage, priority and combined cases, their witnesses
-and the fault matrix in
-[mutations.sh](mutations.sh). Each mutant runs against its named guarantee
+concurrent, pull, roster, lineage, priority and combined cases, their
+default witnesses and the fault matrix in [mutations.sh](mutations.sh). Each mutant runs against its named guarantee
 in isolation. The runner requires a matching violation
 and trace, including a loop or stuttering step for a liveness counterexample.
 A surviving mutant, missing target, duplicate fault, unrelated error or missing
@@ -622,6 +654,9 @@ export JAVA=/absolute/path/to/java
 ./check.sh /path/to/results combined-fifo combined combined-child
 ./check.sh /path/to/results combined-fifo-wide combined-mixed combined-wide
 ./check.sh /path/to/results combined-split combined-journey
+./check.sh /path/to/results combined-live combined-evolve combined-recovery
+./check.sh /path/to/results combined-switch combined-passive combined-edit-spin
+TLAV=/absolute/path/to/tlav ./check.sh /path/to/results combined-evolve-all
 ./check.sh /path/to/results combined-local combined-skip combined-churn
 ./check.sh /path/to/results combined-trio
 TLAV=/absolute/path/to/tlav ./check.sh /path/to/results combined-stress
@@ -640,15 +675,17 @@ directory. For comparisons use identical copies of the model and configuration,
 check the final state counts and temporal checks, and measure elapsed time and peak
 resident memory separately.
 
-Eighteen larger cases are opt-in, including `pull-stream`, `pull-repair`,
+Twenty-one additional cases are opt-in, including `pull-stream`, `pull-repair`,
 `pull-four`, `pull-trio-shared`, `combined-wide`, `combined-fifo-wide`,
-`combined-mixed`, `combined-trio` and `combined-stress`. TLC heap limits
+`combined-mixed`, `combined-trio`, `combined-stress`, `combined-evolve`,
+`combined-evolve-all` and `combined-recovery`. TLC heap limits
 are 6 GiB for `pull-shared`, `combined-wide`, `combined-fifo-wide`,
-`combined-mixed` and `combined-trio`,
+`combined-mixed`, `combined-trio`, `combined-evolve` and `combined-recovery`,
 8 GiB for `graph-wide`, `lease-shared`, `pull-stream` and `pull-repair`, 12 GiB for
 `wide`, 16 GiB for `lease-parallel`, 24 GiB for `lease-pipeline`,
-`pull-trio-shared` and `combined-stress`, and 48 GiB for `lease-trio`. The three corresponding
-`monitor-` cases use the same limits as their `lease-` counterparts.
+`pull-trio-shared`, `combined-stress` and `combined-evolve-all`, and 48 GiB
+for `lease-trio`. The three corresponding `monitor-` cases use the same
+limits as their `lease-` counterparts.
 All other cases use a 2 GiB heap. These limits apply only to the Java
 heap. Allow extra memory for the process and ample disk for the state graph.
 
@@ -703,6 +740,8 @@ the finite resource, eligibility and capability assignments.
 | combined-fifo-wide, combined-mixed | Two recurring streams with neither urgent, then only stream 3 urgent |
 | combined, combined-split | Two workers with a replaceable parent, its child and one urgent stream competing with the parent or the child |
 | combined-trio, combined-wide | Three workers with one urgent stream, then two workers with two streams contending for opposite sides of a two-resource request |
+| combined-live | Repeated priority changes to stream 3 with one possible parent replacement |
+| combined-evolve, combined-evolve-all | Two possible replacements with live priority edits to the stream, then to any current unfinished key |
 | combined-stress | Three workers and both streams with arbitrary roster changes, crashes and repair |
 | wide | Three workers, two queues, two streams and a specialist per job, with arbitrary moves and restarts |
 
@@ -830,6 +869,11 @@ parse failures, unrelated violations and unexpected successes as failures.
 | priority-ignore | Use ordinary order even when preference is due | Preferred |
 | priority-first | Put blocked urgent jobs ahead of runnable urgent jobs | Preferred |
 | priority-greedy | Skip worker rotation on retry | Finished |
+| combined-switch | Rescan on priority changes but let the next promotion undo a demotion before a grant | Pickup |
+| combined-passive | Change priority without requesting a fresh scan | Pickup |
+| combined-edit-spin | Rescan on every priority change even when selection is protected | QuietPool |
+| combined-reset | Forget live priority changes on restart | RankEdit |
+| combined-short | Leave the child pointing to the intermediate parent on the second replacement | Linked |
 | combined-leak | Give a recurring stream priority when the urgent set is empty | Protected |
 | combined-cascade | Cancel the child with its parent | HistoryOK |
 | combined-local | Consider only the caller when deciding urgent preference | Priority |
@@ -855,14 +899,15 @@ fragment order and historical retries are checked separately in the journal.
 The pull model varies the worker count and adds a second editor and a recurring
 stream. The focused extensions check roster changes without graph edits,
 two successive replacements with one slot, and two priority classes with a
-fixed pool. The combined model adds arbitrary membership changes and up to
-two recurring streams to a single parent-child dependency with one replacement.
-Priority is fixed per key for the entire execution.
-It abstracts the external edit as one atomic operation. Repeated replacement,
-multi-editor commit recovery and supervision budgets are checked separately.
-Arbitrary editor counts,
-unbounded edit programs, general priority changes, real time, physical
-storage durability and external side effects remain outside these checks.
+fixed pool. The combined model permits arbitrary roster changes among
+fixed worker IDs. It checks one parent-child edge with either two streams
+and one replacement or one stream and up to two replacements. Live edits
+can repeat without bound within two priority classes. Each edit is atomic.
+Cancellation of the parent is modeled only while a fresh key remains.
+Multi-editor commit recovery and supervision budgets are checked separately.
+Arbitrary editor counts, unbounded replacement chains, more priority levels,
+real time, physical storage durability and external effects remain outside
+these checks.
 
 The lease model tracks a checkpoint milestone and one arbitrarily retained grant for job 1.
 Other jobs participate in dispatch, execution and resource contention. Key values
