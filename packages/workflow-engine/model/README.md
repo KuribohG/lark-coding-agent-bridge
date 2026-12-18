@@ -465,8 +465,10 @@ host collects its stop report. One or two streams supply work indefinitely.
 
 **Fair service.** `FairChoices` selects the oldest dependency-ready job
 if someone can start it. While that job waits for a worker or resources,
-only jobs using disjoint resources may proceed. This rule needs the queue
-order and the pool of runnable jobs. It carries no priority history.
+consider runnable jobs disjoint from the head. Protect the earliest of
+these across the pool. The caller takes its earliest job that is either
+that alternative or disjoint from it too. This uses the current queue
+and retry order. It adds no priority history.
 
 **Optional priority.** `Urgent` gives the initial high-priority keys.
 `Streams` determines which jobs refill on success. A high-priority child
@@ -507,9 +509,10 @@ A pull recomputes the following decisions in a single transition.
    pool's runnable jobs both follow from those turns.
 2. If priority is enabled and no protection is owed, the oldest runnable
    urgent job takes precedence. Otherwise use `FairChoices`.
-3. If the chosen job belongs to another worker's retry turn, the caller
-   returns empty. The other worker gets no reservation. It must pull again
-   against the then-current state. A timeout or departure triggers a scan.
+3. If a peer has the retry turn for the selected job and the caller has
+   no permitted alternative, return empty. The peer gets no reservation.
+   It must pull again against the then-current state. A timeout or
+   departure triggers a scan.
 4. With priority enabled, record whether a grant skipped the oldest ready
    job. Empty pulls, roster changes, edits and restarts cannot clear
    protection. Resetting it on rejoin can starve the parent.
@@ -597,6 +600,32 @@ requires repeated collection of authorized successes on a stream with a
 capable resident worker. A success report followed by revocation before
 collection earns no credit.
 
+### What if one old writer never stops?
+
+[StalledQueue.tla](StalledQueue.tla) starts from the ordinary batch.
+Worker 1 takes parent 1, leaves and never confirms termination. The
+replacement 5 must wait for its lock. Streams 3 and 4 use other resources.
+The child waits for 5. The queue can now read `2, 5, 3, 4`.
+
+* If either stream can go first, granting 4 and appending its next job
+  restores the same order. One healthy worker can run 4 forever.
+* Picking the caller's earliest job still fails when 3 is a retry for a
+  peer. The caller can keep taking 4 just before the peer asks for 3.
+  With a shared lock the peer always finds the resource busy.
+* Always waiting for the peer would also reject 4 when the two streams
+  have disjoint resources. `JustifiedEmpty` checks this case by queue
+  position, resource overlap and retry distance.
+
+`IndependentPickup` requires both streams to get repeated grants. It
+assumes fair wakes, responses or timeouts, collection and stop confirmation
+for the other workers. It allows every execution to fail. The usual
+`Host` assumption would require worker 1 to stop and exclude the example.
+The focused runs keep the host and peers online, allow arbitrary peer
+failures, and use two or three workers. The guarantee requires the stalled
+worker to leave retry rotation. A worker that remains trusted can still
+hold the next retry turn. None of these rules releases its lock early.
+Successful delivery also needs a capable worker among the remaining peers.
+
 [CombinedJourney.tla](CombinedJourney.tla) checks reachability of one
 execution in which an urgent grant bypasses the parent, the parent starts,
 its worker leaves, and the parent is cancelled and replaced. The worker
@@ -664,7 +693,7 @@ It uses the unrestricted transitions to check that these races can occur togethe
 ## Checking the checks
 
 `./check.sh /path/to/results mutations` runs the healthy graph, journal,
-concurrent, pull, roster, lineage, priority and combined cases, their
+concurrent, pull, roster, lineage, priority, combined and stalled cases, their
 default witnesses and the fault matrix in [mutations.sh](mutations.sh). Each mutant runs against its named guarantee
 in isolation. The runner requires a matching violation
 and trace, including a loop or stuttering step for a liveness counterexample.
@@ -710,6 +739,8 @@ TLAV=/absolute/path/to/tlav ./check.sh /path/to/results combined-evolve-all
 ./check.sh /path/to/results pull-forget-turn combined-forget-turn combined-inherit
 ./check.sh /path/to/results combined-omit combined-defer combined-reserve
 ./check.sh /path/to/results combined-miss-peers combined-revoke-peers
+./check.sh /path/to/results stalled-pair stalled stalled-apart
+./check.sh /path/to/results stalled-any stalled-local stalled-serial
 TLAV=/absolute/path/to/tlav ./check.sh /path/to/results combined-unlocked combined-contended combined-four
 ./check.sh /path/to/results combined-trio
 TLAV=/absolute/path/to/tlav ./check.sh /path/to/results combined-stress
@@ -800,6 +831,8 @@ the finite resource, eligibility and capability assignments.
 | combined-contended | Two streams can change priority independently and need a common third resource as well as different resources of the parent |
 | combined-four | Four workers competing for retries while stream priority, membership and the parent can change |
 | combined-stress | Three workers and both streams with arbitrary roster changes, crashes and repair |
+| stalled-pair, stalled | A departed writer retains its lock while one or two peers serve two streams sharing another lock |
+| stalled-apart | Two peers retry streams on disjoint resources while the old writer drains indefinitely |
 | wide | Three workers, two queues, two streams and a specialist per job, with arbitrary moves and restarts |
 
 The negative controls must produce the expected counterexample. The runner treats
@@ -927,6 +960,9 @@ parse failures, unrelated violations and unexpected successes as failures.
 | priority-ignore | Use ordinary order even when preference is due | Preferred |
 | priority-first | Put blocked urgent jobs ahead of runnable urgent jobs | Preferred |
 | priority-greedy | Skip worker rotation on retry | Finished |
+| stalled-any | Let one recurring job repeatedly pass an older alternative behind a blocked head | IndependentPickup |
+| stalled-local | Pick the caller's first alternative even when it blocks an older retry assigned to a peer | IndependentPickup |
+| stalled-serial | Deny independent work while a peer has the retry turn for an older alternative | JustifiedEmpty |
 | combined-miss-peers | A late stop for a fenced key marks idle peers as unresponsive | WorkerEvidence |
 | combined-revoke-peers | A late stop for a fenced key revokes a peer's pending success on a disjoint resource | WorkerEvidence |
 | combined-omit | Repeatedly notify only one idle worker on fresh stream work | WakeCoverage |

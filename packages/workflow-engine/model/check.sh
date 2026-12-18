@@ -265,7 +265,7 @@ for name in "$@"; do
     case "$name" in
         roster-only)      lease_case "$name" failure Normal RosterAlone Normal ;;
         graph|graph-*|journal|journal-*|concurrent|concurrent-*|pull|pull-*|roster|roster-*|\
-        lineage|lineage-*|priority|priority-*|combined|combined-*) evolution_case "$name" ;;
+        lineage|lineage-*|priority|priority-*|combined|combined-*|stalled|stalled-*) evolution_case "$name" ;;
         solo)        queue "$name" 1     1,2   2   Empty     Empty All        All         Fair ;;
         specialists) queue "$name" 1,2,3 1,2,3 ''  Empty     Empty All        Specialists Fair ;;
         contention)  queue "$name" 1,2,3 1,2,3 2,3 BothSides Empty All        Specialists Fair ;;

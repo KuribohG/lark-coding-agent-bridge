@@ -28,12 +28,22 @@
 | 队列里还有谁 | 每个已接收的 key 都能在排队、执行、成功、取消或被替换的记录里找到。替换使用新 key，排队中的旧任务把位置交给新任务。 |
 | 现在谁能开始 | 先看依赖，再看实际占用的资源，再看重试轮到谁。按整个 worker 池判断优先顺序，当前来领取的人有时会空手返回。 |
 | 下次谁重试 | 每个排队的重试任务只记上一次失败的 worker。按固定顺序从它的下一位开始找。超时的成员可跳过，重新加入后要实际响应才能恢复顺位。 |
-| 如何防止插队 | 一个保护位限制紧急任务连续抢占。保护期间，如果队首暂时启动不了，只允许用不到队首所需资源的任务先走。 |
+| 如何防止插队 | 一个保护位限制紧急任务连续抢占。队首暂时启动不了时，先排除与它争用资源的任务，再保护剩下可执行任务中排得最早的一个。 |
 | 哪份结果能生效 | 先报告停止和结果，再由调度器回收。离开、崩溃或被替换会让旧执行失去提交资格。资源保留到回收，失效的成功不计入完成。 |
 
 重启后可以重发唤醒通知。队列顺序、占用中的执行、重试记录、优先级和队首保护位则要保留。否则一次重启就能让刚被保护的任务再次被插队。
 
-### 容易漏掉的细节
+## 旧执行一直停不下来，其他任务还可以领吗？
+
+换个例子。旧任务 A 的 worker 已离队，但还没确认停止。替代任务 A2 在队首等它释放资源。后面的 C 和 D 都不需要 A 的资源，每次成功后都能重新排到队尾。
+
+- **随便选会让 C 饿死。** 队列是 A2、C、D。每次都选 D，D 成功后回到队尾，队列又回到原样。
+- **只看当前来领取的 worker 也不够。** 轮到乙重试 C。如果甲总能抢先领走跟 C 共用资源的 D，乙每次来都只能空手回去。
+- **按整个池子看，先保护 C。** 甲要给乙留下 C 需要的资源。如果 D 和 C 也不冲突，甲仍可直接领取 D。这个选择只用已有的队列顺序、资源和重试记录。
+
+[旧执行卡住时的规约](StalledQueue.tla)允许 A 一直不释放资源，要求 C 和 D 反复被领取。前提是卡住的成员已退出重试轮转，其余成员能响应并结束每次执行。如果仍把卡住的人视为可接单，重试就可能一直等它。把成员移出轮转和确认旧执行停止是两件事，只有后者才能释放资源。要进一步保证 C 和 D 最终成功，还要有其他能做成它们的成员。
+
+## 容易漏掉的细节
 
 **改优先级也能导致互相等待。** 甲轮到重试 A，乙轮到重试 C。C 紧急时，甲先来会让给乙。乙来之前把 C 降级，乙又让给甲。反复切换，两人都响应却谁也领不到。规约要求可用任务降级时保护队首，并在需要时重新唤醒。保护期间继续记录优先级变化，避免反复发送无效通知。
 
@@ -74,14 +84,16 @@
 
 ## 如何复现
 
-在本目录按[检查说明](README.md#run-the-checks)配置工具，把 `OUT` 设为仓库外的结果目录。第一行检查正常行为，中间三行分别注入重试、唤醒和迟到报告错误，最后一行扩大资源和 worker 组合。
+在本目录按[检查说明](README.md#run-the-checks)配置工具，把 `OUT` 设为仓库外的结果目录。前两行检查正常行为，接着分别注入调度、重试、唤醒和迟到报告错误，最后一行扩大资源和 worker 组合。
 
 ```sh
 ./check.sh "$OUT" combined-live combined-evolve combined-recovery
+./check.sh "$OUT" stalled-pair stalled stalled-apart
+./check.sh "$OUT" stalled-any stalled-local stalled-serial
 ./check.sh "$OUT" pull-forget-turn combined-forget-turn combined-inherit
 ./check.sh "$OUT" combined-omit combined-defer combined-reserve
 ./check.sh "$OUT" combined-miss-peers combined-revoke-peers
 TLAV=/absolute/path/to/tlav ./check.sh "$OUT" combined-contended combined-unlocked combined-four
 ```
 
-重试故障应报告 `reproduced RetryState`。三个唤醒故障应依次触发 `WakeCoverage`、`WakeResolved`、`JustifiedEmpty`。两个迟到报告故障都应触发 `WorkerEvidence`。只有命中对应的预设错误才算通过。`combined-recovery` 证明指定的恢复路径确实可达。其余正常用例会遍历各自配置内的可达状态。
+前两个调度故障应触发 `IndependentPickup`，第三个触发 `JustifiedEmpty`。重试故障应报告 `reproduced RetryState`。三个唤醒故障应依次触发 `WakeCoverage`、`WakeResolved`、`JustifiedEmpty`。两个迟到报告故障都应触发 `WorkerEvidence`。只有命中对应的预设错误才算通过。`combined-recovery` 证明指定的恢复路径确实可达。其余正常用例会遍历各自配置内的可达状态。

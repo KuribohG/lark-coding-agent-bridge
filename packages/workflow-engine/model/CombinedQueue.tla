@@ -13,7 +13,7 @@ ASSUME Refill /\ Membership = "Fair" /\ Streams \in {{3}, {3,4}} /\ Size \notin 
 ASSUME Policy \in {"Fair", "Churn", "Early", "Blocked", "Stale", "Local", "SkipHead",
                    "Cascade", "Leak", "Switch", "Passive", "EditSpin", "Reset", "Short",
                    "ForgetTurn", "Inherit", "Omit", "Defer", "ReservePeer",
-                   "MissPeers", "RevokePeers"}
+                   "MissPeers", "RevokePeers", "AnySpare", "LocalSpare", "SerialSpare"}
 Both == [j \in Keys |-> CASE j \in Versions -> {1,2} [] j = 3 -> {1} [] OTHER -> {2}]
 Split == [j \in Keys |-> IF j \in Versions THEN {1} ELSE {2}]
 NoLocks == [j \in Keys |-> {}]
@@ -72,10 +72,18 @@ Reprioritize ==
                     (Policy # "Passive" /\ ~owed /\ j \in Available))
     /\ UNCHANGED <<durable, present, online, reports, revoked, awake, missed>>
 
-\* Protect the oldest ready job. Other work may use disjoint resources
-\* only while that job cannot start. This rule has no priority state.
-FairChoices(head, pool) ==
-    IF head \in pool THEN {head} ELSE {j \in pool : Uses[j] \cap Uses[head] = {}}
+\* When the head cannot start, protect the oldest runnable alternative
+\* across the pool. A caller can still take work disjoint from both.
+FairChoices(head, pool, jobs) ==
+    IF head \in pool THEN {head}
+    ELSE LET spare == {j \in pool : Uses[j] \cap Uses[head] = {}}
+             mine == spare \cap jobs
+         IN IF mine = {} \/ Policy = "AnySpare" THEN mine
+            ELSE LET first == First(spare)
+                     allowed == {j \in mine : j = first \/ Uses[j] \cap Uses[first] = {}}
+                 IN CASE Policy = "LocalSpare" -> {First(mine)}
+                      [] Policy = "SerialSpare" -> {first}
+                      [] OTHER -> IF allowed = {} THEN {} ELSE {First(allowed)}
 
 \* Only runnable urgent work can override the fair choice. Filter by
 \* caller last, so an empty pull cannot steal a peer's turn.
@@ -87,7 +95,7 @@ Offers(w) ==
         fast == (IF Policy = "Local" THEN jobs ELSE pool) \cap priority
     IN IF jobs = {} THEN {}
        ELSE jobs \cap (IF ~owed /\ fast # {} THEN {First(fast)}
-                       ELSE FairChoices(First(Ready), IF Policy = "SkipHead" THEN jobs ELSE pool))
+                       ELSE FairChoices(First(Ready), IF Policy = "SkipHead" THEN jobs ELSE pool, jobs))
 WaitForPeer(w) == w = 2 /\ 1 \in awake /\ FreshStream
 Pull(w) ==
     /\ ~(Policy = "Defer" /\ WaitForPeer(w))
@@ -138,9 +146,13 @@ ClaimDue(w) ==
     IN \E i \in order :
         /\ \A h \in order : i <= h
         /\ IF Possible(w, q.line[i]) THEN NextInOrder(w, q.line[i], Workers \ missed)
-           ELSE \E j \in Queued(q) :
-               /\ Unblocked(j) /\ Uses[j] \cap Uses[q.line[i]] = {}
-               /\ NextInOrder(w, j, Workers \ missed)
+           ELSE LET spare == {k \in DOMAIN q.line :
+                        Possible(w, q.line[k]) /\ Uses[q.line[k]] \cap Uses[q.line[i]] = {}}
+                IN \E h \in spare :
+                    /\ \A k \in spare : h <= k
+                    /\ \E k \in spare :
+                        /\ NextInOrder(w, q.line[k], Workers \ missed)
+                        /\ (k = h \/ Uses[q.line[k]] \cap Uses[q.line[h]] = {})
 JustifiedEmpty == [][\A w \in awake \ awake' :
     w \notin missed' /\ q'.running[w] = 0 => ~ClaimDue(w)]_state
 

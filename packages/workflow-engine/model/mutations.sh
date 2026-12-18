@@ -19,6 +19,7 @@ lineage_invariants="Exact"
 lineage_properties="Finishable"
 priority_properties="Preferred Debt Picked Finished"
 combined_invariants="Linked Exclusive"
+stalled_properties="IndependentPickup JustifiedEmpty"
 combined_properties="HistoryOK RankEdit Protected Priority QuietPool Pickup Turns Finish Chain Progress RetryState WakeCoverage WakeResolved JustifiedEmpty WorkerEvidence"
 
 # Case, model fault, expected target.
@@ -77,6 +78,9 @@ mutants=(
     "roster-lose-success  LoseSuccess   Completes"
     "lineage-forget       ForgetNeeds   Exact"
     "lineage-stale        OldCancel     Finishable"
+    "stalled-any           AnySpare      IndependentPickup"
+    "stalled-local         LocalSpare    IndependentPickup"
+    "stalled-serial        SerialSpare   JustifiedEmpty"
     "combined-miss-peers   MissPeers     WorkerEvidence"
     "combined-revoke-peers RevokePeers   WorkerEvidence"
     "combined-omit         Omit          WakeCoverage"
@@ -145,6 +149,7 @@ mutation_profile() {
         roster)   module=RosterPull; invariants=$roster_invariants; properties=$roster_properties ;;
         lineage)  module=LineageQueue; invariants=$lineage_invariants; properties=$lineage_properties ;;
         combined) module=CombinedQueue; invariants=$combined_invariants; properties=$combined_properties ;;
+        stalled) module=StalledQueue; invariants=""; properties=$stalled_properties ;;
         priority) module=PriorityQueue; invariants=""; properties=$priority_properties ;;
         *) echo "Unknown model family: $1" >&2; exit 2 ;;
     esac
@@ -160,7 +165,8 @@ mutation_plan() {
            pull pull-race pull-shared pull-one pull-trio pull-journey
            roster roster-trio lineage lineage-diamond lineage-journey
            priority priority-background priority-retry priority-chain
-           combined combined-split combined-fifo combined-child combined-live combined-journey)
+           combined combined-split combined-fifo combined-child combined-live combined-journey
+           stalled stalled-pair stalled-apart)
     for row in "${mutants[@]}"; do
         read -r name fault target <<< "$row"
         family=${name%%-*}
@@ -181,7 +187,7 @@ mutation_plan() {
         seen+="$family/$fault "
         covered+="$family/$target "
     done
-    for family in graph journal concurrent pull roster lineage priority combined; do
+    for family in graph journal concurrent pull roster lineage priority combined stalled; do
         mutation_profile "$family"
         for target in $invariants $properties; do
             if [[ $covered != *" $family/$target "* ]]; then
@@ -201,7 +207,7 @@ evolution_case() {
     mutation_profile "$family"
     case "$name" in
         graph|journal|concurrent|pull|roster|lineage|priority|priority-background|priority-retry|priority-chain) ;;
-        combined|combined-split) ;;
+        combined|combined-split|stalled|stalled-pair|stalled-apart) ;;
         combined-fifo) urgent="Urgent = {}" ;;
         combined-child) urgent="Urgent = {2}" ;;
         combined-fifo-wide) size=5; urgent="Urgent = {}" ;;
@@ -264,6 +270,16 @@ evolution_case() {
             ;;
     esac
     case "$family" in
+        stalled)
+            spec=Steady; size=5; workers=3; uses=Split; urgent="Urgent = {}"
+            case "$name" in
+                stalled-pair|stalled-any) workers=2 ;;
+                stalled-apart|stalled-serial) uses=Apart ;;
+            esac
+            [[ $fault == Normal ]] || policy=$fault
+            invariants="$combined_invariants MembershipOK Unique Coherent"
+            properties="$properties Protected Authority SlotSafety WorkerEvidence RetryOrder Returned"
+            ;;
         combined)
             [[ $size == 5 ]] || size=4
             case "$name" in
@@ -322,7 +338,7 @@ evolution_case() {
     {
         echo "SPECIFICATION $spec"
         case "$family" in
-            combined)
+            combined|stalled)
                 echo "CONSTANTS Size = $size WorkerCount = $workers Programs <- NoChanges Refill = TRUE"
                 echo "          Membership = \"Fair\" Fault = \"$mode\" Uses <- $uses Policy = \"$policy\" $urgent" ;;
             roster)
