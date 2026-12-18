@@ -1,7 +1,7 @@
 -------------------------- MODULE PriorityQueue --------------------------
 EXTENDS QueueCases
 CONSTANT Preference
-ASSUME Preference \in {"Fair", "Strict", "Forget", "NoPriority", "FirstOnly"}
+ASSUME Preference \in {"Fair", "Strict", "Forget", "NoPriority", "FirstOnly", "Sticky"}
 VARIABLE owed
 state == <<vars, owed>>
 Start == Init /\ owed = FALSE
@@ -17,8 +17,9 @@ Order == IF owed \/ Preference = "NoPriority" THEN line
 Oldest == line[Least(ReadyPositions(line, Eligible))]
 Admit ==
     /\ SelectGrant(Order, Eligible)
-    /\ owed' = (Preference # "Strict" /\ Oldest \in pending' /\
-                ~(Preference = "Forget" /\ owed))
+    /\ owed' = (Preference = "Sticky" \/
+                (Preference # "Strict" /\ Oldest \in pending' /\
+                 ~(Preference = "Forget" /\ owed)))
 Step ==
     \/ Admit
     \/ /\ UNCHANGED owed
@@ -34,6 +35,19 @@ Preferred == [][(~owed /\ C!Active' \ C!Active # {}) =>
     \A i \in DOMAIN line :
         (line[i] \in Streams /\ C!Ready(line[i]) /\ CanStart(line[i], Eligible[line[i]]))
         => \E h \in 1..i : line[h] \in Streams \cap (C!Active' \ C!Active)]_state
+
+\* A permanently set bit would disable Preferred. Derive the obligation
+\* from the observed grant and the pre-grant queue, independently of Order.
+StartsClear == ~owed
+Debt == [][LET granted == C!Active' \ C!Active IN
+          IF granted = {} THEN UNCHANGED owed
+          ELSE \A i \in DOMAIN line :
+            (C!Ready(line[i]) /\ \A h \in 1..(i-1) : ~C!Ready(line[h])) =>
+                /\ owed' = (line[i] \notin granted)
+                /\ (owed /\ line[i] \notin granted =>
+                      /\ ~CanStart(line[i], Eligible[line[i]])
+                      /\ \A j \in granted : Uses[j] \cap Uses[line[i]] = {})
+          ]_state
 
 \* Stream 3 can continue during the drain of resources 1 and 2.
 Background == [j \in Jobs |-> CASE j = 1 -> {1,2} [] j = 2 -> {1} [] OTHER -> {}]

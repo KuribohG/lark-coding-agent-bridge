@@ -421,7 +421,10 @@ owes the queue a turn in ordinary order. Until the oldest ready job gets
 a grant, protect its entire resource set. Disjoint grants can continue and
 must keep the bit set. Cancellations and newly satisfied dependencies can
 change which job is oldest. Strict priority and clearing the bit on a
-disjoint grant both admit starvation. `Picked` uses the usual weak fairness
+disjoint grant both admit starvation. `Debt` derives the next value of
+the bit from the grant and the queue and enforces resource protection.
+`StartsClear` checks the initial value. A stuck bit would otherwise disable `Preferred` after
+the first grant. `Picked` uses the usual weak fairness
 of grants and resolution, including when attempts fail forever. `Finished`
 checks both per-job completion after recovery and completion of the entire
 uncancelled batch under the capability assumptions of the fixed pool.
@@ -704,6 +707,7 @@ parse failures, unrelated violations and unexpected successes as failures.
 | roster-lose-success | Return successful work to the queue | Completes |
 | lineage-forget | Drop the prerequisites of the replaced job | Exact |
 | lineage-stale | Stop dispatch because an obsolete version was cancelled | Finishable |
+| priority-sticky | Permanently disable urgent preference after one grant | Debt |
 | priority-strict | Always favor runnable urgent jobs | Picked |
 | priority-forget | Clear the protection bit after disjoint work | Picked |
 | priority-no-drain | Allow new conflicts while the oldest job waits | Picked |

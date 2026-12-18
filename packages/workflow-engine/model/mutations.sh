@@ -17,7 +17,7 @@ roster_invariants="MembershipOK"
 roster_properties="Authority Served Rotates Completes Contacted"
 lineage_invariants="Exact"
 lineage_properties="Finishable"
-priority_properties="Preferred Picked Finished"
+priority_properties="Preferred Debt Picked Finished"
 
 # Case, model fault, expected target.
 mutants=(
@@ -75,6 +75,7 @@ mutants=(
     "roster-lose-success  LoseSuccess   Completes"
     "lineage-forget       ForgetNeeds   Exact"
     "lineage-stale        OldCancel     Finishable"
+    "priority-sticky      Sticky        Debt"
     "priority-strict      Strict        Picked"
     "priority-forget      Forget        Picked"
     "priority-no-drain    NoDrain       Picked"
@@ -233,7 +234,7 @@ evolution_case() {
                     if [[ $name == priority-chain ]]; then uses=Shared; requires=Chain; fi ;;
             esac
             invariants="Representation Conservation Exclusion"
-            properties="$properties LegalHistory Drain"
+            properties="$properties StartsClear LegalHistory Drain"
             ;;
     esac
     mkdir "$out/$name"
