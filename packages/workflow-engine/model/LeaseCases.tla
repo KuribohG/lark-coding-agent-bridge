@@ -31,7 +31,7 @@ JourneyStep ==
          [] n = 10 -> 1 \in lost'
          [] n = 11 -> 1 \in live' /\ credits' = 0
          [] n = 12 -> wire' = EmptyReceipt /\ 1 \in live'
-         [] n = 13 -> 1 \in quiet'
+         [] n = 13 -> 1 \in succeeded'
          [] n = 14 -> 1 \in done'
     /\ n' = n + 1
 Journey ==

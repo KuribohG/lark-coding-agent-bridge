@@ -8,10 +8,10 @@ ASSUME /\ 1 \in Jobs \ Streams
        /\ Fault \in {"Normal", "ChargeRetry", "ReleaseEarly", "OldStop",
                       "TrustReceipt", "ForgetSave", "Rewind", "ForgetReceipt",
                       "ExpireOffer", "ReplyLatest", "SkipBusy", "SkipFence",
-                      "DebitAgain", "AcceptExpired"}
+                      "DebitAgain", "AcceptExpired", "Rejudge"}
 
-VARIABLES live, quiet, lost, expired, saved, grant, archive, wire
-host == <<live, quiet, lost, expired>>
+VARIABLES live, quiet, lost, expired, succeeded, saved, grant, archive, wire
+host == <<live, quiet, lost, expired, succeeded>>
 journal == <<saved, grant, archive>>
 state == <<system, host, journal, wire>>
 
@@ -23,7 +23,7 @@ Waiting == C!Active \ (live \cup quiet \cup Retiring)
 
 Begin ==
     /\ Start
-    /\ live = {} /\ quiet = {} /\ lost = {} /\ expired = {}
+    /\ live = {} /\ quiet = {} /\ lost = {} /\ expired = {} /\ succeeded = {}
     /\ saved = FALSE /\ grant = EmptyReceipt /\ archive = EmptyReceipt
     /\ wire = EmptyReceipt
 
@@ -38,7 +38,7 @@ Publish ==
 Lose(j) ==
     /\ online /\ j \in Waiting \ lost
     /\ lost' = lost \cup {j}
-    /\ UNCHANGED <<system, live, quiet, expired, journal, wire>>
+    /\ UNCHANGED <<system, live, quiet, expired, succeeded, journal, wire>>
 
 \* A lost reply can be retried directly from the committed receipt. Further
 \* losses stutter. A receipt alone cannot grant permission to start.
@@ -49,7 +49,7 @@ Launch(j) ==
     /\ live' = live \cup {j} /\ lost' = lost \ {j}
     /\ credits' = IF Fault = "DebitAgain" /\ j \in lost /\ credits > 0
                   THEN credits - 1 ELSE credits
-    /\ UNCHANGED <<vars, roster, online, revoked, quiet, expired, journal, wire>>
+    /\ UNCHANGED <<vars, roster, online, revoked, quiet, expired, succeeded, journal, wire>>
 
 \* One durable checkpoint milestone. Repeated saves of it stutter.
 Save ==
@@ -68,13 +68,17 @@ Expire(j) ==
     /\ IF Fault = "SkipBusy"
        THEN /\ revoked' = revoked \cup {j} /\ UNCHANGED expired
        ELSE /\ expired' = expired \cup {j} /\ UNCHANGED revoked
-    /\ UNCHANGED <<vars, roster, credits, online, live, quiet, lost, journal, wire>>
+    /\ UNCHANGED <<vars, roster, credits, online, live, quiet, lost, succeeded, journal, wire>>
 
 \* The host either stopped a writer or fenced an undelivered launch.
 \* It can confirm this again after the controller loses the notification.
 Confirm(j) ==
     /\ online /\ j \in C!Active \ quiet
     /\ j \in live \/ j \in Retiring
+    \* Freeze the actual result before the controller can recover. A stop
+    \* without a running process is never evidence of success.
+    /\ \E ok \in (IF j \in live THEN Outcomes(j) ELSE {FALSE}) :
+        succeeded' = IF ok THEN succeeded \cup {j} ELSE succeeded
     /\ live' = live \ {j} /\ quiet' = quiet \cup {j}
     /\ UNCHANGED <<system, lost, expired, journal, wire>>
 
@@ -83,7 +87,12 @@ Collect(j) ==
     /\ \/ j \in quiet
        \/ Fault = "ReleaseEarly" /\ j \in revoked \cap live
        \/ Fault = "SkipFence" /\ j \in lost \cap revoked
-    /\ SettleWith(owner[j], IF Fault = "AcceptExpired" THEN {} ELSE expired)
+    /\ ReleaseSlot(owner[j])
+    /\ LET result == j \in succeeded \/
+                  (Fault = "Rejudge" /\ stable /\ owner[j] \in CanFinish[j])
+           valid == j \notin revoked /\ (j \notin expired \/ Fault = "AcceptExpired")
+       IN ApplyOutcome(j, result /\ valid)
+    /\ succeeded' = succeeded \ {j}
     /\ expired' = expired \ {j}
     /\ quiet' = quiet \ {j} /\ lost' = lost \ {j}
     /\ grant' = IF j = 1 THEN EmptyReceipt ELSE grant
@@ -100,7 +109,7 @@ ReadArchive ==
 
 Delayed ==
     /\ online /\ wire # EmptyReceipt /\ wire' = EmptyReceipt
-    /\ UNCHANGED <<system, journal, expired>>
+    /\ UNCHANGED <<system, journal, expired, succeeded>>
     /\ LET same == wire.worker = owner[1]
            valid == same /\ wire.key = grant.key
        IN IF 1 \in live /\ (valid \/ (same /\ Fault = "OldStop"))
@@ -111,7 +120,7 @@ Delayed ==
 
 PowerLoss ==
     /\ Crash
-    /\ quiet' = {} /\ lost' = {} /\ expired' = {}
+    /\ quiet' = {} /\ lost' = {} /\ expired' = {} /\ succeeded' = {}
     /\ saved' = IF Fault = "ForgetSave" THEN FALSE ELSE saved
     /\ archive' = IF Fault = "ForgetReceipt" THEN EmptyReceipt ELSE archive
     /\ UNCHANGED <<live, grant, wire>>
@@ -122,7 +131,7 @@ Admin ==
        \/ /\ online /\ (Recover \/ \E j \in Jobs \ Streams : Cancel(j))
           /\ UNCHANGED <<roster, credits, online, revoked>>
     /\ expired' = expired \ revoked'
-    /\ UNCHANGED <<live, quiet, lost, journal, wire>>
+    /\ UNCHANGED <<live, quiet, lost, succeeded, journal, wire>>
 
 ProtocolStep ==
     \/ ReadArchive \/ Delayed
@@ -133,7 +142,13 @@ Protocol == Begin /\ [][ProtocolStep]_state
 \* Check both ownership and host state. A credit or a cached receipt can
 \* never substitute for stopping the old writer.
 BoundWriters == live \subseteq C!Active
-SoundStop == quiet \cap live = {}
+SoundStop == quiet \cap live = {} /\ succeeded \subseteq quiet
+ResultHistory == [][
+    /\ succeeded' \ succeeded \subseteq live \cap (quiet' \ quiet)
+    /\ succeeded \ succeeded' \subseteq quiet \ quiet'
+    /\ \A j \in (C!Active \ C!Active') \ Retiring :
+        (j \in succeeded) <=> (IF j \in Streams THEN last'[j] = 0 ELSE j \in done')
+    ]_state
 DebitOnce == [][credits' < credits => C!Active' \ C!Active # {}]_state
 FencedRelease == [][C!Active \ C!Active' \subseteq quiet]_state
 ExpiredFence == [][\A j \in expired :
@@ -172,5 +187,15 @@ Started == DispatchFair => \A j \in Jobs :
         ((j \in pending /\ C!Ready(j)) ~> (j \in live \/ j \in C!Cancelled))
 Completed == (DispatchFair /\ <>stable) => \A j \in Jobs \ Streams :
     Reliable(j) => (C!Ready(j) ~> (j \in done \/ j \in C!Cancelled))
-Batch == (DispatchFair /\ <>stable /\ (\A j \in Jobs \ Streams : Reliable(j))) => C!AllDone
+\* Requires is a finite DAG of ordinary jobs. If every remaining waiter
+\* has an unmet prerequisite, every such chain ends at a cancellation.
+\* Without cancellations this forces the entire ordinary batch to succeed.
+SettledBatch == \A j \in Jobs \ Streams :
+    j \in done \cup C!Cancelled \/ (j \in pending /\ Requires[j] \ done # {})
+BatchSupply == DispatchFair /\ <>stable /\ (\A j \in Jobs \ Streams : Reliable(j))
+Batch == BatchSupply => <>[]SettledBatch
+
+\* Stronger claim for a control. A cancelled prerequisite never succeeded.
+NoBlockedChildren == BatchSupply =>
+    <>(Jobs \ Streams \subseteq done \cup C!Cancelled)
 =============================================================================

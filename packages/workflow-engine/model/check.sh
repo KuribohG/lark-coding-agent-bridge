@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # Run the default suite or the named cases. Every execution uses a fresh output directory.
 set -euo pipefail
-: "${TLA2TOOLS:?Set TLA2TOOLS to an absolute path to tla2tools.jar}"
 : "${1:?Usage: check.sh OUTPUT_DIRECTORY [CASE ...]}"
-if [[ "$TLA2TOOLS" != /* || ! -r "$TLA2TOOLS" ]]; then
+if [[ -n ${TLAV:-} ]]; then
+    if [[ "$TLAV" != /* || ! -f "$TLAV" || ! -x "$TLAV" ]]; then
+        echo "TLAV must point to an executable by absolute path" >&2
+        exit 2
+    fi
+elif [[ ${TLA2TOOLS:-} != /* || ! -r "$TLA2TOOLS" ]]; then
     echo "TLA2TOOLS must point to a readable jar by absolute path" >&2
     exit 2
 fi
@@ -12,7 +16,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$1"
 out=$(mktemp -d "$(cd "$1" && pwd)/queue-tlc-XXXXXX")
 shift
-echo "TLC logs and counterexamples in $out"
+echo "Model checker logs and counterexamples in $out"
 
 # Fields are worker IDs, job IDs, streams, resources, dependencies,
 # eligibility, capability, policy and the expected property violation (if any).
@@ -95,15 +99,18 @@ CFG
 # protocol for the unrestricted cases and the two focused executions.
 lease_case() {
     local name=$1 scenario=$2 fault=${3:-Normal} expected=${4:-}
-    local module=LeaseProtocol spec=Protocol workers=1 jobs=1 streams=
+    local module=LeaseProtocol spec=Protocol workers=1 jobs=1 streams= batch=Batch
     local uses=Empty deps=Empty capable=All route=OneQueue limit=1
     case "$scenario" in
         single)   ;;
         failure)  capable=Empty ;;
         handoff)  workers=1,2; capable=Specialists; limit=2 ;;
         chain)    jobs=1,2; deps=Chain ;;
+        blocked)  jobs=1,2; deps=Chain; batch=NoBlockedChildren ;;
         shared)   workers=1,2; jobs=1,2; streams=2; uses=Mutex; route=TwoQueues; capable=Specialists ;;
         parallel) workers=1,2; jobs=1,2 ;;
+        pipeline) workers=1,2; jobs=1,2,3; streams=3; uses=Mutex; deps=Chain; route=TwoQueues; capable=Specialists ;;
+        trio)     workers=1,2,3; jobs=1,2,3; streams=3; uses=Mutex; deps=Chain; capable=Specialists ;;
         turnover) workers=1,2; jobs=1,2; capable=Empty; module=LeaseCases; spec=Turnover ;;
         journey)  workers=1,2; module=LeaseCases; spec=Journey; expected=Unreached ;;
         *) echo "Unknown lease scenario: $scenario" >&2; exit 2 ;;
@@ -131,8 +138,8 @@ CFG
         cat >> "$out/$name/case.cfg" <<CFG
 INVARIANTS BoundWriters SoundStop JournalOK Conservation Exclusion Representation Accounting
 PROPERTIES LegalHistory Admission CrashDurable CrashSafe Fence DebitOnce FencedRelease
-           ExpiredFence JournalStep Handoff AuthorizedStart OriginalReply ReplaySafe
-           Released Picked Started Completed Batch
+           ExpiredFence ResultHistory JournalStep Handoff AuthorizedStart OriginalReply ReplaySafe
+           Released Picked Started Completed $batch
 CFG
     fi
     check "$name" "$module" "$expected"
@@ -163,12 +170,21 @@ check() (
     local name=$1 module=$2 expected=$3 rc=0 heap=2g
     case "$name" in
         wide) heap=12g ;;
-        lease-parallel|lease-shared) heap=8g ;;
+        lease-shared) heap=8g ;;
+        lease-parallel) heap=16g ;;
+        lease-pipeline) heap=24g ;;
+        lease-trio) heap=48g ;;
     esac
     cd "$out/$name"
     cp "$here"/*.tla .
-    "$java" -Djava.io.tmpdir="$PWD" "-Xmx$heap" -cp "$TLA2TOOLS" tlc2.TLC \
-        -workers 16 -noGenerateSpecTE -config case.cfg "$module" > tlc.log 2>&1 || rc=$?
+    local -a checker
+    if [[ -n ${TLAV:-} ]]; then
+        checker=("$TLAV")
+    else
+        checker=("$java" -Djava.io.tmpdir="$PWD" "-Xmx$heap" -cp "$TLA2TOOLS" tlc2.TLC)
+    fi
+    "${checker[@]}" -workers 16 -lncheck final -noGenerateSpecTE \
+        -config case.cfg "$module" > tlc.log 2>&1 || rc=$?
     echo "$rc" > exit-code
     if [[ -z "$expected" ]]; then
         if [[ $rc == 0 ]] && grep -qF 'Model checking completed. No error has been found.' tlc.log; then
@@ -191,7 +207,7 @@ check() (
         echo "$name reproduced $expected"
         exit 0
     fi
-    echo "$name unexpected TLC result (exit $rc). See $PWD/tlc.log" >&2
+    echo "$name unexpected checker result (exit $rc). See $PWD/tlc.log" >&2
     tail -15 tlc.log >&2
     exit 1
 )
@@ -203,7 +219,7 @@ if [[ $# == 0 ]]; then
         orphan stuck-claim lost-record double-save zero-retry stale-reply \
         lease-failure lease-handoff lease-chain lease-turnover lease-journey \
         expire-offer skip-busy charge-retry debit-again release-early skip-fence \
-        old-stop trust-receipt forget-save rewind forget-receipt reply-latest accept-expired
+        old-stop trust-receipt forget-save rewind forget-receipt reply-latest accept-expired rejudge cancelled-parent
 fi
 for name in "$@"; do
     case "$name" in
@@ -247,6 +263,8 @@ for name in "$@"; do
         lease-chain)      lease_case "$name" chain ;;
         lease-turnover)   lease_case "$name" turnover ;;
         lease-journey)    lease_case "$name" journey ;;
+        lease-pipeline)   lease_case "$name" pipeline ;;
+        lease-trio)       lease_case "$name" trio ;;
         lease-parallel)   lease_case "$name" parallel ;;
         lease-shared)     lease_case "$name" shared ;;
         expire-offer)     lease_case "$name" failure  ExpireOffer   Started ;;
@@ -261,6 +279,8 @@ for name in "$@"; do
         rewind)           lease_case "$name" single   Rewind        Handoff ;;
         forget-receipt)   lease_case "$name" single   ForgetReceipt CrashDurable ;;
         reply-latest)     lease_case "$name" single   ReplyLatest   OriginalReply ;;
+        cancelled-parent) lease_case "$name" blocked  Normal        NoBlockedChildren ;;
+        rejudge)          lease_case "$name" single   Rejudge       ResultHistory ;;
         accept-expired)   lease_case "$name" single   AcceptExpired ExpiredFence ;;
         *) echo "Unknown case: $name" >&2; exit 2 ;;
     esac

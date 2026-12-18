@@ -65,21 +65,30 @@ Cancel(j) ==
 
 \* An unsuccessful attempt includes voluntary return, checkpoint, crash
 \* or lease recovery. Resolving a stopped worker requires confirmed quiescence.
+Outcomes(j) ==
+    IF owner[j] \notin CanFinish[j] THEN {FALSE}
+    ELSE IF stable THEN {TRUE} ELSE BOOLEAN
+
+ApplyOutcome(j, ok) ==
+    /\ j \in C!Active
+    /\ owner' = [owner EXCEPT ![j] = 0]
+    /\ UNCHANGED <<requested, stable>>
+    /\ IF j \in requested THEN UNCHANGED <<line, done, last>>
+       ELSE IF ok
+            THEN /\ IF j \in Streams
+                    THEN /\ line' = Append(line, j) /\ UNCHANGED done
+                    ELSE /\ done' = done \cup {j} /\ UNCHANGED line
+                 /\ last' = [last EXCEPT ![j] = 0]
+            ELSE /\ line' = IF Policy = "Drop" THEN line ELSE Append(line, j)
+                 /\ last' = [last EXCEPT ![j] = owner[j]]
+                 /\ UNCHANGED done
+
+\* The abstract scheduler observes the outcome and commits in one step.
 EndAttempt(w, revoked) ==
     \E j \in C!Active :
-       /\ owner[j] = w
-       /\ owner' = [owner EXCEPT ![j] = 0]
-       /\ UNCHANGED <<requested, stable>>
-       /\ IF j \in requested THEN UNCHANGED <<line, done, last>>
-          ELSE \/ /\ j \notin revoked /\ w \in CanFinish[j]
-                  /\ IF j \in Streams
-                     THEN /\ line' = Append(line, j) /\ UNCHANGED done
-                     ELSE /\ done' = done \cup {j} /\ UNCHANGED line
-                  /\ last' = [last EXCEPT ![j] = 0]
-               \/ /\ j \in revoked \/ ~stable \/ w \notin CanFinish[j]
-                  /\ line' = IF Policy = "Drop" THEN line ELSE Append(line, j)
-                  /\ last' = [last EXCEPT ![j] = w]
-                  /\ UNCHANGED done
+        /\ owner[j] = w
+        /\ \E ok \in (IF j \in revoked \cup requested THEN {FALSE} ELSE Outcomes(j)) :
+            ApplyOutcome(j, ok)
 
 Resolve(w) == EndAttempt(w, {})
 

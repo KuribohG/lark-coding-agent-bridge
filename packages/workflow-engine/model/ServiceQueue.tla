@@ -71,12 +71,12 @@ Restart ==
 \* the worker slot and all its resources until this transition.
 \* A timed-out writer loses its authority to commit. Its worker can still
 \* belong to the same queue and keep its place in the retry rotation.
-SettleWith(w, expired) ==
-    /\ online /\ EndAttempt(w, revoked \cup expired)
+ReleaseSlot(w) ==
+    /\ online
     /\ revoked' = {j \in revoked : owner[j] # w}
     /\ UNCHANGED <<roster, credits, online>>
 
-Settle(w) == SettleWith(w, {})
+Settle(w) == ReleaseSlot(w) /\ EndAttempt(w, revoked)
 
 Step ==
     \/ Admit \/ Refill \/ Crash \/ Restart

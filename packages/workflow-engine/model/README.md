@@ -137,12 +137,19 @@ grants in the same state graph.
 | --- | --- |
 | Publish | Commit the reservation, debit and receipt together. A handoff includes the last committed checkpoint. |
 | Lose, Launch | Recover a lost response from the existing grant, even at zero credits. The host must still have authority to start it. |
-| Expire, Confirm | Start the execution lease at launch. On expiry the writer loses commit authority but retains its resource. The host must confirm it has stopped or that a pending launch can no longer run. |
-| Collect | Only after confirmation may the controller commit a result, return the job or complete an explicit cancellation. |
-| PowerLoss | Keep the journal and any live writer. Revoke outstanding grants and obtain fresh stop confirmations after restart. |
+| Expire | Start the execution lease at launch. On expiry the writer loses commit authority but retains its resource. |
+| Confirm | Record the outcome when the host confirms the writer has stopped. Fencing a launch that never ran cannot produce success. |
+| Collect | Honor cancellation first. Commit a reported success only while the grant is valid. Otherwise return the job to the queue. |
+| PowerLoss | Keep the journal and any live writer. Revoke outstanding grants, discard uncommitted reports and obtain fresh stop confirmations after restart. |
 | ReadArchive, Delayed | A historical request gets its original receipt. Delayed messages cannot start or stop a newer attempt, even with the same worker and job. |
 
-Two counterexamples explain the policy. An offer that expires before launch can
+`ResultHistory` links settlement to the outcome observed at confirmation. For example,
+a capable worker can fail, transient faults can end, and the controller can then
+collect the report. That attempt still failed. Recovery affects future attempts.
+For a stream, success replaces the job and clears the retry cursor. A failed attempt
+keeps the previous worker in the cursor.
+
+Two counterexamples explain the scheduling policy. An offer that expires before launch can
 circulate forever, with every grant followed by reclamation and no actual work.
 A different failure occurs with two independent jobs. A resident worker's writer
 times out while a second worker repeatedly leaves before starting the other job.
@@ -160,7 +167,12 @@ cancellation. Neither assumes successful execution. A host that cannot accept a
 launch must eventually be withdrawn from the roster or recover. Delivery can be
 retried with the same identity. Endless silence from a worker that stays listed
 violates the host assumption. `Completed` and `Batch` additionally require an end
-to transient faults and continuously assigned capability.
+to transient faults and continuously assigned capability. With this supply for every
+ordinary job, `Batch` checks that the batch eventually stays settled. Each ordinary
+job must have succeeded, been explicitly cancelled, or remain queued behind an unmet
+prerequisite. In a finite acyclic graph, following unmet prerequisites in a settled
+batch must lead to a cancellation. Cancelling one job leaves unrelated obligations
+intact. With no cancellations the whole ordinary batch must succeed.
 
 [LeaseCases.tla](LeaseCases.tla) narrows the turnover example and supplies a
 reachability test. `lease-journey` asks TLC to violate `Unreached` by taking 15 real
@@ -182,15 +194,26 @@ export JAVA=/absolute/path/to/java
 ./check.sh /path/to/results flapping keep-rank commit zero-retry
 ./check.sh /path/to/results lease-journey lease-turnover skip-busy
 ./check.sh /path/to/results wide lease-parallel lease-shared
+./check.sh /path/to/results lease-pipeline
+TLAV=/absolute/path/to/tlav ./check.sh /path/to/results lease-pipeline
+TLAV=/absolute/path/to/tlav ./check.sh /path/to/results lease-trio
 ```
 
-The runner uses 16 TLC workers per case and writes a fresh directory with the source,
-configuration, exit code and log for each case. Three larger cases are opt-in and can
-take several minutes. `wide` uses a 12 GiB heap. `lease-parallel` and `lease-shared`
-each use an 8 GiB heap. The default cases each use a 2 GiB heap. The general queue
-cases start from every initial order and the service cases also vary the initial
-roster and budget. The focused `flapping` scenario
-starts from a single order and roster. [QueueCases.tla](QueueCases.tla) defines
+The runner defaults to TLC. Setting `TLAV` selects a compatible native executable
+and requires no Java installation or jar. Both use 16 workers and `-lncheck final`.
+Each run writes the source, configuration, exit code and log for each case in a fresh
+directory. For comparisons use identical copies of the model and configuration,
+check the final state counts and temporal checks, and measure elapsed time and peak
+resident memory separately.
+
+Five larger cases are opt-in. TLC heap limits are 8 GiB for `lease-shared`, 12 GiB for
+`wide`, 16 GiB for `lease-parallel`, 24 GiB for `lease-pipeline` and 48 GiB for
+`lease-trio`. Default cases use a 2 GiB heap. These limits apply only to the Java
+heap. Allow extra memory for the process and ample disk for the state graph.
+
+The general queue cases start from every initial order and the service cases also
+vary the initial roster and budget. The focused `flapping` scenario starts from a
+single order and roster. [QueueCases.tla](QueueCases.tla) defines
 the finite resource, eligibility and capability assignments.
 
 | Cases | What they exercise |
@@ -209,6 +232,8 @@ the finite resource, eligibility and capability assignments.
 | lease-failure, lease-handoff | Failed attempts with no capable worker, then worker rotation with two credits |
 | lease-chain, lease-turnover | A dependent job and a permanently staffed worker alongside a departing worker |
 | lease-parallel, lease-shared | Concurrent writers on independent jobs, then two queues competing for one resource under continuous arrivals |
+| lease-pipeline | Two workers on two queues, a dependent pair and a background stream competing for one resource, with a single credit per refill and a specialist per job |
+| lease-trio | The same dependency and contention with three workers in one queue, each the only capable worker for one job |
 | wide | Three workers, two queues, two streams and a specialist per job, with arbitrary moves and restarts |
 
 The negative controls must produce the expected counterexample. The runner treats
@@ -245,6 +270,8 @@ parse failures, unrelated violations and unexpected successes as failures.
 | rewind | Omit saved progress from a new grant | Handoff |
 | reply-latest | Return the current grant for a retired identity | OriginalReply |
 | accept-expired | Commit a success after lease expiry | ExpiredFence |
+| rejudge | Recompute success at collection after an earlier failure | ResultHistory |
+| cancelled-parent | Require even a child of a cancelled job to finish or be cancelled | NoBlockedChildren |
 
 ## Limits and later implementation work
 
