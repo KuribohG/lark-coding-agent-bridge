@@ -38,4 +38,36 @@ Release(s, ok) ==
     IN IF j \in Fenced(s) THEN idle
        ELSE IF ok THEN [idle EXCEPT !.done = @ \cup {j}]
        ELSE [idle EXCEPT !.line = Append(@, j)]
+
+\* Independent observations shared by the one-slot and multi-slot models.
+\* A fenced writer still occupies its slot until termination is confirmed.
+AccountedFor(s, busy) ==
+    /\ s.known = Queued(s) \cup busy \cup s.done \cup Fenced(s)
+    /\ Len(s.line) = Cardinality(Queued(s))
+    /\ Queued(s) \cap (busy \cup s.done \cup Fenced(s)) = {}
+    /\ s.done \cap (busy \cup Fenced(s)) = {}
+    /\ \A j \in Current(s) : s.deps[j] \subseteq Current(s)
+InDependencyOrder(s, busy) == \A j \in s.done \cup (busy \ Fenced(s)) :
+    s.deps[j] \subseteq s.done
+PreservesHistory(s, t) ==
+    /\ s.known \subseteq t.known /\ s.done \subseteq t.done
+    /\ s.cancelled \subseteq t.cancelled
+    /\ \A j \in Retired(s) : t.successor[j] = s.successor[j]
+Redirects(s, t) ==
+    \A old \in Retired(t) \ Retired(s) :
+        LET fresh == t.successor[old] IN
+        /\ fresh \in t.known \ s.known
+        /\ \A k \in Current(s) \ {old} :
+            t.deps[k] = IF old \in s.deps[k]
+                         THEN (s.deps[k] \ {old}) \cup {fresh} ELSE s.deps[k]
+        /\ IF old \in Queued(s)
+           THEN /\ Len(t.line) = Len(s.line)
+                /\ \A i \in DOMAIN s.line :
+                    t.line[i] = IF s.line[i] = old THEN fresh ELSE s.line[i]
+           ELSE t.line = Append(s.line, fresh)
+\* Every closed set containing j includes a cancelled prerequisite iff a
+\* dependency path from j ends at a cancellation.
+BlockedByCancel(s, j) ==
+    \A S \in SUBSET Current(s) :
+        (j \in S /\ \A k \in S : s.deps[k] \subseteq S) => S \cap s.cancelled # {}
 =============================================================================

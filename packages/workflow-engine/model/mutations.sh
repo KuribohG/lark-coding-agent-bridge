@@ -6,7 +6,7 @@ graph_properties="Identity SlotHeld Frozen Replacement ExplicitCancel NoLateResu
 journal_invariants="WholeImage Receipted NoEarlyAck OriginalReply"
 journal_properties="Durable ReadOnlyRetry Acknowledged"
 concurrent_invariants="Unique Exclusion Coherent"
-concurrent_properties="Retained Rewired EditIsolation Durable ReceiptStable Authorized Edited Drained Picked Finished"
+concurrent_properties="Retained Rewired EditIsolation Durable ReceiptStable SlotSafety GrantOrder Authorized Edited Drained Picked Finished"
 
 # Case, model fault, expected target.
 mutants=(
@@ -37,6 +37,11 @@ mutants=(
     "concurrent-discard   Discard       Retained"
     "concurrent-edge      DropEdge      Rewired"
     "concurrent-overwrite Overwrite     EditIsolation"
+    "concurrent-refuse    Refuse        EditIsolation"
+    "concurrent-old-key   OldKey        EditIsolation"
+    "concurrent-amnesia   Amnesia       SlotSafety"
+    "concurrent-early     EarlyFree     SlotSafety"
+    "concurrent-cut       Cut           GrantOrder"
     "concurrent-promote   Promote       Durable"
     "concurrent-forget    Forget        Durable"
     "concurrent-clobber   Clobber       ReceiptStable"
@@ -61,7 +66,9 @@ mutation_plan() {
     local row name family fault target module invariants properties
     local covered=" " seen=" "
     suite=(graph journal journal-journey concurrent concurrent-repair
-           concurrent-wide concurrent-repair-wide concurrent-journey)
+           concurrent-wide concurrent-repair-wide concurrent-journey
+           concurrent-cancel concurrent-obsolete concurrent-arrivals
+           concurrent-cancel-first concurrent-empty)
     for row in "${mutants[@]}"; do
         read -r name fault target <<< "$row"
         family=${name%%-*}
@@ -88,13 +95,18 @@ mutation_plan() {
 }
 
 evolution_case() {
-    local name=$1 size=3 repair=FALSE fault=Normal spec=Spec target= row key module invariants properties
+    local name=$1 size=3 commands=Forward fault=Normal spec=Spec target= row key module invariants properties
     mutation_profile "${name%%-*}"
     case "$name" in
         graph|journal|concurrent) ;;
         graph-wide|concurrent-wide) size=4 ;;
-        concurrent-repair) repair=TRUE ;;
-        concurrent-repair-wide) size=4; repair=TRUE ;;
+        concurrent-repair) commands=Repair ;;
+        concurrent-repair-wide) size=4; commands=Repair ;;
+        concurrent-cancel) commands=CancelOnly ;;
+        concurrent-obsolete) commands=OldRequests ;;
+        concurrent-arrivals) size=4; commands=LateAdd ;;
+        concurrent-cancel-first) commands=CancelFirst ;;
+        concurrent-empty) commands=NoEdits ;;
         concurrent-journey) size=4; module=ConcurrentJourney; spec=Journey; target=Unreached; invariants=Unreached ;;
         journal-journey) module=JournalJourney; spec=Journey; target=Unreached; invariants=Unreached ;;
         *)
@@ -102,6 +114,7 @@ evolution_case() {
                 read -r key fault target <<< "$row"
                 if [[ $key == "$name" ]]; then break; fi
             done
+            if [[ $name == concurrent-old-key ]]; then commands=OldRequests; fi
             if [[ $key != "$name" ]]; then echo "Unknown case: $name" >&2; exit 2; fi
             ;;
     esac
@@ -109,7 +122,7 @@ evolution_case() {
     {
         echo "SPECIFICATION $spec"
         echo "CONSTANTS Size = $size Fault = \"$fault\""
-        if [[ $name == concurrent* ]]; then echo "          Repair = $repair"; fi
+        if [[ $name == concurrent* ]]; then echo "          Commands <- $commands"; fi
         if [[ -z $target ]]; then
             echo "INVARIANTS $invariants"
             echo "PROPERTIES $properties"

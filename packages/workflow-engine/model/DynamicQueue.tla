@@ -70,19 +70,10 @@ Spec == Init /\ [][Next]_vars
 Acyclic ==
     \A S \in (SUBSET Current(q)) \ {{}} :
         \E j \in S : q.deps[j] \cap S = {}
-Accounted ==
-    /\ q.known = Queued(q) \cup ({q.running} \ {0}) \cup q.done \cup Fenced(q)
-    /\ Len(q.line) = Cardinality(Queued(q))
-    /\ Queued(q) \cap ({q.running} \cup q.done \cup Fenced(q)) = {}
-    /\ q.done \cap ({q.running} \cup Fenced(q)) = {}
-    /\ \A j \in Current(q) : q.deps[j] \subseteq Current(q)
-InOrder == \A j \in q.done \cup ({q.running} \ (Fenced(q) \cup {0})) :
-    q.deps[j] \subseteq q.done
-Identity == [][
-    /\ q.known \subseteq q'.known /\ q.done \subseteq q'.done
-    /\ q.cancelled \subseteq q'.cancelled
-    /\ \A j \in Retired(q) : q'.successor[j] = q.successor[j]
-    ]_vars
+Busy == {q.running} \ {0}
+Accounted == AccountedFor(q, Busy)
+InOrder == InDependencyOrder(q, Busy)
+Identity == [][PreservesHistory(q, q')]_vars
 \* Administrative changes do not prove that the old writer has stopped.
 SlotHeld == [][
     (q.known # q'.known \/ q.cancelled # q'.cancelled \/ q.deps # q'.deps)
@@ -92,19 +83,7 @@ Frozen == [][
     \A j \in ({q.running} \cup q.done) \ (Retired(q') \cup {0}) :
         q'.deps[j] = q.deps[j]
     ]_vars
-Replacement == [][
-    \A old \in Retired(q') \ Retired(q) :
-        LET fresh == q'.successor[old] IN
-        /\ fresh \in q'.known \ q.known
-        /\ \A k \in Current(q) \ {old} :
-            q'.deps[k] = IF old \in q.deps[k]
-                         THEN (q.deps[k] \ {old}) \cup {fresh} ELSE q.deps[k]
-        /\ IF old \in Queued(q)
-           THEN /\ Len(q'.line) = Len(q.line)
-                /\ \A i \in DOMAIN q.line :
-                    q'.line[i] = IF q.line[i] = old THEN fresh ELSE q.line[i]
-           ELSE q'.line = Append(q.line, fresh)
-    ]_vars
+Replacement == [][Redirects(q, q')]_vars
 ExplicitCancel == [][q'.cancelled # q.cancelled =>
     \E j \in Current(q) \ (q.done \cup q.cancelled) :
         q'.cancelled = q.cancelled \cup {j} /\ q'.line = Remove(q.line, j)]_vars
@@ -119,11 +98,6 @@ Service == WF_vars(Dispatch) /\ WF_vars(Settle)
 Pickup == Service => \A j \in Keys :
     (j \in Queued(q) /\ Eligible(q, j)) ~>
         (q.running = j \/ j \in Fenced(q) \/ ~Eligible(q, j))
-\* Every closed set containing j includes a cancelled prerequisite iff a
-\* dependency path from j ends at a cancellation.
-Blocked(j) ==
-    \A S \in SUBSET Current(q) :
-        (j \in S /\ \A k \in S : q.deps[k] \subseteq S) => S \cap q.cancelled # {}
 Progress == (Service /\ <>stable) => \A j \in Keys :
-    (j \in q.known) ~> (j \in q.done \cup Fenced(q) \/ (j \in Queued(q) /\ Blocked(j)))
+    (j \in q.known) ~> (j \in q.done \cup Fenced(q) \/ (j \in Queued(q) /\ BlockedByCancel(q, j)))
 =============================================================================

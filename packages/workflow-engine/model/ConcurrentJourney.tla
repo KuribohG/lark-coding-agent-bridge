@@ -10,7 +10,7 @@ Observe ==
     /\ Next
     /\ milestone' =
         CASE milestone = 0 /\ ~exclusive /\ exclusive' -> 1
-          [] milestone = 1 /\ online /\ ~online' /\ stage' = 1 /\ base' # Empty
+          [] milestone = 1 /\ online /\ ~online' /\ writing' /\ base' # Empty
              /\ ack = Count - 1 /\ Active(q) = {1, 3} /\ q.deps[2] = {1} -> 2
           [] milestone = 2 /\ Accepted("replace") /\ PendingSuccess
              /\ Active(q') = {1, 3} /\ q'.deps[2] = {4} -> 3
