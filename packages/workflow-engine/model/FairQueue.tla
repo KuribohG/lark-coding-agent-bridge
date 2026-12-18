@@ -30,29 +30,32 @@ Representation ==
 \* On retry choose the next eligible worker in cyclic order, even if busy.
 \* The scheduler knows eligibility, never which worker can finish the job.
 Least(S) == CHOOSE x \in S : \A y \in S : x <= y
-Candidates(j) ==
-    IF last[j] = 0 \/ Policy = "Greedy" THEN Eligible[j]
-    ELSE LET later == {w \in Eligible[j] : w > last[j]}
-         IN {Least(IF later = {} THEN Eligible[j] ELSE later)}
+Candidates(j, pool) ==
+    IF last[j] = 0 \/ pool = {} \/ Policy = "Greedy" THEN pool
+    ELSE LET later == {w \in pool : w > last[j]}
+         IN {Least(IF later = {} THEN pool ELSE later)}
 
 Idle == Workers \ {owner[k] : k \in C!Active}
 Free(j) == \A k \in C!Active : Uses[j] \cap Uses[k] = {}
-CanStart(j) == Free(j) /\ Candidates(j) \cap Idle # {}
-ReadyPositions == {i \in DOMAIN line : C!Ready(line[i])}
+CanStart(j, pool) == Free(j) /\ Candidates(j, pool) \cap Idle # {}
+ReadyPositions(order, pools) ==
+    {i \in DOMAIN order : C!Ready(order[i]) /\ pools[order[i]] # {}}
 
 \* Protect the oldest ready job's resources until they drain together.
 \* While it waits, even its preferred worker may do disjoint work. Once
 \* that job can start, the next grant has to be its own.
-Grant ==
-    /\ ReadyPositions # {}
-    /\ LET head == line[Least(ReadyPositions)] IN
+SelectGrant(order, pools) ==
+    /\ ReadyPositions(order, pools) # {}
+    /\ LET head == order[Least(ReadyPositions(order, pools))] IN
        \E j \in pending, w \in Idle :
-          /\ C!Ready(j) /\ w \in Candidates(j) /\ Free(j)
-          /\ (j = head \/ (~CanStart(head) /\
+          /\ C!Ready(j) /\ w \in Candidates(j, pools[j]) /\ Free(j)
+          /\ (j = head \/ (~CanStart(head, pools[head]) /\
                  (Policy = "NoDrain" \/ Uses[j] \cap Uses[head] = {})))
           /\ owner' = [owner EXCEPT ![j] = w]
           /\ line' = SelectSeq(line, LAMBDA k : k # j)
     /\ UNCHANGED <<done, requested, last, stable>>
+
+Grant == SelectGrant(line, Eligible)
 
 Cancel(j) ==
     /\ j \in (pending \cup C!Active) \ (Streams \cup requested)
@@ -62,21 +65,23 @@ Cancel(j) ==
 
 \* An unsuccessful attempt includes voluntary return, checkpoint, crash
 \* or lease recovery. Resolving a stopped worker requires confirmed quiescence.
-Resolve(w) ==
+EndAttempt(w, revoked) ==
     \E j \in C!Active :
        /\ owner[j] = w
        /\ owner' = [owner EXCEPT ![j] = 0]
        /\ UNCHANGED <<requested, stable>>
        /\ IF j \in requested THEN UNCHANGED <<line, done, last>>
-          ELSE \/ /\ w \in CanFinish[j]
+          ELSE \/ /\ j \notin revoked /\ w \in CanFinish[j]
                   /\ IF j \in Streams
                      THEN /\ line' = Append(line, j) /\ UNCHANGED done
                      ELSE /\ done' = done \cup {j} /\ UNCHANGED line
                   /\ last' = [last EXCEPT ![j] = 0]
-               \/ /\ ~stable \/ w \notin CanFinish[j]
+               \/ /\ j \in revoked \/ ~stable \/ w \notin CanFinish[j]
                   /\ line' = IF Policy = "Drop" THEN line ELSE Append(line, j)
                   /\ last' = [last EXCEPT ![j] = w]
                   /\ UNCHANGED done
+
+Resolve(w) == EndAttempt(w, {})
 
 \* Transient failures may continue forever. Recovery is optional and can
 \* happen after any finite prefix. Only completion depends on it.
@@ -86,7 +91,7 @@ Next ==
     \/ \E w \in Workers : Resolve(w)
     \/ \E j \in Jobs \ Streams : Cancel(j)
     \/ Recover
-    \/ /\ C!Active = {} /\ ReadyPositions = {} /\ UNCHANGED vars
+    \/ /\ C!Active = {} /\ ReadyPositions(line, Eligible) = {} /\ UNCHANGED vars
 
 Spec == Init /\ [][Next]_vars
 AttemptsEnd == \A w \in Workers : WF_vars(Resolve(w))

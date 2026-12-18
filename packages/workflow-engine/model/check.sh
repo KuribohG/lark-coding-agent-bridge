@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run all cases or the named cases. Every execution uses a fresh output directory.
+# Run the default suite or the named cases. Every execution uses a fresh output directory.
 set -euo pipefail
 : "${TLA2TOOLS:?Set TLA2TOOLS to an absolute path to tla2tools.jar}"
 : "${1:?Usage: check.sh OUTPUT_DIRECTORY [CASE ...]}"
@@ -37,6 +37,71 @@ CFG
     check "$name" QueueCases "$expected"
 }
 
+# All jobs have permission to use every worker. Routing and the live
+# roster further restrict who can receive a particular grant.
+service() {
+    local name=$1 workers=$2 jobs=$3 streams=$4 uses=$5 deps=$6 capable=$7 route=$8 limit=$9
+    local module=ServiceQueue spec=Run
+    local mode=${10:-Normal} expected=${11:-} extra=
+    case "$name" in flapping|keep-rank) module=FlappingQueue; spec=Flapping ;; esac
+    if [[ $expected == CoverageAlone ]]; then extra=CoverageAlone; fi
+    mkdir "$out/$name"
+    cat > "$out/$name/case.cfg" <<CFG
+SPECIFICATION $spec
+CONSTANTS
+    Workers = {$workers}
+    Jobs = {$jobs}
+    Streams = {$streams}
+    Uses <- $uses
+    Requires <- $deps
+    Eligible <- All
+    CanFinish <- $capable
+    Policy = "Fair"
+    Route <- $route
+    Limit = $limit
+    Mode = "$mode"
+INVARIANTS Representation Conservation Exclusion Accounting
+PROPERTIES LegalHistory CrashSafe Fence Admission ServicePickup ServiceDrain ServiceCompletion ServiceAllDone $extra
+CFG
+    check "$name" "$module" "$expected"
+}
+
+release_case() {
+    local name=$1 refill=$2 policy=$3 capable=$4 property=$5 expected=${6:-}
+    mkdir "$out/$name"
+    cat > "$out/$name/case.cfg" <<CFG
+SPECIFICATION ReleaseRun
+CONSTANTS
+    Workers = {1,2}
+    Jobs = {1,2}
+    Streams = {}
+    Uses <- Empty
+    Requires <- Empty
+    Eligible <- All
+    CanFinish <- $capable
+    Policy = "Fair"
+    Route <- TwoQueues
+    Limit = 2
+    Mode = "Normal"
+    AllowRefill = $refill
+    ReleasePolicy = "$policy"
+INVARIANTS Representation Conservation Exclusion Accounting
+PROPERTIES LegalHistory CrashSafe Fence Admission $property
+CFG
+    check "$name" ClaimRelease "$expected"
+}
+
+commit_case() {
+    mkdir "$out/$1"
+    cat > "$out/$1/case.cfg" <<CFG
+SPECIFICATION Spec
+CONSTANT Mode = "$2"
+INVARIANTS Consistent OriginalReply
+PROPERTIES LegalHistory Durable Recovered
+CFG
+    check "$1" CommitRecovery "${3:-}"
+}
+
 fence() {
     mkdir "$out/$1"
     cat > "$out/$1/case.cfg" <<CFG
@@ -48,10 +113,11 @@ CFG
 }
 
 check() (
-    local name=$1 module=$2 expected=$3 rc=0
+    local name=$1 module=$2 expected=$3 rc=0 heap=2g
+    if [[ $name == wide ]]; then heap=12g; fi
     cd "$out/$name"
     cp "$here"/*.tla .
-    "$java" -Djava.io.tmpdir="$PWD" -Xmx2g -cp "$TLA2TOOLS" tlc2.TLC \
+    "$java" -Djava.io.tmpdir="$PWD" "-Xmx$heap" -cp "$TLA2TOOLS" tlc2.TLC \
         -workers 16 -noGenerateSpecTE -config case.cfg "$module" > tlc.log 2>&1 || rc=$?
     echo "$rc" > exit-code
     if [[ -z "$expected" ]]; then
@@ -63,7 +129,10 @@ check() (
     elif [[ $rc == 12 ]] && grep -qF "Error: Invariant $expected is violated." tlc.log; then
         echo "$name reproduced $expected"
         exit 0
-    elif [[ $rc == 13 ]] && grep -Eq "^Error: Temporal propert(y|ies) .*$expected.* violated\\." tlc.log \
+    elif [[ $rc == 13 ]] && grep -qF "Error: Action property $expected is violated." tlc.log; then
+        echo "$name reproduced $expected"
+        exit 0
+    elif [[ $rc == 13 ]] && grep -Eq "^Error: Temporal propert(y|ies) (.* )?$expected(,| ).*violated\\." tlc.log \
         && grep -Eq 'Back to state|Stuttering' tlc.log; then
         echo "$name reproduced $expected"
         exit 0
@@ -74,7 +143,10 @@ check() (
 )
 
 if [[ $# == 0 ]]; then
-    set -- solo specialists contention dependency mixed failures unstaffed fence drop greedy bypass recycle early
+    set -- solo specialists contention dependency mixed failures unstaffed fence \
+        rotation pressure transfers flapping replenish unavailable release exhausted commit \
+        drop greedy bypass recycle early queue-bias premature keep-rank rejoin mint coverage \
+        orphan stuck-claim lost-record double-save zero-retry stale-reply
 fi
 for name in "$@"; do
     case "$name" in
@@ -91,6 +163,28 @@ for name in "$@"; do
         bypass)      queue "$name" 1,2,3 1,2,3 2,3 BothSides Empty All        Specialists NoDrain Pickup ;;
         recycle)     fence "$name" RecycleKey NoStaleCommit ;;
         early)       fence "$name" EarlyReuse NoOverlap ;;
+        rotation)    service "$name" 1,2,3 1,2   2   Empty     Empty Specialists OneQueue  1 ;;
+        pressure)    service "$name" 1,2   1,2,3 2,3 BothSides Empty Specialists TwoQueues 1 ;;
+        transfers)   service "$name" 1,2   1,2,3 2,3 Empty     Empty Specialists TwoQueues 1 ;;
+        flapping)    service "$name" 1,2,3 1,2,3,4 3,4 Pairs     Empty All         TwoQueues 1 ;;
+        replenish)   service "$name" 1,2   1,2   ''  Empty     Chain All         TwoQueues 2 ;;
+        unavailable) service "$name" 1,2   1,2   1   Empty     Empty Empty       TwoQueues 1 ;;
+        wide)        service "$name" 1,2,3 1,2,3 2,3 Empty     Empty Specialists TwoQueues 1 ;;
+        queue-bias)  service "$name" 1,2   1,2   1   Mutex     Empty All         TwoQueues 1 QueueBias ServicePickup ;;
+        premature)   service "$name" 1,2   1,2,3 2,3 Empty     Empty Specialists TwoQueues 1 Premature ServicePickup ;;
+        keep-rank)   service "$name" 1,2,3 1,2,3,4 3,4 Pairs     Empty All         TwoQueues 1 KeepRank ServicePickup ;;
+        rejoin)      service "$name" 1,2   1     ''  Empty     Empty All         OneQueue  1 Reanimate Fence ;;
+        mint)        service "$name" 1,2   1     ''  Empty     Empty All         OneQueue  1 RestartCredit CrashSafe ;;
+        coverage)    service "$name" 1,2   1     ''  Empty     Empty All         OneQueue  1 Normal CoverageAlone ;;
+        release)     release_case "$name" TRUE  Normal        Empty       Released ;;
+        orphan)      release_case "$name" TRUE  RequireMember Empty       Released Released ;;
+        exhausted)   release_case "$name" FALSE Normal        Specialists NoStranded ;;
+        stuck-claim) release_case "$name" FALSE WaitForCredit Specialists NoStranded NoStranded ;;
+        commit)      commit_case "$name" Atomic ;;
+        lost-record) commit_case "$name" ForgetReceipt Consistent ;;
+        double-save) commit_case "$name" ApplyTwice Consistent ;;
+        stale-reply) commit_case "$name" Latest OriginalReply ;;
+        zero-retry)  commit_case "$name" BudgetFirst Recovered ;;
         *) echo "Unknown case: $name" >&2; exit 2 ;;
     esac
 done

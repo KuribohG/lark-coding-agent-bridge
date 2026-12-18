@@ -38,7 +38,7 @@ Drain needs only the second assumption. Recovery can occur after any finite numb
 failures or never occur. Pickup does not require recovery. After recovery, capable
 workers succeed when given their jobs. Other workers may keep failing.
 
-## One scheduling policy
+## Scheduling with a fixed pool
 
 [FairQueue.tla](FairQueue.tla) gives a reference algorithm. Take the oldest ready job
 first. Acquire its worker and all resources in one step. If it cannot start yet, let
@@ -63,6 +63,67 @@ are equivalent relative to that one reply. The two key values in the model encod
 equality with the watched key. A real key must remain unique while an old reply can
 arrive. Revoking authority and confirming the old writer has stopped are separate steps.
 
+## Changing membership and budget
+
+[ServiceQueue.tla](ServiceQueue.tla) adds queue routing, worker moves, a shared grant
+budget and controller crashes. All queues share one admission order. A job's **effective
+pool** contains its eligible workers assigned to that queue, excluding workers still
+stopping a revoked attempt. A busy worker with a valid assignment stays in the pool.
+The distinction matters for retry rotation.
+
+* Moving a worker or removing it revokes its attempt. Moving back cannot restore the old
+  authority. Revoked work still holds its slot and resources until settlement. Counting
+  a new arrival before its old writer stops can make a retry wait forever for a worker
+  who repeatedly moves away, even with another effective worker continuously available.
+* Losing the last effective worker moves the affected waiting jobs to the tail in their
+  previous relative order. Job identity, prerequisites and retry position survive.
+  In [FlappingQueue.tla](FlappingQueue.tla), two streams use different resources. If an
+  older job keeps its rank while its queue switches between staffed and unstaffed,
+  it can protect one resource just long enough for a stream to take the other. Repeating
+  the exchange starves a continuously staffed job even when every attempt succeeds.
+* A controller crash revokes active attempts. The queue order, ownership, retry cursor,
+  cancellation requests, completed jobs and credit balance survive the restart.
+  Only a new grant consumes a credit. A refill is optional. Zero credits cannot block
+  settlement, cancellation or reclamation.
+
+The service checks separate environmental assumptions from scheduler obligations.
+The controller may stay down forever in safety checks. For progress it must eventually
+stay up and each continuously enabled settlement must occur. These assumptions alone
+suffice for cancellation to drain. [ClaimRelease.tla](ClaimRelease.tla) checks that
+every active job eventually returns to the queue, succeeds or completes cancellation,
+even if all workers leave. This requires no new grants, capable workers or refills.
+With refills disabled, all active claims must drain once the last credit is spent.
+
+| Property | Additional conditions and obligation |
+| --- | --- |
+| ServicePickup | Credits are available infinitely often, continuously enabled dispatch eventually runs, and the job eventually has a continuously nonempty effective pool. Each ready wait ends in pickup or cancellation. The pool may change membership. |
+| ServiceCompletion | With the same supply and dispatch assumptions, transient faults end and at least one capable worker stays assigned to the job's queue. A ready ordinary job eventually succeeds or is explicitly cancelled. |
+| ServiceAllDone | With these conditions for every ordinary job and no cancellations, the whole batch eventually succeeds. |
+
+These conditions do not assume a fair choice of queue or job. Continuous coverage by
+capable workers alone cannot ensure completion. Each new owner could leave before
+finishing, even if a replacement always arrives first. The `coverage` case checks
+that TLC can find this behavior under the normal policy.
+
+## Committed operations and lost replies
+
+[CommitRecovery.tla](CommitRecovery.tla) follows one serial client through a claim,
+a checkpoint, a return, a second worker claiming the saved work with the last credit,
+and completion. Requests, atomic commits and replies are separate steps. The processor
+can crash between steps. Replies can be lost and acknowledged requests can arrive again
+after subsequent commits.
+
+Each operation has a stable identity. Commit the effect and its original receipt
+together. Look up that receipt before checking the budget for a new claim. Returning
+a historical receipt conveys no new authority. An independent table checks every
+committed prefix and response, including checkpoint progress and credits. The public
+history must still satisfy the queue contract.
+
+Safety holds regardless of message delivery in the checked model. Eventual acknowledgment
+requires eventual uptime, weak fairness for processing a request, and strong fairness
+for sending the next request and delivering each repeatedly offered response. This
+allows arbitrary finite losses while ruling out permanent suppression by duplicates.
+
 ## Run the checks
 
 Use Java 17 and the TLA+ tools jar (tested with TLC from tla2tools 1.8.0).
@@ -72,12 +133,16 @@ From this directory, choose an output directory outside the checkout.
 export TLA2TOOLS=/absolute/path/to/tla2tools.jar
 export JAVA=/absolute/path/to/java
 ./check.sh /path/to/results
-./check.sh /path/to/results contention bypass
+./check.sh /path/to/results flapping keep-rank commit zero-retry
+./check.sh /path/to/results wide
 ```
 
 The runner uses 16 TLC workers per case and writes a fresh directory with the source,
-configuration, exit code and log for each case. Omitting case names runs the full suite.
-The queue cases start from every initial order. [QueueCases.tla](QueueCases.tla) defines
+configuration, exit code and log for each case. The default suite runs all cases except
+`wide`, which uses a 12 GiB Java heap and can take several minutes. The other cases use
+a 2 GiB heap each. The general queue cases start from every initial order and the
+service cases also vary the initial roster and budget. The focused `flapping` scenario
+starts from a single order and roster. [QueueCases.tla](QueueCases.tla) defines
 the finite resource, eligibility and capability assignments.
 
 | Cases | What they exercise |
@@ -87,25 +152,45 @@ the finite resource, eligibility and capability assignments.
 | dependency, mixed | Prerequisites, restricted workers, and up to four jobs with two streams and three workers |
 | unstaffed | One job has no eligible worker and must not block ready jobs |
 | fence | Revocation, delayed replies and reassigning the same worker |
+| rotation, transfers | Retry rotation under changing rosters in one or two queues |
+| pressure, flapping | Cross-queue resource contention and changing protection of older jobs |
+| replenish, unavailable | Dependencies with refills, then repeated pickup when no worker can succeed |
+| release | Each claim resolves even after the entire roster leaves |
+| exhausted | Two outstanding claims can drain without another credit |
+| commit | Checkpoint handoff, duplicate requests, crash recovery and lost replies |
+| wide | Three workers, two queues, two streams and a specialist per job, with arbitrary moves and restarts |
 
-Five negative controls must produce the expected counterexample. The runner treats
+The negative controls must produce the expected counterexample. The runner treats
 parse failures, unrelated violations and unexpected successes as failures.
 
-| Case | Deliberately broken rule | Expected violation |
+| Case | Mutation or stronger claim | Expected violation |
 | --- | --- | --- |
 | drop | Remove a failed job | Conservation |
 | greedy | Allow the same worker to reclaim the job forever | AfterRecovery |
 | bypass | Let younger jobs take resources that the head needs | Pickup |
 | recycle | Reuse a retired claim key for the same worker | NoStaleCommit |
 | early | Hand out a new claim before the old writer has stopped | NoOverlap |
+| queue-bias | Always prefer queue 1 when it has work | ServicePickup |
+| premature | Count a worker whose previous writer is still stopping | ServicePickup |
+| keep-rank | Preserve rank across repeated loss of staffing | ServicePickup |
+| rejoin | Restore authority on rejoining | Fence |
+| mint | Restore spent credits on restart | CrashSafe |
+| coverage | Assert completion under continuous coverage alone | CoverageAlone |
+| orphan | Require a worker to remain on the roster for reclamation | Released |
+| stuck-claim | Require credit to settle an existing attempt | NoStranded |
+| lost-record | Lose an unacknowledged receipt on crash | Consistent |
+| double-save | Apply a retried checkpoint twice | Consistent |
+| zero-retry | Check the cost of a claim before looking up its receipt | Recovered |
+| stale-reply | Return the latest state for a historical request | OriginalReply |
 
 ## Limits and later implementation work
 
-The checked instances have static worker eligibility, dependencies and resource sets.
-They abstract available execution capacity as workers. They do not model priority,
-membership changes, budgets, storage durability, network transport or side effects
-outside the queue. The claim fence is a separate safety check. Composition with a
-durable scheduler remains to be verified.
+TLC exhausts finite instances. Worker identities, permission sets, dependencies,
+routing and resources are fixed within an instance. Membership and service availability
+can change indefinitely. Priority, real time, multi-client commit ordering, physical
+storage durability and external side effects remain outside the model. The receipt,
+claim-fencing and scheduling models are checked separately. Their composition and
+the bridge implementation still need independent verification.
 
 A later implementation must identify which committed events correspond to the
 public steps. Only an explicit external request can introduce a cancellation.
