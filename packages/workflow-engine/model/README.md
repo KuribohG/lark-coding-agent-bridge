@@ -1,5 +1,7 @@
 # Work queue specification
 
+[中文版机制简介与运行时对照](SWARM.zh-CN.md)
+
 This is a proposed contract for a scheduler. The models run independently of the bridge.
 Changing a scheduling policy should require a new check against the same contract.
 Start with [waking workers and claiming work](#waking-workers-and-claiming-work)
@@ -356,7 +358,14 @@ service order or bound on how many operations precede an edit.
   future wakes eventually stop timing out. Checking the timeout events matters.
   A worker that timed out once and never gets another wake cannot clear its
   old timeout mark. Requiring the mark to clear would hide that starvation.
-  `RetryOrder` also checks each grant against the cyclic distance from
+  `RetryStartsClear` checks that the initial jobs have no retry history.
+  `Returned` checks which worker was recorded at collection. `RetryState` checks
+  the time between collection and the next claim. An unrelated edit must
+  preserve the last failed worker of a queued job. Fresh keys, including
+  replacements, start clear. Keys outside the queue have no retry cursor.
+  Checking only the next grant would trust a cursor the edit could have
+  erased or copied from another job.
+  `RetryOrder` checks each grant against the cyclic distance from
   the last failed worker. Traversing the ring backwards can still give
   everyone a turn. Three workers let the check distinguish the directions.
 * `Specialist` requires just one worker per ordinary job that eventually
@@ -658,6 +667,8 @@ export JAVA=/absolute/path/to/java
 ./check.sh /path/to/results combined-switch combined-passive combined-edit-spin
 TLAV=/absolute/path/to/tlav ./check.sh /path/to/results combined-evolve-all
 ./check.sh /path/to/results combined-local combined-skip combined-churn
+./check.sh /path/to/results pull-forget-turn combined-forget-turn combined-inherit
+TLAV=/absolute/path/to/tlav ./check.sh /path/to/results combined-unlocked combined-contended combined-four
 ./check.sh /path/to/results combined-trio
 TLAV=/absolute/path/to/tlav ./check.sh /path/to/results combined-stress
 ./check.sh /path/to/results graph-wide
@@ -675,16 +686,17 @@ directory. For comparisons use identical copies of the model and configuration,
 check the final state counts and temporal checks, and measure elapsed time and peak
 resident memory separately.
 
-Twenty-one additional cases are opt-in, including `pull-stream`, `pull-repair`,
+Twenty-four additional cases are opt-in, including `pull-stream`, `pull-repair`,
 `pull-four`, `pull-trio-shared`, `combined-wide`, `combined-fifo-wide`,
 `combined-mixed`, `combined-trio`, `combined-stress`, `combined-evolve`,
-`combined-evolve-all` and `combined-recovery`. TLC heap limits
+`combined-evolve-all`, `combined-recovery`, `combined-unlocked`,
+`combined-contended` and `combined-four`. TLC heap limits
 are 6 GiB for `pull-shared`, `combined-wide`, `combined-fifo-wide`,
 `combined-mixed`, `combined-trio`, `combined-evolve` and `combined-recovery`,
 8 GiB for `graph-wide`, `lease-shared`, `pull-stream` and `pull-repair`, 12 GiB for
 `wide`, 16 GiB for `lease-parallel`, 24 GiB for `lease-pipeline`,
-`pull-trio-shared`, `combined-stress` and `combined-evolve-all`, and 48 GiB
-for `lease-trio`. The three corresponding `monitor-` cases use the same
+`pull-trio-shared`, `combined-stress`, `combined-evolve-all`, `combined-unlocked`,
+`combined-contended` and `combined-four`, and 48 GiB for `lease-trio`. The three corresponding `monitor-` cases use the same
 limits as their `lease-` counterparts.
 All other cases use a 2 GiB heap. These limits apply only to the Java
 heap. Allow extra memory for the process and ample disk for the state graph.
@@ -742,6 +754,9 @@ the finite resource, eligibility and capability assignments.
 | combined-trio, combined-wide | Three workers with one urgent stream, then two workers with two streams contending for opposite sides of a two-resource request |
 | combined-live | Repeated priority changes to stream 3 with one possible parent replacement |
 | combined-evolve, combined-evolve-all | Two possible replacements with live priority edits to the stream, then to any current unfinished key |
+| combined-unlocked | Three workers with no resource conflicts and live changes to stream priority |
+| combined-contended | Two streams can change priority independently and need a common third resource as well as different resources of the parent |
+| combined-four | Four workers competing for retries while stream priority, membership and the parent can change |
 | combined-stress | Three workers and both streams with arbitrary roster changes, crashes and repair |
 | wide | Three workers, two queues, two streams and a specialist per job, with arbitrary moves and restarts |
 
@@ -829,6 +844,7 @@ parse failures, unrelated violations and unexpected successes as failures.
 | pull-skip-retry | Omit timed-out workers whenever only one waiting job remains and a peer is responsive | Renotify |
 | pull-prepend | Insert a new job ahead of pending work | EditIsolation |
 | pull-instant | Manufacture a success report in the claim step | SlotSafety |
+| pull-forget-turn | Clear all retry records on a committed queue change | RetryState |
 | pull-reverse | Rotate backwards after failure with three workers | RetryOrder |
 | pull-warm | Treat all workers as responsive on recovery without new calls | Reentry |
 | pull-auto | Grant ownership during notification | ClaimOnly |
@@ -869,6 +885,8 @@ parse failures, unrelated violations and unexpected successes as failures.
 | priority-ignore | Use ordinary order even when preference is due | Preferred |
 | priority-first | Put blocked urgent jobs ahead of runnable urgent jobs | Preferred |
 | priority-greedy | Skip worker rotation on retry | Finished |
+| combined-forget-turn | Clear unrelated retries on parent cancellation or replacement | RetryState |
+| combined-inherit | Copy a failed parent's retry record into its replacement | RetryState |
 | combined-switch | Rescan on priority changes but let the next promotion undo a demotion before a grant | Pickup |
 | combined-passive | Change priority without requesting a fresh scan | Pickup |
 | combined-edit-spin | Rescan on every priority change even when selection is protected | QuietPool |

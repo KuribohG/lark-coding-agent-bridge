@@ -11,9 +11,13 @@ Versions == Keys \ (Streams \cup {2})
 ASSUME Urgent \subseteq Keys /\ Editable \subseteq Keys
 ASSUME Refill /\ Membership = "Fair" /\ Streams \in {{3}, {3,4}} /\ Size \notin Streams
 ASSUME Policy \in {"Fair", "Churn", "Early", "Blocked", "Stale", "Local", "SkipHead",
-                   "Cascade", "Leak", "Switch", "Passive", "EditSpin", "Reset", "Short"}
+                   "Cascade", "Leak", "Switch", "Passive", "EditSpin", "Reset", "Short",
+                   "ForgetTurn", "Inherit"}
 Both == [j \in Keys |-> CASE j \in Versions -> {1,2} [] j = 3 -> {1} [] OTHER -> {2}]
 Split == [j \in Keys |-> IF j \in Versions THEN {1} ELSE {2}]
+NoLocks == [j \in Keys |-> {}]
+\* Both streams need a shared third resource as well as one side of the parent.
+Contended == [j \in Keys |-> IF j \in Streams THEN Both[j] \cup {3} ELSE Both[j]]
 VARIABLES owed, high
 state == <<system, owed, high>>
 \* Fresh keys are allocated consecutively, so the latest version follows
@@ -33,7 +37,11 @@ ChangeParent ==
         \/ LET next == Replace(q, Parent, Cardinality(q.known) + 1, {})
            IN q' = IF Policy = "Stale" \/ (Policy = "Short" /\ Parent # 1)
                  THEN [next EXCEPT !.deps[2] = {Parent}] ELSE next)
-    /\ last' = [last EXCEPT ![Parent] = 0] /\ scan' = TRUE
+    /\ last' = CASE Policy = "ForgetTurn" -> [j \in Keys |-> 0]
+                  [] Policy = "Inherit" /\ q'.known # q.known ->
+                       [last EXCEPT ![Parent] = 0, ![q'.successor[Parent]] = last[Parent]]
+                  [] OTHER -> [last EXCEPT ![Parent] = 0]
+    /\ scan' = TRUE
     /\ UNCHANGED <<ack, box, online, present, awake, missed, reports, revoked, owed, high>>
 
 Ready == {j \in Queued(q) : Eligible(q, j)}

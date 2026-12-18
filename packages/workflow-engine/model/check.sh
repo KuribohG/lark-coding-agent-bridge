@@ -195,7 +195,7 @@ check() (
         lease-pipeline|monitor-pipeline) heap=24g ;;
         lease-trio) heap=48g ;;
         pull-shared|combined-wide|combined-trio|combined-fifo-wide|combined-mixed|combined-evolve|combined-recovery) heap=6g ;;
-        combined-stress|combined-evolve-all) heap=24g ;;
+        combined-stress|combined-evolve-all|combined-unlocked|combined-contended|combined-four) heap=24g ;;
         graph-wide|pull-stream|pull-repair) heap=8g ;;
         pull-trio-shared) heap=24g ;;
     esac

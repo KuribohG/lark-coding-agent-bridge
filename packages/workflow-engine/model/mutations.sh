@@ -9,7 +9,7 @@ concurrent_invariants="Unique Exclusion Coherent"
 concurrent_properties="Retained Rewired EditIsolation Durable ReceiptStable SlotSafety GrantOrder Authorized Edited Drained Picked Finished"
 
 pull_invariants=$concurrent_invariants
-pull_properties="$concurrent_properties Answered Replenished Returned Specialist ClaimOnly Quiet Renotify Rotation Reentry RetryOrder"
+pull_properties="$concurrent_properties Answered Replenished Returned Specialist ClaimOnly Quiet Renotify Rotation Reentry RetryOrder RetryState"
 
 # The focused models also run their parents' safety checks. Only new
 # obligations need their own negative control in the matrix below.
@@ -19,7 +19,7 @@ lineage_invariants="Exact"
 lineage_properties="Finishable"
 priority_properties="Preferred Debt Picked Finished"
 combined_invariants="Linked Exclusive"
-combined_properties="HistoryOK RankEdit Protected Priority QuietPool Pickup Turns Finish Chain Progress"
+combined_properties="HistoryOK RankEdit Protected Priority QuietPool Pickup Turns Finish Chain Progress RetryState"
 
 # Case, model fault, expected target.
 mutants=(
@@ -77,6 +77,8 @@ mutants=(
     "roster-lose-success  LoseSuccess   Completes"
     "lineage-forget       ForgetNeeds   Exact"
     "lineage-stale        OldCancel     Finishable"
+    "combined-forget-turn  ForgetTurn    RetryState"
+    "combined-inherit      Inherit       RetryState"
     "combined-switch       Switch        Pickup"
     "combined-passive      Passive       Pickup"
     "combined-edit-spin    EditSpin      QuietPool"
@@ -101,6 +103,7 @@ mutants=(
     "priority-ignore      NoPriority    Preferred"
     "priority-first       FirstOnly     Preferred"
     "priority-greedy      Greedy        Finished"
+    "pull-forget-turn     ForgetTurn    RetryState"
     "pull-reverse         Reverse       RetryOrder"
     "pull-warm            Warm          Reentry"
     "pull-auto            Auto          ClaimOnly"
@@ -162,6 +165,7 @@ mutation_plan() {
               "$name" == pull-four || "$name" == pull-trio-shared ||
               "$name" == combined-fifo-wide || "$name" == combined-mixed ||
               "$name" == combined-evolve || "$name" == combined-evolve-all || "$name" == combined-recovery ||
+              "$name" == combined-unlocked || "$name" == combined-contended || "$name" == combined-four ||
               "$name" == combined-wide || "$name" == combined-trio || "$name" == combined-stress ||
               "$seen" == *" $family/$fault "* || "$fault" == Normal ||
               " $invariants $properties " != *" $target "* ]]; then
@@ -197,7 +201,13 @@ evolution_case() {
         combined-child) urgent="Urgent = {2}" ;;
         combined-fifo-wide) size=5; urgent="Urgent = {}" ;;
         combined-mixed) size=5; urgent="Urgent = {3}" ;;
-        combined-live) urgent="Urgent = {} Editable <- OneStream" ;;
+        combined-live|combined-four|combined-unlocked)
+            urgent="Urgent = {} Editable <- OneStream"
+            case "$name" in
+                combined-four) workers=4 ;;
+                combined-unlocked) workers=3 ;;
+            esac ;;
+        combined-contended) size=5; urgent="Urgent = {} Editable <- Streams" ;;
         combined-evolve|combined-recovery)
             size=5; urgent="Urgent = {} Editable <- OneStream Streams <- OneStream"
             if [[ $name == combined-recovery ]]; then
@@ -251,8 +261,12 @@ evolution_case() {
     case "$family" in
         combined)
             [[ $size == 5 ]] || size=4
-            uses=Both
-            if [[ $name == combined-split || $name == combined-skip ]]; then uses=Split; fi
+            case "$name" in
+                combined-split|combined-skip) uses=Split ;;
+                combined-unlocked) uses=NoLocks ;;
+                combined-contended) uses=Contended ;;
+                *) uses=Both ;;
+            esac
             case "$fault" in
                 Greedy|LoseSuccess|StopRefill|Spin) mode=$fault ;;
                 Normal) ;;
@@ -272,7 +286,7 @@ evolution_case() {
                 *) membership=$fault ;;
             esac
             invariants="$invariants $concurrent_invariants"
-            properties="$properties Durable Reentry RetryOrder ClaimOnly Authorized Returned SlotSafety Drained"
+            properties="$properties Durable Reentry RetryOrder RetryState ClaimOnly Authorized Returned SlotSafety Drained"
             ;;
         lineage)
             [[ $size == 6 ]] || size=5
@@ -325,6 +339,9 @@ evolution_case() {
                 fi ;;
         esac
         if [[ -z $target ]]; then
+            case "$family" in
+                pull|roster|combined) properties="$properties RetryStartsClear" ;;
+            esac
             echo "INVARIANTS $invariants"
             echo "PROPERTIES $properties"
         elif [[ " $invariants " == *" $target "* ]]; then

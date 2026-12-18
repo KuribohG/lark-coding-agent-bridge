@@ -16,7 +16,7 @@ ASSUME /\ Size \in {3, 4, 5} /\ Refill \in BOOLEAN /\ (Refill => Size >= 4)
                       "DropEdge", "Bypass", "Strand", "LoseSuccess",
                       "Auto", "NoRetry", "WaitPeer", "Spin", "Double", "Cut",
                       "Torn", "BadAck", "NoAck", "StopRefill", "AnyPeer",
-                      "Prepend", "Instant", "Partial", "SkipRetry", "Warm", "Reverse"}
+                      "Prepend", "Instant", "Partial", "SkipRetry", "Warm", "Reverse", "ForgetTurn"}
 
 NoChanges == <<NoEdits>>
 Solo == <<Forward>>
@@ -107,7 +107,8 @@ CommitEdit ==
     /\ (Fault # "Bias" \/ (Choices = {} /\ Active(q) = {}))
     /\ \E e \in Editors : box[e] = "pending" /\ Apply(e)
     /\ scan' = (scan \/ q' # q)
-    /\ last' = [j \in Keys |-> IF j \in Queued(q') THEN last[j] ELSE 0]
+    /\ last' = IF Fault = "ForgetTurn" /\ q' # q THEN [j \in Keys |-> 0]
+               ELSE [j \in Keys |-> IF j \in Queued(q') THEN last[j] ELSE 0]
     /\ UNCHANGED <<ack, awake, missed, online>>
 Succeeded(w) == reports[w] = 2 /\ w \notin revoked
 Collect(w) ==
@@ -129,6 +130,15 @@ Restart ==
 Next == Notify \/ CommitEdit \/ Crash \/ Restart \/ (\E e \in Editors : Client(e))
         \/ (\E w \in Workers : Respond(w) \/ Stop(w) \/ Collect(w))
 Spec == Init /\ [][Next]_vars
+
+RetryStartsClear == \A j \in Keys : last[j] = 0
+\* Returned checks the worker recorded on collection. Between attempts
+\* the same queued key must retain that record. New keys start fresh.
+RetryState == [][
+    /\ \A j \in Keys \ Queued(q') : last'[j] = 0
+    /\ \A j \in Queued(q') \ Active(q) :
+        last'[j] = IF j \in Queued(q) THEN last[j] ELSE 0
+    ]_vars
 
 \* Check the actual grant by cyclic distance, independently of Turn.
 Distance(prev, w) == (w + WorkerCount - prev - 1) % WorkerCount
