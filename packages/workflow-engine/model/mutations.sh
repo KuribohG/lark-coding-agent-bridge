@@ -18,6 +18,8 @@ roster_properties="Authority Served Rotates Completes Contacted"
 lineage_invariants="Exact"
 lineage_properties="Finishable"
 priority_properties="Preferred Debt Picked Finished"
+combined_invariants="Linked Exclusive"
+combined_properties="HistoryOK Protected Priority Pickup Turns Finish Chain Progress"
 
 # Case, model fault, expected target.
 mutants=(
@@ -75,6 +77,16 @@ mutants=(
     "roster-lose-success  LoseSuccess   Completes"
     "lineage-forget       ForgetNeeds   Exact"
     "lineage-stale        OldCancel     Finishable"
+    "combined-cascade      Cascade       HistoryOK"
+    "combined-local        Local         Priority"
+    "combined-skip         SkipHead      Protected"
+    "combined-early        Early         Exclusive"
+    "combined-stale        Stale         Linked"
+    "combined-churn        Churn         Pickup"
+    "combined-greedy       Greedy        Turns"
+    "combined-lost         LoseSuccess   Finish"
+    "combined-blocked      Blocked       Chain"
+    "combined-refill       StopRefill    Progress"
     "priority-sticky      Sticky        Debt"
     "priority-strict      Strict        Picked"
     "priority-forget      Forget        Picked"
@@ -115,6 +127,7 @@ mutation_profile() {
         pull)     module=PullQueue; invariants=$pull_invariants; properties=$pull_properties ;;
         roster)   module=RosterPull; invariants=$roster_invariants; properties=$roster_properties ;;
         lineage)  module=LineageQueue; invariants=$lineage_invariants; properties=$lineage_properties ;;
+        combined) module=CombinedQueue; invariants=$combined_invariants; properties=$combined_properties ;;
         priority) module=PriorityQueue; invariants=""; properties=$priority_properties ;;
         *) echo "Unknown model family: $1" >&2; exit 2 ;;
     esac
@@ -129,7 +142,8 @@ mutation_plan() {
            concurrent-cancel-first concurrent-empty
            pull pull-race pull-shared pull-one pull-trio pull-journey
            roster roster-trio lineage lineage-diamond lineage-journey
-           priority priority-background priority-retry priority-chain)
+           priority priority-background priority-retry priority-chain
+           combined combined-split combined-journey)
     for row in "${mutants[@]}"; do
         read -r name fault target <<< "$row"
         family=${name%%-*}
@@ -137,6 +151,7 @@ mutation_plan() {
         if [[ " ${suite[*]} " == *" $name "* || "$name" == graph-wide ||
               "$name" == pull-stream || "$name" == pull-repair ||
               "$name" == pull-four || "$name" == pull-trio-shared ||
+              "$name" == combined-wide || "$name" == combined-trio || "$name" == combined-stress ||
               "$seen" == *" $family/$fault "* || "$fault" == Normal ||
               " $invariants $properties " != *" $target "* ]]; then
             echo "Invalid mutation: $row" >&2
@@ -146,7 +161,7 @@ mutation_plan() {
         seen+="$family/$fault "
         covered+="$family/$target "
     done
-    for family in graph journal concurrent pull roster lineage priority; do
+    for family in graph journal concurrent pull roster lineage priority combined; do
         mutation_profile "$family"
         for target in $invariants $properties; do
             if [[ $covered != *" $family/$target "* ]]; then
@@ -165,6 +180,11 @@ evolution_case() {
     mutation_profile "$family"
     case "$name" in
         graph|journal|concurrent|pull|roster|lineage|priority|priority-background|priority-retry|priority-chain) ;;
+        combined|combined-split) ;;
+        combined-trio) workers=3 ;;
+        combined-wide) size=5 ;;
+        combined-stress) workers=3; size=5 ;;
+        combined-journey) module=CombinedJourney; spec=Journey; target=Unreached; invariants=Unreached ;;
         roster-trio) workers=3 ;;
         lineage-diamond) size=6 ;;
         lineage-journey) module=LineageJourney; spec=Journey; target=Unreached; invariants=Unreached ;;
@@ -202,6 +222,21 @@ evolution_case() {
             ;;
     esac
     case "$family" in
+        combined)
+            [[ $size == 5 ]] || size=4
+            uses=Both
+            if [[ $name == combined-split || $name == combined-skip ]]; then uses=Split; fi
+            case "$fault" in
+                Greedy|LoseSuccess|StopRefill) mode=$fault ;;
+                Normal) ;;
+                *) policy=$fault ;;
+            esac
+            if [[ $spec != Journey ]]; then
+                spec=Run
+                invariants="$invariants MembershipOK Unique Coherent"
+                properties="$properties Authority ClaimOnly Authorized Returned SlotSafety Drained Rewired"
+            fi
+            ;;
         roster)
             spec=Live
             case "$fault" in
@@ -241,6 +276,9 @@ evolution_case() {
     {
         echo "SPECIFICATION $spec"
         case "$family" in
+            combined)
+                echo "CONSTANTS Size = $size WorkerCount = $workers Programs <- NoChanges Refill = TRUE"
+                echo "          Membership = \"Fair\" Fault = \"$mode\" Uses <- $uses Policy = \"$policy\"" ;;
             roster)
                 echo "CONSTANTS Size = 3 WorkerCount = $workers Programs <- NoChanges Refill = FALSE"
                 echo "          Fault = \"$mode\" Membership = \"$membership\"" ;;

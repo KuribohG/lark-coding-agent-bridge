@@ -3,13 +3,13 @@ EXTENDS PullQueue
 \* Fixed IDs can leave and rejoin arbitrarily often. Only a real poll
 \* establishes retry priority. Leaving never proves the attempt stopped.
 CONSTANT Membership
-ASSUME Programs = NoChanges /\ Size = 3 /\ ~Refill
+ASSUME Programs = NoChanges
 ASSUME Membership \in {"Fair", "Eager", "Rejoin", "Ghost", "NoScan"}
 VARIABLE present
 system == <<vars, present>>
 Start == Init /\ present = Workers
 
-Contact == Signal(IdleWorkers \cap present) /\ UNCHANGED present
+Contact == Positions # {} /\ Signal(IdleWorkers \cap present) /\ UNCHANGED present
 Join(w) ==
     /\ online /\ w \notin present
     /\ present' = present \cup {w}

@@ -194,7 +194,8 @@ check() (
         lease-parallel|monitor-parallel) heap=16g ;;
         lease-pipeline|monitor-pipeline) heap=24g ;;
         lease-trio) heap=48g ;;
-        pull-shared) heap=6g ;;
+        pull-shared|combined-wide|combined-trio) heap=6g ;;
+        combined-stress) heap=24g ;;
         graph-wide|pull-stream|pull-repair) heap=8g ;;
         pull-trio-shared) heap=24g ;;
     esac
@@ -222,6 +223,7 @@ check() (
     elif [[ $rc == 12 ]] && grep -qF "Error: Invariant $expected is violated." tlc.log; then
         if [[ $expected == Unreached ]]; then
             case "$name" in
+                combined-journey)   echo "$name reached the combined witness" ;;
                 lineage-journey)    echo "$name reached the replacement witness" ;;
                 pull-journey)       echo "$name reached the wake and claim witness" ;;
                 concurrent-journey) echo "$name reached the concurrency witness" ;;
@@ -262,7 +264,8 @@ fi
 for name in "$@"; do
     case "$name" in
         roster-only)      lease_case "$name" failure Normal RosterAlone Normal ;;
-        graph|graph-*|journal|journal-*|concurrent|concurrent-*|pull|pull-*|roster|roster-*|lineage|lineage-*|priority|priority-*) evolution_case "$name" ;;
+        graph|graph-*|journal|journal-*|concurrent|concurrent-*|pull|pull-*|roster|roster-*|\
+        lineage|lineage-*|priority|priority-*|combined|combined-*) evolution_case "$name" ;;
         solo)        queue "$name" 1     1,2   2   Empty     Empty All        All         Fair ;;
         specialists) queue "$name" 1,2,3 1,2,3 ''  Empty     Empty All        Specialists Fair ;;
         contention)  queue "$name" 1,2,3 1,2,3 2,3 BothSides Empty All        Specialists Fair ;;

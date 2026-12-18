@@ -3,7 +3,8 @@
 This is a proposed contract for a scheduler. The models run independently of the bridge.
 Changing a scheduling policy should require a new check against the same contract.
 Start with [waking workers and claiming work](#waking-workers-and-claiming-work)
-for the pull protocol. The other models isolate obligations at its boundaries.
+for the pull protocol and [the combined model](#when-these-policies-interact)
+for the interaction between membership, dependencies, priority and resources.
 
 ## Guarantees
 
@@ -429,6 +430,53 @@ of grants and resolution, including when attempts fail forever. `Finished`
 checks both per-job completion after recovery and completion of the entire
 uncancelled batch under the capability assumptions of the fixed pool.
 
+## When these policies interact
+
+[CombinedQueue.tla](CombinedQueue.tla) uses the pull protocol with workers
+that can leave, return or time out at any step. Job 2 needs parent 1. An
+external request may cancel the parent, replace it directly or repair a
+cancellation with a fresh key. The parent and its replacement use the same
+resources. An old attempt keeps those resources until the host collects its
+stop report. One or two urgent streams compete for the resources indefinitely.
+
+**Choose the job across the pool before granting it to the caller.** Suppose
+A fails an urgent job, B is idle and next in retry order, and A calls again
+first. Looking only at A's choices would let A take an ordinary job that
+holds the resource B needs. The same error can bypass an older job while
+protection is active. The checks keep both counterexamples.
+
+A pull recomputes the following decisions in a single transition.
+
+1. Include the caller and the other present idle workers whose wakes have
+   not expired. A busy worker retains its place in retry rotation.
+2. Without protection, prefer the oldest urgent job someone in that pool
+   can start. Otherwise give the oldest dependency-ready job its turn.
+   While that job waits for a worker or resources, allow disjoint work.
+3. If the chosen job belongs to another worker's retry turn, the caller
+   returns empty. The other worker gets no reservation. It must pull again
+   against the then-current state. A timeout or departure triggers a scan.
+4. Record whether a grant skipped the oldest ready job. Keep this bit
+   through empty pulls, roster changes, edits and restarts. Resetting it
+   on rejoin can starve the parent while urgent work keeps finishing.
+
+The model checks queue conservation, current dependencies, resource
+exclusion, claim authority and protection on every transition. Progress
+assumes eventual host uptime, fair scans, resolution of each outstanding
+wake by a pull or timeout, and eventual stop confirmation and collection.
+`Pickup` also requires recurring escapes from the all-missed state.
+`Turns` checks rotation for each worker that eventually stays and responds.
+`Finish` and `Chain` need a worker that eventually succeeds for each relevant
+job. An unrepaired cancellation may leave the child queued. `Progress`
+requires repeated collection of authorized successes on a stream with a
+capable resident worker. A success report followed by revocation before
+collection earns no credit.
+
+[CombinedJourney.tla](CombinedJourney.tla) checks reachability of one
+execution in which an urgent grant bypasses the parent, the parent starts,
+its worker leaves, and the parent is cancelled and replaced. The worker
+rejoins and reports a late success. Only the replacement unlocks the child.
+The child and an urgent job then run together on disjoint resources.
+
 ## Optimistic concurrency reference
 
 This alternative explores speculative grants, editor snapshots and conflicts.
@@ -483,7 +531,8 @@ It uses the unrestricted transitions to check that these races can occur togethe
 ## Checking the checks
 
 `./check.sh /path/to/results mutations` runs the healthy graph, journal,
-concurrent, pull, roster, lineage and priority cases, their witnesses and the fault matrix in
+concurrent, pull, roster, lineage, priority and combined cases, their witnesses
+and the fault matrix in
 [mutations.sh](mutations.sh). Each mutant runs against its named guarantee
 in isolation. The runner requires a matching violation
 and trace, including a loop or stuttering step for a liveness counterexample.
@@ -519,6 +568,10 @@ export JAVA=/absolute/path/to/java
 ./check.sh /path/to/results roster roster-trio roster-eager
 ./check.sh /path/to/results lineage lineage-diamond lineage-journey lineage-forget
 ./check.sh /path/to/results priority priority-background priority-retry priority-chain
+./check.sh /path/to/results combined combined-split combined-journey
+./check.sh /path/to/results combined-local combined-skip combined-churn
+./check.sh /path/to/results combined-wide combined-trio
+TLAV=/absolute/path/to/tlav ./check.sh /path/to/results combined-stress
 ./check.sh /path/to/results graph-wide
 ./check.sh /path/to/results wide lease-parallel lease-shared
 ./check.sh /path/to/results lease-pipeline
@@ -534,11 +587,13 @@ directory. For comparisons use identical copies of the model and configuration,
 check the final state counts and temporal checks, and measure elapsed time and peak
 resident memory separately.
 
-Thirteen larger cases are opt-in, including `pull-stream`, `pull-repair`,
-`pull-four` and `pull-trio-shared`. TLC heap limits are 6 GiB for `pull-shared`,
+Sixteen larger cases are opt-in, including `pull-stream`, `pull-repair`,
+`pull-four`, `pull-trio-shared`, `combined-wide`, `combined-trio` and
+`combined-stress`. TLC heap limits are 6 GiB for `pull-shared`, `combined-wide`
+and `combined-trio`,
 8 GiB for `graph-wide`, `lease-shared`, `pull-stream` and `pull-repair`, 12 GiB for
-`wide`, 16 GiB for `lease-parallel`, 24 GiB for `lease-pipeline` and
-`pull-trio-shared`, and 48 GiB for `lease-trio`. The three corresponding
+`wide`, 16 GiB for `lease-parallel`, 24 GiB for `lease-pipeline`,
+`pull-trio-shared` and `combined-stress`, and 48 GiB for `lease-trio`. The three corresponding
 `monitor-` cases use the same limits as their `lease-` counterparts.
 All other cases use a 2 GiB heap. These limits apply only to the Java
 heap. Allow extra memory for the process and ample disk for the state graph.
@@ -590,6 +645,9 @@ the finite resource, eligibility and capability assignments.
 | lineage, lineage-diamond | Two replacements in a chain or diamond, with cancellation and late reports |
 | priority, priority-background | Urgent streams competing for both resources, then one competing and one disjoint stream |
 | priority-retry, priority-chain | Two workers with specialist retries, then a dependency and resource conflicts |
+| combined, combined-split | Two workers with a replaceable parent, its child and one urgent stream competing with the parent or the child |
+| combined-trio, combined-wide | Three workers with one urgent stream, then two workers with two streams contending for opposite sides of a two-resource request |
+| combined-stress | Three workers and both streams with arbitrary roster changes, crashes and repair |
 | wide | Three workers, two queues, two streams and a specialist per job, with arbitrary moves and restarts |
 
 The negative controls must produce the expected counterexample. The runner treats
@@ -714,6 +772,16 @@ parse failures, unrelated violations and unexpected successes as failures.
 | priority-ignore | Use ordinary order even when preference is due | Preferred |
 | priority-first | Put blocked urgent jobs ahead of runnable urgent jobs | Preferred |
 | priority-greedy | Skip worker rotation on retry | Finished |
+| combined-cascade | Cancel the child with its parent | HistoryOK |
+| combined-local | Consider only the caller when deciding urgent preference | Priority |
+| combined-skip | Ignore a protected job that a different worker can start | Protected |
+| combined-early | Release resources on cancellation or replacement before the writer stops | Exclusive |
+| combined-stale | Keep the child dependent on the retired parent | Linked |
+| combined-churn | Clear protection on membership changes | Pickup |
+| combined-greedy | Let one worker keep taking retries | Turns |
+| combined-lost | Requeue successful ordinary jobs | Finish |
+| combined-blocked | Block the child forever after repairing a cancellation | Chain |
+| combined-refill | Remove a stream on its first successful collection | Progress |
 
 ## Limits and later implementation work
 
@@ -727,7 +795,11 @@ fragment order and historical retries are checked separately in the journal.
 The pull model varies the worker count and adds a second editor and a recurring
 stream. The focused extensions check roster changes without graph edits,
 two successive replacements with one slot, and two priority classes with a
-fixed pool. Their interaction remains unchecked. Arbitrary editor counts,
+fixed pool. The combined model adds arbitrary membership changes and up to
+two urgent streams to a single parent-child dependency with one replacement.
+It abstracts the external edit as one atomic operation. Repeated replacement,
+multi-editor commit recovery and supervision budgets are checked separately.
+Arbitrary editor counts,
 unbounded edit programs, general priority changes, real time, physical
 storage durability and external side effects remain outside these checks.
 

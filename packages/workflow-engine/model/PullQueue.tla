@@ -5,8 +5,9 @@ EXTENDS QueueCore
 \* identified by (producer, acknowledged count + 1). Execution stays parallel.
 CONSTANT Programs, Refill
 Editors == DOMAIN Programs
-Streams == IF Refill THEN {3} ELSE {}
-ASSUME /\ Size \in {3, 4} /\ Refill \in BOOLEAN /\ (Refill => Size = 4)
+Streams == IF Refill THEN 3..(Size - 1) ELSE {}
+ASSUME /\ Size \in {3, 4, 5} /\ Refill \in BOOLEAN /\ (Refill => Size >= 4)
+       /\ (Size = 5 => Refill /\ Programs = <<NoEdits>>)
        /\ Len(Programs) \in {1, 2}
        /\ \A e \in Editors : \A i \in DOMAIN Programs[e] :
              Programs[e][i] \in {"add", "link", "cancel", "replace"}
@@ -27,9 +28,10 @@ Replies == {"ok", "rejected"}
 VARIABLES ack, box, last, awake, missed, scan
 durable == <<q, ack, box, last>>
 vars == <<core, ack, box, last, awake, missed, scan>>
-Init ==
-    /\ Begin /\ scan = TRUE /\ awake = {} /\ missed = {} /\ last = [j \in Keys |-> 0]
+InitCalls ==
+    /\ scan = TRUE /\ awake = {} /\ missed = {} /\ last = [j \in Keys |-> 0]
     /\ ack = [e \in Editors |-> 0] /\ box = [e \in Editors |-> "idle"]
+Init == Begin /\ InitCalls
 
 \* Clients independently submit and acknowledge. Pending input and the
 \* committed reply survive restart. A slow reader occupies only its own box.
@@ -60,12 +62,12 @@ Targets ==
              awake \cup (IdleWorkers \ missed)
       [] OTHER -> IdleWorkers
 Signal(targets) ==
-    /\ online /\ scan /\ Positions # {} /\ targets \ awake # {}
+    /\ online /\ scan /\ targets \ awake # {}
     /\ awake' = targets /\ scan' = (Fault = "Spin")
     /\ IF Fault = "Auto" THEN \E w \in IdleWorkers, j \in Choices : Reserve(w, j)
        ELSE UNCHANGED q
     /\ UNCHANGED <<ack, box, last, missed, online, reports, revoked>>
-Notify == Signal(Targets)
+Notify == Positions # {} /\ Signal(Targets)
 
 \* Recompute the head in claim_work. A timeout before a call grants no
 \* authority. A live peer may retry if the preferred consumer went silent.
@@ -78,25 +80,27 @@ CanTake(w, j) ==
     \/ (Fault = "AnyPeer" /\ w # last[j])
     \/ \A k \in (IF Fault = "WaitPeer" THEN Workers ELSE Workers \ missed) :
            Distance(last[j], w) <= Distance(last[j], k)
-Take(w) ==
+Take(w, jobs) ==
     /\ missed' = missed \ {w}
-    /\ LET heads == IF Fault = "Cut" THEN {q.line[i] : i \in Positions} ELSE Choices
-           jobs == {j \in heads : CanTake(w, j)}
-       IN IF jobs = {} THEN UNCHANGED <<q, last>>
-          ELSE \E j \in jobs :
-              /\ IF Fault = "Double" THEN q' = [Claim(q, j) EXCEPT !.running = [k \in Workers |-> j]]
-                 ELSE Reserve(w, j)
-              /\ last' = [last EXCEPT ![j] = 0]
+    /\ IF jobs = {} THEN UNCHANGED <<q, last>>
+       ELSE \E j \in jobs :
+           /\ IF Fault = "Double" THEN q' = [Claim(q, j) EXCEPT !.running = [k \in Workers |-> j]]
+              ELSE Reserve(w, j)
+           /\ last' = [last EXCEPT ![j] = 0]
 \* A poll consumes the hint even if no job remains. Only a timeout or
 \* queue change can ask for another scan. Restart always requests one.
-Respond(w) ==
+RespondTo(w, jobs) ==
     /\ online /\ w \in awake /\ w \in IdleWorkers
     /\ awake' = awake \ {w}
-    /\ (\/ /\ Take(w) /\ scan' = (scan \/ q' # q)
+    /\ (\/ /\ Take(w, jobs) /\ scan' = (scan \/ q' # q)
         \/ /\ missed' = missed \cup {w} /\ UNCHANGED <<q, last>>
            /\ scan' = (scan \/ Fault # "NoRetry"))
     /\ reports' = IF Fault = "Instant" /\ q' # q THEN [reports EXCEPT ![w] = 2] ELSE reports
     /\ UNCHANGED <<ack, box, online, revoked>>
+
+Respond(w) ==
+    LET heads == IF Fault = "Cut" THEN {q.line[i] : i \in Positions} ELSE Choices
+    IN RespondTo(w, {j \in heads : CanTake(w, j)})
 
 CommitEdit ==
     /\ online
