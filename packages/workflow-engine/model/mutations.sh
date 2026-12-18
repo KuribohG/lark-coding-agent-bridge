@@ -8,6 +8,9 @@ journal_properties="Durable ReadOnlyRetry Acknowledged"
 concurrent_invariants="Unique Exclusion Coherent"
 concurrent_properties="Retained Rewired EditIsolation Durable ReceiptStable SlotSafety GrantOrder Authorized Edited Drained Picked Finished"
 
+writer_invariants=$concurrent_invariants
+writer_properties="$concurrent_properties Answered Replenished Returned Specialist"
+
 # Case, model fault, expected target.
 mutants=(
     "graph-drop          Drop          Accounted"
@@ -51,6 +54,25 @@ mutants=(
     "concurrent-strand    Strand        Drained"
     "concurrent-bypass    Bypass        Picked"
     "concurrent-fail      Fail          Finished"
+    "writer-double        Double        Unique"
+    "writer-overlap       Overlap       Exclusion"
+    "writer-torn          Torn          Coherent"
+    "writer-discard       Discard       Retained"
+    "writer-edge          DropEdge      Rewired"
+    "writer-cross-reply   CrossReply    EditIsolation"
+    "writer-forget        Forget        Durable"
+    "writer-bad-ack       BadAck        ReceiptStable"
+    "writer-amnesia       Amnesia       SlotSafety"
+    "writer-cut           Cut           GrantOrder"
+    "writer-unfence       Unfence       Authorized"
+    "writer-bias          Bias          Answered"
+    "writer-no-ack        NoAck         Edited"
+    "writer-strand        Strand        Drained"
+    "writer-bypass        Bypass        Picked"
+    "writer-stop-refill   StopRefill    Replenished"
+    "writer-front         Front         Returned"
+    "writer-greedy        Greedy        Specialist"
+    "writer-lose-success  LoseSuccess   Finished"
 )
 
 mutation_profile() {
@@ -58,6 +80,7 @@ mutation_profile() {
         graph)      module=DynamicQueue; invariants=$graph_invariants; properties=$graph_properties ;;
         journal)    module=GraphJournal; invariants=$journal_invariants; properties=$journal_properties ;;
         concurrent) module=ConcurrentQueue; invariants=$concurrent_invariants; properties=$concurrent_properties ;;
+        writer)     module=WriterQueue; invariants=$writer_invariants; properties=$writer_properties ;;
         *) echo "Unknown model family: $1" >&2; exit 2 ;;
     esac
 }
@@ -68,12 +91,14 @@ mutation_plan() {
     suite=(graph journal journal-journey concurrent concurrent-repair
            concurrent-wide concurrent-repair-wide concurrent-journey
            concurrent-cancel concurrent-obsolete concurrent-arrivals
-           concurrent-cancel-first concurrent-empty)
+           concurrent-cancel-first concurrent-empty
+           writer writer-race writer-shared writer-journey)
     for row in "${mutants[@]}"; do
         read -r name fault target <<< "$row"
         family=${name%%-*}
         mutation_profile "$family"
         if [[ " ${suite[*]} " == *" $name "* || "$name" == graph-wide ||
+              "$name" == writer-stream || "$name" == writer-repair ||
               "$seen" == *" $family/$fault "* || "$fault" == Normal ||
               " $invariants $properties " != *" $target "* ]]; then
             echo "Invalid mutation: $row" >&2
@@ -83,7 +108,7 @@ mutation_plan() {
         seen+="$family/$fault "
         covered+="$family/$target "
     done
-    for family in graph journal concurrent; do
+    for family in graph journal concurrent writer; do
         mutation_profile "$family"
         for target in $invariants $properties; do
             if [[ $covered != *" $family/$target "* ]]; then
@@ -96,9 +121,14 @@ mutation_plan() {
 
 evolution_case() {
     local name=$1 size=3 commands=Forward fault=Normal spec=Spec target= row key module invariants properties
+    local programs=Solo refill=FALSE
     mutation_profile "${name%%-*}"
     case "$name" in
-        graph|journal|concurrent) ;;
+        graph|journal|concurrent|writer) ;;
+        writer-race) programs=Race ;;
+        writer-shared|writer-stream) programs=Pair; size=4; refill=TRUE ;;
+        writer-repair) programs=RepairPair; size=4; refill=TRUE ;;
+        writer-journey) programs=Race; module=WriterJourney; spec=Journey; target=Unreached; invariants=Unreached ;;
         graph-wide|concurrent-wide) size=4 ;;
         concurrent-repair) commands=Repair ;;
         concurrent-repair-wide) size=4; commands=Repair ;;
@@ -114,7 +144,11 @@ evolution_case() {
                 read -r key fault target <<< "$row"
                 if [[ $key == "$name" ]]; then break; fi
             done
-            if [[ $name == concurrent-old-key ]]; then commands=OldRequests; fi
+            case "$name" in
+                concurrent-old-key) commands=OldRequests ;;
+                writer-cross-reply|writer-bias) programs=Pair ;;
+                writer-stop-refill) size=4; refill=TRUE ;;
+            esac
             if [[ $key != "$name" ]]; then echo "Unknown case: $name" >&2; exit 2; fi
             ;;
     esac
@@ -123,6 +157,10 @@ evolution_case() {
         echo "SPECIFICATION $spec"
         echo "CONSTANTS Size = $size Fault = \"$fault\""
         if [[ $name == concurrent* ]]; then echo "          Commands <- $commands"; fi
+        if [[ $name == writer* ]]; then
+            echo "          Programs <- $programs Refill = $refill"
+            if [[ $name == writer-shared ]]; then echo "          Resource <- SharedResource"; fi
+        fi
         if [[ -z $target ]]; then
             echo "INVARIANTS $invariants"
             echo "PROPERTIES $properties"

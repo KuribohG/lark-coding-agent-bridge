@@ -2,6 +2,8 @@
 
 This is a proposed contract for a scheduler. The models run independently of the bridge.
 Changing a scheduling policy should require a new check against the same contract.
+The proposed implementation has [one queue writer per workflow](#one-queue-writer-per-workflow)
+and concurrent workers. The other models isolate obligations at its boundaries.
 
 ## Guarantees
 
@@ -272,6 +274,78 @@ replacement write, restart, publication, a second crash before acknowledgement,
 retry and a historical duplicate after the child completes. It uses the same
 transitions as the unrestricted storage checks.
 
+## One queue writer per workflow
+
+[WriterQueue.tla](WriterQueue.tla) serializes only durable decisions within one
+workflow. Agents, supervisors, and other workflows run independently. The queue
+writer takes **one** ready input, validates it against the current state, commits
+the change and its reply together, then moves to the next source. It never waits
+for an agent, a reader or a host stop inside that decision.
+
+| Input | One commit | Work outside the commit |
+| --- | --- | --- |
+| Editor request | Apply or reject the edit and record the decision by producer and sequence number | Deliver the same reply on retry |
+| Free slot and eligible work | Claim the oldest eligible job whose resource is free, reserving its slot and resource together | Launch only against the current reservation |
+| Confirmed stop | Release the slot, then record an authorized success or append a retry in the same transaction. A fenced key only releases its slot. | Confirm quiescence for the attempt even when the agent never replies |
+
+A crash preserves the queue, reservations, retry positions, pending requests and
+unread decisions. The new writer first revokes outstanding attempts. Their resources
+remain busy until the host confirms termination. In an implementation, fence the old
+writer at the store, identify every attempt uniquely and reconstruct pending work
+from committed records on restart. Wakeups can then be hints. A process-local lock
+alone cannot protect against an old controller resuming after failover.
+
+**Two independent rotations matter.** The writer scans from its cursor, skips
+empty sources and advances after one decision. With two slots, one grant source
+and two editors, a continuously pending edit gets an answer within five writer
+decisions during uninterrupted service. Fixed priority can starve an editor
+while workers fail and return jobs. An unread answer occupies only that editor's
+mailbox. The writer cursor can reset on restart because progress assumes eventual
+uptime.
+
+A failed job returns at the tail and remembers its last worker across restarts.
+The next try uses the other worker, even if it must wait. This can leave a slot
+idle. Without rotation a job can be claimed infinitely often by the only worker
+that always fails. Success in a stream resets the cursor for its next job.
+The [pool model](FairQueue.tla) generalizes rotation to more workers and protects
+multi-resource jobs.
+
+**What is checked.** No fairness assumption names a job, an editor decision or
+a particular outcome. Eventual uptime and weak fairness of the whole writer
+suffice for `Answered`. Only `Edited` needs clients to keep sending and reading.
+Add stop confirmation per occupied slot for `Drained` and `Picked`, even under
+permanent execution failure. Global progress on stops is insufficient. One
+worker can keep completing a stream while another worker holds a revoked slot
+forever, blocking a replacement and its child. A new unmet dependency
+interrupts readiness.
+`Specialist` checks a stronger condition per ordinary job. If just one worker
+eventually stops failing that job whenever assigned, continuous readiness leads
+to success or explicit cancellation or replacement. That worker is never assumed
+to get a turn. The scheduler has to make that happen.
+
+`Finished` checks eventual settlement with that condition for every ordinary
+job, even if a client disappears. Only descendants blocked by a cancellation
+may stay queued. `Replenished` requires recurring stream grants and, under the
+same per-job condition, recurring successful reports. `Returned` checks each
+outcome and retry position independently of the update code.
+[WriterJourney.tla](WriterJourney.tla) witnesses two simultaneous replacements
+of a running parent, a crash before the winner reads the reply, rejection of
+the loser, and completion of the replacement and child.
+
+**Scope.** The writer checks two fixed workers, up to two editors with one
+outstanding request each, three or four keys, one possible dependency edge
+and one resource per job. A stream can keep replenishing forever. Submitting
+and acknowledging a mailbox entry are atomic bookkeeping steps. They cannot
+change the graph. The graph and slot decisions use [QueueCore.tla](QueueCore.tla),
+shared with the optimistic reference below. There are no speculative offers,
+snapshot invalidations or exclusive retries in the writer.
+
+For implementation, map request deduplication and atomic storage to the journal
+checks, attempt identity, credits and deadlines to the lease checks, and
+membership and multi-resource protection to the service checks. These models
+check those obligations separately. Their conjunction still needs a refinement
+argument for the implementation.
+
 ## Concurrent edits, workers and recovery
 
 [ConcurrentQueue.tla](ConcurrentQueue.tla) puts two workers and one editor on
@@ -320,8 +394,8 @@ It uses the unrestricted transitions to check that these races can occur togethe
 
 ## Checking the checks
 
-`./check.sh /path/to/results mutations` runs the healthy graph, journal and
-concurrent cases, both recovery witnesses and the fault matrix in
+`./check.sh /path/to/results mutations` runs the healthy graph, journal,
+concurrent and writer cases, their witnesses and the fault matrix in
 [mutations.sh](mutations.sh). Each mutant runs against its named guarantee
 in isolation. The runner requires a matching violation
 and trace, including a loop or stuttering step for a liveness counterexample.
@@ -347,6 +421,8 @@ export JAVA=/absolute/path/to/java
 ./check.sh /path/to/results lease-journey lease-turnover skip-busy
 ./check.sh /path/to/results monitor-failover silent-retry expired-stream
 ./check.sh /path/to/results mutations
+./check.sh /path/to/results writer writer-race writer-shared writer-journey
+./check.sh /path/to/results writer-stream writer-repair writer-greedy writer-bias
 ./check.sh /path/to/results concurrent-wide concurrent-repair-wide concurrent-journey
 ./check.sh /path/to/results concurrent-cancel concurrent-obsolete concurrent-arrivals
 ./check.sh /path/to/results graph-wide
@@ -364,7 +440,8 @@ directory. For comparisons use identical copies of the model and configuration,
 check the final state counts and temporal checks, and measure elapsed time and peak
 resident memory separately.
 
-Nine larger cases are opt-in. TLC heap limits are 8 GiB for `graph-wide` and `lease-shared`, 12 GiB for
+Eleven larger cases are opt-in, including `writer-stream` and `writer-repair`.
+TLC heap limits are 8 GiB for `graph-wide` and `lease-shared`, 12 GiB for
 `wide`, 16 GiB for `lease-parallel`, 24 GiB for `lease-pipeline` and 48 GiB for
 `lease-trio`. The three corresponding `monitor-` cases use the same limits as their
 `lease-` counterparts. Default cases use a 2 GiB heap. These limits apply only to the Java
@@ -406,6 +483,10 @@ the finite resource, eligibility and capability assignments.
 | concurrent-obsolete | Try linking, cancelling and replacing an already retired parent |
 | concurrent-arrivals | Request a link before admission, repeat admission, then link and replace |
 | concurrent-cancel-first | Repeat cancellation, then link to the cancelled parent and repair it |
+| writer | Single writer with one editor, two workers and crash recovery |
+| writer-race | Two editors request the same replacement |
+| writer-shared | Two editors and a continuous stream sharing the parent's resource |
+| writer-stream, writer-repair | Two editors and an independent stream with alternative request orderings |
 | wide | Three workers, two queues, two streams and a specialist per job, with arbitrary moves and restarts |
 
 The negative controls must produce the expected counterexample. The runner treats
@@ -487,6 +568,25 @@ parse failures, unrelated violations and unexpected successes as failures.
 | concurrent-strand | Never collect a revoked worker | Drained |
 | concurrent-bypass | Repeatedly choose a younger job over a ready head | Picked |
 | concurrent-fail | Permit execution failures after recovery | Finished |
+| writer-double | Grant the same job to both workers | Unique |
+| writer-overlap | Ignore a busy resource | Exclusion |
+| writer-torn | Replace a key without publishing the redirected edges | Coherent |
+| writer-discard | Drop a failed job from both history and the queue | Retained |
+| writer-edge | Delete a dependency on replacement | Rewired |
+| writer-cross-reply | Answer every pending editor using one decision | EditIsolation |
+| writer-forget | Reopen a committed decision after restart | Durable |
+| writer-bad-ack | Forget a reply without advancing the sequence | ReceiptStable |
+| writer-amnesia | Forget revoked slots on restart | SlotSafety |
+| writer-cut | Grant a younger free job first | GrantOrder |
+| writer-unfence | Accept a revoked success | Authorized |
+| writer-bias | Always drain workers and grant before serving editors | Answered |
+| writer-no-ack | Disable reading a decision | Edited |
+| writer-strand | Ignore a revoked slot forever | Drained |
+| writer-bypass | Let younger work repeatedly bypass the head | Picked |
+| writer-stop-refill | Permanently retire a successful stream | Replenished |
+| writer-front | Send failed work to the front | Returned |
+| writer-greedy | Always allow the same worker to retry | Specialist |
+| writer-lose-success | Requeue every successful ordinary job | Finished |
 
 ## Limits and later implementation work
 
@@ -497,8 +597,10 @@ The concurrent model uses a finite command sequence, one editor, three or
 four keys and one possible dependency edge. It assumes atomic worker commits and atomic publication of a
 complete generation, and tracks one outstanding edit receipt. Arbitrary
 fragment order and historical retries are checked separately in the journal.
-Multiple editors, priority, real time, physical storage durability and external
-side effects remain outside these checks.
+The single-writer variant adds a second editor and a recurring stream. Arbitrary
+editor counts, unbounded edit programs in the two-worker models, job priorities,
+real time, physical storage durability and external side effects remain outside
+these checks.
 
 The lease model tracks a checkpoint milestone and one arbitrarily retained grant for job 1.
 Other jobs participate in dispatch, execution and resource contention. Key values
