@@ -162,7 +162,7 @@ describe('worktrees whose files are written after their creation has answered', 
     await git(clone.path, 'commit', '--allow-empty', '-m', 'from clone');
     const head = await git(clone.path, 'rev-parse', 'HEAD');
     const adding = (args: readonly string[]) => args.includes('worktree') && args.includes('add');
-    const fetched = () => h.held.in(h.repo).some(args => args.includes('fetch') && args.includes(clone.path));
+    const fetched = () => h.held.in(clone.repository).some(args => args.includes('fetch') && args.includes(clone.path));
     h.held.hold(adding);
     const other = await h.op<WorkspaceBinding>('create', 'other', { wait: false });
     await vi.waitFor(() => expect(h.held.ran.some(adding)).toBe(true), { timeout: 10_000 });

@@ -184,7 +184,7 @@ describe('landing members\' work on a shared branch', () => {
     const landing = await h.configure([h.logged(`if(fs.existsSync('mine.txt')&&fs.existsSync('theirs.txt')){console.error('both present');process.exit(1)}`, true)]);
     const names = ['mine.txt', 'theirs.txt', 'other-1.txt', 'other-2.txt', 'other-3.txt'];
     const members = await Promise.all(names.map((_, index) => h.member('m' + index)));
-    await Promise.all(members.map((member, index) => member.commit(names[index]!, 'x\n')));
+    await Promise.all(members.map((member, index) => member.commit(names[index]!, `${index}\n`)));
     const reports = await h.together(5, () => members.map(member => member.land()));
     const failed = reports.slice(0, 2).filter(report => report.status === 'check_failed') as Array<Extract<LandReport, { status: 'check_failed' }>>;
     expect(failed).toHaveLength(1);
@@ -600,7 +600,7 @@ describe('a landing branch that only the queue moves', () => {
     const names = ['a.txt', 'b.txt', 'culprit.txt', 'd.txt'];
     const [blocker, ...members] = await Promise.all(['blocker', 'a', 'b', 'c', 'd'].map(name => h.member(name)));
     await blocker!.commit('blocker.txt', 'x\n');
-    await Promise.all(members.map((member, index) => member.commit(names[index]!, 'x\n')));
+    await Promise.all(members.map((member, index) => member.commit(names[index]!, `${index}\n`)));
     const before = (await h.runs()).length;
     // The four ride one train behind the blocker; its first check moves the branch.
     await rm(h.gate, { force: true });
@@ -840,7 +840,7 @@ describe('stacking a train', () => {
     } };
     const h = await fixture({}, old); const landing = await h.configure([h.logged('', true)]);
     const members = await Promise.all(['a', 'b', 'c'].map(name => h.member(name)));
-    await Promise.all(members.map((member, index) => member.commit(`file-${index}.txt`, 'x\n')));
+    await Promise.all(members.map((member, index) => member.commit(`file-${index}.txt`, `${index}\n`)));
     const reports = await h.together(3, () => members.map(member => member.land()));
     expect(reports.map(report => report.status)).toEqual(['landed', 'landed', 'landed']);
     expect(calls).toHaveLength(1);
@@ -863,7 +863,7 @@ describe('a train that fails for a reason of its own', () => {
     // What `git status` in the train's worktree does while it scans the tree.
     await writeFile(join(own, 'index.lock'), '');
     const members = await Promise.all(['a', 'b', 'c'].map(name => h.member(name)));
-    await Promise.all(members.map((member, index) => member.commit(`file-${index}.txt`, 'x\n')));
+    await Promise.all(members.map((member, index) => member.commit(`file-${index}.txt`, `${index}\n`)));
     const landings = members.map(member => member.land());
     await vi.waitFor(async () => expect((await retrying(h))?.failures).toBeGreaterThanOrEqual(2), { timeout: 20_000, interval: 10 });
     expect((await retrying(h))!.reason).toContain('index.lock');
@@ -1285,7 +1285,7 @@ describe('the landing queue as someone outside the service sees it', () => {
     const repository = await realpath(h.repo);
     expect(read()).toMatchObject({ landing: { batch: expect.any(Number) }, heads: [], live: [], trains: [] });
     const members = await Promise.all(['a', 'b', 'c'].map(name => h.member(name))), [a, b, c] = members;
-    await Promise.all(members.map((member, index) => member.commit(`file-${index}.txt`, 'x\n')));
+    await Promise.all(members.map((member, index) => member.commit(`file-${index}.txt`, `${index}\n`)));
     // The first train is held at its check while two more submissions join the queue behind it.
     const before = records.version(), first = a!.land();
     await vi.waitFor(async () => expect(await h.runs()).toHaveLength(1), { timeout: 20_000, interval: 20 });
@@ -1336,7 +1336,7 @@ describe('the landing ledger', () => {
     expect(await h.trains()).toEqual([]);
     const names = ['other-1.txt', 'mine.txt', 'theirs.txt', 'other-2.txt'];
     const members = await Promise.all(names.map((_, index) => h.member('m' + index)));
-    await Promise.all(members.map((member, index) => member.commit(names[index]!, 'x\n')));
+    await Promise.all(members.map((member, index) => member.commit(names[index]!, `${index}\n`)));
     const reports = await h.together(4, () => members.map(member => member.land()));
     expect(reports.map(report => report.status).sort()).toEqual(['check_failed', 'landed', 'landed', 'landed']);
     const trains = await h.trains();
@@ -1567,7 +1567,7 @@ describe('a landing queue that outlives its service', () => {
     const h = await fixture();
     await h.configure([h.logged('', true)]);
     const names = ['a', 'b', 'c', 'd'], members = await Promise.all(names.map(name => h.member(name)));
-    await Promise.all(members.map((member, index) => member.commit(`${names[index]}.txt`, 'x\n')));
+    await Promise.all(members.map((member, index) => member.commit(`${names[index]}.txt`, `${index}\n`)));
     await rm(h.gate, { force: true });
     // One is on a train that is at its checks and three wait behind it when the service stops.
     const lands = [members[0]!.land()];
