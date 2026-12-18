@@ -12,7 +12,7 @@ Members that consume different queues have their own roles and worker bindings. 
 
 A consumer can take several items per turn. It yields between claims when another consumer can use the contested slot or worktree for older work. A peer already dispatched for older work gets a chance to claim a shared resource. An aged job waiting for multiple resources can delay younger contenders while the remaining claims finish. Unrelated resources stay available.
 
-When mail or planning consumes four dispatches without a grant, ready consumers with work take precedence. After three unchanged returns the job goes to a fresh attempt, preferably another worker. A failed swarm that rejoins after the producer has closed a queue in the current run respects that closure and drains the remaining work.
+When mail or planning consumes four dispatches without a grant, ready consumers with work take precedence. After three ordinary returns the job goes to a fresh attempt, preferably another worker. Saving a checkpoint preserves the work across this handoff. A consumer can yield between claims to let a preferred peer resume the job even while higher-priority work keeps arriving. A failed swarm that rejoins after the producer has closed a queue in the current run respects that closure and drains the remaining work.
 
 ```js
 const implementation = await enqueueWork({

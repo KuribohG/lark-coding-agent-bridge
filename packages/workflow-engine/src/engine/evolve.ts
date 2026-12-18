@@ -457,7 +457,7 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
     case 'work_cancelled':
       for (const found of queue(state).items) {
         if (!event.itemIds.includes(found.id)) continue;
-        delete found.handoffOrder;
+        clearRotation(found);
         found.status = 'cancelled'; found.updatedAt = event.at;
         if (event.reason !== undefined) found.error = event.reason;
       }
@@ -486,7 +486,7 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       // Nor does it stay behind the other work of the member that handed it back: when it is due has been said anew.
       if (event.amend || event.assignee || event.dependsOn !== undefined || event.priority !== undefined) clearHandoffs(state, found);
       if (event.settled) {
-        delete found.handoffOrder;
+        clearRotation(found);
         found.status = 'completed'; found.result = event.settled.result; found.settledBy = event.settled.by;
         found.error = undefined; found.hold = undefined; found.held = undefined; found.landing = undefined;
         if (!found.gate) flowed(state, found, event.at, 'completed');
@@ -537,34 +537,30 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       found.claimId = undefined; found.updatedAt = event.at; found.error = ended.reason;
       // An item that was replaced while a member held it does not return to the queue: its replacement is the work now.
       if (found.supersededBy) {
-        delete found.handoffOrder;
+        clearRotation(found);
         found.status = 'cancelled'; found.error = `Superseded by "${found.supersededBy}"; the claim ended: ${ended.reason}`;
         return;
       }
       if (event.counted) found.failures = (found.failures ?? 0) + 1;
       // A claim that left neither progress nor a failure behind is one more round the item made without moving.
       found.idleClaims = !event.counted && ended.progress === found.progress.version ? (found.idleClaims ?? 0) + 1 : undefined;
-      // Rotate even when a worker repeatedly ends its turn holding the claim.
-      // A submission returned by the landing queue stays with its author.
-      const spinning = (found.idleClaims ?? 0) >= SPIN_CLAIMS;
-      if (!ended.landing && (event.status === 'released' || spinning)) {
-        const by = state.agents?.find(agent => agent.agentId === ended.agentId)?.key;
-        if (by) found.handedBack = { by, attempt: ended.attemptId };
-        if (spinning) found.assignee = undefined;
-      }
       found.waitingSince = queue(state).grants ?? 0;
-      // Only a main-agent landing receipt has no worker to reclaim it. Worker failures
-      // end the attempt, never the item. Keep progress and fence the old attempt.
+      // Only a main-agent landing receipt has no worker to reclaim it.
       found.status = ended.landing && !event.retry ? 'failed' : 'pending';
-      const handoff = event.counted && (!event.retry || found.failures! >= found.maxAttempts);
-      if (handoff) {
-        const worker = state.agents?.find(agent => agent.agentId === ended.agentId)?.key;
-        if (worker) found.handedBack = { by: worker, attempt: ended.attemptId, failed: true };
-        found.assignee = undefined;
+      const failedHandoff = event.counted && (!event.retry || found.failures! >= found.maxAttempts);
+      // Checkpoints describe what to resume. They cannot tell us whether the
+      // current worker can finish. Once rotation starts, voluntary returns
+      // keep it going even when interleaved with reported failures.
+      const returned = !ended.landing && !event.counted;
+      if (returned && !found.handoffOrder) found.returnsBeforeHandoff = (found.returnsBeforeHandoff ?? 0) + 1;
+      const rotate = failedHandoff || (returned && (found.handoffOrder !== undefined || (found.returnsBeforeHandoff ?? 0) >= SPIN_CLAIMS));
+      if (!ended.landing && (event.status === 'released' || rotate)) {
+        const by = state.agents?.find(agent => agent.agentId === ended.agentId)?.key;
+        if (by) found.handedBack = { by, attempt: ended.attemptId, ...(failedHandoff ? { failed: true } : {}) };
       }
-      // Keep rotation across attempts on the item, even after the next grant
-      // clears handedBack. The current attempt also stays excluded outright.
-      if (!ended.landing && (handoff || spinning)) {
+      if (!ended.landing && rotate) {
+        delete found.returnsBeforeHandoff;
+        found.assignee = undefined;
         const by = found.handedBack?.by;
         if (by) found.handoffOrder = [...(found.handoffOrder ?? []).filter(name => name !== by), by];
         const owner = byId(state.tasks, entry => entry.taskId, ended.taskId);
@@ -572,7 +568,7 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
           owner.workAttempt.handedOff.push(found.id);
         }
       }
-      if (handoff || found.status === 'failed') settled(state, found, ended.agentId, event.at, 'failed');
+      if (failedHandoff || found.status === 'failed') settled(state, found, ended.agentId, event.at, 'failed');
       return;
     }
     case 'work_progress_saved': {
@@ -585,7 +581,7 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       const completed = claim(state, event.claimId);
       const found = item(state, completed.itemId);
       found.result = event.result; found.status = 'completed'; found.updatedAt = event.at; found.claimId = undefined; found.error = undefined; found.landing = undefined;
-      delete found.handoffOrder;
+      clearRotation(found);
       completed.status = 'completed'; completed.endedAt = event.at;
       // Kept on the item, which outlives its claims: what is later found wrong with the result goes back to this member.
       const by = state.agents?.find(agent => agent.agentId === completed.agentId)?.key;
@@ -632,10 +628,15 @@ function trackClaim(state: WorkflowData, claim: { taskId: string; attemptId: str
   if (owner?.attempts.at(-1)?.attemptId === claim.attemptId) owner.workAttempt ??= { handedOff: [] };
 }
 
+function clearRotation(item: WorkflowWorkItem): void {
+  delete item.handoffOrder;
+  delete item.returnsBeforeHandoff;
+}
+
 /** A planner retry or a change of direction reopens the item for live attempts. */
 function clearHandoffs(state: WorkflowData, item: WorkflowWorkItem): void {
   item.handedBack = undefined;
-  delete item.handoffOrder;
+  clearRotation(item);
   if (!item.generation) return;
   for (const task of state.tasks) {
     const excluded = task.workAttempt?.handedOff;

@@ -440,6 +440,8 @@ export interface WorkflowWorkItem {
   failures?: number;
   /** Claims in a row that ended with neither saved progress nor a counted failure: the item goes round without moving. */
   idleClaims?: number;
+  /** Unfinished returns before rotation begins. A checkpoint survives a change of worker. */
+  returnsBeforeHandoff?: number;
   /**
    * A voluntary release lowers this attempt's preference until the item ages.
    * The last return guides dispatch. Each live attempt remembers its own handoffs separately.

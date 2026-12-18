@@ -461,7 +461,7 @@ const CLAIM_INSTRUCTIONS = [
   'Doing it: read item.progress first, which holds what an earlier attempt saved. checkpoint_work({operationId,claimId,generation,expectedProgressVersion,state}) saves progress as JSON; '
     + 'complete_work({operationId,claimId,generation,result}) finishes the item; fail_work({operationId,claimId,generation,error,retry?}) requeues it for a fresh attempt by default. Set retry: true to allow an immediate retry below maxAttempts. '
     + 'release_claim({operationId,claimId,generation,reason,waitFor?}) hands it back as it is; waitFor: [keys] names the items it has to wait for, and it is handed out again once they are completed. '
-    + 'After release_claim other work normally comes first. Three unchanged returns pass the item to a fresh attempt. After four grants older work wins. '
+    + 'After release_claim other work normally comes first. Three returns pass the item to a fresh attempt even when progress was saved. After four grants older work wins. '
     + 'Only fail_work and broken turns count toward maxAttempts. The item stays queued until completed or cancelled. input, progress and result hold at most 16000 characters each. '
     + 'item.writeOverlaps lists the unfinished items that expect to change the same paths with nothing to order them (member says who holds one): ask that member who changes what before you start. '
     + 'item.neededBy lists the items that wait on yours and are handed out when you complete it: when yours is a check and it did not pass, end it with fail_work and say why, not with complete_work. '

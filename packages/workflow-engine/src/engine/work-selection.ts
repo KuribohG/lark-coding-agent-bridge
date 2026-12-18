@@ -1,6 +1,5 @@
 import { workflowDigest } from './digest';
 import { archivedRecord, taskById, workItemByKey } from './kernel-state';
-import { SPIN_CLAIMS } from './limits';
 import { admission, canTakeTurn, inRunningSwarm, MEMBER_BUSY, memberState } from './swarm-member';
 import type { Immutable, TaskView, WorkflowView, WorkflowWorkItem, WorktreeStanding } from './types';
 import { consumes } from './work-routing';
@@ -70,7 +69,7 @@ export function awaitingClaim(state: WorkflowView) {
 export const AGE_AFTER = 4;
 
 export function needsHandoff(item: ItemView): boolean {
-  return Boolean(item.handedBack && (item.handedBack.failed || (item.idleClaims ?? 0) >= SPIN_CLAIMS));
+  return Boolean(item.handedBack && item.handoffOrder?.length);
 }
 
 /** Untried consumers first, then the least recent to hand this particular job back. */
@@ -189,14 +188,15 @@ export function nextWork(state: WorkflowView, caller: TaskView, name: string, me
   if (!member || !open.length) return open[0];
   const rank = (item: ItemView) => (item.handedBack?.by === member && item.handedBack.attempt === attemptId ? 2 : 0) + (item.assignee === member ? 0 : 1);
   const next = open.sort((a, b) => waitingAge(state, b) - waitingAge(state, a) || rank(a) - rank(b))[0]!;
-  // A consumer can make many claims in one turn. When it would keep an older
-  // consumer out, return null so it ends the turn and the pump can rotate the slot.
-  // A first claim can still race a peer already dispatched for an older resource offer.
-  if (!state.swarms?.length || (state.workQueue?.grants ?? 0) < AGE_AFTER) return next;
+  // A consumer can make many claims in one turn. New arrivals can keep it
+  // busy until a job it handed back ages to the front again. Give a better
+  // placed peer a turn before this consumer resets that job's waiting age.
+  if (!state.swarms?.length) return next;
   const first = !caller.workAttempt;
   if (first && !next.resources.length) return next;
+  const returning = !first && needsHandoff(next) ? handoffRank(next, member) : 0;
   const age = waitingAge(state, next);
-  if (age === state.workQueue?.grants) return next;
+  if (!returning && ((state.workQueue?.grants ?? 0) < AGE_AFTER || age === state.workQueue?.grants)) return next;
   const workspace = caller.workspaceId;
   let capacity: ReturnType<typeof admission> | undefined;
   const full = state.tasks.filter(t => MEMBER_BUSY.has(t.status)).length >= state.definition.maxConcurrentWorkers;
@@ -208,17 +208,19 @@ export function nextWork(state: WorkflowView, caller: TaskView, name: string, me
     const current = memberState(group, peer, task);
     if (!canTakeTurn(current) || (first && current.kind !== 'busy')) continue;
     const blocks = current.kind !== 'busy' && (full || (workspace && workspace === peer.workspace));
-    if (!blocks && !next.resources.length) continue;
+    const betterPeer = returning > 0 && current.kind !== 'busy' && peer.queue === name && handoffRank(next, peer.name) < returning;
+    if (!betterPeer && !blocks && !next.resources.length) continue;
     let offered = checked.get(peer.queue);
     if (!offered) {
       offered = queue(peer.queue).available;
       checked.set(peer.queue, offered);
     }
     // Offers are sorted by age. The same queue may have hundreds of peers.
-    if (!offered[0] || waitingAge(state, offered[0]) <= age) continue;
+    if (!offered[0] || (!betterPeer && waitingAge(state, offered[0]) <= age)) continue;
     const eligible = (item: ItemView) => !task?.workAttempt?.handedOff.includes(item.id)
       && !deferHandoff(state, item, peer.name) && (item.assignee === peer.name || !keptFor(state, item));
-    if (!offered.some(item => waitingAge(state, item) > age && eligible(item)
+    const handoff = betterPeer && offered.includes(next) && eligible(next);
+    if (!handoff && !offered.some(item => waitingAge(state, item) > age && eligible(item)
       && (blocks || item.resources.some(key => next.resources.includes(key))))) continue;
     // A dispatched peer already owns its slot. Only a competing resource can delay its claim.
     if (current.kind === 'busy') {

@@ -182,15 +182,20 @@ function explore(layout: Layout) {
   if (process.env.SWARM_EXPLORE_REPORT === '1') console.log({ layout, prefixes: frontier.length, terminal });
 }
 
+const modes = ['fail', 'alternate', 'checkpoint', 'release', 'abandon', 'priority'] as const;
+type Mode = typeof modes[number];
+
 // All workers request work before any replies arrive. Replies can trigger
 // dispatch immediately, and the order of the next requests can change.
-function waves(orders: string[], capable: string, capacity: number, budget = 30) {
+function waves(orders: string[], capable: string, capacity: number, mode: Mode = 'fail', budget = 30) {
   const names = [...'abc'].slice(0, capable.length);
   const jobs = [...'xyz'].slice(0, capable.length);
   const h = harness([swarm('s', names.map(name => member(name, { queue: 'q' })), { maxTurns: budget })],
-    jobs.map(key => item(key, { queue: 'q' })), capacity, budget);
+    jobs.map((key, index) => item(key, { queue: 'q', ...(mode === 'priority'
+      ? { priority: index, resources: index < 2 ? ['shared'] : [] } : {}) })), capacity, budget);
   const { state } = h;
   const trace: string[] = [];
+  const saved = new Map<string, number>();
   try {
     return h.tx(() => {
       closeWorkQueue(state, 1000, 'q');
@@ -205,11 +210,29 @@ function waves(orders: string[], capable: string, capacity: number, budget = 30)
         const taken = active.map(a => ({ ...a, grant: h.take(a.task) }));
         for (const { task, who, grant } of taken.reverse()) {
           if (grant) {
-            trace.push(who + grant.item.key);
-            if (who === capable[jobs.indexOf(grant.item.key)]) h.complete(task, grant);
-            else mutateWork(state, task, task.attempts.at(-1)!.attemptId, 'fail_work', {
-              operationId: 'failed', claimId: grant.claimId, generation: grant.generation, error: 'wrong worker',
-            }, 1000);
+            const key = grant.item.key;
+            const attempt = task.attempts.at(-1)!.attemptId;
+            const ref = { claimId: grant.claimId, generation: grant.generation };
+            trace.push(who + key);
+            if (mode === 'checkpoint') {
+              const { progress } = grant.item;
+              assert.equal(progress.version, saved.get(key) ?? 0);
+              if (progress.version) assert.deepEqual(progress.state, { step: progress.version });
+            }
+            if (who === capable[jobs.indexOf(key)]) h.complete(task, grant);
+            else if (mode === 'abandon') releaseWorkClaims(state, 1000, 'turn ended', task.taskId, attempt);
+            else if (mode === 'fail' || mode === 'priority' || mode === 'alternate' && grant.generation % 2) {
+              mutateWork(state, task, attempt, 'fail_work', { ...ref, operationId: 'failed', error: 'wrong worker' }, 1000);
+            } else {
+              if (mode === 'checkpoint') {
+                const version = saved.get(key) ?? 0;
+                mutateWork(state, task, attempt, 'checkpoint_work', {
+                  ...ref, operationId: 'save', expectedProgressVersion: version, state: { step: version + 1 },
+                }, 1000);
+                saved.set(key, version + 1);
+              }
+              mutateWork(state, task, attempt, 'release_claim', { ...ref, operationId: 'back', reason: 'handover' }, 1000);
+            }
           }
           h.finish(task);
           h.pump();
@@ -226,31 +249,41 @@ describe('bounded exploration of scheduler interleavings', () => {
   it.each(layouts)('drains %s', layout => explore(layout), 30_000);
 
   it('swaps the two jobs even when both workers return in the opposite order', () => {
-    const result = waves(['ab'], 'ba', 2, 32);
+    const result = waves(['ab'], 'ba', 2, 'fail', 32);
     assert.equal(result.completedBy, 'ba', result.trace.join(' '));
     assert.equal(result.stop, 'quiet');
     assert.equal(result.calls, 4);
   });
 
-  it.each([1, 2, 3])('reaches the capable worker for every job with capacity %i', capacity => {
-    const orders = ['abc', 'bca', 'cab', 'acb', 'bac', 'cba'];
-    // Each job has exactly one capable worker. One worker can be the only
-    // possible owner of several jobs. The scheduler never sees this mapping.
-    const workers = ['a', 'b', 'c'];
-    const mappings = workers.flatMap(x => workers.flatMap(y => workers.map(z => x + y + z)));
-    let scenarios = 0, maxCalls = 0;
-    for (const first of orders) for (const second of orders) for (const capable of mappings) {
-      const result = waves([first, second], capable, capacity);
-      const trace = [first, second, capable, ...result.trace].join(' ');
-      assert.equal(result.completedBy, capable, trace);
-      assert.equal(result.stop, 'quiet', trace);
-      assert(!result.active, trace);
-      maxCalls = Math.max(maxCalls, result.calls);
-      scenarios++;
-    }
-    assert.equal(scenarios, 972);
-    if (process.env.SWARM_EXPLORE_REPORT === '1') console.log({ capacity, scenarios, maxCalls });
-  }, 60_000);
+  it.each([
+    ['checkpoint', 'aab', 1], ['alternate', 'bcc', 3],
+  ] as const)('keeps rotating after %s returns', (mode, capable, capacity) => {
+    const result = waves(['abc'], capable, capacity, mode);
+    assert.equal(result.completedBy, capable, result.trace.join(' '));
+    assert.equal(result.stop, 'quiet');
+  });
+
+  const matrix = process.env.SWARM_EXPLORE_EXTENDED === '1' ? modes : ['fail'] as const;
+  it.each(matrix.flatMap(mode => [1, 2, 3].map(capacity => ({ mode, capacity }))))(
+    'reaches the capable worker for every job with capacity $capacity ($mode)', ({ mode, capacity }) => {
+      const orders = ['abc', 'bca', 'cab', 'acb', 'bac', 'cba'];
+      // Each job has exactly one capable worker. One worker can be the only
+      // possible owner of several jobs. The scheduler never sees this mapping.
+      const workers = ['a', 'b', 'c'];
+      const mappings = workers.flatMap(x => workers.flatMap(y => workers.map(z => x + y + z)));
+      let scenarios = 0, maxCalls = 0;
+      for (const first of orders) for (const second of orders) for (const capable of mappings) {
+        const result = waves([first, second], capable, capacity, mode);
+        const trace = [first, second, capable, ...result.trace].join(' ');
+        assert.equal(result.completedBy, capable, trace);
+        assert.equal(result.stop, 'quiet', trace);
+        assert(!result.active, trace);
+        maxCalls = Math.max(maxCalls, result.calls);
+        scenarios++;
+      }
+      assert.equal(scenarios, 972);
+      if (process.env.SWARM_EXPLORE_REPORT === '1') console.log({ mode, capacity, scenarios, maxCalls });
+    }, 60_000);
 
   it('keeps every item pending when nobody can do the work', () => {
     const result = waves(['abc', 'bca'], '---', 3);
@@ -294,4 +327,60 @@ it.each(['mail', 'other job'])('can retry a handoff after an ignored pickup and 
   h.finish(retry);
   h.pump();
   assert.equal(h.state.swarms![0]!.stop, 'quiet');
+});
+
+it.each(['ready', 'preparing', 'out of calls'])('passes an aged job under continuous arrivals when the peer is %s', status => {
+  const h = harness([swarm('s', [member('giver', { queue: 'q' }), member('peer', { queue: 'q', workspace: 'tree' })])],
+    [item('old', { queue: 'q', assignee: 'giver', priority: -100 })], 1);
+  const { state } = h;
+  h.pump();
+  let task = h.queued()[0]!;
+  h.start(task);
+  for (let step = 1; step <= 3; step++) {
+    const { claimId, generation } = h.claim(task);
+    const attempt = task.attempts.at(-1)!.attemptId;
+    h.tx(() => {
+      mutateWork(state, task, attempt, 'checkpoint_work', { claimId, generation, operationId: 'save' + step,
+        expectedProgressVersion: step - 1, state: { step } }, 1000);
+      mutateWork(state, task, attempt, 'release_claim', { claimId, generation, operationId: 'back' + step, reason: 'partial' }, 1000);
+    });
+    if (step === 2) {
+      h.replay(task);
+      h.pump();
+      task = h.queued()[0]!;
+      h.start(task);
+    }
+  }
+  h.pump();
+  assert.equal(h.take(task), null);
+  assert(!state.todos?.open.some(t => t.kind === 'spin'));
+  assert.equal(state.workQueue!.items[0]!.failures ?? 0, 0);
+  h.finish(task);
+
+  // Fresh work keeps the original consumer busy in a new turn until the old job is due.
+  for (let i = 0; i <= 4; i++) {
+    h.tx(() => enqueueWork(state, { key: 'fresh' + i, title: 'Fresh', priority: 100, queue: 'q' }, 1000));
+    h.pump(status === 'preparing' ? ['tree'] : [], status === 'out of calls' && i > 0 ? 0 : Infinity);
+    if (!i) {
+      task = h.queued()[0]!;
+      h.start(task);
+    }
+    if (i < 4) {
+      const fresh = h.claim(task);
+      assert.equal(fresh.item.key, 'fresh' + i);
+      h.complete(task, fresh);
+    }
+  }
+  if (status === 'ready') {
+    assert.equal(h.take(task), null);
+    h.finish(task);
+    assert.equal(h.pump().turns.at(-1), 'peer');
+    task = h.queued()[0]!;
+    h.start(task);
+  }
+  const grant = h.claim(task);
+  assert.equal(grant.item.key, 'old');
+  assert.deepEqual(grant.item.progress.state, { step: 3 });
+  h.complete(task, grant);
+  assert.equal(state.workQueue!.items[0]!.doneBy, status === 'ready' ? 'peer' : 'giver');
 });

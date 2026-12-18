@@ -5,7 +5,7 @@ import type { TaskView, WorkflowSwarm, WorkflowWorkItem } from '../../src/engine
 import { mutateWork } from '../../src/engine/work-queue';
 import { setup } from './swarm';
 
-type Grant = { claimId: string; generation: number; item: { key: string } };
+type Grant = { claimId: string; generation: number; item: Pick<WorkflowWorkItem, 'key' | 'progress'> };
 
 /** Control worker turns while the real scheduler and claim operations share the same host readiness. */
 export function harness(groups: WorkflowSwarm[], items: WorkflowWorkItem[] = [], capacity = 8, maxCalls = 32) {
