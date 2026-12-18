@@ -686,9 +686,70 @@ The last event requests staff immediately, even if a writer has yet to
 stop. Once cleanup is possible, `AllDown` requires empty slots and all
 unfinished current work back in the queue. `agent-journey` witnesses a
 failed owner of job 1, successful takeover, loss of the second agent and
-job 2 still queued. These checks cover a fixed population. Allocating a
-new incarnation, delivering notifications to people and guaranteeing
-physical termination are outside the model.
+job 2 still queued. This case uses a fixed population.
+
+## Replacing failed agents
+
+[AgentStaffing.tla](AgentStaffing.tla) starts with `Seats` members and a
+finite reserve of fresh IDs. It uses the same queue, resource checks,
+retry order, priority rule and collection protocol. Each ID denotes one
+incarnation for its entire lifetime. The model separates three decisions.
+
+| Decision | Durable change | What can still be pending |
+| --- | --- | --- |
+| `Confirm(w)` | Record the failure, revoke authority and open a ticket keyed by `w`. Set `needsStaff` when the last admitted member fails. | The old process may still hold resources. A peer can remain at work. |
+| `Hire` | Consume one ticket, record its predecessor and admit a fresh ID. | The new member still has to poll. It can take disjoint work while an old writer drains. |
+| `Warn` | Record the job, team and team revision when an outstanding job has no qualified member. | Work stays outstanding. A later hire can supply the missing skill. |
+
+A position can change hands repeatedly. For example, with one seat,
+`hires = <<1, 2>>` means that 2 replaced 1 and 3 replaced 2. Admissions
+commit one at a time. Each ticket authorizes one admission, even across a
+restart. The model represents delivery delays as time spent waiting for
+that decision. Once the ticket is consumed, retries have no effect.
+Provider internals and external notification delivery are outside this
+boundary.
+
+**Which result counts?** A late report for a revoked slot can still
+establish that the old writer stopped. After collection, `Replay` delivers
+a stale success when a different incarnation is running that same key.
+`NoAlias` requires every queue, staffing and report field to stay unchanged.
+An observer bit records the delivery. Lease identity within a single
+incarnation is checked separately by the lease models.
+
+**When is a warning justified?** The watched key is the original parent
+1. Its qualification set is declared per incarnation. Unqualified members
+can attempt it and fail, and can still complete other jobs. The team counts
+all admitted members without a confirmed loss, including temporarily
+absent members. An empty team already has a staffing signal. A nonempty
+team with no declared specialist for this pending key needs a separate
+warning, even if nobody polls. Each admission or confirmed loss creates a
+new revision. Restart, missed calls and retries preserve the current
+revision. Cancellation, replacement or success ends monitoring of this
+key. Repeated errors alone cannot prove that a qualified worker will
+never succeed.
+
+For example, keep the initial member in `staff` responsive and let it
+succeed on stream 3 and fail on every attempt at job 1. The stream keeps
+advancing, job 1 keeps returning to the queue and the child waits forever.
+There is no terminal agent failure to trigger a hire. The warning makes
+this condition visible without cancelling any job.
+
+| Check | Obligation |
+| --- | --- |
+| `PositionsOK`, `StaffHistory` | The number of members without a confirmed failure plus open tickets equals the seat count. Only admitted IDs participate. Events describe the cohort at commit and every admission consumes one outstanding ticket. |
+| `QualifiedResult`, `AlertHistory` | Only a qualified owner can complete job 1. Warnings are accurate, durable and unique per revision. |
+| `Escalated` | With eventual uptime and fair warning processing, a persistent capability gap is reported. |
+| `Restaffed` | With eventual uptime, terminal evidence and fair provisioning, each loss is recorded and replaced or the supply of fresh IDs is exhausted. This check requires no worker response or cleanup. |
+| `Exhausted` | After losing every incarnation, fair stop confirmation and collection leave all current unfinished work queued and every seat awaiting staff. |
+| `Resumed` | After enough losses to need the final ID, fair service and an eventually responsive, resident and capable final incarnation ensure completion of job 1 unless explicitly cancelled or replaced. Admission and pickup are checked along the way. |
+
+[StaffingJourney.tla](StaffingJourney.tla) connects these decisions in
+one execution. A request survives a crash. The first replacement joins
+before the old slot is collected. A warning is recorded and stream 3 succeeds
+while job 1 lacks a specialist. A delayed success cannot settle the new
+attempt. The second owner also fails holding job 1, then a third incarnation
+finishes it. This is a reachability check. `staff-chain` checks the contract
+over all paths in its bounded configuration.
 
 ## Optimistic concurrency reference
 
@@ -744,7 +805,7 @@ It uses the unrestricted transitions to check that these races can occur togethe
 ## Checking the checks
 
 `./check.sh /path/to/results mutations` runs the healthy graph, journal,
-concurrent, pull, roster, lineage, priority, combined, stalled and agent cases, their
+concurrent, pull, roster, lineage, priority, combined, stalled, agent and staffing cases, their
 default witnesses and the fault matrix in [mutations.sh](mutations.sh). Each mutant runs against its named guarantee
 in isolation. The runner requires a matching violation
 and trace, including a loop or stuttering step for a liveness counterexample.
@@ -795,6 +856,9 @@ TLAV=/absolute/path/to/tlav ./check.sh /path/to/results combined-evolve-all
 ./check.sh /path/to/results agent agent-solo agent-journey
 ./check.sh /path/to/results agent-transient agent-absent agent-revive agent-credit agent-strand
 TLAV=/absolute/path/to/tlav ./check.sh /path/to/results agent-live agent-trio
+./check.sh /path/to/results staff staff-journey
+./check.sh /path/to/results staff-alias staff-amnesia staff-once staff-speculate staff-mute
+TLAV=/absolute/path/to/tlav ./check.sh /path/to/results staff-chain staff-pool
 TLAV=/absolute/path/to/tlav ./check.sh /path/to/results combined-unlocked combined-contended combined-four
 ./check.sh /path/to/results combined-trio
 TLAV=/absolute/path/to/tlav ./check.sh /path/to/results combined-stress
@@ -813,7 +877,8 @@ directory. For comparisons use identical copies of the model and configuration,
 check the final state counts and temporal checks, and measure elapsed time and peak
 resident memory separately.
 
-Twenty-six additional cases are opt-in, including `agent-live`, `agent-trio`, `pull-stream`, `pull-repair`,
+Twenty-eight additional cases are opt-in, including `staff-chain`, `staff-pool`,
+`agent-live`, `agent-trio`, `pull-stream`, `pull-repair`,
 `pull-four`, `pull-trio-shared`, `combined-wide`, `combined-fifo-wide`,
 `combined-mixed`, `combined-trio`, `combined-stress`, `combined-evolve`,
 `combined-evolve-all`, `combined-recovery`, `combined-unlocked`,
@@ -825,7 +890,8 @@ are 6 GiB for `pull-shared`, `combined-wide`, `combined-fifo-wide`,
 `pull-trio-shared`, `combined-stress`, `combined-evolve-all`, `combined-unlocked`,
 `combined-contended` and `combined-four`, and 48 GiB for `lease-trio`. The three corresponding `monitor-` cases use the same
 limits as their `lease-` counterparts.
-The runner allows 8 GiB for `agent-live` and 32 GiB for `agent-trio`.
+The runner allows 8 GiB for `agent-live`, `staff-chain`, `staff-journey` and `staff-once`,
+and 32 GiB for `agent-trio` and `staff-pool`.
 All other cases use a 2 GiB heap. These limits apply only to the Java
 heap. Allow extra memory for the process and ample disk for the state graph.
 
@@ -891,6 +957,10 @@ the finite resource, eligibility and capability assignments.
 | agent, agent-solo | A silent failure with or without a peer that can permanently fail while still responding |
 | agent-journey | An agent fails holding the parent, a peer completes it, then every agent is lost |
 | agent-live, agent-trio | Permanent loss during stream priority changes, or with three agent identities |
+| staff | One seat, two incarnations and a specialist in reserve |
+| staff-journey | Loss, restart, admission before cleanup, a capability warning, stale success, another loss and eventual completion |
+| staff-chain | One seat with two replacements, only the last incarnation qualified for job 1 |
+| staff-pool | Two seats sharing one spare, with concurrent work, departures and outages |
 | wide | Three workers, two queues, two streams and a specialist per job, with arbitrary moves and restarts |
 
 The negative controls must produce the expected counterexample. The runner treats
@@ -1033,6 +1103,20 @@ parse failures, unrelated violations and unexpected successes as failures.
 | agent-skip | Keep waiting for the failed agent's retry turn | Handoff |
 | agent-requeue | Return a survivor's successful job to the queue | Recovered |
 | agent-strand | Never collect revoked slots after the last failure | AllDown |
+| staff-drop | Confirm a loss without opening a ticket | PositionsOK |
+| staff-amnesia | Lose pending requests on restart | PositionsOK |
+| staff-bypass | Admit a reserve through an ordinary rejoin | PositionsOK |
+| staff-duplicate | Reuse an already fulfilled ticket | StaffHistory |
+| staff-alias | Credit a stale success to another owner of the same key | NoAlias |
+| staff-pretend | Let an unqualified member complete the watched job | QualifiedResult |
+| staff-speculate | Treat temporary silence as a missing qualification | AlertHistory |
+| staff-repeat | Duplicate a warning in one team revision | AlertHistory |
+| staff-forget | Forget recorded warnings on restart | AlertHistory |
+| staff-mute | Suppress every capability warning | Escalated |
+| staff-wait | Require the old execution to drain before admission | Restaffed |
+| staff-once | Stop provisioning after the first replacement | Restaffed |
+| staff-strand | Leave revoked slots occupied after the supply runs out | Exhausted |
+| staff-requeue | Requeue the final specialist's successful result | Resumed |
 | combined-miss-peers | A late stop for a fenced key marks idle peers as unresponsive | WorkerEvidence |
 | combined-revoke-peers | A late stop for a fenced key revokes a peer's pending success on a disjoint resource | WorkerEvidence |
 | combined-omit | Repeatedly notify only one idle worker on fresh stream work | WakeCoverage |
@@ -1060,8 +1144,9 @@ parse failures, unrelated violations and unexpected successes as failures.
 
 ## Limits and later implementation work
 
-The checkers explore finite instances. Worker identities, permission sets, routing
-and resources are fixed. The lease models vary membership and service availability
+The checkers explore finite instances. Worker IDs, permission sets, routing
+and resources come from fixed finite sets. The staffing model admits
+fresh IDs from a bounded reserve and watches one job for missing skills. The lease models vary membership and service availability
 with fixed dependencies. The general dynamic graph uses one execution slot.
 The concurrent model uses a finite command sequence, one editor, three or
 four keys and one possible dependency edge. It assumes atomic worker commits and atomic publication of a

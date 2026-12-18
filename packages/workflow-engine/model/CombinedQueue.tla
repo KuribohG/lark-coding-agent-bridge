@@ -24,10 +24,11 @@ state == <<system, owed, high>>
 \* Fresh keys are allocated consecutively, so the latest version follows
 \* from the admitted keys, independently of the child edge.
 Parent == IF q.known = Seed THEN 1 ELSE Cardinality(q.known)
-Batch ==
+BatchWith(team) ==
     /\ q = [Empty EXCEPT !.known = Seed, !.line = [j \in Seed |-> j], !.deps[2] = {1}]
-    /\ online = TRUE /\ reports = Idle /\ revoked = {} /\ InitCalls
-    /\ present = Workers /\ owed = FALSE /\ high = Urgent
+    /\ online = TRUE /\ reports = Idle /\ revoked = {} /\ InitCallsWith(Workers \ team)
+    /\ present = team /\ owed = FALSE /\ high = Urgent
+Batch == BatchWith(Workers)
 
 \* A cancellation can be repaired. Replacement transfers a queued
 \* position and redirects its child, even while the old writer drains.

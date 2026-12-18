@@ -22,6 +22,8 @@ combined_invariants="Linked Exclusive"
 stalled_properties="IndependentPickup JustifiedEmpty"
 agent_invariants="Isolated"
 agent_properties="Journal NoDeadCredit Reported Reclaimed Handoff Recovered AllDown"
+staff_invariants="PositionsOK"
+staff_properties="StaffHistory NoAlias QualifiedResult AlertHistory Escalated Restaffed Exhausted Resumed"
 combined_properties="HistoryOK RankEdit Protected Priority QuietPool Pickup Turns Finish Chain Progress RetryState WakeCoverage WakeResolved JustifiedEmpty WorkerEvidence"
 
 # Case, model fault, expected target.
@@ -95,6 +97,20 @@ mutants=(
     "agent-skip            WaitPeer      Handoff"
     "agent-requeue         LoseSuccess   Recovered"
     "agent-strand          Strand        AllDown"
+    "staff-drop            Drop          PositionsOK"
+    "staff-amnesia         Amnesia       PositionsOK"
+    "staff-bypass          Bypass        PositionsOK"
+    "staff-duplicate       Duplicate     StaffHistory"
+    "staff-alias           Alias         NoAlias"
+    "staff-pretend         Pretend       QualifiedResult"
+    "staff-speculate       Speculate     AlertHistory"
+    "staff-repeat          Repeat        AlertHistory"
+    "staff-forget          ForgetAlert   AlertHistory"
+    "staff-mute            Mute          Escalated"
+    "staff-wait            WaitDrain     Restaffed"
+    "staff-once            FirstOnly     Restaffed"
+    "staff-strand          Strand        Exhausted"
+    "staff-requeue         LoseSuccess   Resumed"
     "combined-miss-peers   MissPeers     WorkerEvidence"
     "combined-revoke-peers RevokePeers   WorkerEvidence"
     "combined-omit         Omit          WakeCoverage"
@@ -164,6 +180,7 @@ mutation_profile() {
         lineage)  module=LineageQueue; invariants=$lineage_invariants; properties=$lineage_properties ;;
         combined) module=CombinedQueue; invariants=$combined_invariants; properties=$combined_properties ;;
         stalled) module=StalledQueue; invariants=""; properties=$stalled_properties ;;
+        staff) module=AgentStaffing; invariants=$staff_invariants; properties=$staff_properties ;;
         agent) module=AgentFailure; invariants=$agent_invariants; properties=$agent_properties ;;
         priority) module=PriorityQueue; invariants=""; properties=$priority_properties ;;
         *) echo "Unknown model family: $1" >&2; exit 2 ;;
@@ -181,7 +198,7 @@ mutation_plan() {
            roster roster-trio lineage lineage-diamond lineage-journey
            priority priority-background priority-retry priority-chain
            combined combined-split combined-fifo combined-child combined-live combined-journey
-           stalled stalled-pair stalled-apart agent agent-solo agent-journey)
+           stalled stalled-pair stalled-apart agent agent-solo agent-journey staff staff-journey)
     for row in "${mutants[@]}"; do
         read -r name fault target <<< "$row"
         family=${name%%-*}
@@ -189,6 +206,7 @@ mutation_plan() {
         if [[ " ${suite[*]} " == *" $name "* || "$name" == graph-wide ||
               "$name" == pull-stream || "$name" == pull-repair ||
               "$name" == pull-four || "$name" == pull-trio-shared ||
+              "$name" == staff-chain || "$name" == staff-pool ||
               "$name" == agent-live || "$name" == agent-trio ||
               "$name" == combined-fifo-wide || "$name" == combined-mixed ||
               "$name" == combined-evolve || "$name" == combined-evolve-all || "$name" == combined-recovery ||
@@ -203,7 +221,7 @@ mutation_plan() {
         seen+="$family/$fault "
         covered+="$family/$target "
     done
-    for family in graph journal concurrent pull roster lineage priority combined stalled agent; do
+    for family in graph journal concurrent pull roster lineage priority combined stalled agent staff; do
         mutation_profile "$family"
         for target in $invariants $properties; do
             if [[ $covered != *" $family/$target "* ]]; then
@@ -218,13 +236,19 @@ evolution_case() {
     local name=$1 size=3 commands=Forward fault=Normal spec=Spec target= row key module invariants properties
     local programs=Solo refill=FALSE workers=2 family=${1%%-*}
     local membership=Fair mode=Normal policy=Fair preference=Fair
+    local seats=1 qualified="{2}" bug=Normal
     local urgent="Urgent <- Streams" defect=Normal
     local uses=BothSides requires=Empty pool=1,2,3 jobs=1,2,3 streams=2,3
     mutation_profile "$family"
     case "$name" in
         graph|journal|concurrent|pull|roster|lineage|priority|priority-background|priority-retry|priority-chain) ;;
         combined|combined-split|stalled|stalled-pair|stalled-apart) ;;
-        agent) ;;
+        staff|agent) ;;
+        staff-chain) workers=3; qualified="{3}" ;;
+        staff-pool) workers=3; seats=2; qualified="{1,3}" ;;
+        staff-journey)
+            workers=3; qualified="{1,3}"; module=StaffingJourney
+            spec=Journey; target=NoJourney; invariants=NoJourney ;;
         agent-solo) workers=1 ;;
         agent-journey) target=Unreached; invariants=Unreached ;;
         agent-live) urgent="Urgent = {} Editable <- OneStream" ;;
@@ -277,6 +301,8 @@ evolution_case() {
                 if [[ $key == "$name" ]]; then break; fi
             done
             case "$name" in
+                staff-duplicate|staff-once) workers=3; qualified="{3}" ;;
+                staff-speculate) qualified="{1,2}" ;;
                 agent-transient|agent-forget|agent-job|agent-no-signal|agent-revive|agent-absent|agent-wait|agent-credit|agent-strand)
                     workers=1 ;;
                 concurrent-old-key) commands=OldRequests ;;
@@ -293,12 +319,23 @@ evolution_case() {
             ;;
     esac
     case "$family" in
-        agent)
-            spec=FailureSpec; size=4; uses=Both
-            case "$fault" in
-                Unfence|WaitPeer|LoseSuccess|Strand) mode=$fault ;;
-                *) defect=$fault ;;
-            esac
+        staff|agent)
+            size=4; uses=Both
+            if [[ $family == staff ]]; then
+                if [[ $module == AgentStaffing ]]; then spec=StaffSpec; fi
+                case "$fault" in
+                    LoseSuccess|Strand) mode=$fault ;;
+                    *) bug=$fault ;;
+                esac
+                invariants="$invariants Isolated"
+                properties="$properties NoDeadCredit Reclaimed Pickup Progress"
+            else
+                spec=FailureSpec
+                case "$fault" in
+                    Unfence|WaitPeer|LoseSuccess|Strand) mode=$fault ;;
+                    *) defect=$fault ;;
+                esac
+            fi
             invariants="$invariants $combined_invariants MembershipOK Unique Coherent"
             properties="$properties HistoryOK Authority WorkerEvidence Durable Reentry ClaimOnly RetryOrder RetryState"
             properties="$properties Authorized Returned SlotSafety Rewired Protected Priority JustifiedEmpty RankEdit"
@@ -371,10 +408,11 @@ evolution_case() {
     {
         echo "SPECIFICATION $spec"
         case "$family" in
-            combined|stalled|agent)
+            combined|stalled|agent|staff)
                 echo "CONSTANTS Size = $size WorkerCount = $workers Programs <- NoChanges Refill = TRUE"
                 echo "          Membership = \"Fair\" Fault = \"$mode\" Uses <- $uses Policy = \"$policy\" $urgent"
-                if [[ $family == agent ]]; then echo "          Silent = {1} Defect = \"$defect\""; fi ;;
+                if [[ $family == agent || $family == staff ]]; then echo "          Silent = {1} Defect = \"$defect\""; fi
+                if [[ $family == staff ]]; then echo "          Seats = $seats Qualified = $qualified Bug = \"$bug\""; fi ;;
             roster)
                 echo "CONSTANTS Size = 3 WorkerCount = $workers Programs <- NoChanges Refill = FALSE"
                 echo "          Fault = \"$mode\" Membership = \"$membership\"" ;;
@@ -395,7 +433,7 @@ evolution_case() {
         esac
         if [[ -z $target ]]; then
             case "$family" in
-                pull|roster|combined|agent) properties="$properties RetryStartsClear" ;;
+                pull|roster|combined|agent|staff) properties="$properties RetryStartsClear" ;;
             esac
             echo "INVARIANTS $invariants"
             echo "PROPERTIES $properties"

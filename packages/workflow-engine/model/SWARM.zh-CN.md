@@ -54,7 +54,21 @@
 3. **甲已经报告成功。** 以提交顺序为准。成功先提交就保留结果。永久失效先提交，迟到的成功只能确认执行停止。
 4. **最后一个实例也失效。** 当次事件就带上 `needsStaff = TRUE`，不用等旧执行停止。回收后未完成的任务仍在队列，等新实例接手。
 
-这里假设主管进程最终能拿到可靠的失效证据。仅凭连续失败或长时间沉默，无法区分暂时故障和永久失效。模型里的实例集合固定，尚未模拟补人过程或实际通知投递。
+这里假设主管进程最终能拿到可靠的失效证据。仅凭连续失败或长时间沉默，无法区分暂时故障和永久失效。这个基础用例只检查一组固定的实例。
+
+## 自动补人后，旧回报会算给新人吗？
+
+[补人规约](AgentStaffing.tla)把岗位和实例分开。一个岗位可以先后由甲、乙、丙担任，每人有独立的实例 ID。确认甲永久失效时，系统同时留下以甲的 ID 为键的补人请求。即使其他岗位还有人，也要补上这个空缺。主机重启后，请求仍在。接纳乙和核销请求同时生效，同一份请求只能补一次。
+
+**补人可以先做，资源要等回收。** 甲还没停时，乙就能加入，领取不冲突的任务。甲确认停止并回收后，乙才能接手同一任务。此时再收到甲的成功回报，既不能算乙成功，也不能算乙停了。乙若再次永久失效，就用乙的 ID 申请丙。备用实例用完时，空缺和未完成的任务都保留。
+
+**队里有人，也可能没人能完成 A。** 规约用原始任务 A 检查这种情况。每个实例有事先声明的能力。如果剩余成员都没有这项能力，且这种情况持续存在，就记录任务、成员集合和成员版本。每次确认失效或接纳新人都会更新版本，同一版本只报一次。重启、暂时离队和普通失败不会触发新版本。全员失效时由 `needsStaff` 上报。已经取消、被替换或成功的 A 不再报警。
+
+例如，乙一直响应，每次都能做完 C，每次尝试 A 都失败。队列一直有进展，A 却在反复重试，B 一直等着。若乙是唯一的成员且没有声明完成 A 的能力，系统就应上报 A 缺人。乙仍能工作，无需将它判为永久失效。
+
+[连续失效路径](StaffingJourney.tla)把这些条件放在一起。甲持有 A 时失效，主机带着补人请求重启。乙在甲回收前加入。系统上报没人具备完成 A 的能力，乙仍能做完 C。乙接手 A 后，甲的旧回报到达，乙的执行不受影响。随后乙也在执行 A 时失效，丙补上并完成 A。
+
+这里假设主机最终恢复，失效证据、补人请求和告警能得到处理。只有备用实例尚未用完，才能保证补到人。要完成 A，还需要旧执行能回收、新成员持续响应且最终能做成 A。能力声明只覆盖一个任务，反复失败无法证明某项能力永久缺失。规约检查到事件持久记录为止，未验证外部通知投递。
 
 ## 容易漏掉的细节
 
@@ -91,24 +105,27 @@
 | 优先级和公平性 | 两档优先级，队首保护位 | 优先级为 -100 到 100。等待期间发生四次其他领取后，等待更久的任务优先。[选择逻辑](../src/engine/work-selection.ts) |
 | 失败和交接 | 失败后按固定成员顺序轮转 | 普通任务达到 `maxAttempts` 后仍可等待领取。进入交接阶段后优先交给尚未退回过它的成员，再按退回先后选择。[事件处理](../src/engine/evolve.ts) |
 | 替换和结果 | 旧执行的成功不再计入完成 | 已持有任务的成员仍可能完成旧任务并保留结果，后继已改等新任务。[替换逻辑](../src/engine/work-queue.ts) |
-| 执行范围 | 单个共享队列、固定成员身份、一个父子依赖 | 支持命名队列、跨队列依赖、暂停、人工条件、调用预算和截止时间。[运行时规则](../../../docs/workflow-scheduling.md) |
+| 执行范围 | 单个共享队列、有限实例集合、一个父子依赖。补人规约允许启用备用实例 | 支持命名队列、跨队列依赖、暂停、人工条件、调用预算和截止时间。[运行时规则](../../../docs/workflow-scheduling.md) |
 
 模型检查覆盖有限规模。它能排查规则之间的冲突，不能直接证明运行时、磁盘恢复或任意规模都符合规约。
 
 ## 如何复现
 
-在本目录按[检查说明](README.md#run-the-checks)配置工具，把 `OUT` 设为仓库外的结果目录。前三行检查正常行为和指定路径，接着注入故障，最后一行扩大资源和 worker 组合。
+在本目录按[检查说明](README.md#run-the-checks)配置工具，把 `OUT` 设为仓库外的结果目录。前四行检查正常行为和指定路径，接着注入故障，最后两行扩大实例和资源组合。
 
 ```sh
 ./check.sh "$OUT" combined-live combined-evolve combined-recovery
 ./check.sh "$OUT" stalled-pair stalled stalled-apart
 ./check.sh "$OUT" agent agent-solo agent-journey
+./check.sh "$OUT" staff staff-journey
+./check.sh "$OUT" staff-alias staff-amnesia staff-once staff-speculate staff-mute
 ./check.sh "$OUT" agent-transient agent-absent agent-revive agent-credit agent-strand
 ./check.sh "$OUT" stalled-any stalled-local stalled-serial
 ./check.sh "$OUT" pull-forget-turn combined-forget-turn combined-inherit
 ./check.sh "$OUT" combined-omit combined-defer combined-reserve
 ./check.sh "$OUT" combined-miss-peers combined-revoke-peers
+TLAV=/absolute/path/to/tlav ./check.sh "$OUT" staff-chain staff-pool
 TLAV=/absolute/path/to/tlav ./check.sh "$OUT" combined-contended combined-unlocked combined-four
 ```
 
-`agent-journey` 检查甲持有任务时失效、乙接手成功、随后全员失效且后继任务仍在排队的路径。`combined-recovery` 检查指定的恢复路径。其余正常用例会遍历各自配置内的可达状态。故障用例只有命中[对应的预设错误](README.md#run-the-checks)才算通过。
+`staff-journey` 检查上述连续失效路径。`agent-journey` 检查甲持有任务时失效、乙接手成功、随后全员失效且后继任务仍在排队的路径。`combined-recovery` 检查指定的恢复路径。其余正常用例会遍历各自配置内的可达状态。故障用例只有命中[对应的预设错误](README.md#run-the-checks)才算通过。

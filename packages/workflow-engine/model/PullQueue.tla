@@ -28,9 +28,10 @@ Replies == {"ok", "rejected"}
 VARIABLES ack, box, last, awake, missed, scan
 durable == <<q, ack, box, last>>
 vars == <<core, ack, box, last, awake, missed, scan>>
-InitCalls ==
-    /\ scan = TRUE /\ awake = {} /\ missed = {} /\ last = [j \in Keys |-> 0]
+InitCallsWith(absent) ==
+    /\ scan = TRUE /\ awake = {} /\ missed = absent /\ last = [j \in Keys |-> 0]
     /\ ack = [e \in Editors |-> 0] /\ box = [e \in Editors |-> "idle"]
+InitCalls == InitCallsWith({})
 Init == Begin /\ InitCalls
 
 \* Clients independently submit and acknowledge. Pending input and the

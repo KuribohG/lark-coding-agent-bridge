@@ -189,8 +189,8 @@ CFG
 check() (
     local name=$1 module=$2 expected=$3 rc=0 heap=2g
     case "$name" in
-        agent-live) heap=8g ;;
-        agent-trio) heap=32g ;;
+        agent-live|staff-chain|staff-journey|staff-once) heap=8g ;;
+        agent-trio|staff-pool) heap=32g ;;
         wide) heap=12g ;;
         lease-shared|monitor-shared) heap=8g ;;
         lease-parallel|monitor-parallel) heap=16g ;;
@@ -223,8 +223,9 @@ check() (
         echo "$name missing counterexample. See $PWD/tlc.log" >&2
         exit 1
     elif [[ $rc == 12 ]] && grep -qF "Error: Invariant $expected is violated." tlc.log; then
-        if [[ $expected == Unreached ]]; then
+        if [[ $expected == Unreached || $expected == NoJourney ]]; then
             case "$name" in
+                staff-journey) echo "$name reached the staffing witness" ;;
                 agent-journey) echo "$name reached the failure witness" ;;
                 combined-journey|combined-recovery) echo "$name reached the combined witness" ;;
                 lineage-journey)    echo "$name reached the replacement witness" ;;
@@ -267,7 +268,7 @@ fi
 for name in "$@"; do
     case "$name" in
         roster-only)      lease_case "$name" failure Normal RosterAlone Normal ;;
-        agent|agent-*|graph|graph-*|journal|journal-*|concurrent|concurrent-*|pull|pull-*|roster|roster-*|\
+        staff|staff-*|agent|agent-*|graph|graph-*|journal|journal-*|concurrent|concurrent-*|pull|pull-*|roster|roster-*|\
         lineage|lineage-*|priority|priority-*|combined|combined-*|stalled|stalled-*) evolution_case "$name" ;;
         solo)        queue "$name" 1     1,2   2   Empty     Empty All        All         Fair ;;
         specialists) queue "$name" 1,2,3 1,2,3 ''  Empty     Empty All        Specialists Fair ;;

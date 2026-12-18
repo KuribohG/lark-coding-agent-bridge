@@ -21,15 +21,16 @@ LoseAgent(w) ==
 \* The durable event and loss of authority are one decision. Replaying a
 \* notification for the same incarnation adds no event. The job describes
 \* the slot at this decision, even if the worker already left the roster.
-AgentFailed(w) ==
+RecordFailure(w, cohort) ==
     /\ online /\ (w \in lost \/ (Defect = "Transient" /\ w \in missed))
     /\ (w \notin Failed \/ (Defect = "Duplicate" /\ Len(events) < WorkerCount))
     /\ (Defect # "Absent" \/ w \in present)
     /\ events' = Append(events, [agent |-> w,
           job |-> IF Defect = "WrongJob" THEN 0 ELSE q.running[w],
-          needsStaff |-> (Defect # "NoSignal" /\ Failed \cup {w} = Workers)])
+          needsStaff |-> (Defect # "NoSignal" /\ Failed \cup {w} = cohort)])
     /\ IF w \in present THEN Leave(w) ELSE UNCHANGED system
     /\ UNCHANGED <<lost, owed, high>>
+AgentFailed(w) == RecordFailure(w, Workers)
 
 \* Existing reports can win a race with detection. A failed owner's
 \* delayed success after revocation can confirm a stop but earns no credit.
@@ -47,14 +48,14 @@ FailureStep == Ordinary \/ \E w \in Workers : LoseAgent(w) \/ AgentFailed(w)
 FailureSpec == StartAgents /\ [][FailureStep]_failureState
 
 \* A temporary absence, timeout or failed attempt is insufficient evidence.
-Journal == [][events' # events =>
+ValidEntry(cohort) == events' # events =>
     /\ online /\ online' /\ Len(events') = Len(events) + 1
     /\ \A i \in DOMAIN events : events'[i] = events[i]
     /\ LET e == events'[Len(events')] IN
         /\ e.agent \in lost \ Failed /\ e.job = q.running[e.agent]
-        /\ e.needsStaff = (Len(events') = WorkerCount)
+        /\ e.needsStaff = (Len(events') = Cardinality(cohort))
     /\ UNCHANGED <<durable, reports, high, owed>>
-    ]_failureState
+Journal == [][ValidEntry(Workers)]_failureState
 Isolated ==
     /\ Failed \cap (present \cup awake) = {} /\ Failed \subseteq missed
     /\ \A w \in Failed : q.running[w] = 0 \/ w \in revoked
