@@ -59,12 +59,13 @@ Targets ==
       [] Fault = "SkipRetry" /\ Len(q.line) = 1 /\ Active(q) = {} /\ missed # Workers ->
              awake \cup (IdleWorkers \ missed)
       [] OTHER -> IdleWorkers
-Notify ==
-    /\ online /\ scan /\ Positions # {} /\ Targets \ awake # {}
-    /\ awake' = Targets /\ scan' = (Fault = "Spin")
+Signal(targets) ==
+    /\ online /\ scan /\ Positions # {} /\ targets \ awake # {}
+    /\ awake' = targets /\ scan' = (Fault = "Spin")
     /\ IF Fault = "Auto" THEN \E w \in IdleWorkers, j \in Choices : Reserve(w, j)
        ELSE UNCHANGED q
     /\ UNCHANGED <<ack, box, last, missed, online, reports, revoked>>
+Notify == Signal(Targets)
 
 \* Recompute the head in claim_work. A timeout before a call grants no
 \* authority. A live peer may retry if the preferred consumer went silent.

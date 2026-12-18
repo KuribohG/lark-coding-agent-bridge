@@ -369,6 +369,63 @@ bridge's handoff threshold, priority, budget, workspaces and late messages
 need separate checks against implementation traces. The lease, service and journal models cover some of these boundaries
 independently.
 
+## Three scheduling questions
+
+These experiments vary one boundary at a time. Each reuses an existing
+transition system and checks the additional policy separately.
+
+### What if workers keep leaving?
+
+[RosterPull.tla](RosterPull.tla) starts with two independent jobs. Any
+worker can leave or rejoin, even while an old attempt drains. Leaving
+revokes its claim and requests a scan. Rejoining cannot restore commit
+authority. Only an actual pull restores a returning worker's place in
+retry rotation. Counting it immediately lets a peer repeatedly rejoin
+just before a retry and leave before calling, blocking a steady worker.
+
+With eventual uptime, fair host cleanup, scans and resolution of outstanding
+wakes, `Contacted` checks repeated opportunities for resident idle workers.
+`Served` also needs the pool to escape the all-missed state infinitely often.
+A nonempty roster alone is insufficient. Two workers can alternate leaving
+after each wake so neither makes a call. `Rotates` checks each worker that
+eventually stays and responds, even if every attempt fails. `Completes`
+needs one such worker per job that eventually stops failing that job.
+The premises do not prescribe which job or worker gets a grant.
+
+### What survives repeated replacement?
+
+[LineageQueue.tla](LineageQueue.tla) starts with a chain or diamond.
+The request here explicitly retains the old job's prerequisites. Two fresh
+keys can replace the same unfinished role twice or two different roles.
+`Exact` reconstructs the expected edges from the original graph and the
+successor links. Checking only the redirection of dependents can miss the
+replacement losing its own prerequisites.
+
+`Finishable` lists each role's ancestors independently of the current edges.
+Once attempts succeed and dispatch and settlement are fair, every role whose
+latest ancestry stays free of cancellations must finish. A cancellation in
+one branch cannot excuse a stuck sibling. [LineageJourney.tla](LineageJourney.tla)
+witnesses cancellation of a running middle job, two replacements and a late
+success from the cancelled writer. That success only frees its slot. The
+last replacement finishes and unlocks the child.
+
+### Can urgent arrivals starve a job?
+
+[PriorityQueue.tla](PriorityQueue.tla) models two classes. Streams are
+urgent. With no outstanding bypass, the oldest urgent job that can start
+gets preference. `Preferred` checks this against the original queue.
+A blocked urgent job must not hide another runnable urgent job.
+
+If a grant skips the oldest ready job, one bit records that the scheduler
+owes the queue a turn in ordinary order. Until the oldest ready job gets
+a grant, protect its entire resource set. Disjoint grants can continue and
+must keep the bit set. Cancellations and newly satisfied dependencies can
+change which job is oldest. Strict priority and clearing the bit on a
+disjoint grant both admit starvation. `Picked` uses the usual weak fairness
+of grants and resolution, including when attempts fail forever. `Finished`
+checks both per-job completion after recovery and completion of the entire
+uncancelled batch under the capability assumptions of the fixed pool.
+
 ## Optimistic concurrency reference
 
 This alternative explores speculative grants, editor snapshots and conflicts.
@@ -423,7 +480,7 @@ It uses the unrestricted transitions to check that these races can occur togethe
 ## Checking the checks
 
 `./check.sh /path/to/results mutations` runs the healthy graph, journal,
-concurrent and pull cases, their witnesses and the fault matrix in
+concurrent, pull, roster, lineage and priority cases, their witnesses and the fault matrix in
 [mutations.sh](mutations.sh). Each mutant runs against its named guarantee
 in isolation. The runner requires a matching violation
 and trace, including a loop or stuttering step for a liveness counterexample.
@@ -434,7 +491,8 @@ When adding a guarantee to these models, declare it in the corresponding
 invariant or property list and add a fault that violates it. The runner checks
 coverage before launching the checker. The default suite includes these cases.
 [Queue model checks](../../../.github/workflows/queue-model.yml) runs the focused
-suite on GitHub when model files or that workflow change.
+suite on GitHub when model files or that workflow change. The model job has a
+20-minute timeout.
 
 ## Run the checks
 
@@ -455,6 +513,9 @@ export JAVA=/absolute/path/to/java
 ./check.sh /path/to/results pull-stream pull-repair pull-wait-peer pull-lost-wake pull-spin
 ./check.sh /path/to/results concurrent-wide concurrent-repair-wide concurrent-journey
 ./check.sh /path/to/results concurrent-cancel concurrent-obsolete concurrent-arrivals
+./check.sh /path/to/results roster roster-trio roster-eager
+./check.sh /path/to/results lineage lineage-diamond lineage-journey lineage-forget
+./check.sh /path/to/results priority priority-background priority-retry priority-chain
 ./check.sh /path/to/results graph-wide
 ./check.sh /path/to/results wide lease-parallel lease-shared
 ./check.sh /path/to/results lease-pipeline
@@ -522,6 +583,10 @@ the finite resource, eligibility and capability assignments.
 | pull-race | Two editors request the same replacement |
 | pull-shared | Two editors and a continuous stream sharing the parent's resource |
 | pull-stream, pull-repair | Two editors and an independent stream with alternative request orderings |
+| roster, roster-trio | Two or three workers leaving and rejoining during pulls, retries and recovery |
+| lineage, lineage-diamond | Two replacements in a chain or diamond, with cancellation and late reports |
+| priority, priority-background | Urgent streams competing for both resources, then one competing and one disjoint stream |
+| priority-retry, priority-chain | Two workers with specialist retries, then a dependency and resource conflicts |
 | wide | Three workers, two queues, two streams and a specialist per job, with arbitrary moves and restarts |
 
 The negative controls must produce the expected counterexample. The runner treats
@@ -631,6 +696,20 @@ parse failures, unrelated violations and unexpected successes as failures.
 | pull-front | Send failed work to the front | Returned |
 | pull-greedy | Always allow the same worker to retry | Specialist |
 | pull-lose-success | Requeue every successful ordinary job | Finished |
+| roster-eager | Restore retry preference on rejoin before a pull | Served |
+| roster-ghost | Let a departing worker keep its claim authority | MembershipOK |
+| roster-rejoin | Restore an old claim's authority on rejoin | Authority |
+| roster-no-scan | Omit the new scan on departure | Contacted |
+| roster-greedy | Allow a failing worker to monopolize retries | Rotates |
+| roster-lose-success | Return successful work to the queue | Completes |
+| lineage-forget | Drop the prerequisites of the replaced job | Exact |
+| lineage-stale | Stop dispatch because an obsolete version was cancelled | Finishable |
+| priority-strict | Always favor runnable urgent jobs | Picked |
+| priority-forget | Clear the protection bit after disjoint work | Picked |
+| priority-no-drain | Allow new conflicts while the oldest job waits | Picked |
+| priority-ignore | Use ordinary order even when preference is due | Preferred |
+| priority-first | Put blocked urgent jobs ahead of runnable urgent jobs | Preferred |
+| priority-greedy | Skip worker rotation on retry | Finished |
 
 ## Limits and later implementation work
 
@@ -642,9 +721,11 @@ four keys and one possible dependency edge. It assumes atomic worker commits and
 complete generation, and tracks one outstanding edit receipt. Arbitrary
 fragment order and historical retries are checked separately in the journal.
 The pull model varies the worker count and adds a second editor and a recurring
-stream. Arbitrary editor counts, unbounded edit programs, job priorities,
-real time, physical storage durability and external side effects remain outside
-these checks.
+stream. The focused extensions check roster changes without graph edits,
+two successive replacements with one slot, and two priority classes with a
+fixed pool. Their interaction remains unchecked. Arbitrary editor counts,
+unbounded edit programs, general priority changes, real time, physical
+storage durability and external side effects remain outside these checks.
 
 The lease model tracks a checkpoint milestone and one arbitrarily retained grant for job 1.
 Other jobs participate in dispatch, execution and resource contention. Key values

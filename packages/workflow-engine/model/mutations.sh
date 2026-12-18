@@ -11,6 +11,14 @@ concurrent_properties="Retained Rewired EditIsolation Durable ReceiptStable Slot
 pull_invariants=$concurrent_invariants
 pull_properties="$concurrent_properties Answered Replenished Returned Specialist ClaimOnly Quiet Renotify Rotation"
 
+# The focused models also run their parents' safety checks. Only new
+# obligations need their own negative control in the matrix below.
+roster_invariants="MembershipOK"
+roster_properties="Authority Served Rotates Completes Contacted"
+lineage_invariants="Exact"
+lineage_properties="Finishable"
+priority_properties="Preferred Picked Finished"
+
 # Case, model fault, expected target.
 mutants=(
     "graph-drop          Drop          Accounted"
@@ -59,6 +67,20 @@ mutants=(
     "pull-partial         Partial       Renotify"
     "pull-prepend         Prepend       EditIsolation"
     "pull-instant         Instant       SlotSafety"
+    "roster-eager         Eager         Served"
+    "roster-ghost         Ghost         MembershipOK"
+    "roster-rejoin        Rejoin        Authority"
+    "roster-no-scan       NoScan        Contacted"
+    "roster-greedy        Greedy        Rotates"
+    "roster-lose-success  LoseSuccess   Completes"
+    "lineage-forget       ForgetNeeds   Exact"
+    "lineage-stale        OldCancel     Finishable"
+    "priority-strict      Strict        Picked"
+    "priority-forget      Forget        Picked"
+    "priority-no-drain    NoDrain       Picked"
+    "priority-ignore      NoPriority    Preferred"
+    "priority-first       FirstOnly     Preferred"
+    "priority-greedy      Greedy        Finished"
     "pull-auto            Auto          ClaimOnly"
     "pull-wait-peer       WaitPeer      Picked"
     "pull-lost-wake       NoRetry       Renotify"
@@ -90,6 +112,9 @@ mutation_profile() {
         journal)    module=GraphJournal; invariants=$journal_invariants; properties=$journal_properties ;;
         concurrent) module=ConcurrentQueue; invariants=$concurrent_invariants; properties=$concurrent_properties ;;
         pull)     module=PullQueue; invariants=$pull_invariants; properties=$pull_properties ;;
+        roster)   module=RosterPull; invariants=$roster_invariants; properties=$roster_properties ;;
+        lineage)  module=LineageQueue; invariants=$lineage_invariants; properties=$lineage_properties ;;
+        priority) module=PriorityQueue; invariants=""; properties=$priority_properties ;;
         *) echo "Unknown model family: $1" >&2; exit 2 ;;
     esac
 }
@@ -101,7 +126,9 @@ mutation_plan() {
            concurrent-wide concurrent-repair-wide concurrent-journey
            concurrent-cancel concurrent-obsolete concurrent-arrivals
            concurrent-cancel-first concurrent-empty
-           pull pull-race pull-shared pull-one pull-trio pull-journey)
+           pull pull-race pull-shared pull-one pull-trio pull-journey
+           roster roster-trio lineage lineage-diamond lineage-journey
+           priority priority-background priority-retry priority-chain)
     for row in "${mutants[@]}"; do
         read -r name fault target <<< "$row"
         family=${name%%-*}
@@ -118,7 +145,7 @@ mutation_plan() {
         seen+="$family/$fault "
         covered+="$family/$target "
     done
-    for family in graph journal concurrent pull; do
+    for family in graph journal concurrent pull roster lineage priority; do
         mutation_profile "$family"
         for target in $invariants $properties; do
             if [[ $covered != *" $family/$target "* ]]; then
@@ -131,10 +158,15 @@ mutation_plan() {
 
 evolution_case() {
     local name=$1 size=3 commands=Forward fault=Normal spec=Spec target= row key module invariants properties
-    local programs=Solo refill=FALSE workers=2
-    mutation_profile "${name%%-*}"
+    local programs=Solo refill=FALSE workers=2 family=${1%%-*}
+    local membership=Fair mode=Normal policy=Fair preference=Fair
+    local uses=BothSides requires=Empty pool=1,2,3 jobs=1,2,3 streams=2,3
+    mutation_profile "$family"
     case "$name" in
-        graph|journal|concurrent|pull) ;;
+        graph|journal|concurrent|pull|roster|lineage|priority|priority-background|priority-retry|priority-chain) ;;
+        roster-trio) workers=3 ;;
+        lineage-diamond) size=6 ;;
+        lineage-journey) module=LineageJourney; spec=Journey; target=Unreached; invariants=Unreached ;;
         pull-race) programs=Race ;;
         pull-one) workers=1 ;;
         pull-trio) workers=3 ;;
@@ -168,16 +200,64 @@ evolution_case() {
             if [[ $key != "$name" ]]; then echo "Unknown case: $name" >&2; exit 2; fi
             ;;
     esac
+    case "$family" in
+        roster)
+            spec=Live
+            case "$fault" in
+                Greedy|LoseSuccess) mode=$fault ;;
+                Normal) ;;
+                *) membership=$fault ;;
+            esac
+            invariants="$invariants $concurrent_invariants"
+            properties="$properties ClaimOnly Authorized Returned SlotSafety Drained"
+            ;;
+        lineage)
+            [[ $size == 6 ]] || size=5
+            if [[ $spec != Journey ]]; then
+                spec=Run
+                invariants="$invariants $graph_invariants"
+                properties="$properties $graph_properties"
+            fi
+            ;;
+        priority)
+            spec=Run
+            case "$fault" in
+                Greedy|NoDrain) policy=$fault ;;
+                Normal) ;;
+                *) preference=$fault ;;
+            esac
+            case "$name" in
+                priority-background|priority-forget) uses=Background ;;
+                priority-chain|priority-retry|priority-first)
+                    pool=1,2; jobs=1,2,3,4; streams=3,4; uses=Empty
+                    if [[ $name == priority-chain ]]; then uses=Shared; requires=Chain; fi ;;
+            esac
+            invariants="Representation Conservation Exclusion"
+            properties="$properties LegalHistory Drain"
+            ;;
+    esac
     mkdir "$out/$name"
     {
         echo "SPECIFICATION $spec"
-        echo "CONSTANTS Size = $size Fault = \"$fault\""
-        if [[ $name == concurrent* || $name == pull* ]]; then echo "          WorkerCount = $workers"; fi
-        if [[ $name == concurrent* ]]; then echo "          Commands <- $commands"; fi
-        if [[ $name == pull* ]]; then
-            echo "          Programs <- $programs Refill = $refill"
-            if [[ $name == pull-shared || $name == pull-trio-shared ]]; then echo "          Resource <- SharedResource"; fi
-        fi
+        case "$family" in
+            roster)
+                echo "CONSTANTS Size = 3 WorkerCount = $workers Programs <- NoChanges Refill = FALSE"
+                echo "          Fault = \"$mode\" Membership = \"$membership\"" ;;
+            lineage)
+                echo "CONSTANTS Size = $size Fault = \"Normal\" Damage = \"$fault\"" ;;
+            priority)
+                echo "CONSTANTS Jobs = {$jobs} Streams = {$streams} Workers = {$pool}"
+                echo "          Uses <- $uses Requires <- $requires Eligible <- All CanFinish <- Specialists"
+                echo "          Policy = \"$policy\" Preference = \"$preference\"" ;;
+            *)
+                echo "CONSTANTS Size = $size Fault = \"$fault\""
+                if [[ $family == concurrent || $family == pull ]]; then echo "          WorkerCount = $workers"; fi
+                if [[ $family == concurrent ]]; then echo "          Commands <- $commands"; fi
+                if [[ $family == pull ]]; then
+                    echo "          Programs <- $programs Refill = $refill"
+                    if [[ $name == pull-shared || $name == pull-trio-shared ]]; then echo "          Resource <- SharedResource"; fi
+                fi ;;
+        esac
         if [[ -z $target ]]; then
             echo "INVARIANTS $invariants"
             echo "PROPERTIES $properties"

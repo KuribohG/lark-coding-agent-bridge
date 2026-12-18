@@ -222,6 +222,7 @@ check() (
     elif [[ $rc == 12 ]] && grep -qF "Error: Invariant $expected is violated." tlc.log; then
         if [[ $expected == Unreached ]]; then
             case "$name" in
+                lineage-journey)    echo "$name reached the replacement witness" ;;
                 pull-journey)       echo "$name reached the wake and claim witness" ;;
                 concurrent-journey) echo "$name reached the concurrency witness" ;;
                 journal-journey)    echo "$name reached the recovery witness" ;;
@@ -260,7 +261,8 @@ elif [[ $# == 0 ]]; then
 fi
 for name in "$@"; do
     case "$name" in
-        graph|graph-*|journal|journal-*|concurrent|concurrent-*|pull|pull-*) evolution_case "$name" ;;
+        roster-only)      lease_case "$name" failure Normal RosterAlone Normal ;;
+        graph|graph-*|journal|journal-*|concurrent|concurrent-*|pull|pull-*|roster|roster-*|lineage|lineage-*|priority|priority-*) evolution_case "$name" ;;
         solo)        queue "$name" 1     1,2   2   Empty     Empty All        All         Fair ;;
         specialists) queue "$name" 1,2,3 1,2,3 ''  Empty     Empty All        Specialists Fair ;;
         contention)  queue "$name" 1,2,3 1,2,3 2,3 BothSides Empty All        Specialists Fair ;;
@@ -307,7 +309,6 @@ for name in "$@"; do
         no-start-timer)   lease_case "$name" failure Normal Reclaimed NoStartTimer ;;
         no-run-timer)     lease_case "$name" failure Normal Reclaimed NoRunTimer ;;
         no-stop)          lease_case "$name" failure Normal Reclaimed NoStop ;;
-        roster-only)      lease_case "$name" failure Normal RosterAlone Normal ;;
         silent-retry)     lease_case "$name" greedy  Normal FailoverDone Normal ;;
         expired-stream)   lease_case "$name" stream  AcceptStream RetryHistory ;;
         lease-failure)    lease_case "$name" failure ;;
