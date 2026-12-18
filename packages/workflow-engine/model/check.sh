@@ -17,6 +17,8 @@ mkdir -p "$1"
 out=$(mktemp -d "$(cd "$1" && pwd)/queue-tlc-XXXXXX")
 shift
 echo "Model checker logs and counterexamples in $out"
+source "$here/mutations.sh"
+mutation_plan
 
 # Fields are worker IDs, job IDs, streams, resources, dependencies,
 # eligibility, capability, policy and the expected property violation (if any).
@@ -192,6 +194,7 @@ check() (
         lease-parallel|monitor-parallel) heap=16g ;;
         lease-pipeline|monitor-pipeline) heap=24g ;;
         lease-trio) heap=48g ;;
+        graph-wide) heap=8g ;;
     esac
     cd "$out/$name"
     cp "$here"/*.tla .
@@ -205,14 +208,22 @@ check() (
         -config case.cfg "$module" > tlc.log 2>&1 || rc=$?
     echo "$rc" > exit-code
     if [[ -z "$expected" ]]; then
-        if [[ $rc == 0 ]] && grep -qF 'Model checking completed. No error has been found.' tlc.log; then
+        if [[ $rc == 0 ]] && grep -qF 'Model checking completed. No error has been found.' tlc.log \
+            && grep -Eq '^[0-9]+ states generated, [0-9]+ distinct states found, 0 states left on queue\.' tlc.log; then
             printf '%-18s PASS  ' "$name"
             grep -E '^[0-9]+ states generated,' tlc.log
             exit 0
         fi
+    elif ! grep -q '^State 1: ' tlc.log; then
+        echo "$name missing counterexample. See $PWD/tlc.log" >&2
+        exit 1
     elif [[ $rc == 12 ]] && grep -qF "Error: Invariant $expected is violated." tlc.log; then
         if [[ $expected == Unreached ]]; then
-            echo "$name reached the handoff witness"
+            if [[ $name == journal-journey ]]; then
+                echo "$name reached the recovery witness"
+            else
+                echo "$name reached the handoff witness"
+            fi
         else
             echo "$name reproduced $expected"
         fi
@@ -230,7 +241,9 @@ check() (
     exit 1
 )
 
-if [[ $# == 0 ]]; then
+if [[ $# == 1 && $1 == mutations ]]; then
+    set -- "${suite[@]}"
+elif [[ $# == 0 ]]; then
     set -- solo specialists contention dependency mixed failures unstaffed fence \
         rotation pressure transfers flapping replenish unavailable release exhausted commit \
         drop greedy bypass recycle early queue-bias premature keep-rank rejoin mint coverage \
@@ -239,10 +252,11 @@ if [[ $# == 0 ]]; then
         expire-offer skip-busy charge-retry debit-again release-early skip-fence \
         old-stop trust-receipt forget-save rewind forget-receipt reply-latest accept-expired rejudge cancelled-parent \
         monitor-silent monitor-survivor monitor-chain monitor-island monitor-failover \
-        no-start-timer no-run-timer no-stop roster-only silent-retry expired-stream
+        no-start-timer no-run-timer no-stop roster-only silent-retry expired-stream "${suite[@]}"
 fi
 for name in "$@"; do
     case "$name" in
+        graph|graph-*|journal|journal-*) evolution_case "$name" ;;
         solo)        queue "$name" 1     1,2   2   Empty     Empty All        All         Fair ;;
         specialists) queue "$name" 1,2,3 1,2,3 ''  Empty     Empty All        Specialists Fair ;;
         contention)  queue "$name" 1,2,3 1,2,3 2,3 BothSides Empty All        Specialists Fair ;;

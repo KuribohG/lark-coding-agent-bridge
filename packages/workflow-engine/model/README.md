@@ -217,6 +217,73 @@ the second worker to arrive can report a result. Under weak fairness of the whol
 scenario step, every execution must reach success. Allowing the same silent worker
 to win every retry produces an infinite counterexample.
 
+## Changing the task graph
+
+[DynamicQueue.tla](DynamicQueue.tla) checks all interleavings of additions,
+dependency edits, explicit cancellations, replacements, grants and outcomes in
+a bounded key space. It starts empty. Each key can be admitted once. One execution
+slot isolates the ordering of graph changes and the old writer's final result.
+[QueueGraph.tla](QueueGraph.tla) defines the transformations shared with the
+storage model below.
+
+* New dependencies must name current keys. An edit can change a waiting job's
+  prerequisites without moving its queue position. A new prerequisite cannot
+  depend on the edited key, even indirectly. A separate invariant checks that
+  every nonempty subgraph has a source.
+* Cancelling a parent leaves its children waiting. An explicit edit can remove
+  the dependency. A replacement can also repair a cancelled parent. It introduces
+  a fresh key with its own prerequisites and redirects every incoming edge in one
+  step. It inherits a pending parent's place or joins the tail otherwise.
+  References to retired keys are rejected. Completed jobs are immutable.
+* Cancelling or replacing a running job fences its result immediately. Its old
+  writer still occupies the slot until settlement. A late success can clear that
+  slot but cannot finish the replacement, requeue the old key or alter dependencies.
+
+Weak fairness applies to dispatch as a whole and to settling the current slot.
+A continuously ready waiter must be picked up unless explicitly cancelled or
+replaced. Adding an unmet dependency interrupts readiness. Unrelated edits cannot
+restart the wait. After transient execution failures end, each admitted key must
+eventually succeed, be cancelled or replaced, or be waiting on a dependency path
+to an explicit cancellation. This last property is checked again after every
+change. It assumes no global freeze on edits. A child whose cancelled ancestor is
+never repaired can stay queued indefinitely.
+
+## Partial writes and unknown commit outcomes
+
+[GraphJournal.tla](GraphJournal.tla) drives ten ordered operations through a
+crashable store. The client may repeat its current request or any acknowledged
+request. Queue data, dependency edges and the original receipt can reach staging
+in any order. A crash can leave any subset of written parts intact. Publication
+requires all three parts and one atomic durable switch of the generation marker.
+Recovery discards unmarked staging. The previous committed generation must survive
+until the switch. This is an assumption about the storage primitive.
+
+An independent table lists the complete graph expected after each commit. A
+duplicate must return its original receipt without rewriting the graph. Safety
+checks allow repeated crashes and lost replies. Eventual acknowledgement requires
+eventual uptime, weak fairness of processing, and strong fairness of issuing the
+next request and delivering each repeatedly offered response.
+
+[JournalJourney.tla](JournalJourney.tla) checks reachability through a partial
+replacement write, restart, publication, a second crash before acknowledgement,
+retry and a historical duplicate after the child completes. It uses the same
+transitions as the unrestricted storage checks.
+
+## Checking the checks
+
+`./check.sh /path/to/results mutations` runs both healthy baselines, the recovery
+witness and the fault matrix in [mutations.sh](mutations.sh). Each mutant runs
+against its named guarantee in isolation. The runner requires a matching violation
+and trace, including a loop or stuttering step for a liveness counterexample.
+A surviving mutant, missing target, duplicate fault, unrelated error or missing
+trace fails the run. Successful detections are recorded in `detected.tsv`.
+
+When adding a graph or journal guarantee, declare it in the corresponding
+invariant or property list and add a fault that violates it. The runner checks
+coverage before launching the checker. The default suite includes these cases.
+[Queue model checks](../../../.github/workflows/queue-model.yml) runs the focused
+suite on GitHub when model files or that workflow change.
+
 ## Run the checks
 
 Use Java 17 and the TLA+ tools jar (tested with TLC from tla2tools 1.8.0).
@@ -229,6 +296,8 @@ export JAVA=/absolute/path/to/java
 ./check.sh /path/to/results flapping keep-rank commit zero-retry
 ./check.sh /path/to/results lease-journey lease-turnover skip-busy
 ./check.sh /path/to/results monitor-failover silent-retry expired-stream
+./check.sh /path/to/results mutations
+./check.sh /path/to/results graph-wide
 ./check.sh /path/to/results wide lease-parallel lease-shared
 ./check.sh /path/to/results lease-pipeline
 TLAV=/absolute/path/to/tlav ./check.sh /path/to/results lease-pipeline
@@ -243,7 +312,7 @@ directory. For comparisons use identical copies of the model and configuration,
 check the final state counts and temporal checks, and measure elapsed time and peak
 resident memory separately.
 
-Eight larger cases are opt-in. TLC heap limits are 8 GiB for `lease-shared`, 12 GiB for
+Nine larger cases are opt-in. TLC heap limits are 8 GiB for `graph-wide` and `lease-shared`, 12 GiB for
 `wide`, 16 GiB for `lease-parallel`, 24 GiB for `lease-pipeline` and 48 GiB for
 `lease-trio`. The three corresponding `monitor-` cases use the same limits as their
 `lease-` counterparts. Default cases use a 2 GiB heap. These limits apply only to the Java
@@ -276,6 +345,8 @@ the finite resource, eligibility and capability assignments.
 | monitor-chain, monitor-island | A dependency chain alone and alongside an unrelated job nobody can finish |
 | monitor-failover | A silent first owner, independent fencing and handoff to a capable late arrival |
 | monitor-shared, monitor-parallel, monitor-pipeline | Repeat the corresponding lease cases with independent supervision and arbitrary agent silence |
+| graph, graph-wide | Live edits, replacement and cancellation with three or four distinct keys |
+| journal | Partial graph commits, replay across generations and eventual acknowledgement |
 | wide | Three workers, two queues, two streams and a specialist per job, with arbitrary moves and restarts |
 
 The negative controls must produce the expected counterexample. The runner treats
@@ -319,13 +390,34 @@ parse failures, unrelated violations and unexpected successes as failures.
 | no-stop | Remove the supervisor's ability to confirm a stop independently | Reclaimed |
 | roster-only | Expect actual launch solely from continuous assignment despite unlimited pre-launch timeouts | RosterAlone |
 | silent-retry | Allow the silent worker to take every retry after the capable worker joins | FailoverDone |
+| graph-drop | Release a failed attempt without putting the job back | Accounted |
+| graph-cycle | Accept a transitive cycle through an edit or replacement | Acyclic |
+| graph-not-ready | Start a child before its prerequisites have succeeded | InOrder |
+| graph-live-edit | Edit a running job's dependencies | Frozen |
+| graph-reuse | Free the old execution slot as part of replacement | SlotHeld |
+| graph-forget | Erase the admitted keys and their history | Identity |
+| graph-missing-edge | Drop an incoming edge when redirecting a child | Replacement |
+| graph-cascade | Implicitly cancel the children of a cancelled parent | ExplicitCancel |
+| graph-late | Accept the old writer's success after replacement | NoLateResult |
+| graph-no-drain | Leave a fenced writer in the slot forever | Drain |
+| graph-bypass | Repeatedly grant a younger ready job | Pickup |
+| graph-forever | Keep failing attempts even after execution recovers | Progress |
+| journal-marker | Publish before the dependency edges are durable | WholeImage |
+| journal-ticket | Commit without the original receipt | Receipted |
+| journal-promote, journal-rollback | Expose staging or roll back the committed generation on restart | Durable |
+| journal-reapply | Restore an earlier graph when receiving an old request | ReadOnlyRetry |
+| journal-early | Send a response before publication | NoEarlyAck |
+| journal-latest | Return the newest graph to a historical request | OriginalReply |
+| journal-wait | Require prior acknowledgement before re-reading a lost receipt | Acknowledged |
 
 ## Limits and later implementation work
 
-TLC exhausts finite instances. Worker identities, permission sets, dependencies,
-routing and resources are fixed within an instance. Membership and service availability
-can change indefinitely. Priority, real time, multi-client commit ordering, physical
-storage durability and external side effects remain outside the model. The combined
+The checkers explore finite instances. Worker identities, permission sets, routing
+and resources are fixed. The lease models vary membership and service availability
+with fixed dependencies. The dynamic graph uses one execution slot. The journal
+follows a single client and a fixed command sequence. Combining all of these
+dimensions, priority, real time, multi-client commit ordering, physical storage
+durability and external side effects remain outside these checks. The combined
 model tracks a checkpoint milestone and one arbitrarily retained grant for job 1.
 Other jobs participate in dispatch, execution and resource contention. Key values
 encode equality with the retained key. Real identities must stay unique while
