@@ -220,7 +220,7 @@ check() (
     elif [[ $rc == 12 ]] && grep -qF "Error: Invariant $expected is violated." tlc.log; then
         if [[ $expected == Unreached ]]; then
             case "$name" in
-                writer-journey)     echo "$name reached the competing editors witness" ;;
+                pull-journey)       echo "$name reached the wake and claim witness" ;;
                 concurrent-journey) echo "$name reached the concurrency witness" ;;
                 journal-journey)    echo "$name reached the recovery witness" ;;
                 lease-journey)      echo "$name reached the handoff witness" ;;
@@ -258,7 +258,7 @@ elif [[ $# == 0 ]]; then
 fi
 for name in "$@"; do
     case "$name" in
-        graph|graph-*|journal|journal-*|concurrent|concurrent-*|writer|writer-*) evolution_case "$name" ;;
+        graph|graph-*|journal|journal-*|concurrent|concurrent-*|pull|pull-*) evolution_case "$name" ;;
         solo)        queue "$name" 1     1,2   2   Empty     Empty All        All         Fair ;;
         specialists) queue "$name" 1,2,3 1,2,3 ''  Empty     Empty All        Specialists Fair ;;
         contention)  queue "$name" 1,2,3 1,2,3 2,3 BothSides Empty All        Specialists Fair ;;

@@ -2,8 +2,8 @@
 
 This is a proposed contract for a scheduler. The models run independently of the bridge.
 Changing a scheduling policy should require a new check against the same contract.
-The proposed implementation has [one queue writer per workflow](#one-queue-writer-per-workflow)
-and concurrent workers. The other models isolate obligations at its boundaries.
+Start with [waking workers and claiming work](#waking-workers-and-claiming-work)
+for the pull protocol. The other models isolate obligations at its boundaries.
 
 ## Guarantees
 
@@ -274,79 +274,85 @@ replacement write, restart, publication, a second crash before acknowledgement,
 retry and a historical duplicate after the child completes. It uses the same
 transitions as the unrestricted storage checks.
 
-## One queue writer per workflow
+## Waking workers and claiming work
 
-[WriterQueue.tla](WriterQueue.tla) serializes only durable decisions within one
-workflow. Agents, supervisors, and other workflows run independently. The queue
-writer takes **one** ready input, validates it against the current state, commits
-the change and its reply together, then moves to the next source. It never waits
-for an agent, a reader or a host stop inside that decision.
+[PullQueue.tla](PullQueue.tla) models the existing separation between waking a
+worker and granting a claim. In the bridge,
+[`planTurns`](../src/engine/swarm-schedule.ts) estimates demand.
+[`claim_work`](../src/engine/tools/work-queue.ts) calls
+[`mutateWork`](../src/engine/work-queue.ts) inside a
+[store transaction](../src/engine/kernel-store.ts). That transaction selects
+work against the current queue and records the claim. Workers execute in
+parallel. The model needs no separate writer process or durable dispatch queue.
 
-| Input | One commit | Work outside the commit |
-| --- | --- | --- |
-| Editor request | Apply or reject the edit and record the decision by producer and sequence number | Deliver the same reply on retry |
-| Free slot and eligible work | Claim the oldest eligible job whose resource is free, reserving its slot and resource together | Launch only against the current reservation |
-| Confirmed stop | Release the slot, then record an authorized success or append a retry in the same transaction. A fenced key only releases its slot. | Confirm quiescence for the attempt even when the agent never replies |
+| Step | Effect |
+| --- | --- |
+| Notify | Signal idle consumers when eligible work has a free resource. A hint carries no key and confers no ownership. Duplicate hints coalesce. |
+| Pull | Recheck the current queue at the call. Atomically claim one item and its resource, or return empty. Another consumer or a graph edit may have won the race. |
+| Timeout before a pull | Record a missed response and request another scan. A peer can now retry work previously returned by that peer. No claim needs releasing. |
+| Stop after a claim | Keep the resource until the host confirms the attempt has stopped. Collect an authorized success or return unfinished work to the tail. A cancelled or replaced attempt only releases its slot. |
 
-A crash preserves the queue, reservations, retry positions, pending requests and
-unread decisions. The new writer first revokes outstanding attempts. Their resources
-remain busy until the host confirms termination. In an implementation, fence the old
-writer at the store, identify every attempt uniquely and reconstruct pending work
-from committed records on restart. Wakeups can then be hints. A process-local lock
-alone cannot protect against an old controller resuming after failover.
+A retry normally goes to the other worker. Strict alternation can strand a
+ready job if the preferred worker never calls. The timeout makes this preference
+yield until that worker polls again. Always allowing the previous worker to take
+the job can starve a capable peer. `pull-wait-peer` and `pull-greedy` exercise
+these two failures.
 
-**Two independent rotations matter.** The writer scans from its cursor, skips
-empty sources and advances after one decision. With two slots, one grant source
-and two editors, a continuously pending edit gets an answer within five writer
-decisions during uninterrupted service. Fixed priority can starve an editor
-while workers fail and return jobs. An unread answer occupies only that editor's
-mailbox. The writer cursor can reset on restart because progress assumes eventual
-uptime.
+One volatile bit requests a scan at startup, after recovery, after a queue
+change or after a missed response. An ordinary empty pull consumes its hint
+without requesting another scan. Otherwise, while a preferred worker is busy,
+the other worker can wake and poll forever on an unchanged queue. A crash
+clears hints and timeout observations. Pending edits, unread decisions,
+ownership and retry positions survive. Old attempts lose commit authority
+and must drain before their resources can be reused.
 
-A failed job returns at the tail and remembers its last worker across restarts.
-The next try uses the other worker, even if it must wait. This can leave a slot
-idle. Without rotation a job can be claimed infinitely often by the only worker
-that always fails. Success in a stream resets the cursor for its next job.
-The [pool model](FairQueue.tla) generalizes rotation to more workers and protects
-multi-resource jobs.
+**Progress assumptions.** Each edit, pull or collection is a separate atomic
+operation. The model allows arbitrary interleavings. It assumes no fixed
+service order or bound on how many operations precede an edit.
 
-**What is checked.** No fairness assumption names a job, an editor decision or
-a particular outcome. Eventual uptime and weak fairness of the whole writer
-suffice for `Answered`. Only `Edited` needs clients to keep sending and reading.
-Add stop confirmation per occupied slot for `Drained` and `Picked`, even under
-permanent execution failure. Global progress on stops is insufficient. One
-worker can keep completing a stream while another worker holds a revoked slot
-forever, blocking a replacement and its child. A new unmet dependency
-interrupts readiness.
-`Specialist` checks a stronger condition per ordinary job. If just one worker
-eventually stops failing that job whenever assigned, continuous readiness leads
-to success or explicit cancellation or replacement. That worker is never assumed
-to get a turn. The scheduler has to make that happen.
+* Safety, including `ClaimOnly`, needs no fairness. `Drained` requires eventual
+  uptime and fair stop confirmation and collection per slot. Agent silence can
+  end in a host-confirmed failure.
+* With fair rescanning and resolution of each outstanding hint by a call or
+  timeout, `Renotify` excludes permanent loss of contact while work and capacity
+  remain available. Even both workers timing out forever cannot erase work.
+  `Quiet` checks that empty calls settle when the queue stops changing and
+  timeout marks eventually stay clear, even with a stuck owner.
+* `Picked` additionally requires that the two consumers do not both remain
+  marked unresponsive forever. They may alternate availability and every
+  attempt may fail. Each continuously ready wait ends in a claim, cancellation
+  or replacement. Adding an unmet dependency interrupts readiness.
+* `Specialist` requires just one worker per ordinary job that eventually
+  stops timing out before a pull and stops failing that job when assigned.
+  It does not assume that worker is selected. `Finished` checks settlement
+  under that condition for all ordinary jobs. A cancelled ancestor may keep
+  its children queued until repair. `Replenished` checks recurring stream
+  claims and, given a reliable worker, recurring successful reports.
+* `Answered` requires fair processing of edits as a class. The two editors
+  have finite request lists. Only `Edited` also needs them to keep issuing
+  requests and reading replies. Neither pickup nor completion needs readers.
 
-`Finished` checks eventual settlement with that condition for every ordinary
-job, even if a client disappears. Only descendants blocked by a cancellation
-may stay queued. `Replenished` requires recurring stream grants and, under the
-same per-job condition, recurring successful reports. `Returned` checks each
-outcome and retry position independently of the update code.
-[WriterJourney.tla](WriterJourney.tla) witnesses two simultaneous replacements
-of a running parent, a crash before the winner reads the reply, rejection of
-the loser, and completion of the replacement and child.
+[PullJourney.tla](PullJourney.tla) witnesses two workers waking together, an
+intervening dependency edit and an empty pull. Two editors then compete to
+replace the running parent. A crash preserves the winning decision, the
+other request is rejected, and both the replacement and its child finish.
 
-**Scope.** The writer checks two fixed workers, up to two editors with one
-outstanding request each, three or four keys, one possible dependency edge
-and one resource per job. A stream can keep replenishing forever. Submitting
-and acknowledging a mailbox entry are atomic bookkeeping steps. They cannot
-change the graph. The graph and slot decisions use [QueueCore.tla](QueueCore.tla),
-shared with the optimistic reference below. There are no speculative offers,
-snapshot invalidations or exclusive retries in the writer.
+**Scope.** This model uses two workers, up to two editors, three or four
+keys, one possible dependency edge and one resource per job. A wake abstracts
+a chance to pull, including the next call within a running turn. Signalling
+both idle workers explores contention and makes no requirement to launch
+both. A timeout represents a supervised opportunity that ended without a
+call. Timing, the actual bridge's handoff threshold, priority, budget,
+workspaces and late messages need separate checks against implementation
+traces. The lease, service and journal models cover some of these boundaries
+independently.
 
-For implementation, map request deduplication and atomic storage to the journal
-checks, attempt identity, credits and deadlines to the lease checks, and
-membership and multi-resource protection to the service checks. These models
-check those obligations separately. Their conjunction still needs a refinement
-argument for the implementation.
+## Optimistic concurrency reference
 
-## Concurrent edits, workers and recovery
+This alternative explores speculative grants, editor snapshots and conflicts.
+Those mechanisms are specific to this model. The bridge already serializes
+queue mutations in its store. Both policies share graph decisions and public
+safety checks in [QueueCore.tla](QueueCore.tla).
 
 [ConcurrentQueue.tla](ConcurrentQueue.tla) puts two workers and one editor on
 the same durable queue. Each case supplies a finite sequence of requests via
@@ -395,7 +401,7 @@ It uses the unrestricted transitions to check that these races can occur togethe
 ## Checking the checks
 
 `./check.sh /path/to/results mutations` runs the healthy graph, journal,
-concurrent and writer cases, their witnesses and the fault matrix in
+concurrent and pull cases, their witnesses and the fault matrix in
 [mutations.sh](mutations.sh). Each mutant runs against its named guarantee
 in isolation. The runner requires a matching violation
 and trace, including a loop or stuttering step for a liveness counterexample.
@@ -421,8 +427,8 @@ export JAVA=/absolute/path/to/java
 ./check.sh /path/to/results lease-journey lease-turnover skip-busy
 ./check.sh /path/to/results monitor-failover silent-retry expired-stream
 ./check.sh /path/to/results mutations
-./check.sh /path/to/results writer writer-race writer-shared writer-journey
-./check.sh /path/to/results writer-stream writer-repair writer-greedy writer-bias
+./check.sh /path/to/results pull pull-race pull-shared pull-journey
+./check.sh /path/to/results pull-stream pull-repair pull-wait-peer pull-lost-wake pull-spin
 ./check.sh /path/to/results concurrent-wide concurrent-repair-wide concurrent-journey
 ./check.sh /path/to/results concurrent-cancel concurrent-obsolete concurrent-arrivals
 ./check.sh /path/to/results graph-wide
@@ -440,7 +446,7 @@ directory. For comparisons use identical copies of the model and configuration,
 check the final state counts and temporal checks, and measure elapsed time and peak
 resident memory separately.
 
-Eleven larger cases are opt-in, including `writer-stream` and `writer-repair`.
+Eleven larger cases are opt-in, including `pull-stream` and `pull-repair`.
 TLC heap limits are 8 GiB for `graph-wide` and `lease-shared`, 12 GiB for
 `wide`, 16 GiB for `lease-parallel`, 24 GiB for `lease-pipeline` and 48 GiB for
 `lease-trio`. The three corresponding `monitor-` cases use the same limits as their
@@ -483,10 +489,10 @@ the finite resource, eligibility and capability assignments.
 | concurrent-obsolete | Try linking, cancelling and replacing an already retired parent |
 | concurrent-arrivals | Request a link before admission, repeat admission, then link and replace |
 | concurrent-cancel-first | Repeat cancellation, then link to the cancelled parent and repair it |
-| writer | Single writer with one editor, two workers and crash recovery |
-| writer-race | Two editors request the same replacement |
-| writer-shared | Two editors and a continuous stream sharing the parent's resource |
-| writer-stream, writer-repair | Two editors and an independent stream with alternative request orderings |
+| pull | Two consumers, one editor, timeouts before a claim and recovery after a claim |
+| pull-race | Two editors request the same replacement |
+| pull-shared | Two editors and a continuous stream sharing the parent's resource |
+| pull-stream, pull-repair | Two editors and an independent stream with alternative request orderings |
 | wide | Three workers, two queues, two streams and a specialist per job, with arbitrary moves and restarts |
 
 The negative controls must produce the expected counterexample. The runner treats
@@ -568,25 +574,29 @@ parse failures, unrelated violations and unexpected successes as failures.
 | concurrent-strand | Never collect a revoked worker | Drained |
 | concurrent-bypass | Repeatedly choose a younger job over a ready head | Picked |
 | concurrent-fail | Permit execution failures after recovery | Finished |
-| writer-double | Grant the same job to both workers | Unique |
-| writer-overlap | Ignore a busy resource | Exclusion |
-| writer-torn | Replace a key without publishing the redirected edges | Coherent |
-| writer-discard | Drop a failed job from both history and the queue | Retained |
-| writer-edge | Delete a dependency on replacement | Rewired |
-| writer-cross-reply | Answer every pending editor using one decision | EditIsolation |
-| writer-forget | Reopen a committed decision after restart | Durable |
-| writer-bad-ack | Forget a reply without advancing the sequence | ReceiptStable |
-| writer-amnesia | Forget revoked slots on restart | SlotSafety |
-| writer-cut | Grant a younger free job first | GrantOrder |
-| writer-unfence | Accept a revoked success | Authorized |
-| writer-bias | Always drain workers and grant before serving editors | Answered |
-| writer-no-ack | Disable reading a decision | Edited |
-| writer-strand | Ignore a revoked slot forever | Drained |
-| writer-bypass | Let younger work repeatedly bypass the head | Picked |
-| writer-stop-refill | Permanently retire a successful stream | Replenished |
-| writer-front | Send failed work to the front | Returned |
-| writer-greedy | Always allow the same worker to retry | Specialist |
-| writer-lose-success | Requeue every successful ordinary job | Finished |
+| pull-auto | Grant ownership during notification | ClaimOnly |
+| pull-wait-peer | Keep waiting for a consumer that never calls | Picked |
+| pull-lost-wake | Omit the rescan after pre-claim timeout | Renotify |
+| pull-spin | Rearm every scan even when a pull finds nothing | Quiet |
+| pull-double | Grant the same job to both workers | Unique |
+| pull-overlap | Ignore a busy resource | Exclusion |
+| pull-torn | Replace a key without publishing the redirected edges | Coherent |
+| pull-discard | Drop a failed job from both history and the queue | Retained |
+| pull-edge | Delete a dependency on replacement | Rewired |
+| pull-cross-reply | Answer every pending editor using one decision | EditIsolation |
+| pull-forget | Reopen a committed decision after restart | Durable |
+| pull-bad-ack | Forget a reply without advancing the sequence | ReceiptStable |
+| pull-amnesia | Forget revoked slots on restart | SlotSafety |
+| pull-cut | Grant a younger free job first | GrantOrder |
+| pull-unfence | Accept a revoked success | Authorized |
+| pull-bias | Postpone edits while jobs are ready or running | Answered |
+| pull-no-ack | Disable reading a decision | Edited |
+| pull-strand | Ignore a revoked slot forever | Drained |
+| pull-bypass | Let younger work repeatedly bypass the head | Picked |
+| pull-stop-refill | Permanently retire a successful stream | Replenished |
+| pull-front | Send failed work to the front | Returned |
+| pull-greedy | Always allow the same worker to retry | Specialist |
+| pull-lose-success | Requeue every successful ordinary job | Finished |
 
 ## Limits and later implementation work
 
@@ -597,7 +607,7 @@ The concurrent model uses a finite command sequence, one editor, three or
 four keys and one possible dependency edge. It assumes atomic worker commits and atomic publication of a
 complete generation, and tracks one outstanding edit receipt. Arbitrary
 fragment order and historical retries are checked separately in the journal.
-The single-writer variant adds a second editor and a recurring stream. Arbitrary
+The pull model adds a second editor and a recurring stream. Arbitrary
 editor counts, unbounded edit programs in the two-worker models, job priorities,
 real time, physical storage durability and external side effects remain outside
 these checks.
