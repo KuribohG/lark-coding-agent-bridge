@@ -50,6 +50,8 @@ Every grant advances a journaled counter. After four other grants, older work ou
 
 ### Swarm fault tests
 
+The [TLA+ queue specification](model/README.md) defines the proposed safety and progress guarantees and includes a standalone TLC runner. The tests below exercise the TypeScript scheduler.
+
 Run these commands in `packages/workflow-engine` with the workspace dependencies installed.
 
 ```sh
