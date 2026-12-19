@@ -3420,6 +3420,10 @@ pub(crate) fn op_snap_list(shared: &Shared) -> io::Result<Value> {
 
 pub(crate) fn op_snap_materialize(shared: &Shared, req: &Value) -> io::Result<Value> {
     let started = Instant::now();
+    // Keep an adopted raw tree protected from the time it is resolved through
+    // the entire materialization. Without the guard, compaction could freeze
+    // its roots before pin_ephemeral_root sees this otherwise-detached tree.
+    let _tx = shared.store.begin_write_tx();
     let dest = PathBuf::from(req_str(req, "dest")?);
     let threads = req.get("threads").and_then(Value::as_u64).unwrap_or(16) as usize;
     let tree_oid = if let Some(sid) = opt_str(req, "snapshot") {
@@ -3434,7 +3438,7 @@ pub(crate) fn op_snap_materialize(shared: &Shared, req: &Value) -> io::Result<Va
     } else {
         return Err(bad("snapshot or rev is required"));
     };
-    pin_ephemeral_root(shared, tree_oid, false);
+    pin_ephemeral_root(&_tx, shared, tree_oid, false);
     let ctx = shared.read_ctx();
     let count = crate::workspace::materialize_tree_with_ctx(&ctx, &tree_oid, &dest, threads)?;
     Ok(json!({ "dest": dest, "tree_oid": tree_oid, "files": count, "ms": ms(started) }))

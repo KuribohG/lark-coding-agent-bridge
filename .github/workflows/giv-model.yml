@@ -4,10 +4,36 @@ on:
   push:
     paths:
       - 'packages/giv/model/**'
+      - 'packages/giv/src/store.rs'
+      - 'packages/giv/src/meta.rs'
+      - 'packages/giv/src/meta/journal.rs'
+      - 'packages/giv/src/setbase.rs'
+      - 'packages/giv/src/setbase/install.rs'
+      - 'packages/giv/src/transaction.rs'
+      - 'packages/giv/src/workspace.rs'
+      - 'packages/giv/src/daemon/rename.rs'
+      - 'packages/giv/src/daemon/unix_server.rs'
+      - 'packages/giv/src/daemon/vcs_ops.rs'
+      - 'packages/giv/src/daemon/ws_ops.rs'
+      - 'packages/giv/src/workspace/inventory.rs'
+      - 'packages/giv/src/workspace/exchange.rs'
       - '.github/workflows/giv-model.yml'
   pull_request:
     paths:
       - 'packages/giv/model/**'
+      - 'packages/giv/src/store.rs'
+      - 'packages/giv/src/meta.rs'
+      - 'packages/giv/src/meta/journal.rs'
+      - 'packages/giv/src/setbase.rs'
+      - 'packages/giv/src/setbase/install.rs'
+      - 'packages/giv/src/transaction.rs'
+      - 'packages/giv/src/workspace.rs'
+      - 'packages/giv/src/daemon/rename.rs'
+      - 'packages/giv/src/daemon/unix_server.rs'
+      - 'packages/giv/src/daemon/vcs_ops.rs'
+      - 'packages/giv/src/daemon/ws_ops.rs'
+      - 'packages/giv/src/workspace/inventory.rs'
+      - 'packages/giv/src/workspace/exchange.rs'
       - '.github/workflows/giv-model.yml'
 
 permissions:

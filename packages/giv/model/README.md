@@ -8,9 +8,14 @@ filesystem fault injection.
 | Model | Implementation | Protocol |
 | --- | --- | --- |
 | [GivGc.tla](GivGc.tla) | [`src/store.rs`](../src/store.rs) | Slab write-transaction fence, GC scan/in-flight pin, compaction, manifest switch, retirement and open readers |
+| [GivRotate.tla](GivRotate.tla) | [`src/store.rs`](../src/store.rs) | Active-segment rotation, crash recovery and discovery of higher-numbered files |
+| [GivRootPin.tla](GivRootPin.tla) | [`src/store.rs`](../src/store.rs), [`src/daemon/unix_server.rs`](../src/daemon/unix_server.rs) | Publisher barrier between detached-object adoption and the frozen GC root set |
 | [GivMetaLog.tla](GivMetaLog.tla) | [`src/meta.rs`](../src/meta.rs), [`src/meta/journal.rs`](../src/meta/journal.rs) | Atomic event batches, explicit acknowledgement, read-only refresh and checkpoint replacement |
-| [GivExchange.tla](GivExchange.tla) | [`src/workspace/exchange.rs`](../src/workspace/exchange.rs) | Three-rename exchange without `RENAME_EXCHANGE`, durable intent journal and crash recovery |
 | [GivCommit.tla](GivCommit.tla) | [`src/workspace.rs`](../src/workspace.rs), [`src/daemon/ws_ops.rs`](../src/daemon/ws_ops.rs) | Cross-layer ordering between slab object sync and snapshot/change/ref publication |
+| [GivWorkspace.tla](GivWorkspace.tla) | [`src/setbase.rs`](../src/setbase.rs), [`src/transaction.rs`](../src/transaction.rs) | Prepared/pending installation intent, receipt publication, generation cutoff and replay |
+| [GivRefRename.tla](GivRefRename.tla) | [`src/daemon/rename.rs`](../src/daemon/rename.rs) | Ref rename and multi-workspace attachment recovery |
+| [GivInventory.tla](GivInventory.tla) | [`src/workspace/inventory.rs`](../src/workspace/inventory.rs) | Persistent upper-file tracking, move intent and authorized removal |
+| [GivExchange.tla](GivExchange.tla) | [`src/workspace/exchange.rs`](../src/workspace/exchange.rs) | Three-rename exchange without `RENAME_EXCHANGE`, durable intent journal and crash recovery |
 
 The existing [state model](../tests/state_model.py) remains the better tool for
 branch, index and working-tree semantics because that model directly exercises
@@ -36,9 +41,9 @@ It stops at durable files, atomic manifest replacement, open file handles and
 crash recovery. It assumes the documented write-transaction contract: a root is
 published only after its slab bytes are synced, and every object newly
 reachable through that root was either present in the scan's root snapshot or
-passed through `put()`/its dedup-hit path while the scan was active. The model
-checks the store mechanisms behind that contract; it cannot prove every RPC
-caller announces a previously detached object that it pins by raw OID.
+passed through `put()`/its dedup-hit path while the scan was active. The
+separate publisher barrier covers roots that adopt an existing detached object
+without calling `put()`.
 
 | Property | Meaning |
 | --- | --- |
@@ -48,6 +53,54 @@ caller announces a previously detached object that it pins by raw OID.
 | `ReferencedFilesPresent` | Unlinking never removes a path still named by a manifest. |
 | `CompactionKeepsScanWrites` | Compaction contains every object observed through the scan's in-flight list. |
 | `OpenHandleReadable` | Retiring a path does not invalidate data available through an already-open handle. |
+
+## Detached roots and the publisher barrier
+
+`GivRootPin.tla` covers an object that already exists in slab but is absent
+from the GC root snapshot. Calling `put()` does not happen on this path, so
+`gc_inflight` cannot retain it. Examples include materializing a tree selected
+by raw object ID or reusing an existing input tree in a merge result.
+
+The implementation uses a two-sided publisher barrier:
+
+* `WriteTxGuard` holds a shared `gc_publish` permit from before an operation
+  resolves an object until its root is published.
+* `GcScanGuard::freeze_publishers()` takes the exclusive permit before root
+  traversal. Compaction therefore waits for already-running publishers, then
+  blocks new ones while roots are collected, reached and compacted.
+* `pin_ephemeral_root` requires `&WriteTxGuard`, making the transaction scope a
+  type-level prerequisite. `snap materialize` acquires that guard before
+  resolving a raw revision and holds it through materialization.
+
+The unit test in `src/store.rs` verifies the exclusive/shared lock
+relationship. The TLA model proves that a publisher either finishes before the
+root snapshot or cannot publish until compaction ends, and that a transaction
+cannot overlap the frozen root set.
+
+| Property | Meaning |
+| --- | --- |
+| `RootsReadable` | A root adopted before the freeze remains present after compaction. |
+| `CapturedRootsRetained` | Compaction keeps every root captured after the publisher barrier. |
+| `NoTransactionAcrossFreeze` | No root transaction overlaps the interval in which the root set is frozen. |
+| `Progress` | Under fair publisher and compaction steps, every scan reaches completion. |
+
+## Active segment rotation
+
+`GivRotate.tla` models the smaller persistence boundary crossed when the active
+segment reaches its byte threshold. Unlike compaction, rotation keeps the same
+manifest generation. The old active segment is already synced; the model checks
+the new empty segment creation, same-generation manifest replacement and
+in-memory ownership switch.
+
+A crash before manifest replacement leaves a higher-numbered segment on disk.
+Both writable open and read-only refresh must discover it from the directory
+rather than assuming that the manifest contains every segment ever created.
+
+| Property | Meaning |
+| --- | --- |
+| `ManifestNamesDurable` | The manifest never names the next segment before its directory entry is durable. |
+| `DurableFilesVisible` | After recovery finishes, every durable segment found on disk is visible to the store. |
+| `OldSegmentRetained` | Switching to the new active segment never discards the sealed old segment. |
 
 ## Metadata journal and checkpoint
 
@@ -72,6 +125,7 @@ ordering obligations.
 | `AckDurable` | A successful acknowledgement never exceeds the fsynced journal state. |
 | `ReaderCoherent` | A refreshed peer state is a legal prefix and never includes a partial two-line batch. |
 | `CheckpointPreservesState` | Before and during replacement, the visible and durable names preserve the state selected under the write lock. |
+| `WriterProgress` | With finitely many crashes and fair writer steps, both modelled batches are eventually acknowledged. |
 
 ## Commit publication across layers
 
@@ -92,6 +146,66 @@ tests in `workspace_publication.py` and `chaos_recovery.py`.
 | `DurableMetaHasObjects` | Durable metadata never outlives its object graph. |
 | `MetaBatchAtomic` | Only a complete two-line batch becomes durable. |
 | `AckPublished` | A successful commit response requires both layers to be durable and the batch to be complete. |
+| `CommitProgress` | With finitely many crashes and fair steps, a writer that starts publication eventually receives acknowledgement. |
+
+## Workspace installation and generation cutoff
+
+`GivWorkspace.tla` follows the published half of `PendingBase` across
+`transaction::prepare`, the MetaStore receipt, promotion to `pending.json`,
+idempotent file installation, durable `meta.json` generation publication and
+intent removal.
+
+Recovery may replay file installation any number of times. It may not publish
+the repository change again. Once the next generation is durable, a pending
+intent left behind by a crash is cleanup work: replaying a destructive reset
+would overwrite edits made after that generation.
+
+| Property | Meaning |
+| --- | --- |
+| `HeadImpliesFiles` | A visible or durable head never names files that were not installed and synced. |
+| `PublishedHasJournal` | A published change retains a recovery intent until the generation cutoff is durable. |
+| `PublishAtMostOnce` | Retries and recovery never publish one workspace change twice. |
+| `NoReplayAfterHead` | Recovery never replays a destructive plan after the generation cutoff. |
+| `InstallRequiresReceipt` | Recovery never installs a plan without the publication receipt that authorizes it. |
+| `RecoveryProgress` | Under finitely many crashes and fair scheduling, publication or safe abandonment reaches a terminal state. |
+
+## Ref rename and workspace attachment
+
+`GivRefRename.tla` covers the second durability boundary in `daemon/rename.rs`:
+the old/new ref and receipt commit atomically, then each attached workspace
+replaces its own `meta.json`. A durable journal lists every attachment that must
+move before the journal can be removed.
+
+The model explores two workspaces so it exercises the partial-attachment prefix,
+not only the one-workspace trivial case.
+
+| Property | Meaning |
+| --- | --- |
+| `AttachAfterPublish` | No workspace points at the new ref before that rename is published. |
+| `PublishedIntentRetained` | While any listed attachment is old, the recovery journal remains present. |
+| `PublishAtMostOnce` | Recovery does not publish the rename repeatedly. |
+| `RecoveryComplete` | A published rename reaches completion only after every listed attachment is durable. |
+| `RecoveryProgress` | With finitely many crashes and fair steps, the rename reaches completion or safe abandonment. |
+
+## Persistent upper-file inventory
+
+`GivInventory.tla` models why the inventory is more than a rebuildable cache.
+A missing tracked name is accepted only if an earlier durable `Forget`
+authorized removal, or if a durable `Moving` record maps it to an existing
+destination. Recovery checkpoints the observed namespace only after that
+classification succeeds.
+
+The model includes externally lost file data. Correct recovery rejects it;
+`AcceptLoss` demonstrates the bug that would silently checkpoint the damaged
+view and forget the original name.
+
+| Property | Meaning |
+| --- | --- |
+| `NoSilentLoss` | Recovery never accepts a missing tracked file without a matching move or explicit forget. |
+| `NoFalseReject` | Every legal rename/old/new/forget prefix remains recoverable without manual repair. |
+| `AuthorizedDeleteRecoverable` | A delete whose unlink and sync completed can be recovered from its durable permission record. |
+| `RenamePrefixJournaled` | Until `Moved` is durable, every persisted rename is covered by `Moving`. |
+| `RecoveryProgress` | With finitely many crashes and fair steps, normal operation or recovery reaches a terminal state. |
 
 ## Recoverable exchange
 
@@ -122,20 +236,31 @@ checks or FUSE error injection.
 | `JournalCoversIntermediates` | Any non-initial/non-final layout still has the recovery journal. |
 | `CompletionDurable` | Completion requires both layouts to be final and the journal to be removed. |
 | `RecoveryPlanExact` | A prepared move is exactly the move selected from the observed identity triple. |
+| `RecoveryProgress` | With finitely many crashes and fair steps, every journaled exchange reaches final or aborts safely when the journal was never written. |
 
 ## Negative controls
 
-The normal run checks every invariant. Every mutation uses one deliberate fault
-and checks only the invariant intended to catch that fault. A baseline without
-these counterexamples would not show that the properties can detect a missing
-mechanism.
+The normal run checks every configured safety invariant and liveness property.
+There are 53 executable cases: nine normal runs and 44 single-fault negative
+controls. Every mutation checks only the invariant intended to catch that
+fault.
+
+Before starting TLC, `mutation_plan` rejects duplicate case names, unknown
+targets and any invariant that lacks at least one dedicated negative control.
+A baseline without these counterexamples would not show that the properties can
+detect a missing mechanism.
 
 | Cases | Fault families | Mutants |
 | --- | --- | --- |
-| `no-fence`, `ignore-inflight`, `drop-pin`, `manifest-early`, `unlink-live`, `drop-copy`, `path-reader` | GC/compaction | `NoFence`, `IgnoreInflight`, `DropPin`, `ManifestEarly`, `UnlinkLive`, `DropCopy`, `PathReader` |
+| `no-fence`, `durable-root`, `ignore-inflight`, `drop-pin`, `manifest-early`, `unlink-live`, `drop-copy`, `path-reader` | ObjectStore GC and compaction | `NoFence`, `IgnoreInflight`, `DropPin`, `ManifestEarly`, `UnlinkLive`, `DropCopy`, `PathReader` |
+| `rotate-early`, `rotate-ignore`, `rotate-drop-old` | Active segment rotation | `PublishEarly`, `IgnoreExtra`, `DropOld` |
+| `root-fence`, `root-transaction`, `root-drop` | Detached-root publisher barrier | `NoPublisherFence`, `DropCapturedRoots` |
 | `meta-early-ack`, `meta-partial`, `meta-no-reset`, `meta-truncate`, `meta-unready`, `meta-drop` | Metadata durability | `EarlyAck`, `ApplyPartial`, `NoReset`, `TruncateFirst`, `InstallUnready`, `CheckpointDrop` |
-| `exchange-journal`, `exchange-finish`, `exchange-overwrite`, `exchange-done` | Exchange recovery | `ForgetJournal`, `FinishEarly`, `Overwrite`, `ReuseDone` |
-| `commit-meta-first`, `commit-ack-early`, `commit-partial` | Cross-layer publication | `MetaBeforeSlab`, `AckBeforeMeta`, `PartialSync` |
+| `commit-meta-first`, `commit-durable`, `commit-ack-early`, `commit-partial` | Cross-layer publication | `MetaBeforeSlab`, `AckBeforeMeta`, `PartialSync` |
+| `workspace-early`, `workspace-head`, `workspace-drop`, `workspace-replay`, `workspace-publish`, `workspace-receipt` | Workspace intent and generation recovery | `PublishBeforePrepared`, `HeadBeforeFiles`, `DropPrepared`, `ReplayAfterHead`, `PublishAgain`, `IgnoreReceipt` |
+| `rename-journal`, `rename-remove`, `rename-early`, `rename-publish`, `rename-skip` | Ref rename attachment recovery | `PublishBeforeJournal`, `RemoveEarly`, `AttachEarly`, `Republish`, `SkipWorkspace` |
+| `inventory-rename`, `inventory-unlink`, `inventory-move`, `inventory-loss` | Persistent upper inventory | `RenameBeforeJournal`, `UnlinkBeforeForget`, `IgnoreMovement`, `AcceptLoss` |
+| `exchange-namespace`, `exchange-journal`, `exchange-finish`, `exchange-overwrite`, `exchange-done` | Directory exchange recovery | `ForgetJournal`, `FinishEarly`, `Overwrite`, `ReuseDone` |
 
 For example, `meta-partial` lets a peer apply the first line of an uncommitted
 batch and must fail `ReaderCoherent`; `manifest-early` publishes a compact
@@ -153,8 +278,9 @@ JAVA=/weka-hg/prod/deepseek/permanent/zouyuhengagi/private/tools/tlc/tlc-java \
 
 Set `TLAV=/absolute/path/to/tlav` instead to use TLAV. Append a case name to
 run one model or counterexample, such as `normal`, `meta-normal`,
-`meta-no-reset`, or `exchange-done`. Every invocation creates a fresh result
-directory and preserves each case's `tlc.log` and `exit-code`.
+`meta-no-reset`, `workspace-replay`, `rename-skip`, `inventory-loss`, or
+`root-fence`. Every invocation creates a fresh result directory and preserves
+each case's `tlc.log` and `exit-code`.
 
 The GitHub Actions workflow installs the pinned TLA Tools version and runs all
 normal and negative-control cases with 16 workers.

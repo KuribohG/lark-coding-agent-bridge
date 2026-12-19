@@ -21,7 +21,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomOrd};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 const RECORD_MAGIC: [u8; 4] = *b"GIVO";
 const RECORD_HEADER_LEN: usize = 40;
@@ -745,17 +745,34 @@ impl BaseGit {
 }
 
 /// RAII guard held by multi-step writers (writing slab objects and then publishing roots to MetaStore /
-/// ephemeral_roots). `begin_gc_scan` fences on this lock before enabling `gc_scans` so no object written
-/// just prior to GC start can escape both root discovery and `gc_inflight`.
+/// ephemeral_roots). `gc_tx` fences scan start, while `gc_publish` makes compaction wait for the root
+/// publication and blocks a new transaction once compaction has frozen the root set.
 pub struct WriteTxGuard<'a> {
     _guard: RwLockReadGuard<'a, ()>,
+    /// Shared side of the GC root-publisher barrier. Compaction acquires its
+    /// exclusive side before collecting roots so existing objects adopted by a
+    /// transaction are visible to the scan instead of escaping gc_inflight.
+    _publisher_guard: RwLockReadGuard<'a, ()>,
 }
 
 /// RAII guard pinning objects written during a GC reachability scan so concurrent writers cannot lose
-/// freshly written objects to a racing `compact_guarded` pass. Also serializes concurrent GC passes.
+/// freshly written objects to a racing `compact_guarded` pass. It also owns the optional exclusive
+/// publisher fence used while collecting and compacting a frozen root set.
 pub struct GcScanGuard<'a> {
     store: &'a ObjectStore,
     _gc_lock: MutexGuard<'a, ()>,
+    publisher_fence: Option<RwLockWriteGuard<'a, ()>>,
+}
+
+impl<'a> GcScanGuard<'a> {
+    /// Wait for root publishers that began during the scan, then block new
+    /// publishers until this scan guard is dropped. Call this before the root
+    /// traversal that produces the compaction keep-set.
+    pub fn freeze_publishers(&mut self) {
+        if self.publisher_fence.is_none() {
+            self.publisher_fence = Some(self.store.gc_publish.write().unwrap());
+        }
+    }
 }
 
 impl Drop for GcScanGuard<'_> {
@@ -795,6 +812,7 @@ pub struct ObjectStore {
     writer: Mutex<Option<ActiveWriter>>,
     gc_lock: Mutex<()>,
     gc_tx: RwLock<()>,
+    gc_publish: RwLock<()>,
     gc_scans: AtomicUsize,
     gc_inflight: Mutex<Vec<Oid>>,
     cache_clock: AtomicU64,
@@ -1480,6 +1498,7 @@ impl ObjectStore {
             writer: Mutex::new(writer),
             gc_lock: Mutex::new(()),
             gc_tx: RwLock::new(()),
+            gc_publish: RwLock::new(()),
             gc_scans: AtomicUsize::new(0),
             gc_inflight: Mutex::new(Vec::new()),
             cache_clock: AtomicU64::new(1),
@@ -2133,10 +2152,13 @@ impl ObjectStore {
         self.gc_lock.lock().unwrap()
     }
 
-    /// Acquires a shared write-transaction guard covering multi-step slab writes through root publication.
+    /// Acquires shared scan and publisher guards covering multi-step slab writes through root
+    /// publication. Compaction waits for this guard before collecting its root set.
     pub fn begin_write_tx(&self) -> WriteTxGuard<'_> {
+        let publisher_guard = self.gc_publish.read().unwrap();
         WriteTxGuard {
             _guard: self.gc_tx.read().unwrap(),
+            _publisher_guard: publisher_guard,
         }
     }
 
@@ -2151,19 +2173,26 @@ impl ObjectStore {
             self.gc_scans.fetch_add(1, AtomOrd::AcqRel);
         }
         drop(_fence);
-        GcScanGuard { store: self, _gc_lock }
+        GcScanGuard {
+            store: self,
+            _gc_lock,
+            publisher_fence: None,
+        }
     }
 
     /// Compacts the slab keeping `keep` plus any objects written concurrently since `guard` was created.
     pub fn compact_guarded(
         &self,
         mut keep: HashSet<Oid>,
-        _guard: GcScanGuard<'_>,
+        mut guard: GcScanGuard<'_>,
         grace_secs: u64,
     ) -> io::Result<CompactReport> {
         if self.readonly {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "cannot compact read-only store"));
         }
+        // Recovery callers freeze before collecting roots. Direct callers that
+        // already supplied a keep-set still get the writer fence while copying.
+        guard.freeze_publishers();
         let unlinked_retired_segments = self.sweep_retired()?;
         let mut writer_guard = self.writer.lock().unwrap();
         {
@@ -4252,6 +4281,33 @@ mod tests {
         // root + pkg_07 + sub_0 + sub_1 + sub_2 = 5 trees (NOT all 161, and sub_3 excluded!).
         assert_eq!(sparse_loaded, 5, "sparse preload should load only root + allowed subtree");
         assert_eq!(cold_sparse.cached_tree_count(), 5);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn gc_publisher_fence_excludes_writers_between_root_collection_and_compaction() {
+        let tmp = std::env::temp_dir().join(format!("giv-gc-publisher-fence-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let store = ObjectStore::open(&tmp, None).unwrap();
+
+        let tx = store.begin_write_tx();
+        assert!(
+            store.gc_publish.try_write().is_err(),
+            "a write transaction must exclude the compaction publisher fence"
+        );
+        drop(tx);
+        assert!(store.gc_publish.try_write().is_ok());
+
+        let mut scan = store.begin_gc_scan();
+        scan.freeze_publishers();
+        assert!(
+            store.gc_publish.try_read().is_err(),
+            "a frozen scan must block new root publishers"
+        );
+        drop(scan);
+        assert!(store.gc_publish.try_read().is_ok());
 
         let _ = fs::remove_dir_all(&tmp);
     }

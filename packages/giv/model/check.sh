@@ -20,6 +20,7 @@ out=$(mktemp -d "$(cd "$1" && pwd)/giv-model-tlc-XXXXXX")
 shift
 echo "Model checker logs and counterexamples in $out"
 source "$here/mutations.sh"
+mutation_plan
 
 if [[ $# == 0 ]]; then
     mapfile -t cases < <(mutation_names)
@@ -51,31 +52,11 @@ SPECIFICATION Spec
 CONSTANT Mode = "$mode"
 CFG
     if [[ $target == ALL ]]; then
-        case "$module" in
-            GivGc)
-                cat >> "$out/$name/case.cfg" <<'CFG'
-INVARIANTS RootsReadable DurableRootsReadable ManifestDurable ReferencedFilesPresent
-           CompactionKeepsScanWrites OpenHandleReadable
-CFG
-                ;;
-            GivMetaLog)
-                cat >> "$out/$name/case.cfg" <<'CFG'
-INVARIANTS AckDurable ReaderCoherent CheckpointPreservesState
-CFG
-                ;;
-            GivExchange)
-                cat >> "$out/$name/case.cfg" <<'CFG'
-INVARIANTS ContentsConserved NamespaceAllowed JournalCoversIntermediates
-           CompletionDurable RecoveryPlanExact
-CFG
-                ;;
-            GivCommit)
-                cat >> "$out/$name/case.cfg" <<'CFG'
-INVARIANTS VisibleRootsHaveObjects DurableMetaHasObjects
-           MetaBatchAtomic AckPublished
-CFG
-                ;;
-        esac
+        echo "INVARIANTS $(invariants_for "$module")" >> "$out/$name/case.cfg"
+        properties=$(properties_for "$module")
+        if [[ -n $properties ]]; then
+            echo "PROPERTIES $properties" >> "$out/$name/case.cfg"
+        fi
     else
         echo "INVARIANT $target" >> "$out/$name/case.cfg"
     fi

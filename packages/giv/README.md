@@ -367,11 +367,12 @@ python3 tests/check_changed_format.py --base "$BASE" --candidate "$CANDIDATE"
 
 `state_model.py` independently predicts HEAD, index, working files, file modes, symlinks, parent/child collisions and partial selection. It enumerates short traces and then runs seeded sequences, checking every step and actual restarts. It does not derive expected state from daemon metadata. The same model is checked against native Git. GIV permits pruning empty former tracked parents; the model enumerates that bounded set of allowed outcomes before observing the daemon. It does not predict stash, conflicts, intent-to-add, racing branches or I/O failures; differential and fault tests cover those separately. A mutation self-check prints the shortest trace for the historical deleted-pathspec validation bug. Runtime failures save their shortest failing prefix, environment and hashes for `--replay TRACE.json`; this is not a claim of globally minimal subsequences.
 
-The executable TLA+ models in [`model/`](model/README.md) isolate four
-durability protocols that seeded runtime sequences cannot exhaust: slab
-GC/compaction with concurrent writers and readers, metadata event batches and
-checkpoint replacement, cross-layer commit publication, and fallback directory
-exchange recovery. Run
+The executable TLA+ models in [`model/`](model/README.md) isolate nine
+durability protocols that seeded runtime sequences cannot exhaust: slab GC and
+compaction, active-segment rotation, detached-root publication, metadata
+batches and checkpoint replacement, cross-layer commit publication, workspace
+intent/generation recovery, multi-workspace ref rename, persistent upper
+inventory, and fallback directory exchange. Run
 `model/check.sh OUTPUT_DIRECTORY` with `TLA2TOOLS` and `JAVA` set as described
 in [model/README](model/README.md). Each mutant removes one guard or ordering
 step and must be rejected by its named invariant; GitHub Actions runs the same

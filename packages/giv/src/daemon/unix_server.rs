@@ -1420,7 +1420,14 @@ pub(crate) fn proc_rss_kb() -> u64 {
         .unwrap_or(0)
 }
 
-pub(crate) fn pin_ephemeral_root(shared: &Shared, oid: Oid, is_commit: bool) {
+pub(crate) fn pin_ephemeral_root(
+    // The caller must already hold the root-publisher barrier before resolving
+    // or reading an object that compaction could otherwise reclaim.
+    _tx: &crate::store::WriteTxGuard<'_>,
+    shared: &Shared,
+    oid: Oid,
+    is_commit: bool,
+) {
     let now = now_unix();
     let mut roots = shared.ephemeral_roots.lock().unwrap();
     while roots.len() >= EPHEMERAL_ROOT_MAX {
@@ -1549,7 +1556,11 @@ fn run_maintenance_loop(shared: Arc<Shared>, stop: Arc<(Mutex<bool>, Condvar)>, 
             let has_uncompacted_work =
                 seg_count > 2 || shared.store.active_segment_bytes() > 0 || just_pruned_meta;
             if maint.auto_compact_segments > 0 && seg_count >= maint.auto_compact_segments && has_uncompacted_work {
-                let gc_guard = shared.store.begin_gc_scan();
+                let mut gc_guard = shared.store.begin_gc_scan();
+                // Root collection below must see every transaction that began
+                // during the scan. Waiting here also prevents an operation from
+                // resolving an object that compaction is about to reclaim.
+                gc_guard.freeze_publishers();
                 let roots = {
                     let _publication = shared.publication.write().unwrap();
                     live_roots(&shared).map(|roots| shared.meta.gc_roots(roots))

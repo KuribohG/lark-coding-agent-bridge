@@ -190,6 +190,19 @@ CheckpointPreservesState ==
         => /\ State(file) = checkpointState
            /\ State(durable) = checkpointState
 
+WriterNext ==
+    \/ WriteFirstLine
+    \/ WriteSecondLine
+    \/ SyncBatch
+    \/ Acknowledge
+    \/ BeginCheckpoint
+    \/ SyncCheckpointTemp
+    \/ InstallCheckpoint
+    \/ SyncCheckpointDir
+
+WriterProgress ==
+    (<>[] [~Crash]_vars /\ WF_vars(WriterNext)) => <>(acked = MaxState)
+
 Next ==
     \/ WriteFirstLine
     \/ WriteSecondLine

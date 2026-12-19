@@ -135,8 +135,14 @@ Restart ==
     /\ phase' = "running"
     /\ UNCHANGED <<visible, durable, journal, plan>>
 
+AbortNoJournal ==
+    /\ phase = "crashed"
+    /\ ~journal
+    /\ phase' = "aborted"
+    /\ UNCHANGED <<visible, durable, journal, plan>>
+
 Done ==
-    /\ phase = "done"
+    /\ phase \in {"done", "aborted"}
     /\ UNCHANGED vars
 
 Copies(layout, inode) ==
@@ -176,6 +182,22 @@ CompletionDurable ==
 RecoveryPlanExact ==
     phase = "ready" => plan = ExpectedPlan(visible)
 
+NonCrashNext ==
+    \/ Restart
+    \/ WriteJournal
+    \/ Observe
+    \/ Fence
+    \/ Move
+    \/ Finish
+    \/ AbortNoJournal
+    \/ Done
+
+\* Under a finite crash prefix and fair scheduling of every non-crash step,
+\* recovery cannot remain forever in one of the four legal prefix layouts.
+RecoveryProgress ==
+    (<>[] [~Crash]_vars /\ WF_vars(NonCrashNext))
+        => <>(phase \in {"done", "aborted"})
+
 Next ==
     \/ WriteJournal
     \/ Observe
@@ -184,6 +206,7 @@ Next ==
     \/ Finish
     \/ Crash
     \/ Restart
+    \/ AbortNoJournal
     \/ Done
 
 Spec == Init /\ [][Next]_vars

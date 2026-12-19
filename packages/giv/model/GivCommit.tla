@@ -95,6 +95,17 @@ MetaBatchAtomic ==
 AckPublished ==
     acked => slabDurable /\ metaDurable /\ metaLines = 2
 
+NonCrashNext ==
+    \/ WriteObjects
+    \/ SyncObjects
+    \/ WriteMetaFirst
+    \/ WriteMetaSecond
+    \/ SyncMeta
+    \/ Acknowledge
+
+CommitProgress ==
+    (<>[] [~Crash]_vars /\ WF_vars(NonCrashNext)) => <>(acked = TRUE)
+
 Next ==
     \/ WriteObjects
     \/ SyncObjects

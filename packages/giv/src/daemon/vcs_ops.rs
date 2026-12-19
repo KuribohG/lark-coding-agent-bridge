@@ -108,7 +108,7 @@ pub(crate) fn op_change_diff(shared: &Shared, req: &Value) -> io::Result<Value> 
                     Some(r1.tree_oid),
                     merge_opts,
                 )?;
-                pin_ephemeral_root(shared, merged.tree_oid, false);
+                pin_ephemeral_root(&_tx, shared, merged.tree_oid, false);
                 (merged.tree_oid, r1.rev, r1.base_commit, true, merged.conflicts)
             }
         }
@@ -494,7 +494,7 @@ pub(crate) fn op_merge_tree(shared: &Shared, req: &Value) -> io::Result<Value> {
         merge::MergeOptions::for_branch_merge(ours_ts, theirs_ts),
     )?;
     shared.store.sync_slab()?;
-    pin_ephemeral_root(shared, res.tree_oid, false);
+    pin_ephemeral_root(&_tx, shared, res.tree_oid, false);
     Ok(json!({
         "tree_oid": res.tree_oid,
         "clean": res.conflicts.is_empty(),
@@ -601,7 +601,7 @@ pub(crate) fn op_graft(shared: &Shared, req: &Value) -> io::Result<Value> {
     }
     if replayed > 0 {
         shared.store.sync_slab()?;
-        pin_ephemeral_root(shared, tip, true);
+        pin_ephemeral_root(&_tx, shared, tip, true);
     }
 
     Ok(json!({
@@ -847,7 +847,7 @@ pub(crate) fn op_land(shared: &Shared, req: &Value) -> io::Result<Value> {
 
     let main_rev = if dry_run {
         if cur_tip != orig_tip {
-            pin_ephemeral_root(shared, cur_tip, true);
+            pin_ephemeral_root(&_tx, shared, cur_tip, true);
         }
         shared.meta.main_rev()
     } else {
@@ -1022,7 +1022,12 @@ pub(crate) fn op_compact(shared: &Shared, req: &Value) -> io::Result<Value> {
     let keep_snaps = req.get("keep_snapshots").and_then(Value::as_u64).map(|n| n as usize);
     let do_meta = flag(req, "compact_meta") || prune_age.is_some() || keep_snaps.is_some();
 
-    let guard = gc.then(|| shared.store.begin_gc_scan());
+    let mut guard = gc.then(|| shared.store.begin_gc_scan());
+    if let Some(gc_guard) = guard.as_mut() {
+        // Root collection below must include transactions that adopted an
+        // already-existing detached object without putting a new record.
+        gc_guard.freeze_publishers();
+    }
     let (roots, meta_rep) = {
         let _publication = (gc || do_meta).then(|| shared.publication.write().unwrap());
         let mut roots = if gc { live_roots(shared)? } else { Default::default() };
