@@ -123,6 +123,8 @@ describe.skipIf(!mounts)('giv workspaces', () => {
     const checkedEnv = h.manager.workerEnv(checkedWs)!;
     expect(checkedEnv.CARGO_TARGET_DIR).toBe(join(h.dir, 'worktrees', 'cargo-target', h.state.workflowId, checkedWs.id));
     expect(checkedEnv.CARGO_TARGET_DIR).not.toContain(checkedWs.path);
+    expect(h.manager.workerEnv(checkedWs, { CARGO_TARGET_DIR: '/explicit/cache' })!.CARGO_TARGET_DIR)
+      .toBe('/explicit/cache');
     const checked = await h.op<WorkspaceChecks>('check', 'cargo-target', {
       workspace: checkedWs.id,
       commands: [{ argv: [process.execPath, '-e', "process.stdout.write(process.env.CARGO_TARGET_DIR ?? '')"] }],

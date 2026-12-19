@@ -7,6 +7,7 @@ import { tmpdir, userInfo } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { workflowDigest } from './digest';
+import { WorkspaceBuildEnvironment } from './workspace-build-environment';
 import type { WorkflowProcesses } from './ports';
 import { workspaceCommand } from './workspace-process';
 import type { WorkspaceChecks, WorkspaceTapBisectReport, WorkspaceTapConfig, WorkspaceTapReport, WorkspaceTapSuspectsReport } from './workspace-types';
@@ -242,6 +243,7 @@ export class GivMounts {
   private readonly stopping = new Map<string, Promise<void>>();
   private readonly users = new Map<string, number>();
   private readonly retirePending = new Map<string, { place: Place; keepRepo: boolean }>();
+  private readonly buildEnvironment: WorkspaceBuildEnvironment;
   private usable?: Promise<void>;
   private watch?: NodeJS.Timeout;
   private live?: () => ReadonlySet<string>;
@@ -252,7 +254,9 @@ export class GivMounts {
     private readonly processes: WorkflowProcesses,
     private readonly stateRoot: () => string | undefined = () => undefined,
     private readonly repoRoot: () => string | undefined = () => undefined,
-  ) {}
+  ) {
+    this.buildEnvironment = new WorkspaceBuildEnvironment(directory);
+  }
 
   private key(ws: Pick<GivOwner, 'commonDir'>): string { return workflowDigest(ws.commonDir).slice(0, 16); }
   private mount(ws: Mounted, directory = resolve(this.directory)): string {
@@ -524,16 +528,7 @@ export class GivMounts {
       ...snap,
       env: {
         ...this.workerEnv(),
-        // Cargo writes archives, dependency metadata and link products through rename-heavy update paths. Keep its
-        // target outside the FUSE workspace and give every immutable snapshot its own tree so a corrupt object from
-        // one commit can never make a later commit look broken. Repeating a check on the same snapshot still shares
-        // that snapshot's cache.
-        CARGO_TARGET_DIR: resolve(
-          this.directory,
-          'cargo-target',
-          ws.workflowId,
-          workflowDigest(snap.snapshotId).slice(0, 24),
-        ),
+        ...this.buildEnvironment.snapshot(ws.workflowId, snap.snapshotId),
         // The private ref may not exist yet during the first precheck.
         ...(landing ? { GIV_LANDING_REF: landing.ref, GIV_LANDING_BASE: landing.base } : {}),
         GIV_REPO: snap.repoPath,

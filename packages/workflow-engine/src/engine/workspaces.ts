@@ -11,6 +11,7 @@ import { nodeProcesses, records, STOP_GRACE_MS, workspaceCommand, type CommandOu
 import { GivMounts } from './workspace-giv';
 import { WsfsMounts, type WsfsOwner } from './workspace-wsfs';
 import { CHECK_TIMEOUT_DEFAULT_MS, CHECK_TIMEOUT_MAX_MS, WorkspaceCheckRunner, workspaceCheckEnvironment } from './workspace-check-runner';
+import { WorkspaceBuildEnvironment } from './workspace-build-environment';
 import type { WorkflowProcesses } from './ports';
 import { MAIN_WORKSPACE } from './workspace-types';
 import type { LandingChange, LandingHead, LandingLive, LandingOverride, LandingRefusal, LandingRider, LandingTrain, LandingUse, LandingView, LandingWorktree, LandExpedite, LandLabel, LandPosition, LandReport, LandResume, LandSubmitted, LandWithdrawal, WorkspaceApproval, WorkspaceBinding, WorkspaceChange, WorkspaceChecks, WorkspaceCommands, WorkspaceContext, WorkspaceIntegration, WorkspaceLanding, WorkspaceSnapshot, WorkspaceTapConfig, WorkspaceTapReport } from './workspace-types';
@@ -291,6 +292,8 @@ export class WorkflowWorkspaces {
   private readonly givMounts: GivMounts;
   /** Bounded command execution and evidence for prechecks and landing checks. */
   private readonly checkRunner: WorkspaceCheckRunner;
+  /** Build-cache paths shared by worker execution and immutable-snapshot checks. */
+  private readonly buildEnvironment: WorkspaceBuildEnvironment;
   /** Whether this Git stacks commits without a worktree (`merge-tree --merge-base`, Git 2.40); found out on first use. */
   private grafts = true;
   /** Git for `writeCheckout`; one function for the life of the service, which is what it remembers this Git by. */
@@ -303,6 +306,7 @@ export class WorkflowWorkspaces {
     this.mounts = new WsfsMounts(directory, processes, () => this.places.wsfsStateRoot?.());
     this.givMounts = new GivMounts(directory, processes, () => this.places.wsfsStateRoot?.(), () => this.places.givRepoRoot?.());
     this.checkRunner = new WorkspaceCheckRunner(directory, processes);
+    this.buildEnvironment = new WorkspaceBuildEnvironment(directory);
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     this.db = new Database(path);
     if (path !== ':memory:') chmodSync(path, 0o600);
@@ -479,13 +483,11 @@ export class WorkflowWorkspaces {
   }
 
   /** Environment overlay for worker processes running inside `ws` (e.g. giv's read-only `git` shim on PATH). */
-  workerEnv(ws: WorkspaceBinding): Record<string, string> | undefined {
+  workerEnv(ws: WorkspaceBinding, explicit: Record<string, string> = {}): Record<string, string> | undefined {
     if (ws.isolation !== 'giv') return undefined;
     const landing = this.landing(ws.workflowId);
     return { ...this.givMounts.workerEnv(), GIV_WORKSPACE_BASE: ws.baseCommit,
-      // The default target is outside the FUSE mount and private to this workspace. Cargo can therefore use its
-      // normal temporary-file/rename path without turning an EIO inside giv into a false check failure.
-      CARGO_TARGET_DIR: resolve(this.directory, 'cargo-target', ws.workflowId, ws.id),
+      ...this.buildEnvironment.worker(ws, explicit),
       ...(landing ? { GIV_LANDING_REF: landing.targetRef } : {}) };
   }
 

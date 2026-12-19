@@ -509,9 +509,7 @@ export class WorkflowRuntime {
           env: {
             ...binding.env,
             ...scratch?.env,
-            ...(workspace ? manager!.workerEnv(workspace) : {}),
-            // A workflow-level target chosen by its owner wins over the default isolation above.
-            ...(binding.env.CARGO_TARGET_DIR ? { CARGO_TARGET_DIR: binding.env.CARGO_TARGET_DIR } : {}),
+            ...(workspace ? manager!.workerEnv(workspace, binding.env) : {}),
           },
           validateBeforeRun: async () => {
             request.onAdmitted();
