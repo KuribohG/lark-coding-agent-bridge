@@ -131,8 +131,10 @@ ln -s /nonexistent "$WS1/build/venv_sym"
 ok "ignored build/venv_sym tolerated cleanly in workspace overlay"
 mkdir -p "$WS1/.cargo"
 printf '[build]\ntarget-dir = "build/cargo"\n' > "$WS1/.cargo/config.toml"
+mkdir -p "$WS1/src/.cargo"
+printf '[build]\nrustflags = ["-C", "target-cpu=native"]\n' > "$WS1/src/.cargo/config.toml"
 STATUS_JSON="$(cd "$WS1" && "$GIV" status --json)"
-python3 -S -c 'import sys,json; d=json.load(sys.stdin); assert d["ignored_build_config"] == [".cargo/config.toml"], d' <<<"$STATUS_JSON"
+python3 -S -c 'import sys,json; d=json.load(sys.stdin); assert d["ignored_build_config"] == [".cargo/config.toml", "src/.cargo/config.toml"], d' <<<"$STATUS_JSON"
 STATUS_TEXT="$(cd "$WS1" && "$GIV" status)"
 grep -q 'ignored build configuration' <<<"$STATUS_TEXT" || fail "status did not warn about ignored Cargo configuration"
 ok "ignored Cargo configuration is surfaced even though it stays out of status entries"
@@ -167,6 +169,23 @@ export GIV_REAL_GIT="$REAL_GIT"
 
 GIT_STATUS_TEXT="$(git -C "$WS1" status 2>&1)"
 grep -q 'ignored build configuration' <<<"$GIT_STATUS_TEXT" || fail "git status shim did not warn about ignored Cargo configuration"
+PORCELAIN_WITH_WARNING="$(git -C "$WS1" status --porcelain 2>&1)"
+grep -q 'ignored build configuration' <<<"$PORCELAIN_WITH_WARNING" || fail "porcelain status shim dropped the ignored configuration warning"
+
+expect_unsupported() {
+  local rc=0
+  "$@" >/dev/null 2>&1 || rc=$?
+  [[ "$rc" -eq 2 ]] || fail "expected unsupported option exit 2, got $rc: $*"
+}
+expect_unsupported git -C "$WS1" branch --merged HEAD
+expect_unsupported git -C "$WS1" describe --exact-match
+expect_unsupported git -C "$WS1" describe --match 'v*'
+expect_unsupported git -C "$WS1" reflog expire --expire=now --all
+expect_unsupported git -C "$WS1" archive --format=zip -o "$TMP/rejected.zip" HEAD
+expect_unsupported git -C "$WS1" blame -w README.md
+expect_unsupported git -C "$WS1" config --file "$TMP/no-such-config" --get user.name
+expect_unsupported git --work-tree=/ -C "$WS1" status --porcelain
+[[ ! -e "$TMP/rejected.zip" ]] || fail "unsupported archive format wrote an output file"
 
 assert_eq "$(git -C "$WS1" rev-parse HEAD)" "$SEED_HEAD" "git rev-parse HEAD"
 assert_eq "$(git -C "$WS1" rev-parse --show-toplevel)" "$WS1" "git rev-parse --show-toplevel"

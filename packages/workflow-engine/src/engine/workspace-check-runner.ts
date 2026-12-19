@@ -1,5 +1,5 @@
 import { mkdirSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
+import { readdir, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { workflowDigest } from './digest';
 import type { WorkflowProcesses } from './ports';
@@ -9,6 +9,8 @@ import { nodeProcesses, workspaceCommand } from './workspace-process';
 
 export const CHECK_TIMEOUT_DEFAULT_MS = 300_000;
 export const CHECK_TIMEOUT_MAX_MS = 4 * 3_600_000;
+const CHECK_LOG_FILES_KEPT = 8;
+const CHECK_LOG_BYTES_KEPT = 128 * 1024 * 1024;
 
 /**
  * What a check runs with, a precheck in a member's worktree and the checks on a train alike. Its Git commands that
@@ -76,7 +78,7 @@ export class WorkspaceCheckRunner {
   ): Promise<WorkspaceChecks['commands']> {
     const results: WorkspaceChecks['commands'] = [];
     const env = extraEnv ? { ...workspaceCheckEnvironment(), ...extraEnv } : workspaceCheckEnvironment();
-    const logDir = join(this.directory, 'check-logs', workflowDigest(path).slice(0, 16));
+    const logDir = this.logDirectory(path);
     mkdirSync(logDir, { recursive: true, mode: 0o700 });
     for (const command of commands) {
       // A build may print as much as it likes without putting an unbounded string into the workflow database.
@@ -95,10 +97,12 @@ export class WorkspaceCheckRunner {
           capture: { pattern: CHECK_FAILURE_LINE, lines: 24, bytes: 12_000 },
           logFile: { path: logPath },
         },
-      ).catch((error: unknown) => {
+      ).catch(async (error: unknown) => {
+        await this.pruneLogs(logDir, logPath);
         throw new Error(`${error instanceof Error ? error.message : String(error)}; log: ${logPath}`);
       });
       if (!result.code) await rm(logPath, { force: true }).catch(() => undefined);
+      else await this.pruneLogs(logDir, logPath);
       results.push({
         argv: command.argv,
         code: result.code,
@@ -110,6 +114,11 @@ export class WorkspaceCheckRunner {
       if (result.code) break;
     }
     return results;
+  }
+
+  /** Remove retained check logs with the workspace or train path they belong to. */
+  async remove(path: string): Promise<void> {
+    await rm(this.logDirectory(path), { recursive: true, force: true, maxRetries: 2 });
   }
 
   /** Bound evidence before it enters workflow state; retain the first and last parts of every stream. */
@@ -130,5 +139,36 @@ export class WorkspaceCheckRunner {
     const output = marked + (command.stderr || command.stdout || '');
     const log = command.log ? `\nlog: ${command.log.path}${command.log.truncated ? ' (truncated)' : ''}` : '';
     return commandExcerpt(output.trim(), limit) + log;
+  }
+
+  private async pruneLogs(directory: string, current: string): Promise<void> {
+    try {
+      const entries = await Promise.all((await readdir(directory, { withFileTypes: true }))
+        .filter(entry => entry.isFile() && entry.name.endsWith('.log'))
+        .map(async entry => {
+          const path = join(directory, entry.name);
+          const found = await stat(path);
+          return { path, size: found.size, mtime: found.mtimeMs };
+        }));
+      entries.sort((left, right) => Number(right.path === current) - Number(left.path === current)
+        || right.mtime - left.mtime);
+      let files = 0, bytes = 0;
+      for (const entry of entries) {
+        const keep = entry.path === current
+          || files < CHECK_LOG_FILES_KEPT - 1 && bytes + entry.size <= CHECK_LOG_BYTES_KEPT;
+        if (!keep) {
+          await rm(entry.path, { force: true });
+          continue;
+        }
+        files++;
+        bytes += entry.size;
+      }
+    } catch {
+      // Log retention is best-effort and must never turn a completed check into an infrastructure failure.
+    }
+  }
+
+  private logDirectory(path: string): string {
+    return join(this.directory, 'check-logs', workflowDigest(path).slice(0, 16));
   }
 }

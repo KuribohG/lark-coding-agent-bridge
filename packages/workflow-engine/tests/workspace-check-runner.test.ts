@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { access, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -9,6 +9,7 @@ afterEach(async () => {
   for (const close of cleanup.splice(0).reverse()) await close();
 });
 const signal = () => new AbortController().signal;
+const exists = (path: string) => access(path).then(() => true, () => false);
 
 describe('workspace check runner', () => {
   it('keeps the first failure and tail, removes successful logs, and preserves a failed command log', async () => {
@@ -43,5 +44,15 @@ describe('workspace check runner', () => {
     expect(success[0]!.log).toBeUndefined();
     const logDir = join(directory, 'check-logs', (await readdir(join(directory, 'check-logs')))[0]!);
     expect(await readdir(logDir)).toEqual([basename(failed!.log!.path)]);
+
+    for (let attempt = 0; attempt < 8; attempt++) {
+      await runner.run(process.cwd(), runner.commands([{
+        argv: [process.execPath, '-e', 'process.exit(1)'],
+        timeoutMs: 10_000,
+      }]), signal(), Date.now() + 20_000);
+    }
+    expect((await readdir(logDir)).length).toBeLessThanOrEqual(8);
+    await runner.remove(process.cwd());
+    expect(await exists(logDir)).toBe(false);
   });
 });

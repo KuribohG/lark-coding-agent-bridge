@@ -176,12 +176,14 @@ cmd = ["tsc", "--noEmit"]
 inputs = ["package.json", "tsconfig.json"]
 stage = "presubmit"
 
-[[discover]]                    # 自动发现：内置 ctest / pytest / vitest / cargo，省略 preset 则用 cmd 输出 JSON 数组
+[[discover]]                    # 自动发现：内置 ctest / pytest / vitest；其他构建/测试工具用 cmd 输出 JSON 数组
 name = "unit-py"
 preset = "pytest"               # pytest / vitest 支持 by = "file"（默认）或 "case"
 args = ["tests/unit"]           # 发现阶段参数；run_args 传给子目标执行命令
 stage = "presubmit"
 ```
+
+通用 `cmd` 发现协议不依赖具体构建工具：命令在目标树的隔离工作区中运行，stdout 返回 `TapTargetSpec` 的 JSON 数组。`name` 是缓存与 Trace 的身份，必须在一次运行中全局唯一；重名会在执行任何目标前直接报错。仓库中的 `packages/giv/contrib/giv-tap-cargo-discover.py` 是一个独立的 Cargo 适配器示例，Cargo 解析留在项目侧，不进入 TAP 核心。目标可通过 `extra_fingerprints` 声明需要纳入命中判断的外部产物。
 
 常用变量占位符：`${GIV_WS_ROOT}`（`cmd`/`cwd`/`env`）、`${GIV_TAP_BUILD_DIR}`（默认 `<repo>/tap-build`）、`${GIV_REPO}`，以及跨机宿主占位符 `${HOST_HOME}`、`${HOST_ENV:NAME}`、`${HOST_ENV:NAME:-fallback}`。
 

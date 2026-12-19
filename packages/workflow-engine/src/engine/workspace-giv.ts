@@ -528,7 +528,7 @@ export class GivMounts {
       ...snap,
       env: {
         ...this.workerEnv(),
-        ...this.buildEnvironment.snapshot(ws.workflowId, snap.snapshotId),
+        ...(await this.buildEnvironment.snapshot(ws.workflowId, ws.id, snap.snapshotId)),
         // The private ref may not exist yet during the first precheck.
         ...(landing ? { GIV_LANDING_REF: landing.ref, GIV_LANDING_BASE: landing.base } : {}),
         GIV_REPO: snap.repoPath,

@@ -24,9 +24,9 @@ stage = "presubmit"
 
 [[discover]]
 name = "giv-rs"
-preset = "cargo"
+cmd = ["python3", "contrib/giv-tap-cargo-discover.py", "--locked"]
 cwd = "packages/giv"
-args = ["--locked"]
+env = { CARGO_TARGET_DIR = "${GIV_TAP_BUILD_DIR}/cargo" }
 inputs = ["packages/giv"]
 stage = "presubmit"
 

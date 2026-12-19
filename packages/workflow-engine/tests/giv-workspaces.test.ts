@@ -109,6 +109,8 @@ describe.skipIf(!mounts)('giv workspaces', () => {
     expect(cargoTarget).not.toContain(ws.path);
     expect(await exists(join(cargoTarget, 'debug/bridge-giv-cargo-contract'))).toBe(true);
     expect(await exists(join(ws.path, 'target'))).toBe(false);
+    await h.op('cleanup', 'clean-cargo-contract', { workspace: ws.id });
+    expect(await exists(cargoTarget)).toBe(false);
   }, 120_000);
 
   it('serves zero-.git CitC-style workspaces with read-only git shim and isolated overlays', async () => {

@@ -155,11 +155,12 @@ fn passthrough_real_git(args: &[String]) -> ! {
     }
 }
 
-/// Parses leading Git global flags (`-C`, `-c`, `--git-dir`, `--work-tree`, `--no-pager`, etc.)
-/// and returns `(effective_cwd, subcmd_index, has_explicit_git_dir)`.
-fn parse_global_flags(args: &[String]) -> (PathBuf, usize, bool) {
+/// Parses leading Git global flags. Options that can change the answer and have no shim implementation are returned
+/// as unsupported rather than silently removed; outside a Giv workspace the original command still passes through.
+fn parse_global_flags(args: &[String]) -> (PathBuf, usize, bool, Option<String>) {
     let mut cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     let mut explicit_git_dir = env::var_os("GIT_DIR").is_some();
+    let mut unsupported = None;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -174,18 +175,26 @@ fn parse_global_flags(args: &[String]) -> (PathBuf, usize, bool) {
                 break;
             }
             "-c" | "--config-env" => {
+                unsupported.get_or_insert_with(|| a.to_string());
                 i += 2;
                 continue;
             }
-            "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix" => {
-                if a == "--git-dir" {
-                    explicit_git_dir = true;
-                }
+            "--git-dir" => {
+                explicit_git_dir = true;
                 i += 2;
                 continue;
             }
-            "--no-pager" | "-p" | "--paginate" | "-P" | "--literal-pathspecs" | "--glob-pathspecs"
-            | "--noglob-pathspecs" | "--icase-pathspecs" | "--no-optional-locks" | "--no-replace-objects" => {
+            "--work-tree" | "--namespace" | "--super-prefix" => {
+                unsupported.get_or_insert_with(|| a.to_string());
+                i += 2;
+                continue;
+            }
+            "--no-pager" | "-p" | "--paginate" | "-P" | "--no-optional-locks" | "--no-replace-objects" => {
+                i += 1;
+                continue;
+            }
+            "--literal-pathspecs" | "--glob-pathspecs" | "--noglob-pathspecs" | "--icase-pathspecs" => {
+                unsupported.get_or_insert_with(|| a.to_string());
                 i += 1;
                 continue;
             }
@@ -194,7 +203,12 @@ fn parse_global_flags(args: &[String]) -> (PathBuf, usize, bool) {
                 i += 1;
                 continue;
             }
-            _ if a.starts_with("--work-tree=") || a.starts_with("-C") => {
+            _ if a.starts_with("--work-tree=") => {
+                unsupported.get_or_insert_with(|| a.split_once('=').map_or(a, |(name, _)| name).to_string());
+                i += 1;
+                continue;
+            }
+            _ if a.starts_with("-C") => {
                 if let Some(dir) = a.strip_prefix("-C") {
                     if !dir.is_empty() {
                         let p = Path::new(dir);
@@ -207,7 +221,7 @@ fn parse_global_flags(args: &[String]) -> (PathBuf, usize, bool) {
             _ => break,
         }
     }
-    (cwd, i, explicit_git_dir)
+    (cwd, i, explicit_git_dir, unsupported)
 }
 
 pub fn run_git_shim(args: &[String]) -> ! {
@@ -216,7 +230,7 @@ pub fn run_git_shim(args: &[String]) -> ! {
         exit(0);
     }
 
-    let (eff_cwd, idx, explicit_git_dir) = parse_global_flags(args);
+    let (eff_cwd, idx, explicit_git_dir, unsupported_global) = parse_global_flags(args);
     if explicit_git_dir {
         passthrough_real_git(args);
     }
@@ -224,6 +238,10 @@ pub fn run_git_shim(args: &[String]) -> ! {
     let Some((ws_root, marker)) = discover_giv_workspace(&eff_cwd) else {
         passthrough_real_git(args);
     };
+    if let Some(option) = unsupported_global {
+        eprintln!("giv-git-shim: global option `{option}` is not supported in a giv workspace");
+        exit(2);
+    }
 
     let sub = args.get(idx).map(String::as_str).unwrap_or("");
     let rest = if idx < args.len() { &args[idx + 1..] } else { &[] };
@@ -575,5 +593,26 @@ mod tests {
             extract_clone_target(ws, &["/tmp/bare.git".into(), ".".into()]),
             PathBuf::from("/mnt/repo/main/.")
         );
+    }
+
+    #[test]
+    fn global_flags_keep_semantics_that_the_shim_cannot_implement() {
+        let args: Vec<String> = ["-c", "core.ignorecase=true", "--literal-pathspecs", "status"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let (_, command, explicit, unsupported) = parse_global_flags(&args);
+        assert_eq!(command, 3);
+        assert!(!explicit);
+        assert_eq!(unsupported.as_deref(), Some("-c"));
+
+        let safe: Vec<String> = ["--no-pager", "-C/tmp", "status"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let (cwd, command, _, unsupported) = parse_global_flags(&safe);
+        assert_eq!(command, 2);
+        assert_eq!(cwd, PathBuf::from("/tmp"));
+        assert_eq!(unsupported, None);
     }
 }

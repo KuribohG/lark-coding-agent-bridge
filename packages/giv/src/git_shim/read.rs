@@ -294,6 +294,13 @@ pub(super) fn handle_status(marker: &WorkspaceMarker, rel_prefix: &str, args: &[
     let target_ref = resp["target_ref"].as_str();
     let branch_short = target_ref.map(|r| r.strip_prefix("refs/heads/").unwrap_or(r));
     let entries = resp["entries"].as_array().cloned().unwrap_or_default();
+    if let Some(paths) = resp["ignored_build_config"]
+        .as_array()
+        .filter(|paths| !paths.is_empty())
+    {
+        let paths = paths.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", ");
+        eprintln!("warning: ignored build configuration is active in this workspace: {paths}");
+    }
 
     let mut tracked_rows: Vec<(char, char, String)> = Vec::new();
     let mut untracked_paths: Vec<String> = Vec::new();
@@ -437,10 +444,6 @@ pub(super) fn handle_status(marker: &WorkspaceMarker, rel_prefix: &str, args: &[
         println!("On branch {b} ({})", &base[..base.len().min(12)]);
     } else {
         println!("HEAD detached at {}", &base[..base.len().min(12)]);
-    }
-    if let Some(paths) = resp["ignored_build_config"].as_array().filter(|paths| !paths.is_empty()) {
-        let paths = paths.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", ");
-        eprintln!("warning: ignored build configuration is active in this workspace: {paths}");
     }
     if tracked_rows.is_empty() && final_untracked.is_empty() && ignored_paths.is_empty() {
         println!("nothing to commit, working tree clean");
@@ -1674,7 +1677,8 @@ pub(super) fn handle_check_ignore(marker: &WorkspaceMarker, rel_prefix: &str, ar
             "-v" | "--verbose" => verbose = true,
             "-q" | "--quiet" => quiet = true,
             "--stdin" => stdin = true,
-            _ if a.starts_with('-') => {}
+            "--no-index" => {}
+            _ if a.starts_with('-') => return unsupported(a),
             p => paths.push(qualify_path(rel_prefix, p)),
         }
     }
@@ -1745,14 +1749,10 @@ pub(super) fn handle_branch(marker: &WorkspaceMarker, args: &[String], allow_wri
         match a {
             "--show-current" => show_current = true,
             "--list" | "-l" => list_mode = true,
-            "-a" | "--all" | "-r" | "--remotes" | "-v" | "-vv" | "--verbose" | "--no-color"
-            | "--color" | "--abbrev" | "--no-abbrev" => {}
-            "--contains" | "--no-contains" | "--merged" | "--no-merged" | "--points-at" | "--sort"
-            | "--format" => {
-                if args.get(i + 1).is_some_and(|n| !n.starts_with('-')) {
-                    i += 1;
-                }
-            }
+            "--no-color" | "--color=never" => {}
+            "-a" | "--all" | "-r" | "--remotes" | "-v" | "-vv" | "--verbose" | "--color" | "--abbrev"
+            | "--no-abbrev" | "--contains" | "--no-contains" | "--merged" | "--no-merged" | "--points-at"
+            | "--sort" | "--format" => return unsupported(a),
             _ if a.starts_with("--contains=")
                 || a.starts_with("--no-contains=")
                 || a.starts_with("--merged=")
@@ -1761,7 +1761,10 @@ pub(super) fn handle_branch(marker: &WorkspaceMarker, args: &[String], allow_wri
                 || a.starts_with("--sort=")
                 || a.starts_with("--format=")
                 || a.starts_with("--color=")
-                || a.starts_with("--abbrev=") => {}
+                || a.starts_with("--abbrev=") =>
+            {
+                return unsupported(a)
+            }
             "-d" | "-D" | "--delete" | "-m" | "-M" | "--move" | "-c" | "-C" | "--copy" | "-f"
             | "--force" | "-u" | "--set-upstream-to" | "--unset-upstream" | "--edit-description" => {
                 is_write = true;
@@ -1770,9 +1773,11 @@ pub(super) fn handle_branch(marker: &WorkspaceMarker, args: &[String], allow_wri
             _ if !a.starts_with('-') => {
                 if !list_mode {
                     is_write = true;
+                } else {
+                    return unsupported(a);
                 }
             }
-            _ => {}
+            _ => return unsupported(a),
         }
         i += 1;
     }
@@ -1969,11 +1974,8 @@ pub(super) fn handle_tag(marker: &WorkspaceMarker, args: &[String], allow_writes
             "-l" | "--list" => list_mode = true,
             "-d" | "--delete" => delete_mode = true,
             "-f" | "--force" => force = true,
-            "-a" | "-s" => return unsupported(a),
-            "-m" => {
-                i += 1;
-            }
-            _ if a.starts_with('-') => {}
+            "-a" | "--annotate" | "-s" | "--sign" | "-m" | "--message" => return unsupported(a),
+            _ if a.starts_with('-') => return unsupported(a),
             v => pos.push(v.to_string()),
         }
         i += 1;
@@ -2037,12 +2039,14 @@ pub(super) fn handle_describe(marker: &WorkspaceMarker, args: &[String]) -> i32 
     let mut always = false;
     let mut dirty_suffix: Option<String> = None;
     let mut rev = "HEAD".to_string();
+    let mut named_rev = false;
 
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
         match a {
-            "--tags" | "--all" | "--first-parent" | "--exact-match" => {}
+            "--tags" => {}
+            "--all" | "--first-parent" | "--exact-match" => return unsupported(a),
             "--long" => long = true,
             "--always" => always = true,
             "--dirty" => dirty_suffix = Some("-dirty".into()),
@@ -2050,21 +2054,26 @@ pub(super) fn handle_describe(marker: &WorkspaceMarker, args: &[String]) -> i32 
                 dirty_suffix = Some(a["--dirty=".len()..].to_string());
             }
             _ if a.starts_with("--abbrev=") => {
-                if let Ok(n) = a["--abbrev=".len()..].parse() {
-                    abbrev = n;
-                }
+                let Ok(n) = a["--abbrev=".len()..].parse() else {
+                    return unsupported(a);
+                };
+                abbrev = n;
             }
             "--abbrev" => {
-                if let Some(n) = args.get(i + 1).and_then(|s| s.parse().ok()) {
-                    abbrev = n;
-                    i += 1;
-                }
-            }
-            "--match" | "--exclude" | "--candidates" => {
+                let Some(n) = args.get(i + 1).and_then(|s| s.parse().ok()) else {
+                    return unsupported("--abbrev requires a numeric value");
+                };
+                abbrev = n;
                 i += 1;
             }
-            _ if a.starts_with('-') => {}
-            v => rev = v.to_string(),
+            "--match" | "--exclude" | "--candidates" => return unsupported(a),
+            _ if a.starts_with("--match=") || a.starts_with("--exclude=") => return unsupported(a),
+            _ if a.starts_with('-') => return unsupported(a),
+            _ if named_rev => return unsupported("multiple revisions"),
+            v => {
+                rev = v.to_string();
+                named_rev = true;
+            }
         }
         i += 1;
     }
@@ -2121,26 +2130,43 @@ pub(super) fn handle_blame(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
             "--" => after_dd = true,
             "--porcelain" | "--line-porcelain" => porcelain = true,
             "-L" => {
-                if let Some(spec) = args.get(i + 1) {
-                    if let Some((s, e)) = spec.split_once(',') {
-                        start_line = s.parse().ok();
-                        end_line = if let Some(rel) = e.strip_prefix('+') {
-                            start_line.zip(rel.parse::<u64>().ok()).map(|(st, d)| st + d.saturating_sub(1))
-                        } else {
-                            e.parse().ok()
-                        };
-                    }
-                    i += 1;
-                }
+                let Some(spec) = args.get(i + 1) else {
+                    return unsupported("-L requires a line range");
+                };
+                let Some((s, e)) = spec.split_once(',') else {
+                    return unsupported("-L range");
+                };
+                let Some(start) = s.parse::<u64>().ok() else {
+                    return unsupported("-L range");
+                };
+                let Some(end) = (if let Some(rel) = e.strip_prefix('+') {
+                    rel.parse::<u64>()
+                        .ok()
+                        .map(|d| start.saturating_add(d.saturating_sub(1)))
+                } else {
+                    e.parse::<u64>().ok()
+                }) else {
+                    return unsupported("-L range");
+                };
+                start_line = Some(start);
+                end_line = Some(end);
+                i += 1;
             }
             _ if a.starts_with("-L") => {
                 let spec = &a[2..];
-                if let Some((s, e)) = spec.split_once(',') {
-                    start_line = s.parse().ok();
-                    end_line = e.parse().ok();
-                }
+                let Some((s, e)) = spec.split_once(',') else {
+                    return unsupported(a);
+                };
+                let Some(start) = s.parse::<u64>().ok() else {
+                    return unsupported(a);
+                };
+                let Some(end) = e.parse::<u64>().ok() else {
+                    return unsupported(a);
+                };
+                start_line = Some(start);
+                end_line = Some(end);
             }
-            _ if a.starts_with('-') => {}
+            _ if a.starts_with('-') => return unsupported(a),
             v => pos.push(v.to_string()),
         }
         i += 1;
@@ -2207,21 +2233,16 @@ pub(super) fn handle_config(args: &[String], allow_writes: bool) -> i32 {
         let a = args[i].as_str();
         match a {
             "--list" | "-l" => is_list = true,
-            "--get" | "--get-all" | "--get-regexp" => is_get = true,
-            "--local" | "--global" | "--system" | "--worktree" | "--show-origin" | "--show-scope"
-            | "--null" | "-z" | "--bool" | "--int" | "--path" | "--default" => {
-                if a == "--default" {
-                    i += 1;
-                }
-            }
-            "--unset" | "--unset-all" | "--add" | "--replace-all" | "--remove-section"
-            | "--rename-section" | "-e" | "--edit" => {
+            "--get" | "--get-all" => is_get = true,
+            "--unset" | "--unset-all" | "--add" | "--replace-all" | "--remove-section" | "--rename-section" | "-e"
+            | "--edit" => {
                 write_flag = true;
             }
-            "-f" | "--file" | "--blob" => {
-                i += 1;
+            "--local" | "--global" | "--system" | "--worktree" | "--show-origin" | "--show-scope" | "--null" | "-z"
+            | "--bool" | "--int" | "--path" | "--default" | "--get-regexp" | "-f" | "--file" | "--blob" => {
+                return unsupported(a)
             }
-            _ if a.starts_with('-') => {}
+            _ if a.starts_with('-') => return unsupported(a),
             _ => pos.push(a),
         }
         i += 1;
@@ -2289,28 +2310,41 @@ pub(super) fn handle_archive(marker: &WorkspaceMarker, args: &[String]) -> i32 {
     let mut output_file: Option<String> = None;
     let mut positional = Vec::new();
     let mut i = 0;
+    let mut after_dd = false;
     while i < args.len() {
         let a = args[i].as_str();
+        if after_dd {
+            positional.push(a.to_string());
+            i += 1;
+            continue;
+        }
         match a {
-            "--format=tar" | "--" => {}
+            "--" => after_dd = true,
+            "--format=tar" => {}
+            _ if a.starts_with("--format=") => return unsupported(a),
             "--format" => {
+                if args.get(i + 1).map(String::as_str) != Some("tar") {
+                    return unsupported("archive formats other than tar");
+                }
                 i += 1;
             }
             "--prefix" => {
-                if let Some(p) = args.get(i + 1) {
-                    prefix = p.clone();
-                    i += 1;
-                }
+                let Some(p) = args.get(i + 1) else {
+                    return unsupported("--prefix requires a value");
+                };
+                prefix = p.clone();
+                i += 1;
             }
             _ if a.starts_with("--prefix=") => prefix = a["--prefix=".len()..].to_string(),
             "-o" | "--output" => {
-                if let Some(p) = args.get(i + 1) {
-                    output_file = Some(p.clone());
-                    i += 1;
-                }
+                let Some(p) = args.get(i + 1) else {
+                    return unsupported("--output requires a path");
+                };
+                output_file = Some(p.clone());
+                i += 1;
             }
             _ if a.starts_with("--output=") => output_file = Some(a["--output=".len()..].to_string()),
-            _ if a.starts_with('-') => {}
+            _ if a.starts_with('-') => return unsupported(a),
             v => positional.push(v.to_string()),
         }
         i += 1;
@@ -2801,28 +2835,44 @@ pub(super) fn handle_remote(marker: &WorkspaceMarker, args: &[String]) -> i32 {
 
 pub(super) fn handle_reflog(marker: &WorkspaceMarker, args: &[String]) -> i32 {
     let mut limit = 50u64;
+    let mut action_seen = false;
+    let mut after_dd = false;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
+        if after_dd {
+            if a != "HEAD" && a != "@" {
+                return unsupported("reflog revisions other than HEAD");
+            }
+            i += 1;
+            continue;
+        }
         match a {
-            "show" => {}
+            "--" => after_dd = true,
+            "show" if !action_seen => action_seen = true,
             "-n" | "--max-count" => {
-                if let Some(v) = args.get(i + 1).and_then(|s| s.parse().ok()) {
-                    limit = v;
-                    i += 1;
-                }
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse().ok()) else {
+                    return unsupported("reflog --max-count requires a number");
+                };
+                limit = v;
+                i += 1;
             }
             _ if a.starts_with("-n") => {
-                if let Ok(v) = a[2..].parse() {
-                    limit = v;
-                }
+                let Ok(v) = a[2..].parse() else { return unsupported(a) };
+                limit = v;
+            }
+            _ if a.starts_with("--max-count=") => {
+                let Ok(v) = a["--max-count=".len()..].parse() else {
+                    return unsupported(a);
+                };
+                limit = v;
             }
             _ if a.starts_with('-') && a[1..].bytes().all(|b| b.is_ascii_digit()) && a.len() > 1 => {
-                if let Ok(v) = a[1..].parse() {
-                    limit = v;
-                }
+                let Ok(v) = a[1..].parse() else { return unsupported(a) };
+                limit = v;
             }
-            _ => {}
+            "HEAD" | "@" => {}
+            _ => return unsupported(a),
         }
         i += 1;
     }
@@ -2896,11 +2946,11 @@ pub(super) fn handle_shortlog(marker: &WorkspaceMarker, args: &[String]) -> i32 
                         'n' => numbered = true,
                         'e' => email = true,
                         'c' => use_committer = true,
-                        _ => {}
+                        _ => return unsupported(a),
                     }
                 }
             }
-            _ if a.starts_with('-') => {}
+            _ if a.starts_with('-') => return unsupported(a),
             tok => {
                 if let Some((s, e)) = tok.split_once("..") {
                     if !s.is_empty() {
@@ -3091,11 +3141,14 @@ pub(super) fn handle_ls_remote(marker: &WorkspaceMarker, args: &[String], full_a
     let mut heads_only = false;
     let mut tags_only = false;
     let mut pos: Vec<&str> = Vec::new();
+    let mut unsupported_option: Option<&str> = None;
     for a in args {
         match a.as_str() {
             "--heads" | "-h" => heads_only = true,
             "--tags" | "-t" => tags_only = true,
-            _ if a.starts_with('-') => {}
+            _ if a.starts_with('-') => {
+                unsupported_option.get_or_insert(a);
+            }
             tok => pos.push(tok),
         }
     }
@@ -3106,6 +3159,9 @@ pub(super) fn handle_ls_remote(marker: &WorkspaceMarker, args: &[String], full_a
             super::passthrough_real_git(full_args);
         }
         if remote == "origin" {
+            if let Some(option) = unsupported_option {
+                return unsupported(option);
+            }
             if let Some(cfg) = read_repo_config(marker) {
                 if let Some(url) = cfg.get("git_remote").and_then(Value::as_str).filter(|u| !u.is_empty()) {
                     let mut rewritten = vec!["ls-remote".to_string()];
@@ -3125,6 +3181,9 @@ pub(super) fn handle_ls_remote(marker: &WorkspaceMarker, args: &[String], full_a
         }
         eprintln!("fatal: '{remote}' does not appear to be a git repository");
         return 128;
+    }
+    if let Some(option) = unsupported_option {
+        return unsupported(option);
     }
     let patterns = &pos[1.min(pos.len())..];
     let resp = match call(marker, json!({ "op": "refs" })) {

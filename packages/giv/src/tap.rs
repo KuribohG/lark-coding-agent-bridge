@@ -1,10 +1,10 @@
 //! Universal, language-agnostic TAP (Test Automation Platform) built on `giv`.
 //!
-//! Works with ANY test runner (`ctest`, `pytest`, `vitest`, `cargo test`, shell scripts, custom
+//! Works with ANY test runner (`ctest`, `pytest`, `vitest`, shell scripts, custom
 //! harnesses) with **zero changes to test code**:
 //! 1. **Discovery**: reads `.giv/tap.toml` or `.giv/tap.json` from the target tree/snapshot (or
 //!    `--config`), supporting static `[[target]]` entries, `[[build]]` prerequisites, and dynamic
-//!    `[[discover]]` commands (JSON array protocol + built-in presets: `ctest`, `pytest`, `vitest`, `cargo`).
+//!    `[[discover]]` commands (JSON array protocol + test-runner presets: `ctest`, `pytest`, `vitest`).
 //! 2. **Constructive Trace caching**: runs each target inside an isolated zero-copy FUSE scratch
 //!    workspace with `trace_reads = true`, automatically recording `{ read_files, listed_dirs, missing_paths }`
 //!    plus external `extra_fingerprints` (e.g. compiled CTest binary hashes, env vars). Future runs
@@ -216,7 +216,7 @@ pub struct TapDiscoverSpec {
     pub args: Vec<String>,
     #[serde(default)]
     pub run_args: Vec<String>,
-    /// Granularity for presets like `pytest`/`vitest`: `"file"` (default) or `"case"`.
+    /// Granularity for test-runner presets such as `pytest`/`vitest`: `"file"` (default) or `"case"`.
     #[serde(default)]
     pub by: Option<String>,
     #[serde(default)]
@@ -285,6 +285,29 @@ pub struct ResolvedTarget {
     pub sandbox_ro: Vec<String>,
     #[serde(default)]
     pub sandbox_rw: Vec<String>,
+}
+
+/// Target names are cache and trace identities, not presentation labels. Reject collisions before any result can be
+/// stored under one name, for every discovery mechanism and every build tool.
+fn ensure_unique_target_names(targets: &[ResolvedTarget]) -> io::Result<()> {
+    let mut seen = BTreeSet::new();
+    let mut duplicate = BTreeSet::new();
+    for target in targets {
+        if !seen.insert(target.name.as_str()) {
+            duplicate.insert(target.name.as_str());
+        }
+    }
+    if duplicate.is_empty() {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "discovery produced duplicate target names: {}. Each cached target needs a unique identity; make the \
+             discovery command return distinct names",
+            duplicate.into_iter().collect::<Vec<_>>().join(", ")
+        ),
+    ))
 }
 
 // ============================================================================
@@ -1551,7 +1574,7 @@ fn discover_targets_for_spec(
     let direct_vitest = resolved_links.iter().any(|(_, t)| t.join(".bin/vitest").is_file());
 
     let preset = disc.preset.as_deref().filter(|s| !s.is_empty());
-    let use_stable_ws = daemon_sock.is_some() && (disc.build.is_some() || preset == Some("cargo"));
+    let use_stable_ws = daemon_sock.is_some() && disc.build.is_some();
     let build_digest_opt = disc.build.as_deref().and_then(|b| build_digests.get(b));
     let can_cache_discover = !no_cache
         && !no_trace
@@ -1649,10 +1672,7 @@ fn discover_targets_for_spec(
         }
     };
 
-    let mut disc_env = merge_env_maps(&defaults.env, &disc.env);
-    if preset == Some("cargo") && !disc_env.contains_key("CARGO_TARGET_DIR") {
-        disc_env.insert("CARGO_TARGET_DIR".into(), "$GIV_TAP_BUILD_DIR/cargo".into());
-    }
+    let disc_env = merge_env_maps(&defaults.env, &disc.env);
 
     let discover_cmd: Vec<String> = match preset {
         Some("ctest") => {
@@ -1680,20 +1700,12 @@ fn discover_targets_for_spec(
             c.extend(disc.args.iter().cloned());
             c
         }
-        Some("cargo") => {
-            let mut c = vec![
-                "cargo".into(),
-                "test".into(),
-                "--no-run".into(),
-                "--message-format=json".into(),
-            ];
-            c.extend(disc.args.iter().cloned());
-            c
-        }
         Some(other) => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("unknown discover preset `{other}` (expected ctest, pytest, vitest, cargo)"),
+                format!(
+                    "unknown discover preset `{other}` (expected ctest, pytest or vitest; use cmd for other tools)"
+                ),
             ));
         }
         None => {
@@ -1895,41 +1907,6 @@ fn discover_targets_for_spec(
                 }
             }
         }
-        Some("cargo") => {
-            let mut seen = BTreeSet::new();
-            for line in stdout.lines() {
-                let Ok(v) = serde_json::from_str::<Value>(line) else {
-                    continue;
-                };
-                if v["reason"].as_str() != Some("compiler-artifact") {
-                    continue;
-                }
-                if v["profile"]["test"].as_bool() != Some(true) {
-                    continue;
-                }
-                let Some(exe) = v["executable"].as_str() else {
-                    continue;
-                };
-                let tname = v["target"]["name"].as_str().unwrap_or("test");
-                let pkg = v["package_id"].as_str().unwrap_or("").split('/').next().unwrap_or("");
-                let label = if pkg.is_empty() {
-                    format!("{}:{tname}", disc.name)
-                } else {
-                    format!("{}:{tname}", disc.name)
-                };
-                let exe_norm = normalize_ws(exe);
-                if seen.insert(exe_norm.clone()) {
-                    let mut cmd = vec![exe_norm.clone()];
-                    cmd.extend(disc.run_args.iter().cloned());
-                    let extra_fp = if !exe_norm.starts_with("$GIV_WS_ROOT") && Path::new(exe).is_file() {
-                        vec![exe.to_string()]
-                    } else {
-                        Vec::new()
-                    };
-                    out.push(base_from_disc(label, cmd, None, extra_fp));
-                }
-            }
-        }
         _ => {
             // Universal JSON discovery protocol: stdout is a JSON array of `TapTargetSpec` objects!
             let specs: Vec<TapTargetSpec> = serde_json::from_str(&stdout).map_err(|e| {
@@ -1995,6 +1972,8 @@ fn discover_targets_for_spec(
             }
         }
     }
+
+    ensure_unique_target_names(&out)?;
 
     // Persist Constructive Trace / static-inputs discovery cache entry so future runs skip
     // expensive runner discovery (e.g. `vitest list`, `cargo test --no-run`, `ctest`) in < 2 ms!
@@ -2295,7 +2274,7 @@ fn run_tap_with_daemon(opts: &TapRunOptions, daemon: &TapDaemon) -> io::Result<T
     });
     let discover_could_match_filter = |d: &TapDiscoverSpec| -> bool {
         if let (Some(ref exact), Some(preset)) = (&exact_filter_target, d.preset.as_deref()) {
-            if matches!(preset, "ctest" | "pytest" | "vitest" | "cargo") {
+            if matches!(preset, "ctest" | "pytest" | "vitest") {
                 return exact.starts_with(&format!("{}:", d.name));
             }
         }
@@ -2706,6 +2685,7 @@ fn run_tap_with_daemon(opts: &TapRunOptions, daemon: &TapDaemon) -> io::Result<T
         )?;
         all_targets.extend(discovered);
     }
+    ensure_unique_target_names(&all_targets)?;
 
     // Apply stage, filter, and shard filters.
     all_targets.retain(|t| {
@@ -4624,5 +4604,20 @@ env = { MODE = "override", EXTRA = "1" }
         );
         assert_eq!(resolved.env.get("MODE").map(String::as_str), Some("override"));
         assert_eq!(resolved.env.get("EXTRA").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn discovery_target_names_must_be_unique_before_they_become_cache_keys() {
+        let mut spec = TapTargetSpec::default();
+        spec.name = "suite:same".into();
+        spec.cmd = vec!["true".into()];
+        let first = resolve_static_target(&spec, &TapDefaults::default());
+        let mut second = first.clone();
+        assert!(ensure_unique_target_names(&[first.clone(), second.clone()])
+            .unwrap_err()
+            .to_string()
+            .contains("suite:same"));
+        second.name = "suite:other".into();
+        assert!(ensure_unique_target_names(&[first, second]).is_ok());
     }
 }

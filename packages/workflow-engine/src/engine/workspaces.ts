@@ -1104,6 +1104,7 @@ export class WorkflowWorkspaces {
         if (unlock.code && !unlock.stderr.includes('not locked')) throw new Error('Cannot unlock worktree');
         await this.worktree(ws, ['remove', '--force', ws.path], ctx.signal);
       } else await rm(ws.path, { recursive: true, force: true, maxRetries: 3 });
+      await this.checkRunner.remove(ws.path);
       this.putWorkspace({ ...ws, status: 'removed' });
       if (ws.kind === 'task') await this.retireTrain(ws, ctx.signal);
       return { workspace: ws.id, removed: true };
@@ -1116,6 +1117,7 @@ export class WorkflowWorkspaces {
         const listed = (await this.worktree(ws, ['list', '--porcelain'], ctx.signal)).stdout;
         if (listed.split('\n').includes(`worktree ${ws.path}`)) throw new Error('Missing worktree is still registered; preserve for recovery');
       }
+      await this.checkRunner.remove(ws.path);
       this.putWorkspace({ ...ws, status: 'removed', busy: undefined });
       if (ws.kind === 'task') await this.retireTrain(ws, ctx.signal);
       return { workspace: ws.id, removed: true };
@@ -1133,6 +1135,7 @@ export class WorkflowWorkspaces {
         if (unlock.code && !unlock.stderr.includes('not locked')) throw new Error('Cannot unlock worktree');
         await this.worktree(ws, ['remove', '--force', ws.path], ctx.signal);
       }
+      await this.checkRunner.remove(ws.path);
       this.putWorkspace({ ...ws, status: 'removed', busy: { token, ownerPid: process.pid } });
       if (ws.kind === 'task') await this.retireTrain(ws, ctx.signal);
       return { workspace: ws.id, removed: true };
@@ -1178,6 +1181,7 @@ export class WorkflowWorkspaces {
         await this.givMounts.remove(ws, signal, { abandonChanges: true, keepRepo: this.hasGivSnapshots(ws) });
       }
       await this.git(ws.repository, ['update-ref', '-d', this.givRef(ws)], signal, true);
+      await this.buildEnvironment.remove(ws.workflowId, ws.id);
       return;
     }
     // What the clone landed or froze is held by other refs.
@@ -2731,6 +2735,8 @@ export class WorkflowWorkspaces {
     if (await this.givMounts.used(ws)) {
       await this.givMounts.remove(this.trainOwner(ws), signal, { abandonChanges: true, keepRepo: this.hasGivSnapshots(ws) }).catch(() => undefined);
     }
+    if (this.trainGiv(ws)) await this.buildEnvironment.remove(ws.workflowId, this.trainOwner(ws).id);
+    await this.checkRunner.remove(this.trainPath(ws));
   }
 
   /**
