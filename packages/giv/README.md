@@ -348,6 +348,7 @@ for wb in 0 1; do
   python3 tests/index_fsync.py --artifact-dir "$ARTIFACTS/index-$wb" || exit 1
   python3 tests/namespace_contract.py --artifact-dir "$ARTIFACTS/namespace-$wb" || exit 1
   python3 tests/mount_lifecycle.py || exit 1
+  python3 tests/cargo_contract.py || exit 1
   python3 tests/upper_inventory.py || exit 1
   python3 tests/copyup_durability.py --artifact-dir "$ARTIFACTS/copyup-$wb" || exit 1
   python3 tests/workspace_publication.py --artifact-dir "$ARTIFACTS/publication-$wb" || exit 1
@@ -367,6 +368,8 @@ python3 tests/check_changed_format.py --base "$BASE" --candidate "$CANDIDATE"
 `state_model.py` independently predicts HEAD, index, working files, file modes, symlinks, parent/child collisions and partial selection. It enumerates short traces and then runs seeded sequences, checking every step and actual restarts. It does not derive expected state from daemon metadata. The same model is checked against native Git. GIV permits pruning empty former tracked parents; the model enumerates that bounded set of allowed outcomes before observing the daemon. It does not predict stash, conflicts, intent-to-add, racing branches or I/O failures; differential and fault tests cover those separately. A mutation self-check prints the shortest trace for the historical deleted-pathspec validation bug. Runtime failures save their shortest failing prefix, environment and hashes for `--replay TRACE.json`; this is not a claim of globally minimal subsequences.
 
 `index_objects.py` compares `show`, `cat-file` and `rev-parse` for stage-zero and unmerged index object specifications, including relative paths, symlinks, deletion, intent-to-add and restart. These index queries read the selected stage, never substitute HEAD.
+
+`cargo_contract.py` runs a dependency-free Rust crate through real Cargo builds. It reuses a Cargo target across two Giv workspaces, deliberately gives a changed source file an older timestamp before `ws_sync`, and requires Cargo to rebuild the changed binary. It also verifies that ignored Cargo configuration is reported while still active and exercises four concurrent default-target builds inside Giv mounts.
 
 `git_refusal_contracts.py` checks stash argument cardinality, failed reference resolution, restore aliases and ordinary path failures against native Git, preserving before/after/restart state and raw failure repositories. It also checks successful selections and the intentional integer-overflow protection.
 

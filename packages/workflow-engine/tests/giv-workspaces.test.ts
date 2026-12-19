@@ -32,8 +32,10 @@ async function files(root: string, below = ''): Promise<string[]> {
 }
 
 const binary = process.env.WORKFLOW_GIV_COMMAND || fileURLToPath(new URL('../../../bin/giv', import.meta.url));
+const cargo = process.env.CARGO || 'cargo';
 const mounts = process.platform === 'linux' && existsSync(binary) && existsSync('/dev/fuse')
   && (await run('fusermount3', ['--version'])).code === 0;
+const hasCargo = mounts && (await run(cargo, ['--version'])).code === 0;
 
 async function fixture(places: WorkspacePlaces = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'workflow-giv-'));
@@ -90,6 +92,25 @@ async function fixture(places: WorkspacePlaces = {}) {
 }
 
 describe.skipIf(!mounts)('giv workspaces', () => {
+  it.skipIf(!hasCargo)('builds a real Cargo crate with its managed target outside the FUSE workspace', async () => {
+    const h = await fixture();
+    const ws = await h.op<WorkspaceBinding>('create', 'cargo-contract', { isolation: 'giv' });
+    await writeFile(join(ws.path, 'Cargo.toml'),
+      '[package]\nname = "bridge-giv-cargo-contract"\nversion = "0.1.0"\nedition = "2021"\n');
+    await mkdir(join(ws.path, 'src'), { recursive: true });
+    await writeFile(join(ws.path, 'src/main.rs'), 'fn main() { println!("built through giv"); }\n');
+    const managed = h.manager.workerEnv(ws)!;
+    const env: NodeJS.ProcessEnv = { ...process.env, ...managed, CARGO_NET_OFFLINE: 'true' };
+    const built = await run(cargo, ['run', '--quiet', '--offline'], ws.path, env);
+    expect(built).toMatchObject({ code: 0 });
+    expect(built.stdout.trim()).toBe('built through giv');
+    const cargoTarget = managed.CARGO_TARGET_DIR!;
+    expect(cargoTarget).toBe(join(h.dir, 'worktrees', 'cargo-target', h.state.workflowId, ws.id));
+    expect(cargoTarget).not.toContain(ws.path);
+    expect(await exists(join(cargoTarget, 'debug/bridge-giv-cargo-contract'))).toBe(true);
+    expect(await exists(join(ws.path, 'target'))).toBe(false);
+  }, 120_000);
+
   it('serves zero-.git CitC-style workspaces with read-only git shim and isolated overlays', async () => {
     const h = await fixture();
     const a = await h.member('a'), b = await h.member('b');
@@ -109,6 +130,16 @@ describe.skipIf(!mounts)('giv workspaces', () => {
     expect(checked.passed).toBe(true);
     expect(checked.commands[0]!.stdout).toContain(join('cargo-target', h.state.workflowId));
     expect(checked.commands[0]!.stdout).not.toContain(checkedWs.path);
+    await writeFile(join(checkedWs.path, 'cargo-env-change.txt'), 'new snapshot\n');
+    const committed = await workspaceCommand(binary, ['commit', '-m', 'change snapshot'], checkedWs.path, signal(),
+      60_000, { ...process.env, ...(h.manager.workerEnv(checkedWs) ?? {}) });
+    expect(committed).toMatchObject({ code: 0 });
+    const checkedAgain = await h.op<WorkspaceChecks>('check', 'cargo-target-2', {
+      workspace: checkedWs.id,
+      commands: [{ argv: [process.execPath, '-e', "process.stdout.write(process.env.CARGO_TARGET_DIR ?? '')"] }],
+    });
+    expect(checkedAgain.passed).toBe(true);
+    expect(checkedAgain.commands[0]!.stdout).not.toBe(checked.commands[0]!.stdout);
 
     // Zero .git in workspace; hidden .giv-ws is readable on direct lookup and omitted from readdir.
     expect(await exists(join(a.ws.path, '.git'))).toBe(false);

@@ -10,6 +10,7 @@ import { largeCheckout, writeCheckout, type CheckoutGit } from './workspace-chec
 import { nodeProcesses, records, STOP_GRACE_MS, workspaceCommand, type CommandOutput, type CommandResult } from './workspace-process';
 import { GivMounts } from './workspace-giv';
 import { WsfsMounts, type WsfsOwner } from './workspace-wsfs';
+import { CHECK_TIMEOUT_DEFAULT_MS, CHECK_TIMEOUT_MAX_MS, WorkspaceCheckRunner, workspaceCheckEnvironment } from './workspace-check-runner';
 import type { WorkflowProcesses } from './ports';
 import { MAIN_WORKSPACE } from './workspace-types';
 import type { LandingChange, LandingHead, LandingLive, LandingOverride, LandingRefusal, LandingRider, LandingTrain, LandingUse, LandingView, LandingWorktree, LandExpedite, LandLabel, LandPosition, LandReport, LandResume, LandSubmitted, LandWithdrawal, WorkspaceApproval, WorkspaceBinding, WorkspaceChange, WorkspaceChecks, WorkspaceCommands, WorkspaceContext, WorkspaceIntegration, WorkspaceLanding, WorkspaceSnapshot, WorkspaceTapConfig, WorkspaceTapReport } from './workspace-types';
@@ -18,9 +19,6 @@ import type { WorkflowRoot } from './types';
 interface RecordRow { id: string; workflow: string; key: string; kind: string; digest: string; done: number; data: string; created: number }
 const SHA = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
 const BUSY = new Set(['queued', 'starting', 'running', 'cancelling', 'waiting_workflow']);
-/** A check command runs foreground work that competes with every other worker on the host: five minutes unless it is asked for more, at most four hours, and never past the workflow deadline. */
-const CHECK_TIMEOUT_DEFAULT_MS = 300_000;
-const CHECK_TIMEOUT_MAX_MS = 4 * 3_600_000;
 /**
  * Every Git command here runs against a local checkout, but creating a worktree writes a whole checkout's files and
  * screening or reading it walks the tree, both of which scale with the repository and its filesystem. One hour
@@ -40,14 +38,6 @@ const CLONE_PUBLISH_REF = 'refs/bridge-workflow/publish';
  * calls the workflow CLI would act under a run that has ended.
  */
 const gitEnv = () => ({ ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_') && !key.startsWith('AGENT_WORKFLOW_'))), GIT_TERMINAL_PROMPT: '0', GIT_LFS_SKIP_SMUDGE: '1' });
-/**
- * What a check runs with, a precheck in a member's worktree and the checks on a train alike. Its Git commands that
- * only read, `git status` above all, leave the index unlocked: by default they lock it to save what they refreshed,
- * and a check that is stopped at that moment (its train makes way, or its time is up) can leave the lock behind, on
- * which the next Git command in the worktree fails. On a train that is the reset every run starts with.
- */
-const checkEnv = () => ({ ...gitEnv(), GIT_OPTIONAL_LOCKS: '0' });
-
 /**
  * A counting semaphore: callers beyond the bound wait for a free slot instead of all running at once. A slot that
  * frees goes to the caller whose `rank` is lowest at that moment, and among equals to the one that has waited
@@ -239,27 +229,6 @@ function pathPattern(glob: string): RegExp {
     .replace(/\*\*\/|\*\*|\*|\?/g, token => token === '**/' ? '(?:.*/)?' : token === '**' ? '.*' : token === '*' ? '[^/]*' : '[^/]');
   return new RegExp(`^${body}${glob.endsWith('/') ? '.*' : '(?:/.*)?'}$`);
 }
-const CHECK_FAILURE_LINE = /(?:\b(?:FAILED|FAIL|ERROR|fatal|panicked at)\b|(?:^|\s)(?:error|Error):\s|^_{3,} .+ _{3,}$|undefined (?:hidden )?symbol|short test summary info)/i;
-/** Keep both ends of a long command result; the first failing test and the final summary commonly sit at opposite ends. */
-function excerpt(text: string, limit = 8000): string {
-  if (text.length <= limit) return text;
-  const head = Math.floor(limit / 2);
-  const rest = limit - head;
-  return `${text.slice(0, head)}\n…[${text.length - head - rest} characters omitted]…\n${text.slice(-rest)}`;
-}
-const commandFailure = (command: WorkspaceChecks['commands'][number], limit = 1800): string => {
-  const marked = command.diagnostics?.length ? command.diagnostics.join('\n') + '\n' : '';
-  const output = marked + (command.stderr || command.stdout || '');
-  const log = command.log ? `\nlog: ${command.log.path}${command.log.truncated ? ' (truncated)' : ''}` : '';
-  return excerpt(output.trim(), limit) + log;
-};
-const tail = (results: WorkspaceChecks['commands']) => results.map(result => ({
-  ...result,
-  stdout: excerpt(result.stdout),
-  stderr: excerpt(result.stderr),
-  ...(result.diagnostics?.length ? { diagnostics: result.diagnostics.map(line => line.slice(0, 1000)).slice(0, 24) } : {}),
-}));
-let CHECK_LOG_SEQUENCE = 0;
 /** The main agent's changes to the landing, kept apart from the script's configuration in `@landing`. */
 const LANDING_OVERRIDE = '@landing-override';
 const short = (commit: string | null) => commit ? commit.slice(0, 10) : 'no commit';
@@ -320,6 +289,8 @@ export class WorkflowWorkspaces {
   private readonly mounts: WsfsMounts;
   /** The zero-.git workspaces that giv serves from pack slabs + object database, for `isolation: "giv"`. */
   private readonly givMounts: GivMounts;
+  /** Bounded command execution and evidence for prechecks and landing checks. */
+  private readonly checkRunner: WorkspaceCheckRunner;
   /** Whether this Git stacks commits without a worktree (`merge-tree --merge-base`, Git 2.40); found out on first use. */
   private grafts = true;
   /** Git for `writeCheckout`; one function for the life of the service, which is what it remembers this Git by. */
@@ -331,6 +302,7 @@ export class WorkflowWorkspaces {
       packLooseObjects: TRAIN_PACK_LOOSE_OBJECTS, packStaleLockMs: TRAIN_PACK_STALE_LOCK_MS, ...timing };
     this.mounts = new WsfsMounts(directory, processes, () => this.places.wsfsStateRoot?.());
     this.givMounts = new GivMounts(directory, processes, () => this.places.wsfsStateRoot?.(), () => this.places.givRepoRoot?.());
+    this.checkRunner = new WorkspaceCheckRunner(directory, processes);
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     this.db = new Database(path);
     if (path !== ':memory:') chmodSync(path, 0o600);
@@ -1018,10 +990,10 @@ export class WorkflowWorkspaces {
     }
     if (kind === 'cleanup') return this.cleanup(ctx, op, id(args.workspace));
     if (kind === 'landing') {
-      const precheck = args.precheck === undefined ? undefined : this.commands(args.precheck), protect = this.protect(args.protect);
+      const precheck = args.precheck === undefined ? undefined : this.checkRunner.commands(args.precheck), protect = this.protect(args.protect);
       const tap = this.tapConfig(args.tap) ?? undefined;
       const emptyChecks = args.checks === undefined || (Array.isArray(args.checks) && !args.checks.length);
-      const commands = tap && emptyChecks ? [] : this.commands(args.checks);
+      const commands = tap && emptyChecks ? [] : this.checkRunner.commands(args.checks);
       const landing: WorkspaceLanding = { targetRef: this.targetRef(op.workflow, args.target), commands,
         ...(precheck ? { precheck } : {}), ...(tap ? { tap } : {}), ...(protect ? { protect } : {}), batch: boundedInteger(args.batch, 16, 1, 64) };
       this.put(op.workflow, '@landing', 'landing', landing);
@@ -1431,45 +1403,7 @@ export class WorkflowWorkspaces {
   }
   private runTap(owner: WsfsOwner, tap: WorkspaceTapConfig, snapshotId: string, signal: AbortSignal, deadlineAt: number, stageOverride?: string): Promise<{ report?: WorkspaceTapReport; command: WorkspaceChecks['commands'][number] }> {
     const timeoutMs = Math.max(1, Math.min(tap.timeoutMs ?? CHECK_TIMEOUT_DEFAULT_MS, deadlineAt - Date.now()));
-    return this.givMounts.tapRun(owner, { ...tap, ...(stageOverride !== undefined ? { stage: stageOverride } : {}), snapshotId }, signal, timeoutMs, checkEnv());
-  }
-  private commands(value: unknown): WorkspaceCommands {
-    if (!Array.isArray(value) || !value.length || value.length > 4) throw new Error('Checks require 1–4 foreground commands');
-    return value.map(raw => {
-      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid check command');
-      const item = raw as Record<string, unknown>;
-      if (Object.keys(item).some(key => !['argv', 'timeoutMs'].includes(key)) || !Array.isArray(item.argv) || !item.argv.length || item.argv.length > 64) throw new Error('Check commands require an argv array');
-      return { argv: item.argv.map(arg => scriptText(arg, 'command argument', 4000)), timeoutMs: boundedInteger(item.timeoutMs, CHECK_TIMEOUT_DEFAULT_MS, 100, CHECK_TIMEOUT_MAX_MS) };
-    });
-  }
-  /** Runs the commands in order in the directory and stops at the first failure. */
-  private async run(path: string, commands: WorkspaceCommands, signal: AbortSignal, deadlineAt: number, extraEnv?: NodeJS.ProcessEnv): Promise<WorkspaceChecks['commands']> {
-    const results: WorkspaceChecks['commands'] = [];
-    const env = extraEnv ? { ...checkEnv(), ...extraEnv } : checkEnv();
-    const logDir = join(this.directory, 'check-logs', workflowDigest(path).slice(0, 16));
-    mkdirSync(logDir, { recursive: true, mode: 0o700 });
-    for (const command of commands) {
-      // Keep both ends, selected failure lines, and a bounded full copy. A build may print as much as it likes without
-      // putting an unbounded string into the workflow database.
-      const logPath = join(logDir, `${Date.now()}-${process.pid}-${++CHECK_LOG_SEQUENCE}.log`);
-      const result = await workspaceCommand(command.argv[0]!, command.argv.slice(1), path, signal,
-        Math.max(1, Math.min(command.timeoutMs, deadlineAt - Date.now())), env, this.processes, {
-          keep: 'both',
-          bytes: 32_768,
-          capture: { pattern: CHECK_FAILURE_LINE, lines: 24, bytes: 12_000 },
-          logFile: { path: logPath },
-        }).catch((error: unknown) => {
-        throw new Error(`${error instanceof Error ? error.message : String(error)}; log: ${logPath}`);
-      });
-      if (!result.code) await rm(logPath, { force: true }).catch(() => undefined);
-      results.push({
-        argv: command.argv, code: result.code, stdout: result.stdout, stderr: result.stderr,
-        ...(result.diagnostics?.length ? { diagnostics: result.diagnostics } : {}),
-        ...(result.code && result.log ? { log: result.log } : {}),
-      });
-      if (result.code) break;
-    }
-    return results;
+    return this.givMounts.tapRun(owner, { ...tap, ...(stageOverride !== undefined ? { stage: stageOverride } : {}), snapshotId }, signal, timeoutMs, workspaceCheckEnvironment());
   }
 
   /** How members land their work, once the script has called configureLanding: its configuration with the main agent's changes. */
@@ -1586,9 +1520,9 @@ export class WorkflowWorkspaces {
       }
       if ((!rawResults.length || rawResults.every(result => !result.code)) && landing.precheck?.length) {
         expectedCommands += landing.precheck.length;
-        rawResults.push(...await this.run(ws.path, landing.precheck, signal, ctx.state.deadlineAt, givSnap?.env));
+        rawResults.push(...await this.checkRunner.run(ws.path, landing.precheck, signal, ctx.state.deadlineAt, givSnap?.env));
       }
-      const commands = tail(rawResults);
+      const commands = this.checkRunner.summarize(rawResults);
       const failed = { status: 'check_failed' as const, targetRef, targetCommit, headCommit: head, commands };
       const blocked = precheckBlocked(commands);
       const precheckTarget = runTapPrecheck
@@ -1978,7 +1912,7 @@ export class WorkflowWorkspaces {
   /** What the main agent is told when the checks fail on the branch head itself (see `round`). */
   private red(landing: WorkspaceLanding, head: string, failed: CheckFailure): string {
     const broke = failed.commands.find(result => result.code);
-    const why = broke ? `${broke.argv.join(' ').slice(0, 200)} 退出码 ${broke.code}：${commandFailure(broke)}` : failed.reason ?? '检查没有跑完';
+    const why = broke ? `${broke.argv.join(' ').slice(0, 200)} 退出码 ${broke.code}：${this.checkRunner.failure(broke)}` : failed.reason ?? '检查没有跑完';
     return `落地暂停：落地分支 ${landing.targetRef} 的分支头 ${short(head)} 自身过不了落地检查（${why}）。这不是队列里哪一笔提交造成的：没有提交因此被退回，队列原样保留，成员照常 submit_work。`
       + `引擎每 ${Math.round(this.timing.haltPollMs / 1000)} 秒在分支头上重跑一次检查，通过后自动继续落地。`
       + '常见原因：检查依赖树外的东西（环境变量、时间、外部文件）而它变了，或分支头是队列外接纳、没有过检的提交。修复提交用 expedite_work 提到队首（单独成班，过检即落；它自己过不了检查会照常退回）；检查本身有误就用 configure_landing 改检查。';
@@ -2230,11 +2164,11 @@ export class WorkflowWorkspaces {
     }
     if ((!results.length || results.every(result => !result.code)) && commands.length) {
       expectedCommands += commands.length;
-      results.push(...await this.run(path, commands, signal, deadlineAt, givSnap?.env));
+      results.push(...await this.checkRunner.run(path, commands, signal, deadlineAt, givSnap?.env));
     }
     const failed = results.find(result => result.code);
     if (failed || results.length !== expectedCommands) {
-      return halt(`the outside commits fail the landing checks (${failed ? `${failed.argv.join(' ').slice(0, 200)} exited ${failed.code}: ${commandFailure(failed)}` : 'the checks did not finish'})`);
+      return halt(`the outside commits fail the landing checks (${failed ? `${failed.argv.join(' ').slice(0, 200)} exited ${failed.code}: ${this.checkRunner.failure(failed)}` : 'the checks did not finish'})`);
     }
     const count = (await this.git(ws.repository, ['rev-list', '--count', `${known.head}..${current}`], signal)).stdout.trim();
     this.putHead(ws, { targetRef, head: current });
@@ -2370,9 +2304,9 @@ export class WorkflowWorkspaces {
         }
         if ((!rawResults.length || rawResults.every(result => !result.code)) && checks.length) {
           expectedCommands += checks.length;
-          rawResults.push(...await this.run(path, checks, runSignal, deadlineAt, givSnap?.env));
+          rawResults.push(...await this.checkRunner.run(path, checks, runSignal, deadlineAt, givSnap?.env));
         }
-        const commands = tail(rawResults);
+        const commands = this.checkRunner.summarize(rawResults);
         const checksOk = commands.length === expectedCommands && commands.every(result => !result.code);
         const trainTarget = landing.tap
           ? `train:${workflowDigest({ checks, tap: landing.tap }).slice(0, 16)}`
@@ -2830,8 +2764,8 @@ export class WorkflowWorkspaces {
     const stored = this.record<LandingOverride>(workflow, LANDING_OVERRIDE) ?? {};
     const parsedTap = input.tap === undefined ? undefined : this.tapConfig(input.tap, true);
     const next: LandingOverride = { ...(input.reset ? {} : stored),
-      ...(input.checks === undefined ? {} : { commands: empty(input.checks) ? [] : this.commands(input.checks) }),
-      ...(input.precheck === undefined ? {} : { precheck: empty(input.precheck) ? [] : this.commands(input.precheck) }),
+      ...(input.checks === undefined ? {} : { commands: empty(input.checks) ? [] : this.checkRunner.commands(input.checks) }),
+      ...(input.precheck === undefined ? {} : { precheck: empty(input.precheck) ? [] : this.checkRunner.commands(input.precheck) }),
       ...(parsedTap === undefined ? {} : { tap: parsedTap }),
       ...(input.protect === undefined ? {} : { protect: empty(input.protect) ? [] : this.protect(input.protect)! }),
       ...(input.batch === undefined ? {} : { batch: boundedInteger(input.batch, 16, 1, 64) }) };
@@ -2894,9 +2828,9 @@ export class WorkflowWorkspaces {
     }
     if ((!rawResults.length || rawResults.every(result => !result.code)) && commands.length) {
       expectedCommands += commands.length;
-      rawResults.push(...await this.run(path, commands, signal, deadlineAt, givSnap?.env));
+      rawResults.push(...await this.checkRunner.run(path, commands, signal, deadlineAt, givSnap?.env));
     }
-    const results = tail(rawResults);
+    const results = this.checkRunner.summarize(rawResults);
     const refusal = (reason: string) => ({ repository: ws.repository, headCommit: head, reason, commands: results });
     if (results.length !== expectedCommands || results.some(result => result.code)) return refusal('The landing branch fails these commands as it is, so every submission would be blamed for it. Nothing was changed: land the repair under the current checks first, then change them.');
     const dirty = trainIsGiv ? (await this.givMounts.status(this.trainOwner(ws), signal)).entries.length : (await this.status(path, signal)).count;
@@ -2962,7 +2896,7 @@ export class WorkflowWorkspaces {
     const tap = this.tapConfig(tapValue) ?? undefined;
     if (tap) this.requireGivForTap(ws, 'checkWorkspace tap', false);
     const emptyCommands = value === undefined || (Array.isArray(value) && !value.length);
-    const commands = tap && emptyCommands ? [] : this.commands(value);
+    const commands = tap && emptyCommands ? [] : this.checkRunner.commands(value);
     const pinned = await this.clean(ws, ctx.signal);
     const givSnap = ws.isolation === 'giv' ? await this.givMounts.checkEnvFor(ws, ctx.signal, 'check') : undefined;
     const began = Date.now();
@@ -2977,7 +2911,7 @@ export class WorkflowWorkspaces {
     }
     if ((!results.length || results.every(result => !result.code)) && commands.length) {
       expectedCommands += commands.length;
-      results.push(...await this.run(ws.path, commands, ctx.signal, ctx.state.deadlineAt, givSnap?.env));
+      results.push(...await this.checkRunner.run(ws.path, commands, ctx.signal, ctx.state.deadlineAt, givSnap?.env));
     }
     const after = await this.clean(ws, ctx.signal);
     const passed = results.length === expectedCommands && results.every(result => result.code === 0) && after.headCommit === pinned.headCommit && after.tree === pinned.tree;

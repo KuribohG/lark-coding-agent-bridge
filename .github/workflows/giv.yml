@@ -10,10 +10,22 @@ on:
   push:
     paths:
       - 'packages/giv/**'
+      - 'packages/workflow-engine/src/engine/workspace-giv.ts'
+      - 'packages/workflow-engine/src/engine/workspaces.ts'
+      - 'packages/workflow-engine/src/engine/workspace-check-runner.ts'
+      - 'packages/workflow-engine/src/engine/workspace-process.ts'
+      - 'packages/workflow-engine/src/engine/runtime.ts'
+      - 'packages/workflow-engine/tests/giv-workspaces.test.ts'
       - '.github/workflows/giv.yml'
   pull_request:
     paths:
       - 'packages/giv/**'
+      - 'packages/workflow-engine/src/engine/workspace-giv.ts'
+      - 'packages/workflow-engine/src/engine/workspaces.ts'
+      - 'packages/workflow-engine/src/engine/workspace-check-runner.ts'
+      - 'packages/workflow-engine/src/engine/workspace-process.ts'
+      - 'packages/workflow-engine/src/engine/runtime.ts'
+      - 'packages/workflow-engine/tests/giv-workspaces.test.ts'
       - '.github/workflows/giv.yml'
 
 permissions:
@@ -114,6 +126,30 @@ jobs:
           run_logged build-release cargo build --release --locked --offline -j 6
           sha256sum "$CARGO_TARGET_DIR"/{debug,release}/giv > "$RUNNER_TEMP/giv-logs/binary.sha256"
           git --version >> "$RUNNER_TEMP/giv-logs/versions.txt"
+      - name: Enable pnpm
+        working-directory: .
+        run: corepack enable
+      - name: Setup Node for workflow workspace contracts
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install Node workspace test dependencies
+        working-directory: .
+        env:
+          GIV_BUILD: skip
+        run: |
+          pnpm install --frozen-lockfile
+      - name: Run workflow/Giv integration contracts
+        working-directory: .
+        env:
+          WORKFLOW_GIV_COMMAND: ${{ env.CARGO_TARGET_DIR }}/debug/giv
+        run: |
+          source "$RUNNER_TEMP/giv-logs/run.sh"
+          for wb in 0 1; do
+            run_logged "workflow-giv-wb-$wb" env GIV_WRITEBACK="$wb" \
+              pnpm --dir packages/workflow-engine exec vitest run tests/giv-workspaces.test.ts
+          done
       - name: Check real mounts, recovery and Git compatibility
         run: |
           if [[ ! -c /dev/fuse ]]; then
@@ -149,6 +185,13 @@ jobs:
             run_logged "chaos-wb-$wb-rounds-$rounds-seed-$((17 + wb))" env GIV_WRITEBACK="$wb" timeout "${chaos_timeout}s" python3 tests/chaos.py --rounds "$rounds" --seed "$((17 + wb))"
             echo "GIV_WRITEBACK=$wb rounds=$rounds writers=$writers"
             run_logged "durability-wb-$wb-rounds-$rounds-writers-$writers" env GIV_WRITEBACK="$wb" timeout 360s python3 tests/durability.py --rounds "$rounds" --writers "$writers"
+          done
+      - name: Check real Cargo builds through Giv
+        run: |
+          source "$RUNNER_TEMP/giv-logs/run.sh"
+          export GIV="$CARGO_TARGET_DIR/debug/giv"
+          for wb in 0 1; do
+            run_logged "cargo-contract-wb-$wb" env GIV_WRITEBACK="$wb" timeout 300s python3 tests/cargo_contract.py
           done
       - name: Check regression contracts and independent model
         run: |
