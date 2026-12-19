@@ -16,7 +16,7 @@ fi
 java=${JAVA:-java}
 here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$1"
-out=$(mktemp -d "$(cd "$1" && pwd)/giv-gc-tlc-XXXXXX")
+out=$(mktemp -d "$(cd "$1" && pwd)/giv-model-tlc-XXXXXX")
 shift
 echo "Model checker logs and counterexamples in $out"
 source "$here/mutations.sh"
@@ -28,11 +28,13 @@ else
 fi
 
 for name in "${cases[@]}"; do
+    module=
     mode=
     target=
     for row in "${mutants[@]}"; do
-        read -r row_name row_mode row_target <<< "$row"
+        read -r row_name row_module row_mode row_target <<< "$row"
         if [[ $row_name == "$name" ]]; then
+            module=$row_module
             mode=$row_mode
             target=$row_target
             break
@@ -49,17 +51,38 @@ SPECIFICATION Spec
 CONSTANT Mode = "$mode"
 CFG
     if [[ $target == ALL ]]; then
-        cat >> "$out/$name/case.cfg" <<'CFG'
+        case "$module" in
+            GivGc)
+                cat >> "$out/$name/case.cfg" <<'CFG'
 INVARIANTS RootsReadable DurableRootsReadable ManifestDurable ReferencedFilesPresent
            CompactionKeepsScanWrites OpenHandleReadable
 CFG
+                ;;
+            GivMetaLog)
+                cat >> "$out/$name/case.cfg" <<'CFG'
+INVARIANTS AckDurable ReaderCoherent CheckpointPreservesState
+CFG
+                ;;
+            GivExchange)
+                cat >> "$out/$name/case.cfg" <<'CFG'
+INVARIANTS ContentsConserved NamespaceAllowed JournalCoversIntermediates
+           CompletionDurable RecoveryPlanExact
+CFG
+                ;;
+            GivCommit)
+                cat >> "$out/$name/case.cfg" <<'CFG'
+INVARIANTS VisibleRootsHaveObjects DurableMetaHasObjects
+           MetaBatchAtomic AckPublished
+CFG
+                ;;
+        esac
     else
         echo "INVARIANT $target" >> "$out/$name/case.cfg"
     fi
 
     (
         cd "$out/$name"
-        cp "$here/GivGc.tla" .
+        cp "$here/$module.tla" .
         checker=()
         if [[ -n ${TLAV:-} ]]; then
             checker=("$TLAV")
@@ -69,7 +92,7 @@ CFG
         fi
         rc=0
         "${checker[@]}" -workers 16 -lncheck final -noGenerateSpecTE \
-            -config case.cfg GivGc > tlc.log 2>&1 || rc=$?
+            -config case.cfg "$module" > tlc.log 2>&1 || rc=$?
         echo "$rc" > exit-code
 
         if [[ $target == ALL ]]; then
