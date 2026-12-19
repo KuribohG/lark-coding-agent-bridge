@@ -20,8 +20,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The pull family alone takes roughly half of the suite's runtime.
-        group: [pull, rest]
+        # Run the larger pull and agent state spaces in separate jobs.
+        group: [pull, agents, rest]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,8 +43,11 @@ jobs:
           mutation_plan
           cases=()
           for name in "${suite[@]}"; do
-            group=rest
-            if [[ ${name%%-*} == pull ]]; then group=pull; fi
+            case ${name%%-*} in
+              pull) group=pull ;;
+              agent|staff) group=agents ;;
+              *) group=rest ;;
+            esac
             if [[ $group == "$GROUP" ]]; then cases+=("$name"); fi
           done
           (( ${#cases[@]} > 0 ))
