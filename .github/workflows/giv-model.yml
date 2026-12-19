@@ -1,9 +1,11 @@
-name: Giv protocol models
+name: Giv protocol models and traces
 
 on:
   push:
     paths:
       - 'packages/giv/model/**'
+      - 'packages/giv/tests/exchange_trace.py'
+      - 'packages/giv/tests/model_trace_barrier.c'
       - 'packages/giv/src/store.rs'
       - 'packages/giv/src/meta.rs'
       - 'packages/giv/src/meta/journal.rs'
@@ -21,6 +23,8 @@ on:
   pull_request:
     paths:
       - 'packages/giv/model/**'
+      - 'packages/giv/tests/exchange_trace.py'
+      - 'packages/giv/tests/model_trace_barrier.c'
       - 'packages/giv/src/store.rs'
       - 'packages/giv/src/meta.rs'
       - 'packages/giv/src/meta/journal.rs'
@@ -59,3 +63,37 @@ jobs:
             https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
           echo "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7  $TLA2TOOLS" | sha256sum -c -
           ./check.sh "$RUNNER_TEMP/giv-models"
+
+  traces:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fuse3 libfuse3-dev pkg-config libssl-dev zlib1g-dev gettext
+      - name: Prepare Giv toolchain
+        run: |
+          rustup toolchain install 1.93.0 --profile minimal
+          rustup override set 1.93.0
+      - name: Build Giv for runtime traces
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/giv-trace-target
+        run: cargo build --manifest-path packages/giv/Cargo.toml --locked -j 6
+      - name: Generate and replay runtime traces
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/giv-trace-target
+        run: |
+          export GIV="$CARGO_TARGET_DIR/debug/giv"
+          export TLA2TOOLS="$RUNNER_TEMP/tla2tools.jar"
+          curl -fsSL --retry 3 -o "$TLA2TOOLS" \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          echo "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7  $TLA2TOOLS" | sha256sum -c -
+          packages/giv/model/check-traces.sh "$RUNNER_TEMP/giv-traces" exchange

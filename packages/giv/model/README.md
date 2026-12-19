@@ -238,6 +238,35 @@ checks or FUSE error injection.
 | `RecoveryPlanExact` | A prepared move is exactly the move selected from the observed identity triple. |
 | `RecoveryProgress` | With finitely many crashes and fair steps, every journaled exchange reaches final or aborts safely when the journal was never written. |
 
+## Runtime traces
+
+[GivExchangeTrace.tla](GivExchangeTrace.tla) connects the abstract exchange
+protocol to the real daemon. [exchange_trace.py](../tests/exchange_trace.py)
+builds a disposable repository and runs a real `RENAME_EXCHANGE` through Giv
+with a syscall barrier. The barrier pauses before each durable fallback step;
+the driver records the actual backing-file inode identities and whether
+`exchange.json` exists, then releases one syscall at a time.
+
+Runtime supplies only the operation boundary and the observable snapshot. TLA
+composes the hidden `Observe` and `Fence` transitions, computes
+`Move`/`Finish`, and compares its derived state with the runtime JSON. The
+generator emits five traces and 37 snapshots:
+
+* one uninterrupted fallback exchange;
+* four traces that kill the daemon before the first, second and third rename,
+  and before journal removal, restart it through normal Giv startup and follow
+  the real recovery syscalls to completion.
+
+The negative control changes the first trace's computed plan from `from` to
+`to`. TLC must report the original trace name and show both the model and
+runtime states. A skipped trace, disabled action or vacuous assertion therefore
+cannot pass.
+
+The barrier stops after the parent syncs required before each rename, so the
+trace's `durable` snapshot equals the visible layout at those boundaries. It
+does not pretend to observe an interrupted `fsync` itself; those cuts remain in
+`exchange_recovery.py`.
+
 ## Negative controls
 
 The normal run checks every configured safety invariant and liveness property.
@@ -281,6 +310,19 @@ run one model or counterexample, such as `normal`, `meta-normal`,
 `meta-no-reset`, `workspace-replay`, `rename-skip`, `inventory-loss`, or
 `root-fence`. Every invocation creates a fresh result directory and preserves
 each case's `tlc.log` and `exit-code`.
+
+To generate and replay protocol traces, build Giv and point the trace runner at
+the binary:
+
+```sh
+GIV=/absolute/path/to/giv \
+TLA2TOOLS=/weka-hg/prod/deepseek/permanent/zouyuhengagi/private/tools/tlc/tla2tools-1.8.0.jar \
+./check-traces.sh /weka-hg/prod/deepseek/permanent/zouyuhengagi/private/giv-trace-results exchange
+```
+
+`JAVA=/absolute/path/to/java` can select a Java runtime. The workflow builds
+Giv in a separate job, runs the real exchange traces and then executes the
+altered-plan control.
 
 The GitHub Actions workflow installs the pinned TLA Tools version and runs all
 normal and negative-control cases with 16 workers.
