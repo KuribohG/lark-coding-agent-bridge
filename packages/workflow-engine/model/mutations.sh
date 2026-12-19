@@ -20,6 +20,8 @@ lineage_properties="Finishable"
 priority_properties="Preferred Debt Picked Finished"
 combined_invariants="Linked Exclusive"
 stalled_properties="IndependentPickup JustifiedEmpty"
+cross_invariants="Exclusive"
+cross_properties="Protected Fence Finish Refill"
 failure_invariants="Isolated LossReady ConfirmationReady HostReady PollReady SettlementReady"
 agent_invariants="$failure_invariants ReplayReady"
 agent_properties="Journal AtomicExit NoDeadCredit Reported Reclaimed Handoff Recovered AllDown"
@@ -83,6 +85,11 @@ mutants=(
     "roster-lose-success  LoseSuccess   Completes"
     "lineage-forget       ForgetNeeds   Exact"
     "lineage-stale        OldCancel     Finishable"
+    "cross-early          EarlyStop     Exclusive"
+    "cross-priority       IgnoreDebt    Protected"
+    "cross-late           AcceptLate    Fence"
+    "cross-hidden         HideBusy      Finish"
+    "cross-hog            KeepSlot      Refill"
     "stalled-any           AnySpare      IndependentPickup"
     "stalled-local         LocalSpare    IndependentPickup"
     "stalled-serial        SerialSpare   JustifiedEmpty"
@@ -203,6 +210,7 @@ mutation_profile() {
         roster)   module=RosterPull; invariants=$roster_invariants; properties=$roster_properties ;;
         lineage)  module=LineageQueue; invariants=$lineage_invariants; properties=$lineage_properties ;;
         combined) module=CombinedQueue; invariants=$combined_invariants; properties=$combined_properties ;;
+        cross) module=CrossQueue; invariants=$cross_invariants; properties=$cross_properties ;;
         stalled) module=StalledQueue; invariants=""; properties=$stalled_properties ;;
         staff) module=AgentStaffing; invariants=$staff_invariants; properties=$staff_properties ;;
         agent) module=AgentFailure; invariants=$agent_invariants; properties=$agent_properties ;;
@@ -222,7 +230,7 @@ mutation_plan() {
            roster roster-trio lineage lineage-diamond lineage-journey
            priority priority-background priority-retry priority-chain
            combined combined-split combined-fifo combined-child combined-live combined-journey
-           stalled stalled-pair stalled-apart agent agent-solo agent-journey staff staff-pair staff-gap staff-journey)
+           cross stalled stalled-pair stalled-apart agent agent-solo agent-journey staff staff-pair staff-gap staff-journey)
     for row in "${mutants[@]}"; do
         read -r name fault target <<< "$row"
         family=${name%%-*}
@@ -245,7 +253,7 @@ mutation_plan() {
         seen+="$family/$fault "
         covered+="$family/$target "
     done
-    for family in graph journal concurrent pull roster lineage priority combined stalled agent staff; do
+    for family in graph journal concurrent pull roster lineage priority combined cross stalled agent staff; do
         mutation_profile "$family"
         for target in $invariants $properties; do
             if [[ $covered != *" $family/$target "* ]]; then
@@ -266,7 +274,7 @@ evolution_case() {
     mutation_profile "$family"
     case "$name" in
         graph|journal|concurrent|pull|roster|lineage|priority|priority-background|priority-retry|priority-chain) ;;
-        combined|combined-split|stalled|stalled-pair|stalled-apart) ;;
+        combined|combined-split|cross|stalled|stalled-pair|stalled-apart) ;;
         staff|agent) ;;
         staff-pair) seats=2 ;;
         staff-gap) qualified="{}" ;;
@@ -453,6 +461,7 @@ evolution_case() {
     {
         echo "SPECIFICATION $spec"
         case "$family" in
+            cross) echo "CONSTANT Fault = \"$fault\"" ;;
             combined|stalled|agent|staff)
                 echo "CONSTANTS Size = $size WorkerCount = $workers Programs <- NoChanges Refill = TRUE"
                 echo "          Membership = \"Fair\" Fault = \"$mode\" Uses <- $uses Policy = \"$policy\" $urgent"

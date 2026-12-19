@@ -60,16 +60,50 @@ stutter only when the model offers nothing. These finite traces test safety
 and bounded recovery under simulated process loss. They do not establish
 unbounded liveness or exercise OS termination or capability warnings.
 
-[Cross-queue tests](../tests/swarm-contention.test.ts) exercise the runtime
-separately. Two queues keep refilling while a third needs both locks and
-a fourth depends on its result. The tests vary shared workspaces, worker
-limits and swarm membership. They inject a return, restart, permanent
-failure with replacement, or supersession and allow 48 fair rounds for
-completion. From the package directory run
-`SWARM_EXPLORE_EXTENDED=1 corepack pnpm exec vitest run tests/swarm-contention.test.ts`
-to exercise 6,144 combinations. This includes all 24 polling orders of the
-four original workers, 1–4 slots, ordinary and urgent arrivals, and both
-assigned and unassigned work. A replacement polls last in each round.
+## Cross-queue progress and replay
+
+```sh
+./check.sh "$OUT" cross cross-early cross-priority cross-hidden cross-hog cross-late
+./check-traces.sh "$OUT" cross
+SWARM_EXPLORE_EXTENDED=1 ./check-traces.sh "$OUT" cross
+```
+
+[CrossQueue](CrossQueue.tla) starts when a parent and its child arrive
+behind two recurring producers. Each producer uses a different lock.
+The parent needs both and the child needs the second. Each queue has one
+consumer. A turn holds a slot and optionally a workspace across polls.
+A hint may delay another wake. Only a successful poll acquires the locks.
+
+TLC explores 1–4 slots, four workspace layouts and all four choices of
+which streams refill with urgent work. It interleaves dispatch, polls and
+completion with at most one return, restart, permanent loss or supersession
+while the parent is held. A restart here includes confirmed exits.
+A failed worker keeps its locks until it stops, even if a successor joins
+first. A replacement job becomes the child's new prerequisite.
+
+The safety checks cover slots, shared workspaces, locks, dependencies,
+the protected head and revoked results. Under weak fairness for dispatch,
+responses of live turns and filling a vacancy, the child must finish and
+both producers must keep getting grants. Winning a specific grant has no
+fairness assumption. This focused model assumes ready workspaces,
+sufficient budget and eventual responses. Persistent outages and retries
+among many peers on one queue belong to the other models.
+
+[CrossTrace](CrossTrace.tla) applies those same actions to the inputs from
+[the runtime test](../tests/swarm-contention.test.ts). A poll supplies only
+the caller. TLC computes the grant or empty turn and compares the queue
+order, turns, holders, priority protection, failure, replacement and
+completion state after each step. Completion and refill form one step.
+The runner flips the protection bit on a real grant and requires rejection.
+
+The default run checks 112 traces. The extended run combines 6,144 cases
+covering all 24 original polling orders with 64 cases where the successor
+joins after the previous owner stops. These 64 cover every initial model
+setting, including one urgent producer and consumers sharing a workspace
+without a common lock. The runtime also varies swarm grouping and explicit
+assignment, which collapse to the same owner in this one-consumer model.
+Each run allows 48 rounds for the child and a further completion by each
+producer. The successor polls last in each round.
 
 ## One manager per workflow
 
@@ -959,7 +993,7 @@ It uses the unrestricted transitions to check that these races can occur togethe
 ## Checking the checks
 
 `./check.sh /path/to/results mutations` runs the healthy graph, journal,
-concurrent, pull, roster, lineage, priority, combined, stalled, agent and staffing cases, their
+concurrent, pull, roster, lineage, priority, combined, cross-queue, stalled, agent and staffing cases, their
 default witnesses and the fault matrix in [mutations.sh](mutations.sh). Each mutant runs against its named guarantee
 in isolation. The runner requires a matching violation
 and trace, including a loop or stuttering step for a liveness counterexample.
@@ -1119,6 +1153,7 @@ the finite resource, eligibility and capability assignments.
 | combined-contended | Two streams can change priority independently and need a common third resource as well as different resources of the parent |
 | combined-four | Four workers competing for retries while stream priority, membership and the parent can change |
 | combined-stress | Three workers and both streams with arbitrary roster changes, crashes and repair |
+| cross | Four queues share slots, workspaces and locks across a parent fault and continuing arrivals |
 | stalled-pair, stalled | A departed writer retains its lock while one or two peers serve two streams sharing another lock |
 | stalled-apart | Two peers retry streams on disjoint resources while the old writer drains indefinitely |
 | agent, agent-solo | A silent failure with or without a peer that can permanently fail while still responding |
@@ -1142,6 +1177,11 @@ parse failures, unrelated violations and unexpected successes as failures.
 | bypass | Let younger jobs take resources that the head needs | Pickup |
 | recycle | Reuse a retired claim key for the same worker | NoStaleCommit |
 | early | Hand out a new claim before the old writer has stopped | NoOverlap |
+| cross-early | Drop the parent's claim at revocation before its process stops | Exclusive |
+| cross-priority | Permit a second conflicting urgent grant during protection | Protected |
+| cross-hidden | Hide an older queue while another worker holds its workspace | Finish |
+| cross-hog | Let a long turn keep the last slot despite an older disjoint job | Refill |
+| cross-late | Commit an obsolete result on exit | Fence |
 | queue-bias | Always prefer queue 1 when it has work | ServicePickup |
 | premature | Count a worker whose previous writer is still stopping | ServicePickup |
 | keep-rank | Preserve rank across repeated loss of staffing | ServicePickup |
