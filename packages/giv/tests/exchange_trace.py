@@ -36,16 +36,26 @@ def compile_library(root):
     return library
 
 
-def seed(root):
+def seed(root, kind, env):
     repo = Repo(root)
-    with mounted(root):
+    with mounted(root, env):
         ws = repo.create("w", "topic")
-        (ws / "a").write_text("source")
-        (ws / "b").write_text("target")
+        if kind == "files":
+            (ws / "a").write_text("source")
+            (ws / "b").write_text("target")
+        elif kind == "directories":
+            for name in ("a", "b"):
+                (ws / name).mkdir()
+                (ws / name / "file").write_text(name)
+        elif kind == "symlink":
+            (ws / "a").symlink_to("source-link")
+            (ws / "b").write_text("target")
+        else:
+            raise AssertionError(kind)
         (ws / "unrelated").write_text("keep")
     state = repo.state / "w"
-    assert (state / "upper/a").read_text() == "source"
-    assert (state / "upper/b").read_text() == "target"
+    assert (state / "upper/a").lstat()
+    assert (state / "upper/b").lstat()
     return repo
 
 
@@ -93,12 +103,15 @@ class Observer:
     def __init__(self, state):
         self.state = state / "w"
         self.upper = self.state / "upper"
-        self.source = (self.upper / "a").stat().st_ino
-        self.target = (self.upper / "b").stat().st_ino
+        self.source = (self.upper / "a").lstat().st_ino
+        self.target = (self.upper / "b").lstat().st_ino
         assert self.source != self.target
 
     def identity(self, path):
-        stat = path.stat() if path.exists() else None
+        try:
+            stat = path.lstat()
+        except FileNotFoundError:
+            stat = None
         if stat is None:
             return 0
         if stat.st_ino == self.source:
@@ -141,8 +154,9 @@ def plan_for(kind, path, root):
     raise AssertionError((kind, path))
 
 
-def trace_name(stage):
-    return "exchange/fallback/success" if stage == 0 else f"exchange/fallback/crash-{stage}"
+def trace_name(kind, writeback, stage):
+    outcome = "success" if stage == 0 else f"crash-{stage}"
+    return f"exchange/{kind}/wb-{writeback}/{outcome}"
 
 
 def recover_daemon(root, env, observer, completed, steps):
@@ -165,9 +179,9 @@ def recover_daemon(root, env, observer, completed, steps):
             assert time.monotonic() < deadline, "recovery mount did not become ready"
             request = blocked_request(ipc, last)
             if request:
-                seq, kind, path = request
+                seq, syscall, path = request
                 last = seq
-                plan = plan_for(kind, path, root)
+                plan = plan_for(syscall, path, root)
                 assert recovery_barriers < len(expected), (plan, expected)
                 assert plan == expected[recovery_barriers], (plan, expected)
                 op = "replan" if recovery_barriers == 0 else "next_ready"
@@ -189,14 +203,14 @@ def recover_daemon(root, env, observer, completed, steps):
         assert not mount.is_mount()
 
 
-def run_scenario(root, library, crash_stage):
-    repo = seed(root)
+def run_scenario(root, library, kind, writeback, crash_stage):
+    base_env = dict(os.environ, GIV_WRITEBACK=str(writeback))
+    repo = seed(root, kind, base_env)
     state = repo.state / "w"
     observer = Observer(repo.state)
     ipc = root / "trace-ipc"
     ipc.mkdir()
     steps = []
-    base_env = dict(os.environ)
 
     with ThreadPoolExecutor(1) as pool:
         with mounted(root, trace_env(base_env, library, state, ipc, crash_stage)):
@@ -205,9 +219,9 @@ def run_scenario(root, library, crash_stage):
             completed = 0
             crashed = False
             while completed < len(PLANS):
-                seq, kind, path = wait_blocked(ipc, last)
+                seq, syscall, path = wait_blocked(ipc, last)
                 last = seq
-                plan = plan_for(kind, path, root)
+                plan = plan_for(syscall, path, root)
                 assert plan == PLANS[completed], (plan, completed, PLANS)
                 op = "first_ready" if completed == 0 else "next_ready"
                 steps.append({"op": op, "view": observer.view("ready", plan)})
@@ -241,7 +255,7 @@ def run_scenario(root, library, crash_stage):
     assert not (state / "exchange-data").exists()
     steps.append({"op": "finish", "view": observer.view("done", "none")})
     assert observer.layout() == {"src": 2, "dst": 1, "hold": 0}
-    return {"name": trace_name(crash_stage), "steps": steps}
+    return {"name": trace_name(kind, writeback, crash_stage), "steps": steps}
 
 
 def main():
@@ -254,13 +268,15 @@ def main():
     with tempfile.TemporaryDirectory(prefix="giv-tla-trace-") as directory:
         root = Path(directory)
         library = compile_library(root)
-        for stage in (0, 1, 2, 3, 4):
-            case = root / f"case-{stage}"
-            case.mkdir()
-            trace = run_scenario(case, library, stage)
-            traces.append(trace)
-            joined = ",".join(step["op"] for step in trace["steps"])
-            print(f"{trace['name']}: {len(trace['steps'])} snapshots: {joined}", flush=True)
+        for writeback in (0, 1):
+            for kind in ("files", "directories", "symlink"):
+                for stage in (0, 1, 2, 3, 4):
+                    case = root / f"case-{writeback}-{kind}-{stage}"
+                    case.mkdir()
+                    trace = run_scenario(case, library, kind, writeback, stage)
+                    traces.append(trace)
+                    joined = ",".join(step["op"] for step in trace["steps"])
+                    print(f"{trace['name']}: {len(trace['steps'])} snapshots: {joined}", flush=True)
 
     output = args.trace_dir / "traces.json"
     output.write_text(json.dumps(traces, indent=2))

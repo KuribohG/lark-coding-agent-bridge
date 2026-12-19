@@ -249,13 +249,14 @@ the driver records the actual backing-file inode identities and whether
 
 Runtime supplies only the operation boundary and the observable snapshot. TLA
 composes the hidden `Observe` and `Fence` transitions, computes
-`Move`/`Finish`, and compares its derived state with the runtime JSON. The
-generator emits five traces and 37 snapshots:
+`Move`/`Finish`, and compares its derived state with the runtime JSON. It runs
+both `GIV_WRITEBACK=0/1` across regular files, directories and symlinks. The
+generator emits 30 traces and 222 snapshots:
 
-* one uninterrupted fallback exchange;
-* four traces that kill the daemon before the first, second and third rename,
-  and before journal removal, restart it through normal Giv startup and follow
-  the real recovery syscalls to completion.
+* six uninterrupted fallback exchanges;
+* 24 traces that kill the daemon before the first, second and third rename, and
+  before journal removal, restart it through normal Giv startup and follow the
+  real recovery syscalls to completion.
 
 The negative control changes the first trace's computed plan from `from` to
 `to`. TLC must report the original trace name and show both the model and

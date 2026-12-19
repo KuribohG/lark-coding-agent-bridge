@@ -381,7 +381,8 @@ matrix with 16 TLC workers.
 After building Giv, run `model/check-traces.sh OUTPUT_DIRECTORY exchange` with
 `GIV` and `TLA2TOOLS` set. It drives the real fallback daemon through four
 rename/unlink crash cuts, records actual inode layouts and journal state, and
-replays all five traces in TLA. The negative control alters a computed plan and
+replays all 30 traces in TLA across both writeback modes and files, directories
+and symlinks. The negative control alters a computed plan and
 requires TLC to reject the original trace.
 
 `index_objects.py` compares `show`, `cat-file` and `rev-parse` for stage-zero and unmerged index object specifications, including relative paths, symlinks, deletion, intent-to-add and restart. These index queries read the selected stage, never substitute HEAD.

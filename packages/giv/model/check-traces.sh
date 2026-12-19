@@ -50,7 +50,8 @@ import sys
 
 traces = json.load(open(sys.argv[1]))
 steps = sum(len(trace["steps"]) for trace in traces)
-assert len(traces) == 5, len(traces)
+assert len(traces) == 30, len(traces)
+assert steps == 222, steps
 assert all(trace["steps"][-1]["op"] == "finish" for trace in traces)
 print(f"Matched {steps} runtime snapshots across {len(traces)} exchange traces")
 PY
