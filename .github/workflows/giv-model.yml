@@ -1,0 +1,35 @@
+name: Giv GC model
+
+on:
+  push:
+    paths:
+      - 'packages/giv/model/**'
+      - '.github/workflows/giv-model.yml'
+  pull_request:
+    paths:
+      - 'packages/giv/model/**'
+      - '.github/workflows/giv-model.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  mutations:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Check GC model and negative controls
+        working-directory: packages/giv/model
+        run: |
+          export TLA2TOOLS="$RUNNER_TEMP/tla2tools.jar"
+          curl -fsSL --retry 3 -o "$TLA2TOOLS" \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          echo "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7  $TLA2TOOLS" | sha256sum -c -
+          ./check.sh "$RUNNER_TEMP/giv-gc-model"
