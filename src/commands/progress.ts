@@ -5,6 +5,13 @@ import type { RunProgressSnapshot } from '../runtime/run-progress';
 import { commandReplyOptions, reply } from './presentation';
 import type { CommandContext } from './types';
 
+let refreshTokenCounter = 0;
+
+function nextRefreshToken(now: number): string {
+  refreshTokenCounter += 1;
+  return `${now}-${refreshTokenCounter}`;
+}
+
 export async function handleProgress(args: string, ctx: CommandContext): Promise<void> {
   const now = Date.now();
   const activeHandle = ctx.activeRuns.get(ctx.scope);
@@ -16,6 +23,7 @@ export async function handleProgress(args: string, ctx: CommandContext): Promise
     scope: ctx.scope,
     chatMode: ctx.chatMode,
     now,
+    refreshToken: nextRefreshToken(now),
   };
   const card = progressCard(input);
 
