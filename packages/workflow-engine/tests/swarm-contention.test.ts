@@ -9,7 +9,7 @@ import { harness } from './helpers/swarm-turns';
 // both locks. A fourth must wait for the current version of that job.
 const faults = ['return', 'restart', 'fail', 'replace'] as const;
 type Fault = typeof faults[number];
-function compete(capacity: number, shared: boolean, apart: boolean, fault: Fault, order: string, priority: number) {
+function compete(capacity: number, shared: boolean, apart: boolean, fault: Fault, order: string, priority: number, pinned: boolean) {
   const members = ['x', 'y', 'p', 'c'].map(queue => member(queue, { queue,
     ...(shared && (queue === 'x' || queue === 'p') ? { workspace: 'tree' } : {}) }));
   const groups = apart ? members.map(m => swarm(m.name, [m], { maxTurns: 60 })) : [swarm('s', members, { maxTurns: 60 })];
@@ -35,7 +35,7 @@ function compete(capacity: number, shared: boolean, apart: boolean, fault: Fault
   try {
     dispatch();
     for (const task of state.tasks) active.set(task.taskId, h.claim(task));
-    add(parent, 'p', ['x', 'y']);
+    add(parent, 'p', ['x', 'y'], pinned ? { assignee: 'p' } : {});
     add('child', 'c', ['y'], { dependsOn: [parent] });
     const done = (key: string) => jobs.some(j => j.key === key && j.status === 'completed');
     for (let round = 0; round < 48 && !done('child'); round++) {
@@ -100,17 +100,24 @@ function compete(capacity: number, shared: boolean, apart: boolean, fault: Fault
     assert(injected && done(parent) && done('child'), 'no progress within 48 fair rounds');
     assert.equal(jobs.filter(j => j.queue === 'p' && j.status === 'completed').length, 1);
   } catch (error) {
-    throw new Error(JSON.stringify({ capacity, shared, apart, fault, order, priority, history }), { cause: error });
+    throw new Error(JSON.stringify({ capacity, shared, apart, fault, order, priority, pinned, history }), { cause: error });
   } finally {
     h.close();
   }
 }
 
-for (const fault of faults) it.each([1, 2, 3])('recovers under shared locks after ' + fault + ' with capacity %i', capacity => {
+function permutations(names: string): string[] {
+  if (!names) return [''];
+  return [...names].flatMap(name => permutations(names.replace(name, '')).map(rest => name + rest));
+}
+
+const extended = process.env.SWARM_EXPLORE_EXTENDED === '1';
+const orders = extended ? permutations('xypc') : ['xypc'];
+const capacities = extended ? [1, 2, 3, 4] : [1, 2, 3];
+for (const fault of faults) it.each(capacities)('recovers under shared locks after ' + fault + ' with capacity %i', capacity => {
   for (const shared of [false, true]) for (const apart of [false, true]) {
-    compete(capacity, shared, apart, fault, 'xypc', 1);
-    if (process.env.SWARM_EXPLORE_EXTENDED === '1') for (const order of ['cypx', 'pycx', 'ycxp', 'xcpy'])
-      for (const priority of [0, 1]) compete(capacity, shared, apart, fault, order, priority);
+    for (const order of orders) for (const priority of extended ? [0, 1] : [1])
+      for (const pinned of extended ? [false, true] : [false]) compete(capacity, shared, apart, fault, order, priority, pinned);
   }
 }, 60_000);
 

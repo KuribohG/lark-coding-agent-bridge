@@ -162,7 +162,7 @@
 
 每条随机轨迹选择 48 次输入，随后停止注入故障。必要时替换已取消的前置任务、给空团队补人。在成员轮流响应并成功执行的条件下，16 轮内后继任务必须已完成，持续到达的任务也必须再完成一项。该检查模拟进程停止和重启，无法证明无限期进展。
 
-[跨队列测试](../tests/swarm-contention.test.ts)单独验证运行时。两个队列持续补入任务，第三个队列同时申请两把锁，第四个队列等待它的结果。测试组合共享工作区、并发限制、跨组调度、退回、重启、永久失效后补人和执行中替换，检查 48 轮内能否完成。进入 `packages/workflow-engine` 运行 `SWARM_EXPLORE_EXTENDED=1 corepack pnpm exec vitest run tests/swarm-contention.test.ts`，还可改变领取顺序和优先级。
+[跨队列测试](../tests/swarm-contention.test.ts)单独验证运行时。两个队列持续补入任务，第三个队列同时申请两把锁，第四个队列等待它的结果。测试组合共享工作区、并发限制、跨组调度、退回、重启、永久失效后补人和执行中替换，检查 48 轮内能否完成。进入 `packages/workflow-engine` 运行 `SWARM_EXPLORE_EXTENDED=1 corepack pnpm exec vitest run tests/swarm-contention.test.ts`，可复跑 6,144 种组合，覆盖四个原始成员的 24 种轮询顺序、1 到 4 个并发槽、普通和紧急任务、指定和未指定执行人。补入的成员每轮最后响应。
 
 在本目录按[检查说明](README.md#run-the-checks)配置工具，把 `OUT` 设为仓库外的结果目录。先跑 `combined-fifo`，再逐项加入优先级、旧执行卡住和成员失效。后面的故障用例检查删掉一条规则会发生什么。
 

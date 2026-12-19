@@ -67,7 +67,9 @@ limits and swarm membership. They inject a return, restart, permanent
 failure with replacement, or supersession and allow 48 fair rounds for
 completion. From the package directory run
 `SWARM_EXPLORE_EXTENDED=1 corepack pnpm exec vitest run tests/swarm-contention.test.ts`
-to vary polling order and priority as well.
+to exercise 6,144 combinations. This includes all 24 polling orders of the
+four original workers, 1–4 slots, ordinary and urgent arrivals, and both
+assigned and unassigned work. A replacement polls last in each round.
 
 ## One manager per workflow
 
