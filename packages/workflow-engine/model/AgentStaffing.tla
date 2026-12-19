@@ -38,6 +38,12 @@ AlertHistory == [][alerts' # alerts =>
     /\ alerts' = Append(alerts, Notice)
     /\ UNCHANGED <<state, membership, lost, late>>]_swarm
 
+\* Inspect every outstanding predecessor, including one still executing.
+AdmissionReady == (online /\ Seats + Len(hires) < WorkerCount) =>
+    \A w \in Failed \ Replaced : ENABLED (SwarmStep /\ hires' = Append(hires, w))
+AlertReady == (online /\ Uncovered /\ ~Notified) =>
+    ENABLED (SwarmStep /\ alerts' = Append(alerts, Notice))
+
 \* Reporting and provisioning need neither polling nor termination.
 Escalated == (Uptime /\ WF_managed(Warn)) => (Uncovered ~> (Notified \/ ~Uncovered))
 Provision == Uptime /\ WF_swarm(Hire) /\ \A w \in Workers : WF_swarm(Confirm(w))

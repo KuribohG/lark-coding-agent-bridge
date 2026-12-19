@@ -29,6 +29,30 @@ NoDeadCredit == [][\A w \in Failed :
         j \in Queued(q') /\ j \notin q'.done /\ last'[j] = w
     ]_swarm
 
+\* Fairness on Confirm cannot establish that SwarmStep admits it.
+\* Check the visible effects of each input before assuming fairness.
+LossReady == \A w \in Admitted \ lost :
+    ENABLED (SwarmStep /\ lost' = lost \cup {w} /\ managed' = managed /\ late' = late)
+ConfirmationReady == online => \A w \in lost \ Failed :
+    ENABLED (SwarmStep /\ w \in Failed')
+
+\* Check the work side of the same composition. A pending hint can time
+\* out even when a silent worker cannot poll. Host supervision can still
+\* report a stopped attempt after its owner has permanently departed.
+HostReady ==
+    IF ~online THEN ENABLED (SwarmStep /\ online')
+    ELSE (scan /\ (IdleWorkers \cap present) \ awake # {}
+          /\ \E j \in Queued(q) : Unblocked(j)) =>
+         ENABLED (SwarmStep /\ awake' \ awake # {})
+PollReady == online => \A w \in awake :
+    /\ ENABLED (SwarmStep /\ online' /\ w \in present' \ awake' /\ w \in missed')
+    /\ (w \notin lost \cap Silent => ENABLED (SwarmStep /\ w \notin awake' \cup missed'))
+SettlementReady == online => \A w \in Workers \ IdleWorkers :
+    IF reports[w] # 0 THEN ENABLED (SwarmStep /\ q'.running[w] = 0)
+    ELSE /\ ENABLED (SwarmStep /\ reports'[w] = 1)
+         /\ (w \notin lost \cup revoked /\ (q.running[w] # 1 \/ w \in Qualified) =>
+                ENABLED (SwarmStep /\ reports'[w] = 2))
+
 \* Unique ownership and permanent retirement imply the old slot drained.
 \* Check input coverage as well as the effect of an observed delivery.
 ReplayReady == \A w \in Workers :

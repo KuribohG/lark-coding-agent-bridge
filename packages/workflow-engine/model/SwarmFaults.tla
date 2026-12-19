@@ -3,6 +3,21 @@ EXTENDS AgentStaffing
 
 \* Negative controls only. Each case replaces one operator via its TLC
 \* configuration. Neither the healthy model nor the checks import faults.
+\* Drop inputs in the composition while leaving the fair actions enabled.
+OnlineOnly == WorkStep \/ (online /\ EventStep)
+RequirePeer == WorkStep \/ (EventStep /\ (present # {} \/ events' = events))
+WaitIdle == WorkStep \/ (EventStep /\ (Active(q) = {} \/ hires' = hires))
+MuteAway == WorkStep \/ (EventStep /\ (present # {} \/ alerts' = alerts))
+
+WaitLoss == EventStep \/ (WorkStep /\ (online \/ lost = Admitted))
+NoWake == EventStep \/ (WorkStep /\ (Failed = {} \/ awake' \subseteq awake))
+NoPoll == EventStep \/ (WorkStep /\ (Failed = {} \/ awake \subseteq awake' \cup missed'))
+NoTimeout ==
+    EventStep \/ (WorkStep /\ (lost = {} \/ ~online' \/ (awake \ awake') \cap present' \cap missed' = {}))
+NoStop == EventStep \/ (WorkStep /\ \A w \in Failed : reports[w] = 0 => reports'[w] = 0)
+NoSuccess == EventStep \/ (WorkStep /\ \A w \in Team : reports[w] = 0 => reports'[w] # 2)
+NoCollection == EventStep \/ (WorkStep /\ (Failed = {} \/ Active(q) \subseteq Active(q')))
+
 Transient(w) == w \in lost \cup missed
 Duplicate(w) == w \in Admitted /\ Len(events) < WorkerCount
 Absent(w) == w \in Team \cap present

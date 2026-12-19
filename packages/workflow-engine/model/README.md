@@ -712,6 +712,26 @@ evidence for every lost incarnation. That assumption requires a supervisor
 that can obtain the evidence after a restart. The model does not infer
 permanence from a retry count or prescribe a timeout.
 
+**Can the event actually happen?** Suppose everyone has left and the
+controller receives proof of a permanent loss. If the composed transition
+filters out the confirmation while `Confirm(w)` stays enabled, weak fairness
+on `Confirm(w)` excludes a run that waits forever. A progress check under
+that assumption can then pass even though the event cannot be recorded.
+
+The following invariants check possible next states of `SwarmStep` without
+fairness. They apply to both fixed and replaceable teams.
+
+| Check | Required opportunity |
+| --- | --- |
+| `LossReady`, `ConfirmationReady` | Each admitted agent can fail invisibly, even during an outage. Online, each unconfirmed loss can be recorded even when the roster is empty. |
+| `HostReady` | The controller can restart. An outstanding scan can wake an idle resident when unblocked work exists and a hint is due. |
+| `PollReady` | Each pending hint can time out. Unless its worker has fallen silent, the worker can also respond. |
+| `SettlementReady` | Supervision can report a stopped attempt as failed. A qualified, authorized owner without a loss can report success. Each reported slot can be collected. |
+
+These are opportunities. A permanently stuck execution can still keep its
+resources if no stop is ever confirmed. Eventual processing needs the
+separate fairness assumptions.
+
 **Result ordering.** Collection can still commit an already reported
 success before the failure decision. If the failure decision wins, the
 occupied slot loses authority immediately. A delayed success can confirm
@@ -807,6 +827,7 @@ warning even if everyone is temporarily away. The completion premise of
 | --- | --- |
 | `PositionsOK`, `StaffHistory` | The number of members without a confirmed failure plus open tickets equals the seat count. Only admitted IDs participate. Events describe the cohort at commit and every admission consumes one outstanding ticket. |
 | `DemandOK` | The current team is empty exactly when every seat has an outstanding ticket. |
+| `AdmissionReady`, `AlertReady` | Online with a reserve, every open position can be filled even while its old execution runs. An outstanding capability warning can be recorded even when all members are away. |
 | `QualifiedResult`, `AlertHistory` | Only a qualified owner can complete job 1. Warnings are accurate, durable and unique per revision. |
 | `Escalated` | With eventual uptime and fair warning processing, a persistent capability gap is reported. |
 | `Restaffed` | With eventual uptime, terminal evidence and fair provisioning, each loss is recorded and replaced or the supply of fresh IDs is exhausted. This check requires no worker response or cleanup. |
@@ -934,6 +955,9 @@ TLAV=/absolute/path/to/tlav ./check.sh /path/to/results combined-evolve-all
 ./check.sh /path/to/results agent-transient agent-absent agent-revive agent-credit agent-strand
 TLAV=/absolute/path/to/tlav ./check.sh /path/to/results agent-live agent-trio
 ./check.sh /path/to/results staff staff-pair staff-gap staff-journey
+./check.sh /path/to/results agent-offline-loss agent-no-peer staff-busy staff-away-alert
+./check.sh /path/to/results agent-wait-loss agent-no-wake agent-no-poll agent-no-timeout
+./check.sh /path/to/results agent-no-stop agent-no-success agent-no-collection
 ./check.sh /path/to/results agent-no-replay staff-after-report staff-overwrite
 ./check.sh /path/to/results staff-version staff-old-warning staff-absent
 ./check.sh /path/to/results agent-split staff-stale staff-away staff-partial
@@ -1178,6 +1202,15 @@ parse failures, unrelated violations and unexpected successes as failures.
 | agent-forget | Lose the failure journal on restart | Journal |
 | agent-job | Report an occupied slot as idle | Journal |
 | agent-no-signal | Suppress the request for staff on the last failure | Journal |
+| agent-offline-loss | Allow latent failure only while the controller is online | LossReady |
+| agent-no-peer | Drop confirmations when no worker is present | ConfirmationReady |
+| agent-wait-loss | Require every admitted agent to fail before restart | HostReady |
+| agent-no-wake | Suppress new hints after a confirmed failure | HostReady |
+| agent-no-poll | Allow only timeouts or departures to clear hints after a confirmed failure | PollReady |
+| agent-no-timeout | Block timeouts after a latent loss | PollReady |
+| agent-no-stop | Prevent supervision from reporting a failed owner's stop | SettlementReady |
+| agent-no-success | Suppress successful reports from current members | SettlementReady |
+| agent-no-collection | Keep all occupied slots after a confirmed failure | SettlementReady |
 | agent-no-replay | Disable stale delivery when the original team has no reserves | ReplayReady |
 | agent-split | Publish the failure while leaving the owner on the roster | AtomicExit |
 | agent-revive | Allow a failed incarnation to rejoin | Isolated |
@@ -1194,6 +1227,8 @@ parse failures, unrelated violations and unexpected successes as failures.
 | staff-amnesia | Forget admissions on restart and reopen fulfilled tickets | StaffHistory |
 | staff-bypass | Admit a reserve through an ordinary rejoin | PositionsOK |
 | staff-duplicate | Reuse an already fulfilled ticket | StaffHistory |
+| staff-busy | Block every admission while any execution holds a slot | AdmissionReady |
+| staff-away-alert | Drop capability warnings when no worker is present | AlertReady |
 | staff-after-report | Disable stale delivery once the current owner reports a result | ReplayReady |
 | staff-overwrite | Replace a pending failure report with another incarnation's success | NoAlias |
 | staff-alias | Credit a stale success to another owner of the same key | NoAlias |

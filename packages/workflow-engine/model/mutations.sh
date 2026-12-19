@@ -20,9 +20,10 @@ lineage_properties="Finishable"
 priority_properties="Preferred Debt Picked Finished"
 combined_invariants="Linked Exclusive"
 stalled_properties="IndependentPickup JustifiedEmpty"
-agent_invariants="Isolated ReplayReady"
+failure_invariants="Isolated LossReady ConfirmationReady HostReady PollReady SettlementReady"
+agent_invariants="$failure_invariants ReplayReady"
 agent_properties="Journal AtomicExit NoDeadCredit Reported Reclaimed Handoff Recovered AllDown"
-staff_invariants="PositionsOK DemandOK ReplayReady"
+staff_invariants="PositionsOK DemandOK ReplayReady AdmissionReady AlertReady"
 staff_properties="StaffHistory NoAlias QualifiedResult AlertHistory Escalated Restaffed Exhausted Resumed"
 combined_properties="HistoryOK RankEdit Protected Priority QuietPool Pickup Turns Finish Chain Progress RetryState WakeCoverage WakeResolved JustifiedEmpty WorkerEvidence"
 
@@ -90,6 +91,15 @@ mutants=(
     "agent-forget          Forget        Journal"
     "agent-job             WrongJob      Journal"
     "agent-no-signal       NoSignal      Journal"
+    "agent-offline-loss    OnlineOnly    LossReady"
+    "agent-no-peer         RequirePeer   ConfirmationReady"
+    "agent-wait-loss       WaitLoss      HostReady"
+    "agent-no-wake         NoWake        HostReady"
+    "agent-no-poll         NoPoll        PollReady"
+    "agent-no-timeout      NoTimeout     PollReady"
+    "agent-no-stop         NoStop        SettlementReady"
+    "agent-no-success      NoSuccess     SettlementReady"
+    "agent-no-collection   NoCollection  SettlementReady"
     "agent-no-replay       ReserveOnly   ReplayReady"
     "agent-split           SplitExit     AtomicExit"
     "agent-revive          Revive        Isolated"
@@ -106,6 +116,8 @@ mutants=(
     "staff-amnesia         Amnesia       StaffHistory"
     "staff-bypass          Bypass        PositionsOK"
     "staff-duplicate       Reuse         StaffHistory"
+    "staff-busy            WaitIdle      AdmissionReady"
+    "staff-away-alert      MuteAway      AlertReady"
     "staff-after-report    InFlightOnly  ReplayReady"
     "staff-overwrite       Overwrite     NoAlias"
     "staff-alias           Alias         NoAlias"
@@ -317,7 +329,7 @@ evolution_case() {
             case "$name" in
                 staff-duplicate|staff-once) workers=3; qualified="{3}" ;;
                 staff-partial) seats=2 ;;
-                staff-version|staff-old-warning) qualified="{}" ;;
+                staff-version|staff-old-warning|staff-away-alert) qualified="{}" ;;
                 staff-speculate) qualified="{1,2}" ;;
                 agent-transient|agent-forget|agent-job|agent-no-signal|agent-revive|agent-absent|agent-wait|agent-credit|agent-strand)
                     workers=1 ;;
@@ -340,7 +352,7 @@ evolution_case() {
             size=4; uses=Both
             if [[ $module != StaffingJourney ]]; then spec=SwarmSpec; fi
             if [[ $family == staff ]]; then
-                invariants="$invariants Isolated"
+                invariants="$invariants $failure_invariants"
                 properties="$properties AtomicExit NoDeadCredit Reclaimed Pickup Progress"
             else
                 seats=$workers
@@ -348,6 +360,8 @@ evolution_case() {
             fi
             case "$fault" in
                 Normal|Unfence|WaitPeer|LoseSuccess|Strand) mode=$fault ;;
+                OnlineOnly|RequirePeer|WaitIdle|MuteAway|WaitLoss|NoWake|NoPoll|NoTimeout|NoStop|NoSuccess|NoCollection)
+                    override=SwarmStep ;;
                 Transient) override=Evidence ;;
                 Duplicate|Absent) override=CanRetire ;;
                 WrongJob|NoSignal) override=FailureEvent ;;

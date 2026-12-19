@@ -79,6 +79,10 @@
 
 这里假设主机最终能提供可靠的失效证据。仅凭连续失败或长时间沉默，无法区分暂时故障和永久失效。这个基础用例只检查一组固定的实例。
 
+**先检查事件能否发生，再检查它最终会不会被处理。** 假设甲已离队，现场没有其他成员。即使确认失效的规则允许记账，组合规约也可能误把这条路径挡住。此时若直接假设确认请求最终会被处理，模型检查就可能排除一直等下去的路径。
+
+因此，规约会在每个可达状态检查下一步。主机离线时甲仍可能失效，主机可以恢复。恢复后，即使无人在线，失效证据也能记账。规约还逐项检查唤醒、响应或超时、报告停止、回收、补人和告警能否发生。这些检查不要求执行最终能停下来。
+
 ## 自动补人后，旧回报会算给新人吗？
 
 [补人规约](AgentStaffing.tla)把岗位和实例分开。一个岗位可以先后由甲、乙、丙担任，每人有独立的实例 ID。**待补岗位 = 已失效的实例 − 已有人接替的实例**。只持久记录失效和接替两段历史，就能在重启时还原所有待补岗位。乙接替甲后，甲的 ID 从待补集合中消失。重复的补人回报不能再用它接纳新人。
@@ -153,6 +157,9 @@
 ./check.sh "$OUT" stalled-pair stalled stalled-apart
 ./check.sh "$OUT" agent agent-solo agent-journey
 ./check.sh "$OUT" staff staff-pair staff-gap staff-journey
+./check.sh "$OUT" agent-offline-loss agent-no-peer staff-busy staff-away-alert
+./check.sh "$OUT" agent-wait-loss agent-no-wake agent-no-poll agent-no-timeout
+./check.sh "$OUT" agent-no-stop agent-no-success agent-no-collection
 ./check.sh "$OUT" agent-no-replay staff-after-report staff-overwrite
 ./check.sh "$OUT" staff-version staff-old-warning staff-absent
 ./check.sh "$OUT" agent-split staff-stale staff-away staff-partial

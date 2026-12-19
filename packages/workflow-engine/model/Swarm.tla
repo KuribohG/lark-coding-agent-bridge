@@ -40,9 +40,11 @@ Replay(w) ==
                    owed, high, lost, membership, alerts>>
 
 Hire == (\E w \in Workers : Admit(w)) /\ UNCHANGED <<lost, late>>
-SwarmStep ==
+EventStep ==
     \/ \E w \in Workers : LoseAgent(w) \/ Confirm(w) \/ Replay(w)
     \/ Hire
-    \/ (Warn \/ (Serve /\ WorkerBehavior)) /\ UNCHANGED <<lost, late>>
+    \/ Warn /\ UNCHANGED <<lost, late>>
+WorkStep == Serve /\ WorkerBehavior /\ UNCHANGED <<lost, late>>
+SwarmStep == EventStep \/ WorkStep
 SwarmSpec == SwarmStart /\ [][SwarmStep]_swarm
 =============================================================================
