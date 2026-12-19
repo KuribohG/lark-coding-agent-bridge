@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { sendMessage } from '../src/engine/durable-agents';
 import { emit } from '../src/engine/kernel-store';
-import { bindSwarm, type parseSwarm } from '../src/engine/swarm';
+import { bindSwarm, finishSwarm, type parseSwarm } from '../src/engine/swarm';
 import { staffSwarm } from '../src/engine/swarm-staffing';
 import { execution, member, setup, swarm as roster } from './helpers/swarm';
 
@@ -32,6 +32,19 @@ function crew(maxTurns = 3) {
 }
 
 describe('swarm member lifecycle', () => {
+  it('requires an auditable fresh-tip sweep before freezing after queued work ran', () => {
+    const { store, state } = setup(
+      [roster('s', [member('lead'), member('worker', { queue: 'default' })], { lead: 'lead' })],
+      [{ id: 'done', key: 'done', digest: 'done', title: 'Done', input: null, resources: [], maxAttempts: 1, generation: 0,
+        status: 'completed', progress: { version: 0, state: null }, createdAt: 1, updatedAt: 2 }],
+    );
+    expect(() => finishSwarm(state, 'lead', { result: 'complete' }))
+      .toThrow('Reassess the goal against the latest landing tip');
+    const sweep = ['Reviewed recent failures, remaining test gaps and performance opportunities at the latest tip'];
+    expect(store.transact(() => finishSwarm(state, 'lead', { result: 'complete', sweep }))).toEqual({ finishing: true, sweep });
+    expect(state.swarms![0]!.finish).toEqual({ result: 'complete', sweep });
+  });
+
   it('reuses the turn once automatically and on explicit revival, without a second call or wake-up', () => {
     const { state, worker, staff, fail, pump } = crew();
     const task = state.tasks[0]!;

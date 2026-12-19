@@ -103,7 +103,7 @@ function leadRules(swarm: SwarmView, member: MemberView): string[] {
     ...(delegates.length ? [`- These members lead parts of the work under you: ${delegates.map(item => `${item.name} (${item.leads!.length > 1 ? 'queues' : 'queue'} ${quoted(item.leads!)})`).join(', ')}. `
       + 'Say in your status what each part must deliver and how to tell, and let its lead split that into items; add an item to such a queue yourself only when its result should come back to you. '
       + 'What one of them leaves open comes to you.'] : []),
-    ...(whole ? ['- Idle members and an empty queue do not mean the task is done. The swarm ends only when you call swarm_finish with the final result: do so once the goal is met or cannot progress, and say which and what remains. '
+    ...(whole ? ['- Idle members and an empty queue do not mean the task is done. The swarm ends only when you call swarm_finish with the final result and, after queued work ran, a sweep of the latest landing tip: do so once the goal is met or cannot progress, say which and what remains, and explain why the areas you checked hold no more valuable opportunity. '
       + 'staff_swarm adds members, moves them between queues, retires them and revives failed ones.']
       : [`- @${swarm.lead} decides when the swarm is done and changes its staff. Say in your status, which @${boss} reads, how far your part has come, what blocks it and what it needs from the other parts.`]),
     `- Your review of ${whole ? 'the plan' : 'your part'} is the wake-up you set with wake_me and every ${REVIEW_EVERY_TURNS}th turn: it starts from ${part} instead of from what came back, and its brief gives the steps. Set wake_me before you end a turn while work is in flight.`,
@@ -304,7 +304,11 @@ function takeoverLines(member: MemberView, facts: BriefFacts): string[] {
     note ? `- The note it ended its last finished turn with: ${note.length > TAKEOVER_NOTE_CHARS ? note.slice(0, TAKEOVER_NOTE_CHARS) + '…[truncated]' : note}` : '- No note: it finished no turn.',
     ...(facts.left?.checkpoint ? ['- The checkpoint it saved, in the member context below.'] : []),
     ...(facts.left?.item ? [`- Item "${facts.left.item}", which it was at work on and had not finished: the claim is still yours, and claim_work returns it with the progress it saved. Go on with that item before any other.`] : []),
-    ...(member.workspace ? ['- Its worktree, which is yours now, as it left it, perhaps with changes it did not commit: look at git status and git log before you change anything.'] : []),
+    ...(member.workspace
+      ? [taken.workspaceChanged
+        ? '- You have a fresh worktree, separate from the one the previous session used. That older worktree was not deleted; uncommitted changes there are not in your checkout.'
+        : '- Its worktree, which is yours now, as it left it, perhaps with changes it did not commit: look at git status and git log before you change anything.']
+      : []),
     ...(taken.brief ? [`- From ${by}, for you:\n${taken.brief}`] : []),
     `What is addressed to "${member.name}" is yours as before: its messages, the asks made of it, its to-dos and the items kept for it.`];
 }

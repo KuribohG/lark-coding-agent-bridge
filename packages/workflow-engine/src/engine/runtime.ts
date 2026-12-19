@@ -506,7 +506,13 @@ export class WorkflowRuntime {
             call: (method: string, args: Record<string, unknown>) => this.call(caller, method, args) } } : {}),
           sessionKey: `workflow:${workflow.workflowId}:${session.sessionRef}`,
           root: workflow.root, execution: pinned, role: session.role, prompt,
-          env: { ...binding.env, ...scratch?.env, ...(workspace ? manager!.workerEnv(workspace) : {}) },
+          env: {
+            ...binding.env,
+            ...scratch?.env,
+            ...(workspace ? manager!.workerEnv(workspace) : {}),
+            // A workflow-level target chosen by its owner wins over the default isolation above.
+            ...(binding.env.CARGO_TARGET_DIR ? { CARGO_TARGET_DIR: binding.env.CARGO_TARGET_DIR } : {}),
+          },
           validateBeforeRun: async () => {
             request.onAdmitted();
             const admitted = await this.resolveWorker(workflow.root, selection);

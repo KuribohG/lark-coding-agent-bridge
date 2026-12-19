@@ -1,6 +1,7 @@
 import type { KernelContext } from './kernel-context';
 import { emit, type CleanupSelection } from './kernel-store';
 import { scriptText } from './script-contract';
+import { workflowDigest } from './digest';
 import type { MemberView, SwarmView, WorkflowView } from './types';
 
 type CleanupTarget = CleanupSelection['targets'][number];
@@ -15,32 +16,51 @@ export function workspaceOptions(value: unknown): Record<string, unknown> {
   return given;
 }
 
+export interface WorkspaceRequest {
+  name: string;
+  like: MemberView;
+  key: string;
+}
+
 /**
- * Create one worktree per validated name in a staffing request that asks for worktrees. A member
- * that is added without one runs in the workflow's own checkout, where editing code races the main agent and the
- * other members, and cannot submit work through a landing branch. Creation is the host operation behind the script's
- * `createWorkspace` with `wait: false`, keyed by swarm and member, so a retried call reuses the worktree it already
- * recorded; `staffSwarm` binds the IDs in the change that adds the members, and the swarm wakes each member once the
- * files of its worktree are written.
+ * Create one worktree per validated member in a staffing request that asks for worktrees. A member added without one
+ * runs in the workflow's own checkout, where editing code races the main agent and the other members, and cannot
+ * submit work through a landing branch. Creation is the host operation behind the script's `createWorkspace` with
+ * `wait: false`, keyed by the staffing operation, so a retried call reuses the worktree it already recorded and a
+ * later replacement gets a fresh one. `staffSwarm` binds the IDs in the change that adds or replaces the members.
  */
-export async function staffWorkspaces(ctx: KernelContext, state: WorkflowView, swarm: SwarmView, like: MemberView, given: Record<string, unknown>, names: string[]) {
+export async function staffWorkspaces(ctx: KernelContext, state: WorkflowView, given: Record<string, unknown>, requests: WorkspaceRequest[]) {
   const signal = new AbortController().signal;
   // One view for the whole staffing call: every member's worktree is created against the same state snapshot.
   const view = ctx.store.workspaceView(state);
-  // A new member works where the member it is added like works: unless the call says otherwise, its worktree comes from
-  // the same repository and is kept apart from it the same way. The workflow's own directory is the repository only for
-  // a member like one without a worktree, and under a bridge that directory is often no checkout at all.
-  const origin = like.workspace !== undefined && (given.repo === undefined || given.isolation === undefined)
-    ? await ctx.host.workspaceOrigin?.(view, like.workspace) : undefined;
-  const options = { ...origin, ...given };
-  const made = await Promise.all(names.map(async name => {
+  // A member works where the member it is copied from works: unless the call says otherwise, its worktree comes from
+  // the same repository and is kept apart from it the same way. The workflow's own directory is the repository only
+  // for a member without a worktree, and under a bridge that directory is often no checkout at all.
+  const made = await Promise.all(requests.map(async ({ name, like, key }) => {
+    const origin = like.workspace !== undefined && (given.repo === undefined || given.isolation === undefined)
+      ? await ctx.host.workspaceOrigin?.(view, like.workspace) : undefined;
+    const options = { ...origin, ...given };
     // The call does not wait for the files of each worktree: the members are added at once, and each takes its first
     // turn when its own worktree is ready. Those with work waiting have theirs written first (see `want`).
-    const created = await ctx.host.workspace!(view, { kind: 'create', key: `staff/${swarm.id}/${name}`, wait: false, ...options }, signal) as { id?: unknown };
+    const created = await ctx.host.workspace!(view, { kind: 'create', key, wait: false, ...options }, signal) as { id?: unknown };
     if (typeof created?.id !== 'string') throw new Error('Workspace creation did not return an ID');
     return [name, created.id] as const;
   }));
   return Object.fromEntries(made);
+}
+
+/** Stable operation-scoped keys: retries reuse a worktree, later replacements get a new one. */
+export function replacementWorkspaceRequests(
+  swarm: SwarmView,
+  names: string[],
+  operationDigest: string,
+): WorkspaceRequest[] {
+  const operation = workflowDigest(operationDigest).slice(0, 20);
+  return names.map(name => {
+    const like = swarm.members.find(member => member.name === name);
+    if (!like) throw new Error('Unknown swarm member: ' + name);
+    return { name, like, key: `staff/replace/${swarm.id}/${operation}/${name}` };
+  });
 }
 
 /** The members a cleanup names: those it lists, or every retired member that still holds a worktree. */

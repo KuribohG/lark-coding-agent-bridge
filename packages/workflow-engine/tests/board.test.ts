@@ -733,7 +733,7 @@ describe('swarm', () => {
     const h = await play('return await swarm("Fix two modules", {key:"fix", maxTurns: 6, lead:{name:"lead", role:"Assign and judge"}, members:[{name:"parser", harness:"custom-agent", model:"m2"},{name:"docs"}]});', {
       lead: (turn, state) => turn === 1 ? { calls: [['set_status', { text: 'Two modules to fix; nothing tried yet.' }], ['note', { text: 'Ruling: tests before fixes', topic: 'announce' }],
           ['enqueue_work', { key: 'a', title: 'Fix the parser', input: 'src/parser', assignee: 'parser' }], ['enqueue_work', { key: 'b', title: 'Fix the docs', input: 'docs/', assignee: 'docs' }]] }
-        : state.workQueue!.items.every(item => item.status === 'completed') ? { calls: [['resolve_post', { seq: [1, 2], note: 'Both fixed; the ruling is withdrawn' }], ['swarm_finish', { result: 'parser and docs fixed' }]] } : {},
+        : state.workQueue!.items.every(item => item.status === 'completed') ? { calls: [['resolve_post', { seq: [1, 2], note: 'Both fixed; the ruling is withdrawn' }], ['swarm_finish', { result: 'parser and docs fixed', sweep: ['Reviewed the latest tip; no high-value work remains'] }]] } : {},
       // What only a lead may do is refused to a member that does the work.
       parser: [{ work: true, calls: [['note', { text: 'Ruling: mine', topic: 'announce' }], ['resolve_post', { seq: 1, note: 'read it' }], ['swarm_finish', { result: 'not mine to call' }], ['set_status', { text: 'mine' }], ['set_goal', { text: 'mine' }]] }],
       docs: [{ work: true }],
@@ -772,7 +772,7 @@ describe('swarm', () => {
         : !state.swarms![0]!.members.some(member => member.name === 'lexer') ? (state.swarms![0]!.members.find(member => member.name === 'docs')!.stopped ? { calls: [
             ['staff_swarm', { add: ['lexer'], role: 'Own src/lexer/**', brief: 'Same empty-input bug as the parser', like: 'parser' }], ['staff_swarm', { retire: ['docs'] }],
             ['enqueue_work', { key: 'c', title: 'Fix the lexer', input: 3, assignee: 'lexer' }]] } : {})
-        : state.workQueue!.items.every(item => item.status === 'completed') ? { call: ['swarm_finish', { result: 'parser and lexer fixed; docs dropped' }] } : {},
+        : state.workQueue!.items.every(item => item.status === 'completed') ? { call: ['swarm_finish', { result: 'parser and lexer fixed; docs dropped', sweep: ['Reviewed the latest tip; no high-value work remains'] }] } : {},
       parser: [{ work: true }, { work: true }, { work: true }],
       // A failed turn is retried once in the member's session before the member stops.
       docs: [{ fail: true }, { fail: true }],
@@ -808,7 +808,7 @@ describe('swarm', () => {
           ['enqueue_work', { key: 'a', title: 'Fix the parser', input: 1, assignee: 'parser' }], ['enqueue_work', { key: 'b', title: 'Fix the docs', input: 2, assignee: 'docs' }]] };
         if (docs.stopped) return { calls: [['staff_swarm', { replace: ['docs'], brief: 'The session refused every request. Headings are ATX.' }]] };
         const asked = state.board?.asks?.find(ask => ask.to === state.agents!.find(agent => agent.key === 'lead')!.agentId);
-        return asked ? { calls: [['answer', { ask: asked.seq, text: 'Both fixed' }], ['swarm_finish', { result: 'parser and docs fixed' }]] } : {};
+        return asked ? { calls: [['answer', { ask: asked.seq, text: 'Both fixed' }], ['swarm_finish', { result: 'parser and docs fixed', sweep: ['Reviewed the latest tip; no high-value work remains'] }]] } : {};
       },
       // Once its first ask is answered, which the new session does, parser makes a second one of it.
       parser: (turn, state) => turn === 1 ? { work: true, ask: { to: 'docs', text: 'Which heading style?' } }
@@ -940,7 +940,7 @@ describe('swarm', () => {
     const ahead = clock();
     const lead = gate();
     const h = await play('await enqueueWork({key:"x", title:"X", input:1}); return await swarm("Long turn", {key:"long-turn", lead:{name:"lead"}, members:[{name:"dev"}]});',
-      { lead: [{ hold: lead.hold }, { call: ['swarm_finish', { result: 'nobody left to do it' }] }], dev: [{ fail: true }, { fail: true }] });
+      { lead: [{ hold: lead.hold }, { call: ['swarm_finish', { result: 'nobody left to do it', sweep: ['No member can take the remaining work; the goal cannot progress'] }] }], dev: [{ fail: true }, { fail: true }] });
     await h.until(() => expect(h.todos('member')).toMatchObject([{ told: [{ who: 'lead' }] }]));
     // The member's time is up, but the lead's turn began before the to-do came up: it has not been told of it yet,
     // so it has not left it open, and the main agent is not told in its place.
@@ -1009,7 +1009,7 @@ describe('swarm', () => {
     const lead = gate();
     const h = await play('await enqueueWork({key:"x", title:"X", input:1}); return await swarm("Prove and build", {key:"crew", lead:{name:"lead"}, members:[{name:"dev", reasoningEffort:"low"}]});', {
       lead: (turn, state) => turn === 1 ? { hold: lead.hold }
-        : state.workQueue!.items.every(item => item.status === 'completed') ? { calls: [['staff_swarm', { add: ['thief'], model: 'big' }], ['note', { text: 'Ruling: proofs come first', topic: 'announce' }], ['swarm_finish', { result: 'staffed' }]] } : {},
+        : state.workQueue!.items.every(item => item.status === 'completed') ? { calls: [['staff_swarm', { add: ['thief'], model: 'big' }], ['note', { text: 'Ruling: proofs come first', topic: 'announce' }], ['swarm_finish', { result: 'staffed', sweep: ['Reviewed the latest tip; no high-value work remains'] }]] } : {},
       dev: [{ work: true, calls: [['note', { text: 'Ruling: mine', topic: 'announce' }]] }],
       prover: [{ work: true }], dev2: [{ work: true }],
     });
@@ -1059,7 +1059,7 @@ describe('swarm', () => {
     await h.until(() => expect(h.order).toEqual(['lead1', 'lead2']));
     const brief = h.prompts('lead')[1]!;
     expect(brief).toMatch(/^.*Swarm "idle", wake-up 1\. You are lead, the lead; above you: the main agent\.\n1 to-do waits on you; deal with it before other work:\n- #1 \(2 min\) Queue "default" has run dry: 1 of its 1 members are idle and it has no item they can claim\./m);
-    for (const text of ['add that with enqueue_work', 'If there is nothing, do not make any up: defer_todo says that the queue has no work for now', 'When the goal is met or cannot progress, end the swarm with swarm_finish instead.',
+    for (const text of ['add that with enqueue_work', 'If there is nothing, do not make any up: defer_todo says that the queue has no work for now', 'When the goal is met or cannot progress, reassess the latest tip and end the swarm with swarm_finish and its sweep instead.',
       'Queue "default" has nothing you can claim now.'.replace('Queue "default" has nothing you can claim now.', 'Queues now: "default" 0 claimable')]) expect(brief, text).toContain(text);
     // The lead ends its turn without dealing with it. It is not told again while it holds the to-do, and the main
     // agent hears of it only once the lead has had its time.
@@ -1083,7 +1083,7 @@ describe('swarm', () => {
     expect(h.notices('todo')).toMatchObject([{ acknowledged: true }]);
     await h.until(() => expect(h.order).toEqual(['lead1', 'lead2', 'lead3']));
     expect(h.prompts('lead')[2]).toContain('Nobody in the swarm has anything to do: every member is idle, nothing can be claimed and nothing waits to be decided.');
-    expect(h.prompts('lead')[2]).toContain('If it is met or cannot progress, call swarm_finish and say which and what remains.');
+    expect(h.prompts('lead')[2]).toContain('If it is met or cannot progress, call swarm_finish with a sweep of the areas/opportunities checked and say which and what remains.');
     expect(h.prompts('lead')[2]).not.toContain('has run dry');
     await h.calm(); ahead.by(11 * MIN);
     await h.until(() => expect(h.notices('todo')).toHaveLength(2));
@@ -1176,7 +1176,7 @@ describe('swarm', () => {
       lead: (turn, state) => {
         const done = (key: string) => state.workQueue?.items.find(item => item.key === key)?.status === 'completed';
         return turn === 1 ? { calls: [['enqueue_work', { key: 'one', title: 'One', input: 1, assignee: 'dev' }], ['enqueue_work', { key: 'slow-job', title: 'Long', input: 1, assignee: 'slow' }]] }
-          : done('slow-job') ? { call: ['swarm_finish', { result: 'done' }] } : done('one') && !state.workQueue!.items.some(item => item.key === 'two') ? { call: ['enqueue_work', { key: 'two', title: 'Two', input: 2, assignee: 'dev' }] } : {};
+          : done('slow-job') ? { call: ['swarm_finish', { result: 'done', sweep: ['Reviewed the latest tip; no high-value work remains'] }] } : done('one') && !state.workQueue!.items.some(item => item.key === 'two') ? { call: ['enqueue_work', { key: 'two', title: 'Two', input: 2, assignee: 'dev' }] } : {};
       },
       dev: [{ work: true }, { work: true }],
       slow: [{ claim: true, hold: slow.hold, complete: true }],
@@ -1270,7 +1270,7 @@ describe('swarm', () => {
       + 'return await swarm("Fix what you find", {key:"hunt", lead:{name:"lead"}, members:[{name:"builder", queue:"default"}, {name:"scout"}]});', {
       scout: turn => turn === 1 ? { work: true, calls: [['enqueue_work', found], ['enqueue_work', { ...found, title: 'Same bug, reported again' }], ['enqueue_work', { ...found, key: 'elsewhere', queue: 'nobody' }]] } : { work: true },
       builder: () => ({ work: true }),
-      lead: (_turn, state) => state.workQueue!.items.length === 3 && state.workQueue!.items.every(item => item.status === 'completed') ? { call: ['swarm_finish', { result: 'seed and the lexer bug are fixed' }] } : {},
+      lead: (_turn, state) => state.workQueue!.items.length === 3 && state.workQueue!.items.every(item => item.status === 'completed') ? { call: ['swarm_finish', { result: 'seed and the lexer bug are fixed', sweep: ['Reviewed the latest tip; no high-value work remains'] }] } : {},
     });
     const { state, result } = await h.settled();
     expect(h.errors).toEqual([expect.stringContaining('Unknown work queue')]);
@@ -1322,7 +1322,7 @@ describe('swarm', () => {
     const h = await play('await enqueueWork({key:"x", title:"X", input:1}); return await swarm("Build the parser", {key:"crew", lead:{name:"lead"}, members:[{name:"dev"}]});', {
       lead: (turn, state) => turn === 1 ? { hold: lead.hold }
         : turn === 2 ? { calls: [['read_context', {}], ['set_status', { text: 'Parser first; no reports.' }], ['set_goal', { text: 'mine now' }], ['enqueue_work', { key: 'y', title: 'Y', input: 2 }]] }
-        : state.workQueue!.items.every(item => item.status === 'completed') ? { call: ['swarm_finish', { result: 'done' }] } : {},
+        : state.workQueue!.items.every(item => item.status === 'completed') ? { call: ['swarm_finish', { result: 'done', sweep: ['Reviewed the latest tip; no high-value work remains'] }] } : {},
       dev: [{ work: true, calls: [['set_goal', { text: 'not mine to set' }], ['set_status', { text: 'nor this' }]] }, { work: true }],
     });
     await h.until(() => { expect(h.order).toContain('lead1'); expect(h.errors).toHaveLength(2); expect(h.state().workQueue!.items[0]).toMatchObject({ status: 'completed' }); });
@@ -1511,7 +1511,7 @@ describe('swarm', () => {
       'and say so in your status, which @lead reads', '@lead decides when the swarm is done and changes its staff', 'One you leave open goes to whoever stands above you: @lead (lead of the swarm), then the main agent.']) expect(prompt('ql'), text).toContain(text);
     expect(prompt('ql')).not.toContain('woken at most');
     for (const text of ['These members lead parts of the work under you: ql (queue "q")', '@ql (leads "q")', 'you do not do the work', 'or move its members to a queue with more work than members (staff_swarm)',
-      'and what each part that has a lead of its own must deliver', 'The swarm ends only when you call swarm_finish with the final result', 'One you leave open goes to whoever stands above you: the main agent.']) expect(prompt('lead'), text).toContain(text);
+      'and what each part that has a lead of its own must deliver', 'The swarm ends only when you call swarm_finish with the final result and, after queued work ran, a sweep of the latest landing tip', 'One you leave open goes to whoever stands above you: the main agent.']) expect(prompt('lead'), text).toContain(text);
     // What a lead is asked for is the goal's work, not a full queue: idle members are no reason to add items, an empty
     // queue is first a question about the plan, and what is not known yet is work as long as something hangs on the answer.
     for (const member of ['lead', 'ql']) {
@@ -1944,7 +1944,7 @@ describe('swarm', () => {
     ].join('\n'), {
       w1: (_turn, state) => { const item = state.workQueue!.items[0]!; return item.failures ? {} : item.revision ? { giveUp: true } : (item.idleClaims ?? 0) >= 3 ? {} : { claim: true }; },
       lead: (_turn, state) => state.workQueue!.items[0]!.failures ? { calls: [
-        ['update_work', { key: 'k', cancel: true, reason: 'no longer needed' }], ['swarm_finish', { result: 'k withdrawn' }]] }
+        ['update_work', { key: 'k', cancel: true, reason: 'no longer needed' }], ['swarm_finish', { result: 'k withdrawn', sweep: ['Reviewed the blocked item and confirmed it should be withdrawn'] }]] }
         : state.todos?.open.some(todo => todo.kind === 'spin' && todo.told.length) ? { calls: [['update_work', { key: 'k', title: 'K, the first half only', input: { half: 1 } }]] } : {},
     });
     const { state } = await h.settled();

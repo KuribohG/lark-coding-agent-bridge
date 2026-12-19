@@ -524,6 +524,16 @@ export class GivMounts {
       ...snap,
       env: {
         ...this.workerEnv(),
+        // Cargo writes archives, dependency metadata and link products through rename-heavy update paths. Keep its
+        // target outside the FUSE workspace and give every immutable snapshot its own tree so a corrupt object from
+        // one commit can never make a later commit look broken. Repeating a check on the same snapshot still shares
+        // that snapshot's cache.
+        CARGO_TARGET_DIR: resolve(
+          this.directory,
+          'cargo-target',
+          ws.workflowId,
+          workflowDigest(snap.snapshotId).slice(0, 24),
+        ),
         // The private ref may not exist yet during the first precheck.
         ...(landing ? { GIV_LANDING_REF: landing.ref, GIV_LANDING_BASE: landing.base } : {}),
         GIV_REPO: snap.repoPath,

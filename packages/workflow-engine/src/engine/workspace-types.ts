@@ -62,7 +62,16 @@ export interface WorkspaceChecks {
   headCommit: string;
   tree: string;
   passed: boolean;
-  commands: Array<{ argv: string[]; code: number; stdout: string; stderr: string }>;
+  commands: Array<{
+    argv: string[];
+    code: number;
+    stdout: string;
+    stderr: string;
+    /** First failure-like lines seen while the command ran, retained even when the end of output is enormous. */
+    diagnostics?: string[];
+    /** Complete (or explicitly truncated) combined output retained for a failed command. */
+    log?: { path: string; bytes: number; truncated: boolean };
+  }>;
   /** Present when `giv tap` ran as part of this check (requires `isolation: "giv"`). */
   tap?: WorkspaceTapReport;
 }

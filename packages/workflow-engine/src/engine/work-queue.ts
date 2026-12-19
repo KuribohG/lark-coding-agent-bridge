@@ -10,7 +10,7 @@ import { matchFields, SEARCH_ARCHIVE_ROWS, searchTerms, searchText } from './sea
 import { capability } from './swarm-membership';
 import { availableWork, indexQueues, keptFor, nextWork, waitsOn, type ClaimContext, type ItemView } from './work-selection';
 import { MEMBER_NAME, memberQueue, queueControl, queueName, queueNames } from './work-routing';
-import type { Immutable, TaskView, WorkClaim, WorkflowView, WorkflowWorkItem, WorkLandingReturn } from './types';
+import type { Immutable, TaskView, WorkClaim, WorkDelivery, WorkflowView, WorkflowWorkItem, WorkLandingReturn } from './types';
 import { MAIN_WORKSPACE } from './workspace-types';
 
 type ClaimView = Immutable<WorkClaim>;
@@ -697,7 +697,7 @@ export function workStatus(state: WorkflowView, args: Record<string, unknown> = 
     ...(item.revision ? { revision: item.revision } : {}), ...(item.gate ? { gate: true } : {}),
     ...(item.hold ? { hold: true, ...(item.held ? { held: { ...item.held, ...(item.held.reason ? { reason: item.held.reason.slice(0, 160) } : {}) } } : {}) } : {}),
     ...(waits.length ? { waitsOn: waits.slice(0, 8) } : {}), ...(item.supersededBy ? { supersededBy: item.supersededBy } : {}), ...(item.settledBy ? { settledBy: item.settledBy } : {}),
-    claim, ...(member ? { member } : {}),
+    claim, ...(member ? { member } : {}), ...(item.delivery ? { delivery: item.delivery } : {}),
     error: item.error?.slice(0, 180),
   }; }) };
 }
@@ -964,13 +964,34 @@ export function holdSubmission(state: WorkflowView, args: Record<string, unknown
 }
 
 /** The commits of a submission landed: its item is completed, as the work of the member that submitted it. */
-export function completeSubmission(state: WorkflowView, args: Record<string, unknown>, result: unknown, now: number): unknown {
+export function completeSubmission(
+  state: WorkflowView,
+  args: Record<string, unknown>,
+  result: unknown,
+  now: number,
+  reported?: { targetRef?: unknown; targetCommit?: unknown; headCommit?: unknown; commits?: unknown },
+): unknown {
   const claim = submission(state, args), item = itemById(state, claim.itemId);
   if (item.supersededBy || item.withdrawn) {
     endClaim(state, claim, now, 'cancelled', 'Landing ended after revocation', false);
     return { itemId: item.id, status: item.status, revoked: true };
   }
-  emit(state, { type: 'work_completed', claimId: claim.id, result: json(result, 'Work result'), at: now });
+  const landed = claim.landing!;
+  const targetRef = typeof reported?.targetRef === 'string' ? reported.targetRef : undefined;
+  const targetCommit = typeof reported?.targetCommit === 'string' ? reported.targetCommit : landed.targetCommit;
+  const headCommit = typeof reported?.headCommit === 'string' ? reported.headCommit : landed.headCommit;
+  const commits = typeof reported?.commits === 'number' ? reported.commits : landed.commits;
+  const delivery: WorkDelivery = {
+    at: now,
+    ...(targetRef ? { targetRef } : {}),
+    targetCommit,
+    headCommit,
+    commits,
+  };
+  // The result captured when the member submitted is authoritative. A resumed queue reports completion without that
+  // payload; it must not replace a detailed conclusion with the delivery coordinates.
+  const workResult = landed.result === undefined ? result : landed.result;
+  emit(state, { type: 'work_completed', claimId: claim.id, result: json(workResult, 'Work result'), delivery, at: now });
   capacity(state, result);
   return { itemId: item.id, status: item.status, generation: item.generation };
 }

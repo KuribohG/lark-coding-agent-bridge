@@ -438,6 +438,10 @@ pub(super) fn handle_status(marker: &WorkspaceMarker, rel_prefix: &str, args: &[
     } else {
         println!("HEAD detached at {}", &base[..base.len().min(12)]);
     }
+    if let Some(paths) = resp["ignored_build_config"].as_array().filter(|paths| !paths.is_empty()) {
+        let paths = paths.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", ");
+        eprintln!("warning: ignored build configuration is active in this workspace: {paths}");
+    }
     if tracked_rows.is_empty() && final_untracked.is_empty() && ignored_paths.is_empty() {
         println!("nothing to commit, working tree clean");
     } else {

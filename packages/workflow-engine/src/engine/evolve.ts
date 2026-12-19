@@ -391,10 +391,15 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       const member = swarm(state, event.swarmId).members.find(item => item.name === event.member)!;
       if (member.stopped === 'retired') reviseTeam(state, member.queue);
       member.takeover = event.failed !== undefined ? { was: 'failed', detail: event.failed, engine: true }
-        : { ...(event.by ? { by: event.by } : {}), ...(member.stopped ? { was: member.stopped } : {}), ...(member.detail ? { detail: member.detail } : {}), ...(event.brief ? { brief: event.brief } : {}) };
+        : { ...(event.by ? { by: event.by } : {}), ...(member.stopped ? { was: member.stopped } : {}), ...(member.detail ? { detail: member.detail } : {}), ...(event.brief ? { brief: event.brief } : {}),
+          ...(event.workspace !== undefined && event.workspace !== member.workspace ? { workspaceChanged: true } : {}) };
       if (member.queue) member.needsPoll = true;
       member.sessions = (member.sessions ?? 1) + 1;
       member.renewed = event.failed !== undefined ? (member.renewed ?? 0) + 1 : undefined;
+      if (event.workspace !== undefined) {
+        member.workspace = event.workspace;
+        member.cleaned = undefined;
+      }
       // Without a latest turn the member is neither retried nor taken for failed: it starts like one that was added.
       member.stopped = undefined; member.detail = undefined; member.taskId = undefined; member.retryPending = undefined; member.lastWake = undefined; member.autoRevived = undefined;
       const agent = state.agents!.find(item => item.key === event.member)!;
@@ -441,7 +446,7 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       return;
     }
     case 'swarm_turns_extended': swarm(state, event.swarmId).maxTurns = event.maxTurns; return;
-    case 'swarm_finish_requested': swarm(state, event.swarmId).finish = { result: event.result }; return;
+    case 'swarm_finish_requested': swarm(state, event.swarmId).finish = { result: event.result, ...(event.sweep ? { sweep: event.sweep } : {}) }; return;
     case 'swarm_ended': {
       const found = swarm(state, event.swarmId);
       found.status = 'done'; found.stop = event.stop;
@@ -606,6 +611,7 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       const found = item(state, completed.itemId);
       if (found.withdrawn || found.supersededBy || completed.frozen || found.claimId !== completed.id) throw new Error('Revoked work cannot complete');
       found.result = event.result; found.status = 'completed'; found.updatedAt = event.at; found.claimId = undefined; found.error = undefined; found.landing = undefined;
+      if (event.delivery) found.delivery = event.delivery;
       delete found.handedBack;
       completed.status = 'completed'; completed.endedAt = event.at;
       // Kept on the item, which outlives its claims: what is later found wrong with the result goes back to this member.

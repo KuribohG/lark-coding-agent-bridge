@@ -332,8 +332,28 @@ export function tellTarget(state: WorkflowView, caller: string, target: unknown)
 
 export function finishSwarm(state: WorkflowView, caller: string, input: Record<string, unknown>): unknown {
   const swarm = leadSwarm(state, caller);
-  emit(state, { type: 'swarm_finish_requested', swarmId: swarm.id, result: scriptText(input.result, 'swarm result', 16_000) });
-  return { finishing: true };
+  if (Object.keys(input).some(key => !['operationId', 'result', 'sweep'].includes(key))) {
+    throw new Error('Unsupported swarm_finish option');
+  }
+  const result = scriptText(input.result, 'swarm result', 16_000);
+  const sweep = input.sweep === undefined
+    ? undefined
+    : Array.isArray(input.sweep) && input.sweep.length >= 1 && input.sweep.length <= 16
+      ? input.sweep.map(entry => scriptText(entry, 'sweep entry', 800).trim())
+      : undefined;
+  if (input.sweep !== undefined && (!sweep || sweep.some(entry => !entry))) {
+    throw new Error('sweep is an array of 1-16 non-empty, at most 800-character findings');
+  }
+  const worked = state.workQueue?.items.some(item => item.status === 'completed')
+    || Object.values(state.workQueue?.archived ?? {}).some(counts => (counts.completed ?? 0) > 0);
+  if (!sweep && worked) {
+    throw new Error(
+      'Queued work already ran. Reassess the goal against the latest landing tip before finishing: list the high-value '
+      + 'areas and opportunities checked in sweep, and explain why no more valuable work remains. Then repeat swarm_finish.',
+    );
+  }
+  emit(state, { type: 'swarm_finish_requested', swarmId: swarm.id, result, ...(sweep ? { sweep } : {}) });
+  return { finishing: true, ...(sweep ? { sweep } : {}) };
 }
 
 function memberSummary(state: WorkflowView, swarm: SwarmView, member: MemberView) {
@@ -394,7 +414,7 @@ export function swarmResult(state: WorkflowView, key: string): unknown | undefin
   const queues = [...new Set(swarm.members.flatMap(member => member.queue ? [member.queue] : []))];
   // The whole result must fit a script value, so a large swarm gets shorter notes.
   const noteChars = Math.min(2000, Math.floor(40_000 / swarm.members.length));
-  return { stop: swarm.stop, ...(swarm.failure ? { failure: swarm.failure, reason: swarm.reason } : {}), ...(swarm.finish ? { result: swarm.finish.result } : {}), turns: turnCount(swarm),
+  return { stop: swarm.stop, ...(swarm.failure ? { failure: swarm.failure, reason: swarm.reason } : {}), ...(swarm.finish ? { result: swarm.finish.result, ...(swarm.finish.sweep ? { sweep: swarm.finish.sweep } : {}) } : {}), turns: turnCount(swarm),
     members: swarm.members.map(member => {
       const latest = [...swarm.turns].reverse().map(turn => taskById(state, turn.taskId)).find(task => task?.status === 'result_ready' && state.agents?.find(agent => agent.agentId === task.agentId)?.key === member.name);
       const ref = latest?.resultRefs.at(-1);

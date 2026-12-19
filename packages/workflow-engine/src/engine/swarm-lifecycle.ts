@@ -88,7 +88,13 @@ export function rejoinSwarm(state: WorkflowView, swarm: SwarmView, cleaning?: Re
 }
 
 /** Abandon only the unfinished turn. A staffing preview has no archive, and never commits the cursor it computes. */
-function replaceSession(state: WorkflowView, swarm: SwarmView, agent: AgentView, reason: { failed: string } | { by?: string; brief?: string }, preview?: typeof emit) {
+function replaceSession(
+  state: WorkflowView,
+  swarm: SwarmView,
+  agent: AgentView,
+  reason: { failed: string } | { by?: string; brief?: string; workspace?: string },
+  preview?: typeof emit,
+) {
   const cursor = preview ? undefined : memberCursor(state, agent, agent.activeTurnId);
   const record = preview ?? emit;
   record(state, { type: 'swarm_member_replaced', swarmId: swarm.id, member: agent.key, ...reason, ...(cursor ? { cursor } : {}) });
@@ -114,7 +120,7 @@ function checkReplaceable(name: string, turn: TaskView | undefined): void {
   if (turn?.status === 'waiting_input') throw new Error(`Member ${name} waits for the answer to a question it asked; answer it, or cancel the turn, before its session is replaced`);
 }
 
-type StaffChange = { kind: 'revive' } | { kind: 'retire' } | { kind: 'replace'; by?: string; brief?: string };
+type StaffChange = { kind: 'revive' } | { kind: 'retire' } | { kind: 'replace'; by?: string; brief?: string; workspace?: string };
 
 /** Apply each requested transition against the result of preceding changes, both in preflight and at commit. */
 export function changeMember(state: WorkflowView, swarm: SwarmView, name: string, change: StaffChange, preview?: typeof emit, cleaning?: ReadonlySet<string>): void {
@@ -143,6 +149,7 @@ export function changeMember(state: WorkflowView, swarm: SwarmView, name: string
       if (!hasWakeups(swarm, member)) throw new Error(`Member ${name} has no wake-ups left (maxTurns is ${swarm.maxTurns}), so a new session would never start; raise maxTurns in the same call`);
       return replaceSession(state, swarm, agent, {
         ...(change.by !== undefined ? { by: change.by } : {}), ...(change.brief !== undefined ? { brief: change.brief } : {}),
+        ...(change.workspace !== undefined ? { workspace: change.workspace } : {}),
       }, preview);
     }
   }

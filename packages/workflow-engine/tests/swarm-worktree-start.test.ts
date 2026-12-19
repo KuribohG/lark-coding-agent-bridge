@@ -22,6 +22,7 @@ async function git(cwd: string, ...argv: string[]) {
 /** Turns that run until the workflow stops them: a member that has started is one whose spec is here. */
 function standingRunner() {
   const specs: WorkerRunSpec[] = [];
+  const active = new Map<string, () => void>();
   const runner: WorkerRunner = {
     async start(spec) {
       await spec.validateBeforeRun();
@@ -29,15 +30,29 @@ function standingRunner() {
       let stopped: WorkflowStopReason | undefined;
       let end!: () => void;
       const ended = new Promise<void>(resolve => { end = resolve; });
+      if (spec.memberKey) active.set(spec.memberKey, end);
       const abort = () => { stopped ??= stopReasonOf(spec.signal); end(); };
       spec.signal.addEventListener('abort', abort, { once: true });
       if (spec.signal.aborted) abort();
-      return { runId: randomUUID(), result: ended.then(() => 'stopped' as const), stop: async reason => { stopped ??= reason; end(); },
+      return { runId: randomUUID(), result: ended.then(() => stopped === undefined ? 'completed' as const : 'stopped' as const),
+        stop: async reason => { stopped ??= reason; end(); },
         waitForExit: async () => true, stopReason: () => stopped,
-        async *events() { yield { type: 'session' as const, nativeSessionId: spec.resume?.id ?? 'native-' + randomUUID() }; await ended; } };
+        async *events() {
+          yield { type: 'session' as const, nativeSessionId: spec.resume?.id ?? 'native-' + randomUUID() };
+          await ended;
+          if (!stopped) {
+            yield { type: 'final_text' as const, text: 'done' };
+            yield { type: 'done' as const, normal: true };
+          }
+        } };
     },
   };
-  return { runner, specs };
+  return { runner, specs, finish(name: string) {
+    const end = active.get(name);
+    if (!end) throw new Error(`No active turn for ${name}`);
+    active.delete(name);
+    end();
+  } };
 }
 
 async function harness() {
@@ -180,6 +195,33 @@ describe('a swarm whose worktrees are still being written', () => {
     expect(h.worktrees()).toHaveLength(3);
     expect(made().status).toBe('removed');
     expect(h.member('spare').cleaned).toBe(true);
+  }, 30_000);
+
+  it('replaces a stale worktree while keeping the member identity, mailbox and queue', async () => {
+    const h = await harness();
+    await h.run(`const ws = await createWorkspace({key:"w0"});
+      await enqueueWork({key:"seed", title:"Seed", input:1});
+      return await swarm("Inspect the repository", {key:"crew",lead:{name:"lead"},
+        members:[{name:"w0",queue:"default",workspace:ws.id}]});`);
+    await h.until(() => expect(h.started('w0')).toHaveLength(1));
+    const worker = h.started('w0')[0]!;
+    const grant = await callWorkflow('claim_work', { operationId: randomUUID() }, worker.env) as { claimId: string; generation: number };
+    await callWorkflow('complete_work', { operationId: randomUUID(), claimId: grant.claimId, generation: grant.generation, result: 'inspected' }, worker.env);
+    h.finish('w0');
+    await h.until(() => expect(h.member('w0').taskId === undefined || h.state().tasks.find(task => task.taskId === h.member('w0').taskId)?.status === 'result_ready').toBe(true));
+    const before = h.member('w0').workspace!;
+
+    const changed = await h.main<{ replaced: string[]; workspaces: Array<{ name: string; workspace: string }> }>(
+      'staff_swarm', { replace: ['w0'], workspace: true, brief: 'Use the fresh tree for a clean checkout.' },
+    );
+    const after = changed.workspaces[0]!.workspace;
+    expect(changed.replaced).toEqual(['w0']);
+    expect(after).not.toBe(before);
+    expect(h.member('w0')).toMatchObject({ workspace: after, queue: 'default', sessions: 2, takeover: { workspaceChanged: true } });
+    await h.until(() => expect(h.worktrees().find(ws => ws.id === after)?.status).toBe('ready'));
+    const fresh = h.worktrees().find(ws => ws.id === after)!;
+    expect(h.worktrees().find(ws => ws.id === before)?.status).toBe('ready');
+    expect(await exists(join(fresh.path, 'README'))).toBe(true);
   }, 30_000);
 
   it('validates a lead request before allowing the host to allocate a worktree', async () => {

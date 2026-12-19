@@ -1,8 +1,18 @@
 import { spawn } from 'node:child_process';
+import { createWriteStream } from 'node:fs';
 import type { WorkflowProcesses } from './ports';
 
 /** `signal` names what killed the command, when something did: it then has no exit code of its own, and `code` is -1. */
-export interface CommandResult { code: number; stdout: string; stderr: string; signal?: string }
+export interface CommandResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+  signal?: string;
+  /** Lines selected while the command ran, for failures that occur before a long output's retained tail. */
+  diagnostics?: string[];
+  /** A bounded copy of the command's combined output, kept for a failed check so it can be inspected after the fact. */
+  log?: { path: string; bytes: number; truncated: boolean };
+}
 
 /**
  * What is held of a command's output. It is held in this process's memory, next to the output of every other command
@@ -14,14 +24,19 @@ export interface CommandResult { code: number; stdout: string; stderr: string; s
 export interface CommandOutput {
   /** Names the command when it is refused for printing too much. */
   name?: string;
-  /** Holds only the first or the last `bytes` of each stream. */
-  keep?: 'head' | 'tail';
+  /** Holds only the first, last, or both ends of each stream. */
+  keep?: 'head' | 'tail' | 'both';
   bytes?: number;
   /** Takes stdout chunk by chunk; none of it is held. It may throw, which stops the command with that error. */
   scan?(chunk: Buffer): void;
+  /** Keeps the first matching lines while the command runs, without retaining all of its output. */
+  capture?: { pattern: RegExp; lines?: number; bytes?: number };
+  /** Copies the combined output to a file, stopping at `bytes` so a failing command cannot fill the disk. */
+  logFile?: { path: string; bytes?: number };
 }
 const OUTPUT_LIMIT = 2_000_000;
 const KEPT_BYTES = 65_536;
+const LOG_BYTES = 64 * 1024 * 1024;
 /**
  * How long a command that is being stopped has to end by itself before it is killed. It is asked first because of
  * what it may be in the middle of: a Git that is killed leaves its lock files behind, and the next Git command in
@@ -46,20 +61,77 @@ export function records(each: (record: string) => void, separator = '\0'): (chun
   };
 }
 
-function holder(keep: 'head' | 'tail' | undefined, bytes: number) {
-  const chunks: Buffer[] = [];
+function holder(keep: 'head' | 'tail' | 'both' | undefined, bytes: number) {
+  const head: Buffer[] = [];
+  const tail: Buffer[] = [];
   let held = 0;
+  let tailHeld = 0;
+  let total = 0;
   return {
     add(chunk: Buffer) {
-      if (keep === 'head') chunk = chunk.subarray(0, bytes - held);
-      if (!chunk.length) return;
-      chunks.push(chunk); held += chunk.length;
-      while (keep === 'tail' && held - chunks[0]!.length >= bytes) held -= chunks.shift()!.length;
+      total += chunk.length;
+      if (!keep) { head.push(chunk); held += chunk.length; return; }
+      if (keep !== 'tail' && held < bytes) {
+        const taken = chunk.subarray(0, bytes - held);
+        if (taken.length) { head.push(taken); held += taken.length; }
+      }
+      if (keep !== 'head') {
+        if (chunk.length >= bytes) {
+          tail.splice(0, tail.length, chunk.subarray(chunk.length - bytes));
+          tailHeld = bytes;
+        } else {
+          tail.push(chunk);
+          tailHeld += chunk.length;
+          while (tail.length && tailHeld - tail[0]!.length >= bytes) {
+            tailHeld -= tail[0]!.length;
+            tail.shift();
+          }
+          if (tailHeld > bytes) {
+            const cut = tailHeld - bytes;
+            tail[0] = tail[0]!.subarray(cut);
+            tailHeld = bytes;
+          }
+        }
+      }
     },
     text() {
-      const all = Buffer.concat(chunks);
-      return (keep === 'tail' ? all.subarray(Math.max(0, all.length - bytes)) : all).toString();
+      if (!keep) return Buffer.concat(head).toString();
+      const end = Buffer.concat(tail);
+      if (keep === 'head') return Buffer.concat(head).toString();
+      if (keep === 'tail') return end.subarray(Math.max(0, end.length - bytes)).toString();
+      if (total <= bytes) return end.toString();
+      const half = Math.floor(bytes / 2);
+      const first = Buffer.concat(head).subarray(0, half);
+      const last = end.subarray(Math.max(0, end.length - (bytes - half)));
+      return `${first.toString()}\n…[${total - first.length - last.length} bytes omitted]…\n${last.toString()}`;
     },
+  };
+}
+
+function lineCapture(pattern: RegExp, lines: number, bytes: number) {
+  const matcher = new RegExp(pattern.source, pattern.flags.replace('g', ''));
+  const found: string[] = [];
+  let rest = '';
+  let held = 0;
+  const take = (line: string) => {
+    if (found.length >= lines || held >= bytes || !matcher.test(line)) return;
+    const text = line.length > bytes - held ? line.slice(0, bytes - held) : line;
+    if (!text) return;
+    found.push(text);
+    held += text.length + 1;
+  };
+  const split = () => {
+    for (let end = rest.indexOf('\n'); end >= 0; end = rest.indexOf('\n')) {
+      take(rest.slice(0, end));
+      rest = rest.slice(end + 1);
+    }
+    // A single gigantic line is not worth buffering. Keep its end because generated compiler/test messages often put
+    // the useful target at that end.
+    if (rest.length > KEPT_BYTES) rest = rest.slice(-KEPT_BYTES);
+  };
+  return {
+    add(chunk: Buffer) { rest += chunk.toString('utf8'); split(); },
+    finish() { if (rest) take(rest); return found; },
   };
 }
 
@@ -80,6 +152,45 @@ export function workspaceCommand(command: string, args: string[], cwd: string, s
     // What a scanned command writes to stderr is only ever read as the reason it failed.
     const keep = output.keep ?? (output.scan ? 'tail' : undefined), room = output.bytes ?? KEPT_BYTES;
     const stdout = holder(keep, room), stderr = holder(keep, room);
+    const captured = output.capture ? [
+      lineCapture(output.capture.pattern, output.capture.lines ?? 24, output.capture.bytes ?? 16_000),
+      lineCapture(output.capture.pattern, output.capture.lines ?? 24, output.capture.bytes ?? 16_000),
+    ] : undefined;
+    const log = output.logFile ? createWriteStream(output.logFile.path, { flags: 'w', mode: 0o600 }) : undefined;
+    const logLimit = output.logFile?.bytes ?? LOG_BYTES;
+    let logBytes = 0, logTruncated = false, logError = false, logPaused = false;
+    log?.on('error', () => {
+      logError = true;
+      if (logPaused) {
+        logPaused = false;
+        child.stdout?.resume();
+        child.stderr?.resume();
+      }
+    });
+    log?.on('drain', () => {
+      if (!logPaused) return;
+      logPaused = false;
+      child.stdout?.resume();
+      child.stderr?.resume();
+    });
+    const writeLog = (chunk: Buffer) => {
+      if (!log || logError || logTruncated) return;
+      const left = logLimit - logBytes;
+      if (left <= 0) { logTruncated = true; return; }
+      const part = chunk.length > left ? chunk.subarray(0, left) : chunk;
+      if (!part.length) return;
+      logBytes += part.length;
+      if (part.length < chunk.length) logTruncated = true;
+      if (log.write(part) === false) {
+        logPaused = true;
+        child.stdout?.pause();
+        child.stderr?.pause();
+      }
+    };
+    const closeLog = () => new Promise<void>(resolve => {
+      if (!log) { resolve(); return; }
+      log.end(() => resolve());
+    });
     let bytes = 0, failure: Error | undefined, killer: NodeJS.Timeout | undefined, killedAt: number | undefined;
     // The command leads a process group of its own, so what it started is signalled with it.
     const group = (name: NodeJS.Signals | 0): boolean => { try { process.kill(-child.pid!, name); return true; } catch { return false; } };
@@ -105,13 +216,22 @@ export function workspaceCommand(command: string, args: string[], cwd: string, s
         return;
       }
       (error ? stderr : stdout).add(chunk);
+      captured?.[error ? 1 : 0]!.add(chunk);
+      writeLog(chunk);
     };
     child.stdout?.on('data', chunk => collect(chunk, false));
     child.stderr?.on('data', chunk => collect(chunk, true));
     child.once('error', error => { failure = error; });
-    child.once('close', (code, killedBy) => {
+    child.once('close', async (code, killedBy) => {
       clearTimeout(timer); signal.removeEventListener('abort', abort);
-      if (!failure) { resolve({ code: code ?? -1, stdout: stdout.text(), stderr: stderr.text(), ...(killedBy ? { signal: killedBy } : {}) }); return; }
+      await closeLog();
+      const diagnostics = captured ? [...captured[0]!.finish(), ...captured[1]!.finish()] : [];
+      const logResult = log ? { path: output.logFile!.path, bytes: logBytes, truncated: logTruncated || logError } : undefined;
+      if (!failure) {
+        resolve({ code: code ?? -1, stdout: stdout.text(), stderr: stderr.text(), ...(killedBy ? { signal: killedBy } : {}),
+          ...(diagnostics.length ? { diagnostics } : {}), ...(logResult ? { log: logResult } : {}) });
+        return;
+      }
       const failed = failure;
       // A process that let go of the command's output may still be putting its house in order, or be yet to be killed.
       const ended = () => {

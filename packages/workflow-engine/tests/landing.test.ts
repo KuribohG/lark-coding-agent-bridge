@@ -308,7 +308,14 @@ describe('landing members\' work on a shared branch', () => {
     const failed = await b.land() as Extract<LandReport, { status: 'check_failed' }>;
     expect(failed).toMatchObject({ status: 'check_failed', commands: [{ code: 3 }] });
     const [command] = failed.commands;
-    expect([command!.stdout.length, command!.stdout.endsWith('xlast line'), command!.stderr.endsWith('elast error')]).toEqual([4000, true, true]);
+    expect([command!.stdout.endsWith('xlast line'), command!.stderr.endsWith('elast error')]).toEqual([true, true]);
+    expect(command!.stdout.length).toBeLessThanOrEqual(8_100);
+    expect(command!.stdout).toContain('characters omitted');
+    expect(command!.log).toMatchObject({ truncated: false });
+    const complete = await readFile(command!.log!.path, 'utf8');
+    expect(complete.length).toBeGreaterThan(6_000_000);
+    expect(complete).toContain('last line');
+    expect(complete).toContain('last error');
   }, 60_000);
 
   // Windows cannot check out paths as long as the ones that make this change large.
@@ -2119,7 +2126,10 @@ describe('submit_work', () => {
       h.advance(300_000); await h.kernel.tick();
       expect(h.item()).toMatchObject({ status: 'claimed' });
       h.answers[0]!.resolve({ status: 'landed', targetRef: 'refs/heads/x', headCommit: 'ccc', commits: 1 });
-      await vi.waitFor(() => expect(h.item()).toMatchObject({ status: 'completed', result: { fixed: 'submit-1' }, doneBy: 'fixer' }));
+      await vi.waitFor(() => expect(h.item()).toMatchObject({
+        status: 'completed', result: { fixed: 'submit-1' }, doneBy: 'fixer',
+        delivery: { targetRef: 'refs/heads/x', targetCommit: 'aaa', headCommit: 'ccc', commits: 1, at: expect.any(Number) },
+      }));
       expect(h.state().workQueue!.claims[0]).toMatchObject({ status: 'completed' });
     });
 

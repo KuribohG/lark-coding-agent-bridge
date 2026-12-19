@@ -1358,6 +1358,7 @@ pub(crate) fn op_ws_status(shared: &Shared, req: &Value) -> io::Result<Value> {
     let ws = find_ws(shared, name)?;
     let ctx = shared.read_ctx();
     let entries = ws.status(&ctx, include_ignored)?;
+    let ignored_build_config = ws.ignored_build_configs(&ctx)?;
     let (base, root, gen) = {
         let v = ws.view.read().unwrap();
         (v.base, v.root, v.visible_generation())
@@ -1376,6 +1377,7 @@ pub(crate) fn op_ws_status(shared: &Shared, req: &Value) -> io::Result<Value> {
         "staged": staged,
         "conflicts": conflicts,
         "rebasing": rebase_onto,
+        "ignored_build_config": ignored_build_config,
         "entries": entries,
     }))
 }

@@ -449,6 +449,12 @@ pub(crate) fn cmd_status(args: &[String]) {
             }
         }
     }
+    if let Some(arr) = resp["ignored_build_config"].as_array() {
+        if !arr.is_empty() {
+            let paths = arr.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", ");
+            println!("warning: ignored build configuration is active in this workspace: {paths}");
+        }
+    }
 }
 
 pub(crate) fn cmd_diff(args: &[String]) {

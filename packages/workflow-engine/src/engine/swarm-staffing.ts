@@ -11,7 +11,7 @@ import { boundedInteger, scriptText } from './script-contract';
 import { assertRoomFor, leadSwarm, ledQueues, likeMember, memberName, nameTaken, queueLead, quoted, role } from './swarm';
 import { changeMember } from './swarm-lifecycle';
 import { canRevive, coordinates, isStaffed } from './swarm-member';
-import { applyCleanup, cleanWorkspaces, selectCleanup, staffWorkspaces, workspaceOptions, type CleanupPlan } from './swarm-workspaces';
+import { applyCleanup, cleanWorkspaces, replacementWorkspaceRequests, selectCleanup, staffWorkspaces, workspaceOptions, type CleanupPlan } from './swarm-workspaces';
 import type { SwarmView, WorkerExecution, WorkerExecutionPolicy, WorkerExecutionSelection, WorkflowData, WorkflowView } from './types';
 import { openQueue, unfinishedWork } from './work-queue';
 import { queueControl, queueName } from './work-routing';
@@ -98,7 +98,22 @@ export async function prepareStaffing(ctx: KernelContext, state: WorkflowView,
   if (plan.cleanup && !prior) ctx.store.pinCleanup(live.workflowId, key, { digest, swarmId: swarm.id, targets: plan.cleanup });
   if (options) {
     const currentSwarm = runningSwarm(live, swarm.key);
-    plan.workspaces = await staffWorkspaces(ctx, live, currentSwarm, likeMember(currentSwarm, input.like ?? input.predecessor), options, checked.added!);
+    if (input.replace !== undefined) {
+      plan.workspaces = await staffWorkspaces(
+        ctx,
+        live,
+        options,
+        replacementWorkspaceRequests(currentSwarm, checked.replaced!, digest),
+      );
+    } else {
+      const like = likeMember(currentSwarm, input.like ?? input.predecessor);
+      plan.workspaces = await staffWorkspaces(
+        ctx,
+        live,
+        options,
+        checked.added!.map(name => ({ name, like, key: `staff/${currentSwarm.id}/${name}` })),
+      );
+    }
   }
   if (plan.cleanup?.length) {
     // Creating worktrees can yield to another staffing operation. Recheck before removing anything.
@@ -133,7 +148,8 @@ function staffingChange(state: WorkflowView, plan: Staffing, lead: string | unde
   if (Object.keys(input).some(key => !['swarm', 'add', 'confirmFailure', 'predecessor', 'capabilities', 'like', 'workspace', 'queue', 'leads', 'under', 'role', 'brief', 'move', 'revive', 'replace', 'retire', 'cleanup', 'maxTurns', 'maxConcurrent', ...EXECUTION_OPTIONS].includes(key))) throw new Error('staff_swarm supports swarm, add, confirmFailure, predecessor, capabilities, like, workspace, harness, model, reasoningEffort, queue, leads, under, role, brief, move, revive, replace, retire, cleanup, maxTurns and maxConcurrent');
   const workspaceWanted = input.workspace !== undefined && input.workspace !== false;
   if (workspaceWanted && state.script?.readOnly) throw new Error('Workspace operations are disabled in read-only workflows');
-  if (workspaceWanted && input.add === undefined) throw new Error('workspace binds the members that add names');
+  if (workspaceWanted && input.add === undefined && input.replace === undefined) throw new Error('workspace binds members named by add or replace');
+  if (workspaceWanted && input.add !== undefined && input.replace !== undefined) throw new Error('workspace cannot add and replace members in the same call; make the two changes one after the other');
   if (input.leads !== undefined && lead !== undefined) throw new Error('Only the main agent can give a queue a lead of its own');
   if (input.leads !== undefined && input.add === undefined) throw new Error('leads binds the member that add names');
   if (input.under !== undefined && input.leads === undefined) throw new Error('under names the lead a new lead answers to; give it with leads');
@@ -206,8 +222,20 @@ function changeMembers({ state, swarm, lead, plan, preview, result }: StaffingCh
     const names = input.replace.map(name => scriptText(name, 'member name', 100));
     if (new Set(names).size !== names.length) throw new Error('Member names must be unique');
     const brief = input.brief === undefined ? undefined : scriptText(input.brief, 'member brief', 4000);
-    for (const name of names) changeMember(state, swarm, name, { kind: 'replace', by: lead, brief }, preview, plan.cleaning);
+    const workspaceWanted = input.workspace !== undefined && input.workspace !== false;
+    if (!preview && workspaceWanted && names.some(name => !plan.workspaces?.[name])) {
+      throw new Error('The replacement worktrees were not resolved');
+    }
+    for (const name of names) {
+      changeMember(state, swarm, name, {
+        kind: 'replace', by: lead, brief,
+        ...(workspaceWanted && !preview ? { workspace: plan.workspaces![name]! } : {}),
+      }, preview, plan.cleaning);
+    }
     result.replaced = names;
+    if (!preview && workspaceWanted) {
+      result.workspaces = names.map(name => ({ name, workspace: plan.workspaces![name]! }));
+    }
   }
   if (input.retire !== undefined) {
     if (!Array.isArray(input.retire) || !input.retire.length) throw new Error('retire is an array of member names');

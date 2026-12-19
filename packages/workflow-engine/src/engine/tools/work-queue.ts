@@ -227,7 +227,7 @@ const submitWork: WorkflowTool = {
           if (engine) {
             // Nobody waits for this: the item carries it on.
             try {
-              if (rest.status === 'landed') inState(current => completeSubmission(current, engine!, result, ctx.now()));
+              if (rest.status === 'landed') inState(current => completeSubmission(current, engine!, result, ctx.now(), rest));
               else inState(current => returnSubmission(current, engine!, ctx.now(), { status: rest.status, reason: rest.reason, report: rest }));
             } catch (error) { ctx.log.warn('workflow.landing.submission_unsettled', { workflowId, taskId: caller.taskId, status: rest.status, error: error instanceof Error ? error.message : String(error) }); }
             return;
@@ -315,7 +315,7 @@ async function submitMain(ctx: KernelContext, state: WorkflowView, args: ToolArg
     // The branch has all of it already: nothing joined the queue.
     if (!engine) { answerWith(rest); return; }
     try {
-      if (rest.status === 'landed') change(current => completeSubmission(current, engine!, { headCommit: rest.headCommit, commits: rest.commits }, ctx.now()));
+      if (rest.status === 'landed') change(current => completeSubmission(current, engine!, { headCommit: rest.headCommit, commits: rest.commits }, ctx.now(), rest));
       else change(current => returnSubmission(current, engine!, ctx.now(), { status: rest.status, reason: rest.reason, report: rest }));
     } catch (error) { ctx.log.warn('workflow.landing.submission_unsettled', { workflowId, status: rest.status, error: error instanceof Error ? error.message : String(error) }); }
   })();
@@ -425,7 +425,7 @@ export async function resumeSubmissions(ctx: KernelContext, scopeId: string, wor
     const { notice, ...rest } = report;
     if (notice) raise(notice, rest.status === 'halted');
     try {
-      if (rest.status === 'landed') inState(current => completeSubmission(current, kept.claim, kept.landing.result ?? { headCommit: rest.headCommit, commits: rest.commits }, ctx.now()));
+      if (rest.status === 'landed') inState(current => completeSubmission(current, kept.claim, kept.landing.result ?? { headCommit: rest.headCommit, commits: rest.commits }, ctx.now(), rest));
       else inState(current => returnSubmission(current, kept.claim, ctx.now(), { status: rest.status, reason: rest.reason, report: rest }));
     } catch (error) { ctx.log.warn('workflow.landing.submission_unsettled', { workflowId, status: rest.status, error: error instanceof Error ? error.message : String(error) }); }
   })());
@@ -480,7 +480,9 @@ const SUBMIT_INSTRUCTIONS = [
     + 'which checks your commits in one batch with those of other members and advances the branch. The item is the queue\'s from then on: do not submit it again, and do not complete, fail or release it. '
     + 'When you find that commits you submitted should not land (they are wrong, or they make the checks fail or take far longer), withdraw_work({key or itemId,reason}) takes them out of the queue '
     + 'and the item is yours again, as when the queue turns them back; {status:"landing"} or {status:"absent"} says it was too late for that. '
-    + 'It is completed with result (the landed commit when omitted) when the commits land, and items that wait on it are handed out only then. '
+    + 'Pass result with the item conclusion you want retained; when the commits land it is stored separately from delivery '
+    + '({targetRef?,targetCommit,headCommit,commits,at}), so detailed findings and landing coordinates cannot overwrite each other. '
+    + 'Without result the compatibility result remains the landed head/commit count. Items that wait on it are handed out only after landing. '
     + 'Your worktree is back at targetCommit, the tip of the landing branch, without the commits you submitted (worktree:"kept" says it could not be moved: run git reset --hard <targetCommit> yourself). '
     + 'Call claim_work for your next item: it moves your worktree to where that item starts and says so (worktree:"tip", the tip of the landing branch, or "commits", the commits the queue turned back for the item; "kept" with worktreeNote says it was left alone and why). Do not start work that needs commits that have not landed. '
     + 'The call lasts as long as the precheck, and waits for it for up to waitSeconds (180 unless you pass another, at most 3600): give your shell command a time limit a minute longer than that. '

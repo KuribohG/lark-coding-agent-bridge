@@ -239,7 +239,27 @@ function pathPattern(glob: string): RegExp {
     .replace(/\*\*\/|\*\*|\*|\?/g, token => token === '**/' ? '(?:.*/)?' : token === '**' ? '.*' : token === '*' ? '[^/]*' : '[^/]');
   return new RegExp(`^${body}${glob.endsWith('/') ? '.*' : '(?:/.*)?'}$`);
 }
-const tail = (results: WorkspaceChecks['commands']) => results.map(result => ({ ...result, stdout: result.stdout.slice(-4000), stderr: result.stderr.slice(-4000) }));
+const CHECK_FAILURE_LINE = /(?:\b(?:FAILED|FAIL|ERROR|fatal|panicked at)\b|(?:^|\s)(?:error|Error):\s|^_{3,} .+ _{3,}$|undefined (?:hidden )?symbol|short test summary info)/i;
+/** Keep both ends of a long command result; the first failing test and the final summary commonly sit at opposite ends. */
+function excerpt(text: string, limit = 8000): string {
+  if (text.length <= limit) return text;
+  const head = Math.floor(limit / 2);
+  const rest = limit - head;
+  return `${text.slice(0, head)}\n…[${text.length - head - rest} characters omitted]…\n${text.slice(-rest)}`;
+}
+const commandFailure = (command: WorkspaceChecks['commands'][number], limit = 1800): string => {
+  const marked = command.diagnostics?.length ? command.diagnostics.join('\n') + '\n' : '';
+  const output = marked + (command.stderr || command.stdout || '');
+  const log = command.log ? `\nlog: ${command.log.path}${command.log.truncated ? ' (truncated)' : ''}` : '';
+  return excerpt(output.trim(), limit) + log;
+};
+const tail = (results: WorkspaceChecks['commands']) => results.map(result => ({
+  ...result,
+  stdout: excerpt(result.stdout),
+  stderr: excerpt(result.stderr),
+  ...(result.diagnostics?.length ? { diagnostics: result.diagnostics.map(line => line.slice(0, 1000)).slice(0, 24) } : {}),
+}));
+let CHECK_LOG_SEQUENCE = 0;
 /** The main agent's changes to the landing, kept apart from the script's configuration in `@landing`. */
 const LANDING_OVERRIDE = '@landing-override';
 const short = (commit: string | null) => commit ? commit.slice(0, 10) : 'no commit';
@@ -491,6 +511,9 @@ export class WorkflowWorkspaces {
     if (ws.isolation !== 'giv') return undefined;
     const landing = this.landing(ws.workflowId);
     return { ...this.givMounts.workerEnv(), GIV_WORKSPACE_BASE: ws.baseCommit,
+      // The default target is outside the FUSE mount and private to this workspace. Cargo can therefore use its
+      // normal temporary-file/rename path without turning an EIO inside giv into a false check failure.
+      CARGO_TARGET_DIR: resolve(this.directory, 'cargo-target', ws.workflowId, ws.id),
       ...(landing ? { GIV_LANDING_REF: landing.targetRef } : {}) };
   }
 
@@ -1423,11 +1446,27 @@ export class WorkflowWorkspaces {
   private async run(path: string, commands: WorkspaceCommands, signal: AbortSignal, deadlineAt: number, extraEnv?: NodeJS.ProcessEnv): Promise<WorkspaceChecks['commands']> {
     const results: WorkspaceChecks['commands'] = [];
     const env = extraEnv ? { ...checkEnv(), ...extraEnv } : checkEnv();
+    const logDir = join(this.directory, 'check-logs', workflowDigest(path).slice(0, 16));
+    mkdirSync(logDir, { recursive: true, mode: 0o700 });
     for (const command of commands) {
-      // Only the end of a check's output is reported, so only that is held: a build may print as much as it likes.
+      // Keep both ends, selected failure lines, and a bounded full copy. A build may print as much as it likes without
+      // putting an unbounded string into the workflow database.
+      const logPath = join(logDir, `${Date.now()}-${process.pid}-${++CHECK_LOG_SEQUENCE}.log`);
       const result = await workspaceCommand(command.argv[0]!, command.argv.slice(1), path, signal,
-        Math.max(1, Math.min(command.timeoutMs, deadlineAt - Date.now())), env, this.processes, { keep: 'tail' });
-      results.push({ argv: command.argv, code: result.code, stdout: result.stdout.slice(-16000), stderr: result.stderr.slice(-16000) });
+        Math.max(1, Math.min(command.timeoutMs, deadlineAt - Date.now())), env, this.processes, {
+          keep: 'both',
+          bytes: 32_768,
+          capture: { pattern: CHECK_FAILURE_LINE, lines: 24, bytes: 12_000 },
+          logFile: { path: logPath },
+        }).catch((error: unknown) => {
+        throw new Error(`${error instanceof Error ? error.message : String(error)}; log: ${logPath}`);
+      });
+      if (!result.code) await rm(logPath, { force: true }).catch(() => undefined);
+      results.push({
+        argv: command.argv, code: result.code, stdout: result.stdout, stderr: result.stderr,
+        ...(result.diagnostics?.length ? { diagnostics: result.diagnostics } : {}),
+        ...(result.code && result.log ? { log: result.log } : {}),
+      });
       if (result.code) break;
     }
     return results;
@@ -1939,7 +1978,7 @@ export class WorkflowWorkspaces {
   /** What the main agent is told when the checks fail on the branch head itself (see `round`). */
   private red(landing: WorkspaceLanding, head: string, failed: CheckFailure): string {
     const broke = failed.commands.find(result => result.code);
-    const why = broke ? `${broke.argv.join(' ').slice(0, 200)} 退出码 ${broke.code}：${(broke.stderr || broke.stdout).trim().slice(-600)}` : failed.reason ?? '检查没有跑完';
+    const why = broke ? `${broke.argv.join(' ').slice(0, 200)} 退出码 ${broke.code}：${commandFailure(broke)}` : failed.reason ?? '检查没有跑完';
     return `落地暂停：落地分支 ${landing.targetRef} 的分支头 ${short(head)} 自身过不了落地检查（${why}）。这不是队列里哪一笔提交造成的：没有提交因此被退回，队列原样保留，成员照常 submit_work。`
       + `引擎每 ${Math.round(this.timing.haltPollMs / 1000)} 秒在分支头上重跑一次检查，通过后自动继续落地。`
       + '常见原因：检查依赖树外的东西（环境变量、时间、外部文件）而它变了，或分支头是队列外接纳、没有过检的提交。修复提交用 expedite_work 提到队首（单独成班，过检即落；它自己过不了检查会照常退回）；检查本身有误就用 configure_landing 改检查。';
@@ -2195,7 +2234,7 @@ export class WorkflowWorkspaces {
     }
     const failed = results.find(result => result.code);
     if (failed || results.length !== expectedCommands) {
-      return halt(`the outside commits fail the landing checks (${failed ? `${failed.argv.join(' ').slice(0, 200)} exited ${failed.code}: ${(failed.stderr || failed.stdout).trim().slice(-600)}` : 'the checks did not finish'})`);
+      return halt(`the outside commits fail the landing checks (${failed ? `${failed.argv.join(' ').slice(0, 200)} exited ${failed.code}: ${commandFailure(failed)}` : 'the checks did not finish'})`);
     }
     const count = (await this.git(ws.repository, ['rev-list', '--count', `${known.head}..${current}`], signal)).stdout.trim();
     this.putHead(ws, { targetRef, head: current });

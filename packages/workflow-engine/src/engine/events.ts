@@ -120,13 +120,13 @@ export type DomainEvent =
    * new session's turns follow. `failed`: nobody asked for it; the engine did it because a turn failed with this in a
    * session that could not go on.
    */
-  | { type: 'swarm_member_replaced'; swarmId: string; member: string; by?: string; brief?: string; cursor?: string; failed?: string }
+  | { type: 'swarm_member_replaced'; swarmId: string; member: string; by?: string; brief?: string; cursor?: string; failed?: string; workspace?: string }
   /** The member consumes `queue` from now on instead of the queue it had; `role`, when given, replaces its role. */
   | { type: 'swarm_member_moved'; swarmId: string; member: string; queue: string; role?: string }
   /** These items' outcomes were in the brief of their lead's turn, or have no lead left to go to. */
   | { type: 'swarm_results_seen'; swarmId: string; items: string[] }
   | { type: 'swarm_turns_extended'; swarmId: string; maxTurns: number }
-  | { type: 'swarm_finish_requested'; swarmId: string; result: string }
+  | { type: 'swarm_finish_requested'; swarmId: string; result: string; sweep?: string[] }
   | ({ type: 'swarm_ended'; swarmId: string } & SwarmOutcome)
   // Event waits
   | { type: 'wait_opened'; wait: WorkflowWait; agentIds: string[] }
@@ -174,7 +174,7 @@ export type DomainEvent =
   /** `counted`: the attempt failed through its member (it gave the item up, or its turn broke down) and counts against the item's attempts. */
   | { type: 'claim_ended'; claimId: string; status: 'failed' | 'released' | 'expired' | 'cancelled'; reason: string; retry: boolean; at: number; counted?: boolean }
   | { type: 'work_progress_saved'; itemId: string; state: unknown; at: number }
-  | { type: 'work_completed'; claimId: string; result: unknown; at: number }
+  | { type: 'work_completed'; claimId: string; result: unknown; delivery?: WorkflowWorkItem['delivery']; at: number }
   | { type: 'work_operation_recorded'; operation: Operation };
 
 /** Events that change a workflow's status or its script's status or run. */

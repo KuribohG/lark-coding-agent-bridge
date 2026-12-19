@@ -257,7 +257,7 @@ export interface SwarmMember {
    * session with the task, the rules and what the old one left behind. `engine`: the engine replaced it without
    * anyone asking, because its session could not go on.
    */
-  takeover?: { by?: string; was?: 'failed' | 'retired'; detail?: string; brief?: string; engine?: boolean };
+  takeover?: { by?: string; was?: 'failed' | 'retired'; detail?: string; brief?: string; engine?: boolean; workspaceChanged?: boolean };
   /** Sessions the member has had, when more than one. */
   sessions?: number;
   /** New sessions the engine gave the member without anyone asking since the member last finished a turn. */
@@ -302,7 +302,8 @@ export interface WorkflowSwarm {
   /** Board seq of the swarm's brief, and of the last post when it ended. */
   firstPost: number;
   lastPost?: number;
-  finish?: { result: string };
+  /** Why the lead judged the goal met or stopped, plus the fresh-tip opportunities it checked after queued work ran. */
+  finish?: { result: string; sweep?: string[] };
   /** What the dry spells of each queue that are over add up to: how many there were, and how long they lasted. */
   dry?: Record<string, { spells: number; ms: number; longest: number }>;
   /**
@@ -480,7 +481,13 @@ export interface WorkflowWorkItem {
   settledBy?: string;
   claimId?: string;
   progress: { version: number; state: unknown; updatedAt?: number };
+  /** The worker's own conclusion; never merged with the coordinates that delivered it. */
   result?: unknown;
+  /**
+   * Where the worker's result landed. Kept apart from `result` so a detailed conclusion and the target/head used to
+   * deliver it remain independently available after the landing queue has released the item.
+   */
+  delivery?: WorkDelivery;
   error?: string;
   /**
    * What the landing queue answered when it last turned back commits a member had handed to it for this item and gone
@@ -490,6 +497,15 @@ export interface WorkflowWorkItem {
   landing?: WorkLandingReturn;
   createdAt: number;
   updatedAt: number;
+}
+
+/** The immutable delivery coordinates retained when an item's submitted commits land. */
+export interface WorkDelivery {
+  at: number;
+  targetRef?: string;
+  targetCommit: string;
+  headCommit: string;
+  commits: number;
 }
 
 /** The answer of the landing queue to commits it did not land, as the item they were for keeps it. */

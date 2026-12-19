@@ -388,6 +388,12 @@ describe('what is held of a workspace command\'s output', () => {
     expect([tail.code, tail.stdout.length, tail.stdout.endsWith('xEND'), tail.stderr.length, tail.stderr.endsWith('eLAST')]).toEqual([0, 1000, true, 1000, true]);
     const head = await node(flood, { keep: 'head', bytes: 1000 });
     expect([head.code, head.stdout.length, head.stdout.startsWith('STARTx'), head.stderr]).toEqual([0, 1000, true, 'e'.repeat(1000)]);
+    const both = await node("process.stdout.write('FIRST FAILED TEST\\n'+ 'x'.repeat(30000) + '\\nLAST');process.exit(1)", {
+      keep: 'both', bytes: 1000, capture: { pattern: /FAILED/, bytes: 1000 },
+    });
+    expect([both.code, both.stdout.startsWith('FIRST FAILED'), both.stdout.endsWith('LAST'), both.diagnostics]).toEqual([
+      1, true, true, ['FIRST FAILED TEST'],
+    ]);
     // Output that fits is the same whichever way it is held.
     for (const output of [undefined, { keep: 'tail' as const }, { keep: 'head' as const }]) expect(await node("console.log('目录');console.error('文件')", output)).toEqual({ code: 0, stdout: '目录\n', stderr: '文件\n' });
   }, 60_000);
@@ -403,6 +409,25 @@ describe('what is held of a workspace command\'s output', () => {
     // A caller that has seen enough stops the command with its own error.
     await expect(node("setInterval(()=>process.stdout.write('x'.repeat(1e4)+'\\n'),1)", { scan: records(() => { throw new Error('seen enough'); }, '\n') })).rejects.toThrow('seen enough');
   }, 60_000);
+});
+
+describe('failed workspace checks', () => {
+  it('keeps the first failure, the tail, and a complete log instead of only the final bytes', async () => {
+    const h = await fixture(), ws = await h.create('noisy');
+    const result = await h.checks(ws, 'noisy-check',
+      "process.stdout.write('FIRST FAILED TEST\\n'+'x'.repeat(50000)+'\\nTAIL SUMMARY');process.exit(4)");
+    expect(result.passed).toBe(false);
+    const command = result.commands[0]!;
+    expect(command.diagnostics).toContain('FIRST FAILED TEST');
+    expect(command.stdout).toContain('FIRST FAILED TEST');
+    expect(command.stdout).toContain('TAIL SUMMARY');
+    expect(command.log).toMatchObject({ truncated: false });
+    expect(await exists(command.log!.path)).toBe(true);
+    const complete = await readFile(command.log!.path, 'utf8');
+    expect(complete).toContain('FIRST FAILED TEST');
+    expect(complete).toContain('x'.repeat(50000));
+    expect(complete).toContain('TAIL SUMMARY');
+  }, 30_000);
 });
 
 // Windows cannot check out paths as long as the ones that make these listings large.

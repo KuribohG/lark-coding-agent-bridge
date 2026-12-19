@@ -3056,6 +3056,32 @@ impl Workspace {
         self.status_locked(ctx, include_ignored)
     }
 
+    /// Ignored Cargo configuration is deliberately not made part of a snapshot, but Cargo still reads it while
+    /// commands run in the live workspace. Surface those two paths even when the ordinary status is otherwise clean,
+    /// so a local file cannot silently change precheck behavior while the agent is told its tree is clean.
+    pub fn ignored_build_configs(&self, ctx: &ReadCtx<'_>) -> io::Result<Vec<String>> {
+        if self.readonly {
+            return Ok(Vec::new());
+        }
+        let view = self.view.read().unwrap();
+        let ig = IgnoreRules::load_view(ctx.store, &view, Some(&self.upper_dir))?;
+        let mut found = Vec::new();
+        for rel in [".cargo/config", ".cargo/config.toml"] {
+            if ctx.store.lookup_path(&view.root, rel.as_bytes())?.is_some() {
+                continue;
+            }
+            let meta = match fs::symlink_metadata(self.real(rel.as_bytes())) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if meta.is_file() && ig.is_ignored(rel, false) {
+                found.push(rel.to_string());
+            }
+        }
+        Ok(found)
+    }
+
     /// Like [`Self::status`], when the caller already holds `self.gate`.
     pub fn status_locked(&self, ctx: &ReadCtx<'_>, include_ignored: bool) -> io::Result<Vec<StatusEntry>> {
         self.check_writeback(false)?;

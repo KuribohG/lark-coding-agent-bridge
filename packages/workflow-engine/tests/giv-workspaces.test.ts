@@ -96,6 +96,19 @@ describe.skipIf(!mounts)('giv workspaces', () => {
     expect(a.ws).toMatchObject({ isolation: 'giv', baseCommit: h.base, status: 'ready' });
     expect(a.ws.path).toMatch(new RegExp(`/worktrees/${h.state.workflowId}/giv-[a-f0-9]{16}/${a.ws.id}$`));
     expect(b.ws.path.slice(0, b.ws.path.lastIndexOf('/'))).toBe(a.ws.path.slice(0, a.ws.path.lastIndexOf('/')));
+    // A landing/precheck command gets a target outside giv and scoped to the immutable snapshot, so one checkout's
+    // Cargo cache cannot contaminate a later commit.
+    const checkedWs = await h.op<WorkspaceBinding>('create', 'cargo-env', { isolation: 'giv' });
+    const checkedEnv = h.manager.workerEnv(checkedWs)!;
+    expect(checkedEnv.CARGO_TARGET_DIR).toBe(join(h.dir, 'worktrees', 'cargo-target', h.state.workflowId, checkedWs.id));
+    expect(checkedEnv.CARGO_TARGET_DIR).not.toContain(checkedWs.path);
+    const checked = await h.op<WorkspaceChecks>('check', 'cargo-target', {
+      workspace: checkedWs.id,
+      commands: [{ argv: [process.execPath, '-e', "process.stdout.write(process.env.CARGO_TARGET_DIR ?? '')"] }],
+    });
+    expect(checked.passed).toBe(true);
+    expect(checked.commands[0]!.stdout).toContain(join('cargo-target', h.state.workflowId));
+    expect(checked.commands[0]!.stdout).not.toContain(checkedWs.path);
 
     // Zero .git in workspace; hidden .giv-ws is readable on direct lookup and omitted from readdir.
     expect(await exists(join(a.ws.path, '.git'))).toBe(false);

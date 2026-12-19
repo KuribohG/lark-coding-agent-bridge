@@ -10,7 +10,7 @@ const tools = BUILTIN_WORKFLOW_TOOLS;
 
 const STEERING = `目标是每个 worker 每轮都带的现行要求：set_goal(text) 整份替换（≤${GOAL_MAX_TEXT} 字符）并告知各负责人重排；写用户要的目标、可检验的达成标准和长期规则，方向调整或产出偏离时改它，不只发公告。进展不写在目标里：各负责人用 set_status 写自己那部分的现状，成员每轮都带，见 status 的 statuses。wake_me 定时唤醒你复盘（review_due 事件）：everyMinutes 周期，afterMinutes 一次，0 取消`;
 
-const STAFF_SWARM = `staff_swarm 不重放调整 swarm（多个时指定 swarm）。add 新名列表（≤256），继承 like（默认首名非负责人）的配置，可改 harness/model/reasoningEffort/queue/role/capabilities。brief 给新会话说明。workspace 建 worktree，leads/under 设子领域及上级（见 guide）。move 改派到 queue，revive 重试临时失败者（"failed" 或名单），replace 为非运行成员换会话，保留名字、文件和信箱。仅主 agent 可用 confirmFailure:{member,evidence} 确认永久失败，不可复活。补位用 add 单个新名和 predecessor 失败者名。retire 停用并撤销领取权。cleanup 删除停用者的 worktree 及未集成修改（"retired" 或名单）。maxTurns 只增至 ${SWARM_MAX_TURNS}，maxConcurrent 改并发`;
+const STAFF_SWARM = `staff_swarm 不重放调整 swarm（多个时指定 swarm）。add 新名列表（≤256），继承 like（默认首名非负责人）的配置，可改 harness/model/reasoningEffort/queue/role/capabilities。brief 给新会话说明。workspace 为 add 新建或为 replace 换新 worktree，leads/under 设子领域及上级（见 guide）。move 改派到 queue，revive 重试临时失败者（"failed" 或名单），replace 为非运行成员换会话；不带 workspace 时保留原文件和信箱，带 workspace 时换新工作区，名字与队列保留。仅主 agent 可用 confirmFailure:{member,evidence} 确认永久失败，不可复活。补位用 add 单个新名和 predecessor 失败者名。retire 停用并撤销领取权。cleanup 删除停用者的 worktree 及未集成修改（"retired" 或名单）。maxTurns 只增至 ${SWARM_MAX_TURNS}，maxConcurrent 改并发`;
 
 /**
  * How to call the tools. Every main turn that is bound to a workflow by a command or an event starts with this and
