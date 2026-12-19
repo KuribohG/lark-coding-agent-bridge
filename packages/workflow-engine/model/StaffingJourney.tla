@@ -5,15 +5,16 @@ EXTENDS AgentStaffing
 \* between the first request and its fulfillment.
 VARIABLE stage
 Observe ==
-    /\ StaffStep
+    /\ SwarmStep
     /\ stage' =
-        CASE stage = 0 /\ tickets = {1} /\ q.running[1] = 1 /\ ~online' -> 1
-          [] stage = 1 /\ hires' = <<1>> /\ q'.running[1] = 1 -> 2
+        CASE stage = 0 /\ NeedsStaff /\ Tickets = {1} /\ q.running[1] = 1 /\ ~online' -> 1
+          [] stage = 1 /\ hires' = <<1>> /\ ~NeedsStaff'
+                      /\ events'[1].needsStaff /\ q'.running[1] = 1 -> 2
           [] stage = 2 /\ Team = {2} /\ Warned /\ Delivered(3) -> 3
           [] stage = 3 /\ q.running[2] = 1 /\ late' # late /\ reports'[2] = 0 -> 4
-          [] stage = 4 /\ 2 \in tickets' \ tickets /\ q.running[2] = 1 -> 5
+          [] stage = 4 /\ 2 \in Tickets' \ Tickets /\ q.running[2] = 1 -> 5
           [] stage = 5 /\ q.running[3] = 1 /\ 1 \in q'.done -> 6
           [] OTHER -> stage
-Journey == StaffStart /\ stage = 0 /\ [][Observe]_<<staffState, stage>>
+Journey == SwarmStart /\ stage = 0 /\ [][Observe]_<<swarm, stage>>
 NoJourney == stage < 6
 =============================================================================

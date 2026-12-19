@@ -21,8 +21,8 @@ priority_properties="Preferred Debt Picked Finished"
 combined_invariants="Linked Exclusive"
 stalled_properties="IndependentPickup JustifiedEmpty"
 agent_invariants="Isolated"
-agent_properties="Journal NoDeadCredit Reported Reclaimed Handoff Recovered AllDown"
-staff_invariants="PositionsOK"
+agent_properties="Journal AtomicExit NoDeadCredit Reported Reclaimed Handoff Recovered AllDown"
+staff_invariants="PositionsOK DemandOK"
 staff_properties="StaffHistory NoAlias QualifiedResult AlertHistory Escalated Restaffed Exhausted Resumed"
 combined_properties="HistoryOK RankEdit Protected Priority QuietPool Pickup Turns Finish Chain Progress RetryState WakeCoverage WakeResolved JustifiedEmpty WorkerEvidence"
 
@@ -90,6 +90,7 @@ mutants=(
     "agent-forget          Forget        Journal"
     "agent-job             WrongJob      Journal"
     "agent-no-signal       NoSignal      Journal"
+    "agent-split           SplitExit     AtomicExit"
     "agent-revive          Revive        Isolated"
     "agent-absent          Absent        Reported"
     "agent-wait            WaitAgent     Reclaimed"
@@ -97,10 +98,13 @@ mutants=(
     "agent-skip            WaitPeer      Handoff"
     "agent-requeue         LoseSuccess   Recovered"
     "agent-strand          Strand        AllDown"
+    "staff-stale           StaleSignal   DemandOK"
+    "staff-away            Away          DemandOK"
+    "staff-partial         AnyVacancy    DemandOK"
     "staff-drop            Drop          PositionsOK"
-    "staff-amnesia         Amnesia       PositionsOK"
+    "staff-amnesia         Amnesia       StaffHistory"
     "staff-bypass          Bypass        PositionsOK"
-    "staff-duplicate       Duplicate     StaffHistory"
+    "staff-duplicate       Reuse         StaffHistory"
     "staff-alias           Alias         NoAlias"
     "staff-pretend         Pretend       QualifiedResult"
     "staff-speculate       Speculate     AlertHistory"
@@ -200,7 +204,7 @@ mutation_plan() {
            roster roster-trio lineage lineage-diamond lineage-journey
            priority priority-background priority-retry priority-chain
            combined combined-split combined-fifo combined-child combined-live combined-journey
-           stalled stalled-pair stalled-apart agent agent-solo agent-journey staff staff-journey)
+           stalled stalled-pair stalled-apart agent agent-solo agent-journey staff staff-pair staff-journey)
     for row in "${mutants[@]}"; do
         read -r name fault target <<< "$row"
         family=${name%%-*}
@@ -238,14 +242,15 @@ evolution_case() {
     local name=$1 size=3 commands=Forward fault=Normal spec=Spec target= row key module invariants properties
     local programs=Solo refill=FALSE workers=2 family=${1%%-*}
     local membership=Fair mode=Normal policy=Fair preference=Fair
-    local seats=1 qualified="{2}" bug=Normal
-    local urgent="Urgent <- Streams" defect=Normal
+    local seats=1 qualified="{2}"
+    local urgent="Urgent <- Streams" override=
     local uses=BothSides requires=Empty pool=1,2,3 jobs=1,2,3 streams=2,3
     mutation_profile "$family"
     case "$name" in
         graph|journal|concurrent|pull|roster|lineage|priority|priority-background|priority-retry|priority-chain) ;;
         combined|combined-split|stalled|stalled-pair|stalled-apart) ;;
         staff|agent) ;;
+        staff-pair) seats=2 ;;
         staff-chain) workers=3; qualified="{3}" ;;
         staff-pool) workers=3; seats=2; qualified="{1,3}" ;;
         staff-journey)
@@ -304,6 +309,7 @@ evolution_case() {
             done
             case "$name" in
                 staff-duplicate|staff-once) workers=3; qualified="{3}" ;;
+                staff-partial) seats=2 ;;
                 staff-speculate) qualified="{1,2}" ;;
                 agent-transient|agent-forget|agent-job|agent-no-signal|agent-revive|agent-absent|agent-wait|agent-credit|agent-strand)
                     workers=1 ;;
@@ -324,21 +330,31 @@ evolution_case() {
     case "$family" in
         staff|agent)
             size=4; uses=Both
+            if [[ $module != StaffingJourney ]]; then spec=SwarmSpec; fi
             if [[ $family == staff ]]; then
-                if [[ $module == AgentStaffing ]]; then spec=StaffSpec; fi
-                case "$fault" in
-                    LoseSuccess|Strand) mode=$fault ;;
-                    *) bug=$fault ;;
-                esac
                 invariants="$invariants Isolated"
-                properties="$properties NoDeadCredit Reclaimed Pickup Progress"
+                properties="$properties AtomicExit NoDeadCredit Reclaimed Pickup Progress"
             else
-                spec=FailureSpec
-                case "$fault" in
-                    Unfence|WaitPeer|LoseSuccess|Strand) mode=$fault ;;
-                    *) defect=$fault ;;
-                esac
+                seats=$workers
             fi
+            case "$fault" in
+                Normal|Unfence|WaitPeer|LoseSuccess|Strand) mode=$fault ;;
+                Transient) override=Evidence ;;
+                Duplicate|Absent) override=CanRetire ;;
+                WrongJob|NoSignal) override=FailureEvent ;;
+                SplitExit) override=Detach ;;
+                Revive|Bypass) override=AllowedBack ;;
+                WaitAgent) override=Stop ;;
+                Forget|Amnesia|ForgetAlert) override=KeepHistory ;;
+                StaleSignal|Away|AnyVacancy) override=NeedsStaff ;;
+                Drop) override=Tickets ;;
+                Reuse|WaitDrain|FirstOnly) override=CanAdmit ;;
+                Alias) override=LateReport ;;
+                Pretend) override=SkillRespected ;;
+                Speculate|Repeat|Mute) override=WarningDue ;;
+                *) echo "Unknown swarm fault: $fault" >&2; exit 2 ;;
+            esac
+            if [[ -n $override ]]; then module=SwarmFaults; fi
             invariants="$invariants $combined_invariants MembershipOK Unique Coherent"
             properties="$properties HistoryOK Authority WorkerEvidence Durable Reentry ClaimOnly RetryOrder RetryState"
             properties="$properties Authorized Returned SlotSafety Rewired Protected Priority JustifiedEmpty RankEdit"
@@ -414,8 +430,12 @@ evolution_case() {
             combined|stalled|agent|staff)
                 echo "CONSTANTS Size = $size WorkerCount = $workers Programs <- NoChanges Refill = TRUE"
                 echo "          Membership = \"Fair\" Fault = \"$mode\" Uses <- $uses Policy = \"$policy\" $urgent"
-                if [[ $family == agent || $family == staff ]]; then echo "          Silent = {1} Defect = \"$defect\""; fi
-                if [[ $family == staff ]]; then echo "          Seats = $seats Qualified = $qualified Bug = \"$bug\""; fi ;;
+                if [[ $family == agent || $family == staff ]]; then echo "          Silent = {1}"; fi
+                case "$family" in
+                    agent) echo "          Seats = $seats Qualified <- Workers" ;;
+                    staff) echo "          Seats = $seats Qualified = $qualified" ;;
+                esac
+                if [[ -n $override ]]; then echo "          $override <- $fault"; fi ;;
             roster)
                 echo "CONSTANTS Size = 3 WorkerCount = $workers Programs <- NoChanges Refill = FALSE"
                 echo "          Fault = \"$mode\" Membership = \"$membership\"" ;;

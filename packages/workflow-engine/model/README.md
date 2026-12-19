@@ -4,8 +4,37 @@
 
 This is a proposed contract for a scheduler. The models run independently of the bridge.
 Changing a scheduling policy should require a new check against the same contract.
-Start with [QueueChoice.tla](QueueChoice.tla) and run `combined-fifo`.
-The two decisions use a snapshot and keep no state of their own.
+Start with [Swarm.tla](Swarm.tla) for the complete workflow or
+[QueueChoice.tla](QueueChoice.tla) for the selection rule. Run `staff-journey`
+to follow two replacements or `combined-fifo` to isolate job selection.
+
+## One manager per workflow
+
+The lead sets goals, staffing limits and skill requirements. A worker
+pulls work and reports an outcome. The manager processes each input
+against one authoritative workflow state. Given a terminal decision or
+a provisioning reply for a specific predecessor, the resulting update
+is deterministic. The model explores different input orders, delays,
+worker outcomes and host outages. It assumes one atomic commit per step
+and adds no daemon, election or model call.
+
+| Module | Decision |
+| --- | --- |
+| [SwarmMembership](SwarmMembership.tla) | Derive admitted IDs, surviving members and open positions from two histories. Temporary absence leaves these histories intact. |
+| [SwarmQueue](SwarmQueue.tla) | Accept rejoining IDs allowed by the caller. Decide grants, edits and collection from the queue and its roster. |
+| [SwarmManager](SwarmManager.tla) | Commit a failure and detachment together, admit one fresh ID against a vacancy, or record a missing skill. Ordinary queue steps preserve the histories. |
+| [Swarm](Swarm.tla) | Compose the manager with environmental loss, evidence, worker behavior and duplicate reports. Only the environment and checks can inspect latent loss. |
+
+Both fixed and replaceable teams run `SwarmSpec`. The fixed cases give
+every ID a seat and the watched skill. The staffing cases vary the seats,
+reserve and qualifications. [AgentFailure](AgentFailure.tla) and
+[AgentStaffing](AgentStaffing.tla) check the public transitions together
+with the queue contract. The examples below specify a proposed design.
+Lead decisions after a warning and the TypeScript implementation are outside the model.
+
+## Job selection
+
+Both decisions in `QueueChoice` use a snapshot and keep no state of their own.
 
 1. `RetryTurn` assigns fresh work to the caller. For retries it walks the
    responding workers in cyclic order after the last failure.
@@ -462,8 +491,8 @@ uncancelled batch under the capability assumptions of the fixed pool.
 
 ## When these policies interact
 
-[CombinedQueue.tla](CombinedQueue.tla) uses the pull protocol with workers
-that can leave, return or time out at any step. Job 2 needs parent 1. An
+[CombinedQueue.tla](CombinedQueue.tla) checks [SwarmQueue.tla](SwarmQueue.tla)
+with every worker allowed to rejoin. Workers can leave, return or time out at any step. Job 2 needs parent 1. An
 external request may cancel the parent, replace it directly or repair a
 cancellation with a fresh key. With two fresh keys the parent can change
 from 1 to 4 to 5. Each replacement redirects job 2 to the newest version.
@@ -658,23 +687,23 @@ that sequence.
 
 ## Permanent agent failure
 
-[AgentFailure.tla](AgentFailure.tla) extends the combined scheduler.
+[AgentFailure.tla](AgentFailure.tla) checks failure handling in the shared model.
 An ID identifies one agent incarnation. Each failure has two points in time.
 
 1. `LoseAgent(w)` is an environmental change. A silent agent stops answering
    hints. A broken agent can still request work and return failures. Neither
    can produce a new authorized success. The scheduler cannot inspect
    `lost` to predict an outcome. A loss can occur during a host outage.
-2. `AgentFailed(w)` commits the supervisor's terminal decision. It appends
-   one durable event and removes the agent from the roster and retry order
-   atomically. A previous departure does not suppress the event. Replaying
+2. `Confirm(w)` supplies evidence. In the same step, `AgentFailed(w)`
+   appends one durable event and removes the agent from the roster and
+   retry order. A previous departure does not suppress the event. Replaying
    evidence cannot append another event, and the old ID cannot rejoin.
 
 | Event field | Meaning at commit |
 | --- | --- |
 | `agent` | The failed incarnation, also the deduplication key |
 | `job` | Its occupied slot's job key, or 0 for no current job |
-| `needsStaff` | True on the event that exhausts the fixed set of agent IDs |
+| `needsStaff` | True when this failure leaves no surviving admitted member |
 
 A failed attempt, a missed wake and a temporary departure each leave
 room for recovery. None can establish a permanent loss on its own.
@@ -691,15 +720,18 @@ collection. The unfinished job returns to the tail unless explicitly
 cancelled or replaced. Committed successes remain final.
 
 **Recovery.** `Journal` checks the append, identity, job, exhaustion flag
-and preservation of earlier events. `Isolated` checks membership and
-revocation. `NoDeadCredit` checks the outcome of collection.
+and preservation of earlier events. `AtomicExit` checks that the same
+step removes exactly this ID from the roster and pending wakes, marks
+it missed, adds its vacancy and preserves all occupied slots.
+`Isolated` checks membership and revocation. `NoDeadCredit` checks
+the outcome of collection.
 `Reclaimed` needs fair stop confirmation and collection. With those
 assumptions and fair scans and pulls, `Handoff` requires pickup when a
 responsive survivor remains. `Recovered` additionally requires a survivor
 capable of finishing the particular job. It excludes failed agents even
 if they never reported a failure on that job.
 
-The last event requests staff immediately, even if a writer has yet to
+The last failure signals an empty team immediately, even if a writer has yet to
 stop. Once cleanup is possible, `AllDown` requires empty slots and all
 unfinished current work back in the queue. `agent-journey` witnesses a
 failed owner of job 1, successful takeover, loss of the second agent and
@@ -707,7 +739,7 @@ job 2 still queued. This case uses a fixed population.
 
 ## Replacing failed agents
 
-[AgentStaffing.tla](AgentStaffing.tla) starts with `Seats` members and a
+[AgentStaffing.tla](AgentStaffing.tla) checks teams with `Seats` initial members and a
 finite reserve of fresh IDs. It uses the same queue, resource checks,
 retry order, priority rule and collection protocol. Each ID denotes one
 incarnation for its entire lifetime. The model separates three decisions.
@@ -715,8 +747,16 @@ incarnation for its entire lifetime. The model separates three decisions.
 | Decision | Durable change | What can still be pending |
 | --- | --- | --- |
 | `Confirm(w)` | Record the failure, revoke authority and open a ticket keyed by `w`. Set `needsStaff` when the last admitted member fails. | The old process may still hold resources. A peer can remain at work. |
-| `Hire` | Consume one ticket, record its predecessor and admit a fresh ID. | The new member still has to poll. It can take disjoint work while an old writer drains. |
+| `Admit(w)` | Fulfill the ticket for predecessor `w` by admitting a fresh ID. | The new member still has to poll. It can take disjoint work while an old writer drains. |
 | `Warn` | Record the job, team and team revision when an outstanding job has no qualified member. | Work stays outstanding. A later hire can supply the missing skill. |
+
+**Open positions.** The manager reconstructs `Tickets` by subtracting
+the predecessors in `hires` from the failed IDs in `events`. A failure
+creates a vacancy even when a peer remains. An admission removes exactly
+its predecessor from this set. Recovery needs no separately mutable ticket
+list. The event field `needsStaff` describes exhaustion at the time of
+failure. The current view `NeedsStaff` clears as soon as anyone joins
+as a replacement. Temporary absence cannot set it.
 
 A position can change hands repeatedly. For example, with one seat,
 `hires = <<1, 2>>` means that 2 replaced 1 and 3 replaced 2. Admissions
@@ -754,6 +794,7 @@ this condition visible without cancelling any job.
 | Check | Obligation |
 | --- | --- |
 | `PositionsOK`, `StaffHistory` | The number of members without a confirmed failure plus open tickets equals the seat count. Only admitted IDs participate. Events describe the cohort at commit and every admission consumes one outstanding ticket. |
+| `DemandOK` | The current team is empty exactly when every seat has an outstanding ticket. |
 | `QualifiedResult`, `AlertHistory` | Only a qualified owner can complete job 1. Warnings are accurate, durable and unique per revision. |
 | `Escalated` | With eventual uptime and fair warning processing, a persistent capability gap is reported. |
 | `Restaffed` | With eventual uptime, terminal evidence and fair provisioning, each loss is recorded and replaced or the supply of fresh IDs is exhausted. This check requires no worker response or cleanup. |
@@ -829,6 +870,12 @@ and trace, including a loop or stuttering step for a liveness counterexample.
 A surviving mutant, missing target, duplicate fault, unrelated error or missing
 trace fails the run. Successful detections are recorded in `detected.tsv`.
 
+The manager fault cases use [SwarmFaults.tla](SwarmFaults.tla). Each
+of these configurations substitutes one operator. For example,
+`NeedsStaff <- StaleSignal` makes a replacement inherit the old exhaustion
+flag. `staff-stale` must then violate `DemandOK`. Healthy cases have no
+dependency on this fault module.
+
 When adding a guarantee to these models, declare it in the corresponding
 invariant or property list and add a fault that violates it. The runner checks
 coverage before launching the checker. The default suite includes these cases.
@@ -874,7 +921,8 @@ TLAV=/absolute/path/to/tlav ./check.sh /path/to/results combined-evolve-all
 ./check.sh /path/to/results agent agent-solo agent-journey
 ./check.sh /path/to/results agent-transient agent-absent agent-revive agent-credit agent-strand
 TLAV=/absolute/path/to/tlav ./check.sh /path/to/results agent-live agent-trio
-./check.sh /path/to/results staff staff-journey
+./check.sh /path/to/results staff staff-pair staff-journey
+./check.sh /path/to/results agent-split staff-stale staff-away staff-partial
 ./check.sh /path/to/results staff-alias staff-amnesia staff-once staff-speculate staff-mute
 TLAV=/absolute/path/to/tlav ./check.sh /path/to/results staff-chain staff-pool
 TLAV=/absolute/path/to/tlav ./check.sh /path/to/results combined-unlocked combined-contended combined-four
@@ -976,6 +1024,7 @@ the finite resource, eligibility and capability assignments.
 | agent-journey | An agent fails holding the parent, a peer completes it, then every agent is lost |
 | agent-live, agent-trio | Permanent loss during stream priority changes, or with three agent identities |
 | staff | One seat, two incarnations and a specialist in reserve |
+| staff-pair | Two initial members with one specialist and no reserve, separating partial vacancies from total loss |
 | staff-journey | Loss, restart, admission before cleanup, a capability warning, stale success, another loss and eventual completion |
 | staff-chain | One seat with two replacements, only the last incarnation qualified for job 1 |
 | staff-pool | Two seats sharing one spare, with concurrent work, departures and outages |
@@ -1114,6 +1163,7 @@ parse failures, unrelated violations and unexpected successes as failures.
 | agent-forget | Lose the failure journal on restart | Journal |
 | agent-job | Report an occupied slot as idle | Journal |
 | agent-no-signal | Suppress the request for staff on the last failure | Journal |
+| agent-split | Publish the failure while leaving the owner on the roster | AtomicExit |
 | agent-revive | Allow a failed incarnation to rejoin | Isolated |
 | agent-absent | Ignore terminal evidence after a departure | Reported |
 | agent-wait | Require a failed agent to confirm its own termination | Reclaimed |
@@ -1121,8 +1171,11 @@ parse failures, unrelated violations and unexpected successes as failures.
 | agent-skip | Keep waiting for the failed agent's retry turn | Handoff |
 | agent-requeue | Return a survivor's successful job to the queue | Recovered |
 | agent-strand | Never collect revoked slots after the last failure | AllDown |
+| staff-stale | Keep the last failure's exhaustion flag after admitting a replacement | DemandOK |
+| staff-away | Treat a temporarily absent team as permanently lost | DemandOK |
+| staff-partial | Report an empty team when only one of two seats is vacant | DemandOK |
 | staff-drop | Confirm a loss without opening a ticket | PositionsOK |
-| staff-amnesia | Lose pending requests on restart | PositionsOK |
+| staff-amnesia | Forget admissions on restart and reopen fulfilled tickets | StaffHistory |
 | staff-bypass | Admit a reserve through an ordinary rejoin | PositionsOK |
 | staff-duplicate | Reuse an already fulfilled ticket | StaffHistory |
 | staff-alias | Credit a stale success to another owner of the same key | NoAlias |
