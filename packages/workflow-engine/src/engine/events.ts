@@ -1,5 +1,5 @@
 import type {
-  DirectMessage, AgentCheckpoint, BoardPost, DurableAgent, MailboxMessage, MainWake, MailboxReceipt, OpenAsk, PostResolution, SessionBinding, StoredArtifact, StoredTask, SwarmMember, SwarmOutcome, TurnAttempt, WorkClaim,
+  AgentFailure, DirectMessage, AgentCheckpoint, BoardPost, DurableAgent, MailboxMessage, MainWake, MailboxReceipt, OpenAsk, PostResolution, SessionBinding, StoredArtifact, StoredTask, SwarmMember, SwarmOutcome, TurnAttempt, WorkClaim,
   WorkerExecutionSelection, WorkflowData, WorkflowEvent, WorkflowScript, WorkflowStopReason, WorkflowSwarm, WorkflowTodo, WorkflowWait, WorkflowWorkItem, WorkLandingReturn,
 } from './types';
 import type { RecordKind } from './records';
@@ -108,6 +108,8 @@ export type DomainEvent =
   /** A member's own wake-up; without `at` it is cancelled. */
   | { type: 'swarm_member_timer_set'; swarmId: string; member: string; at?: number; note?: string }
   | { type: 'swarm_member_wake_cleared'; swarmId: string; member: string }
+  | { type: 'swarm_agent_failed'; swarmId: string; failure: AgentFailure; claimId?: string }
+  | { type: 'swarm_capability_gap'; itemId: string; gap: NonNullable<WorkflowWorkItem['gap']> }
   | { type: 'swarm_member_added'; swarmId: string; member: SwarmMember }
   | { type: 'swarm_member_stopped'; swarmId: string; member: string; reason: 'failed' | 'retired'; detail?: string }
   | { type: 'swarm_member_workspace_cleaned'; swarmId: string; member: string }
@@ -147,14 +149,14 @@ export type DomainEvent =
    * (with `hold: true`), `dependsOn` replaces what it waits on, `supersededBy` names its replacement, `settled`
    * declares it done without a claim and `amend` rewrites what it asks for.
    */
-  | { type: 'work_updated'; itemId: string; priority?: number; hold?: boolean; assignee?: string | null; at: number;
+  | { type: 'work_updated'; itemId: string; withdrawn?: string; protect?: boolean; priority?: number; hold?: boolean; assignee?: string | null; at: number;
       /** What the landing queue answered when it turned the item's commits back. */
       landing?: WorkLandingReturn;
       held?: { by: string; at: number; reason?: string }; dependsOn?: string[]; supersededBy?: string;
       settled?: { by: string; result: unknown };
       /** What the item asks for, rewritten while nobody had claimed it. */
       amend?: { title?: string; input?: unknown; writes?: string[]; resources?: string[] } }
-  | { type: 'work_claimed'; claim: WorkClaim }
+  | { type: 'work_claimed'; claim: WorkClaim; bypass?: boolean }
   | { type: 'claim_frozen'; claimId: string; reason: string }
   | { type: 'claim_renewed'; claimId: string; leaseUntil: number }
   /** The claim's turn ended by a host restart, or in a session the engine replaced: the claim waits until `until` for its member's next attempt. */
@@ -202,7 +204,8 @@ const DURABLE = new Set<DomainEvent['type']>([
   // Terminal outcomes: losing one makes a restart treat the workflow as still active.
   'script_succeeded', 'script_failed', 'workflow_created',
   'workflow_completed', 'workflow_cancelled', 'workflow_paused', 'workflow_interrupted',
-  'swarm_ended', 'swarm_finish_requested',
+  'swarm_ended', 'swarm_finish_requested', 'swarm_agent_failed', 'swarm_capability_gap', 'swarm_member_added',
+  'work_claimed', 'work_updated', 'claim_ended', 'claim_frozen', 'work_cancelled',
   // A change of direction: a worker that never hears of it keeps working toward the old one. A lead's account of
   // how the work stands is a model's output, which nothing recomputes.
   'charter_set', 'status_set',

@@ -8,11 +8,19 @@ Scripts can route different kinds of work to separate groups of consumers, wait 
 
 `dependsOn` contains existing work **keys**, not item IDs. Enqueue prerequisites first. Dependencies can cross queues and require successful completion; a failed attempt requeues the prerequisite and keeps dependents blocked until it succeeds. Replace a cancelled prerequisite or change the dependency. Updates to dependencies are checked for cycles. Results of dependencies remain available through `work_status({itemId})`; dependency completion does not implicitly copy results into an item's immutable input.
 
-Members that consume different queues have their own roles and worker bindings. A member consumes exactly one queue, and its claims are restricted to it. Within a queue, priority ranges from -100 to 100 (default 0); higher values run first with FIFO ties until an item has waited through four other grants. Older eligible work then takes precedence, including across queues competing for a worker slot or resource. Priority does not preempt an active claim.
+A consumer pulls from one named queue. A wake only signals demand. At each pull the queue checks current dependencies, ownership and resource locks across the workflow. Positive priorities are urgent. Other values are normal. One urgent bypass protects the oldest dependency-ready job until it is claimed. Demoting an available urgent item also sets this protection.
 
-A consumer can take several items per turn. It yields between claims when another consumer can use the contested slot or worktree for older work. A peer already dispatched for older work gets a chance to claim a shared resource. An aged job waiting for multiple resources can delay younger contenders while the remaining claims finish. Unrelated resources stay available.
+When the head cannot run, the queue protects all its resources, including any that are currently free. It then protects the first runnable job with disjoint resources. Another worker can still take unrelated work. A long turn can yield its last slot or workspace to another queue. Four dispatches spent on mail or planning without a claim give ready consumers precedence.
 
-When mail or planning consumes four dispatches without a grant, ready consumers with work take precedence. After three ordinary returns the job goes to a fresh attempt, preferably another worker. Saving a checkpoint preserves the work across this handoff. A consumer can yield between claims to let a preferred peer resume the job even while higher-priority work keeps arriving. A failed swarm that rejoins after the producer has closed a queue in the current run respects that closure and drains the remaining work.
+An unsuccessful ordinary claim moves to the tail with its saved progress. The retry ring starts just after the last worker and skips unresponsive workers. A responsive worker busy on another job keeps its turn. A swarm restart revokes outstanding worker grants and waits for the old executions to stop before requeueing work. Landing receipts have their own lifecycle.
+
+### Membership and staffing
+
+The workflow manager records permanent worker failures and replacements inside the existing transaction. A timeout or a failed turn alone never establishes permanent loss. The main agent can record a confirmed loss with `staff_swarm({confirmFailure: {member: "w1", evidence: "instance removed"}})`. The event records the outstanding job ID or `null` and whether the swarm has lost its last queue worker. The old name cannot be revived or given a new session.
+
+Each vacancy in `status.swarms[].tickets` can be filled once with `staff_swarm({add: ["w2"], predecessor: "w1"})`. The successor joins the same queue and may start independent work before the old execution stops. A plain addition expands the pool without consuming a ticket.
+
+Members may declare `capabilities: ["build"]`. An item with `requiresCapability: "build"` raises a warning once per queue membership revision if the team is nonempty and lacks that skill. The declaration informs the lead and leaves pull eligibility unchanged. The lead decides whether to staff the queue or revise the work.
 
 ```js
 const implementation = await enqueueWork({

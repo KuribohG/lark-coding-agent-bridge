@@ -6,7 +6,7 @@ import { swarmResult } from '../src/engine/swarm';
 import { rejoinSwarm } from '../src/engine/swarm-lifecycle';
 import { pumpSwarms } from '../src/engine/swarm-pump';
 import type { TaskView } from '../src/engine/types';
-import { adoptWorkClaims, cancelWork, closeWorkQueue, enqueueWork, expireWorkClaims, holdWorkClaims, mutateWork, releaseWorkClaims, retryWork, updateWork } from '../src/engine/work-queue';
+import { recoverSwarmClaims, cancelWork, closeWorkQueue, enqueueWork, expireWorkClaims, holdWorkClaims, mutateWork, releaseWorkClaims, retryWork, updateWork } from '../src/engine/work-queue';
 import { item, member, setup, swarm } from './helpers/swarm';
 import { runtimeHarness } from './helpers/swarm-runtime';
 import { harness } from './helpers/swarm-turns';
@@ -63,7 +63,7 @@ function exercise(initial: number, mode: 'transient' | 'handoff' | 'mixed') {
     return pumpSwarms(state, () => 'threadId', now, Infinity, worktree);
   });
   const active = () => state.tasks.filter(t => t.status === 'queued' || t.status === 'running');
-  const owners = new Map<string, Grant>(); // Logical task -> outstanding item, retained across restarts.
+  const owners = new Map<string, Grant>(); // Logical task -> outstanding item.
   const completed = new Set<string>();
   const generations = new Map<string, number>();
   const crashed = new Set<string>();
@@ -75,7 +75,10 @@ function exercise(initial: number, mode: 'transient' | 'handoff' | 'mixed') {
     if (!failed) emit(state, { type: 'member_turn_completed', taskId: t.taskId });
   };
   const restart = () => {
-    holdWorkClaims(state, state.deadlineAt);
+    // No durable native processes in this harness. On restart the old
+    // attempts are known stopped and their jobs return to the tail.
+    recoverSwarmClaims(state, now, new Set());
+    owners.clear();
     emit(state, { type: 'workflow_interrupted' });
     for (const t of active()) emit(state, { type: 'task_interrupted', taskId: t.taskId, error: 'restart' });
     emit(state, { type: 'script_replayed', runId: 'restart-' + ++run, counted: false });
@@ -156,7 +159,6 @@ function exercise(initial: number, mode: 'transient' | 'handoff' | 'mixed') {
           record('start');
           const attemptId = 'a' + ++attempt;
           emit(state, { type: 'attempt_started', taskId: t.taskId, attempt: { attemptId, startedAt: now, sessionGeneration: 1 } });
-          adoptWorkClaims(state, t, attemptId, now);
           emit(state, { type: 'attempt_spawned', taskId: t.taskId, runId: attemptId, at: now });
           return;
         }
@@ -208,7 +210,7 @@ function exercise(initial: number, mode: 'transient' | 'handoff' | 'mixed') {
         }
         if (fault === 'expire') {
           record(fault);
-          // Adoption and renewal can extend a lease beyond the original claim request.
+          // Renewal can extend a lease beyond the original claim request.
           now = state.workQueue!.claims.find(c => c.id === grant.claimId)!.leaseUntil;
           const expired = expireWorkClaims(state, now, c => c.taskId !== t.taskId);
           expect(expired.map(c => c.id)).toEqual([grant.claimId]);
@@ -445,8 +447,8 @@ describe('progress under sustained contention', () => {
       }, 1000));
       h.pump();
     }
-    expect(returned).toBe(3);
-    expect(h.state.todos?.open.some(t => t.kind === 'spin')).toBe(true);
+    expect(returned).toBe(1);
+    expect(h.state.todos?.open.some(t => t.kind === 'spin') ?? false).toBe(false);
     h.finish(task);
     expect(h.pump().turns).toEqual(['giver', 'peer']);
     const peer = h.queued()[0]!;
@@ -456,7 +458,7 @@ describe('progress under sustained contention', () => {
   });
 
   it.each(['solo', 'waitFor', 'abandon'])('preserves useful work when three claims return via %s', mode => {
-    const roster = mode === 'solo' ? ['giver'] : ['giver', 'peer'];
+    const roster = mode === 'abandon' ? ['giver', 'peer'] : ['giver'];
     const h = harness([swarm('s', roster.map(name => member(name, { queue: 'q' })))],
       [item('job', { queue: 'q', assignee: 'giver' }), item('gate', { gate: true })], 1);
     h.pump();
@@ -487,11 +489,8 @@ describe('progress under sustained contention', () => {
       return;
     }
     if (mode === 'solo') {
-      expect(h.take(task)).toBeNull();
-      h.finish(task);
       h.pump();
-      task = h.queued()[0]!;
-      h.start(task);
+      expect(h.state.todos?.open.some(t => t.kind === 'spin')).toBe(true);
     }
     h.complete(task, h.claim(task));
     expect(job).toMatchObject({ doneBy: mode === 'solo' ? 'giver' : 'peer', generation: 4 });
@@ -641,11 +640,11 @@ describe('adversarial ordering across consumers', () => {
 
   it('does not turn a long-running consumer back into a first-time claimant after archiving receipts', () => {
     const h = harness([swarm('s', [member('hot', { queue: 'hot' }), member('cold', { queue: 'cold' })])],
-      [item('old', { queue: 'cold' }), ...[1, 2, 3, 4].map(i => item('hot' + i, { queue: 'hot' }))], 1);
+      [item('hot', { queue: 'hot' }), item('old', { queue: 'cold' })], 1);
     h.pump();
     const hot = h.queued()[0]!;
     h.start(hot);
-    for (let i = 0; i < 4; i++) h.complete(hot, h.claim(hot));
+    h.complete(hot, h.claim(hot));
     h.tx(() => {
       archiveRecords(h.state, 1000, 0, 1);
       enqueueWork(h.state, { key: 'fresh', title: 'Fresh', queue: 'hot' }, 1000);
@@ -677,7 +676,7 @@ describe('adversarial ordering across consumers', () => {
       h.finish(task);
       if (name === 'good') break;
     }
-    expect(seen).toEqual(fault === 'failure' ? ['a', 'b', 'good'] : ['a', 'a', 'a', 'b', 'good']);
+    expect(seen).toEqual(['a', 'b', 'good']);
     expect(h.state.workQueue!.items[0]).toMatchObject({ status: 'completed', doneBy: 'good' });
     h.pump();
     expect(h.state.swarms!.every(g => g.stop === 'quiet')).toBe(true);
@@ -689,12 +688,13 @@ describe('adversarial ordering across consumers', () => {
     h.pump();
     const tasks = h.queued();
     for (const task of tasks) h.start(task);
-    const setup = h.claim(tasks[1]!);
+    const by = (name: string) => tasks.find(task => h.state.agents!.some(a => a.key === name && a.agentId === task.agentId))!;
+    const setup = h.claim(by('b'));
     expect(setup.item.key).toBe('setup');
-    h.complete(tasks[1]!, setup);
+    h.complete(by('b'), setup);
     let count = 0;
     for (; count < 30; count++) {
-      const t = tasks[count % 2]!;
+      const t = by(count % 2 ? 'b' : 'a');
       const grant = h.take(t);
       if (!grant) break;
       expect(grant.item.key).toBe('job');
@@ -703,8 +703,8 @@ describe('adversarial ordering across consumers', () => {
         ...(fault === 'failure' ? { error: 'fault' } : { reason: 'no progress' }),
       }, 1000));
     }
-    expect(count).toBe(fault === 'failure' ? 2 : 4);
-    h.finish(tasks[count % 2]!);
+    expect(count).toBe(2);
+    h.finish(by('a'));
     h.pump();
     const healthy = h.queued()[0]!;
     h.start(healthy);
@@ -753,7 +753,8 @@ describe('adversarial ordering across consumers', () => {
     for (let i = 0; i < 16; i++) {
       h.tx(() => sendMessage(h.state, 'hot', 'notice ' + i, 1000));
       h.pump();
-      const [cold, hot] = h.queued();
+      const cold = h.queued().find(t => t.agentId !== init.agentId);
+      const hot = h.queued().find(t => t.agentId === init.agentId);
       h.start(cold!);
       h.start(hot!);
       h.tx(() => enqueueWork(h.state, { key: 'fresh' + i, title: 'Fresh', queue: 'hot', resources: ['x'] }, 1000));

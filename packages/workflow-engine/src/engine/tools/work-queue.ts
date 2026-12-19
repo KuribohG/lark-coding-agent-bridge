@@ -461,7 +461,7 @@ const CLAIM_INSTRUCTIONS = [
   'Doing it: read item.progress first, which holds what an earlier attempt saved. checkpoint_work({operationId,claimId,generation,expectedProgressVersion,state}) saves progress as JSON; '
     + 'complete_work({operationId,claimId,generation,result}) finishes the item; fail_work({operationId,claimId,generation,error,retry?}) requeues it for a fresh attempt by default. Set retry: true to allow an immediate retry below maxAttempts. '
     + 'release_claim({operationId,claimId,generation,reason,waitFor?}) hands it back as it is; waitFor: [keys] names the items it has to wait for, and it is handed out again once they are completed. '
-    + 'After release_claim other work normally comes first. Three returns pass the item to a fresh attempt even when progress was saved. After four grants older work wins. '
+    + 'Returns go to the tail. Retry turns start after the last worker. Urgent items can bypass the oldest ready item once. '
     + 'Only fail_work and broken turns count toward maxAttempts. The item stays queued until completed or cancelled. input, progress and result hold at most 16000 characters each. '
     + 'item.writeOverlaps lists the unfinished items that expect to change the same paths with nothing to order them (member says who holds one): ask that member who changes what before you start. '
     + 'item.neededBy lists the items that wait on yours and are handed out when you complete it: when yours is a check and it did not pass, end it with fail_work and say why, not with complete_work. '
@@ -523,16 +523,16 @@ const RECOVERY = 'If submit_work turns your changes back, the claim stays yours.
 
 const QUEUE_INSTRUCTIONS = [
   'Adding work: whoever sees work that the goal needs and no item covers adds it, a worker as much as a lead, in the turn it is seen. Nobody has to allow it, and what is only said in a result, a note or an answer is not work until it is an item. '
-    + 'enqueue_work({key,title,input,origin?,assignee?,queue?,priority?,dependsOn?,resources?,writes?,maxAttempts?}) adds it: '
+    + 'enqueue_work({key,title,input,origin?,assignee?,queue?,priority?,requiresCapability?,dependsOn?,resources?,writes?,maxAttempts?}) adds it: '
     + 'a part split off an item that is too large, a problem you found, a step nobody planned, or the next batch when the queue is empty and the goal is not met. '
     + 'Before you add an item, and before you investigate a problem, look with search_work for its symptom, module or test name: someone may have reported it under another key, and then you use that result or go on from it. '
     + 'key is a stable name for the problem itself (bug-<module>-<symptom>); when it exists nothing is added and the answer is {itemId,key,existing:true,status}. '
     + 'title says it in one sentence; input gives the symptom, how to reproduce it and what is known. '
     + 'origin is the key of the item whose delivered result the new item is about (the commit that made the change names it, and search_work shows in doneBy who completed an item): '
-    + 'the new item goes to the queue of that item and to the member that completed it, which is woken for it and gets it before other work of equal age. assignee names the member yourself. '
+    + 'the new item goes to the queue of that item and to the member that completed it, which is woken for it in queue order. assignee names the member yourself. '
     + 'The answer gives queue and assignee; an assigneeNote in it says that this member cannot take the item (it has stopped, has no wake-ups left or does not consume that queue), so that any member of the queue claims it. '
     + 'Without origin the item goes to the queue you consume ("default" when you consume none) unless queue names another; only queues that exist and are open take items. '
-    + 'priority (-100..100) orders work of equal age. dependsOn lists keys of items that must all be completed first; items that share a key in resources are claimed one at a time. '
+    + 'A positive priority marks urgent work. requiresCapability requests a warning if no worker declares the named skill. dependsOn lists keys of items that must all be completed first; items that share a key in resources are claimed one at a time. '
     + 'writes lists up to 16 paths the item expects to change and locks nothing: the answer and work_status({key}) report in writeOverlaps the unfinished items whose paths overlap, which you order with dependsOn or split apart.',
   'Finding work: work_status({itemId or key}) reads one item in full; work_status({queue?,offset?,limit?}) pages through items (16 by default, 64 at most). '
     + 'search_work({query,queue?,status?,limit?}) searches every item, finished ones too: query is up to 8 words separated by spaces, matched as substrings without regard to case in key, title, input, result and error, all of which must occur. '
@@ -546,15 +546,15 @@ const OWN_ITEMS = [
 
 const REPEATS = [
   'Repeats and restarts: an operationId is unique within the current attempt of your turn, and repeating a call with the same content returns its first answer. In a new attempt, after a turn was cut short, you may claim again; a claimId and generation that expired can no longer be submitted. '
-    + 'A turn that a bridge restart interrupted keeps its claim: go on with the same claimId and generation (the claim in your work queue context) instead of claiming again. After claim_work returned null, ask again with a new operationId.',
+    + 'After a restart use only the active grant in your current context. Swarm workers must pull again. After claim_work returned null, ask again with a new operationId.',
 ].join('\n');
 
 const LEAD_INSTRUCTIONS = 'Changing items: you plan the queues you lead (the lead of a swarm, every queue). '
   + 'update_work({operationId,key or itemId,title?,input?,writes?,resources?,priority?,hold?,assignee?,dependsOn?,supersededBy?,cancel?,reason?}) changes an unfinished item: '
   + 'title, input, writes and resources amend what it asks for while nobody has claimed it (revision counts the amendments); '
   + 'priority moves it in the order, assignee gives it to one member or, with null, back to the whole queue, dependsOn replaces what it waits on, and cancel: true withdraws it with reason; '
-  + 'blocks in the answer are the items that depended on it and can no longer be claimed. A claimed item is neither amended nor cancelled: tell_worker has its member stop and hand it back, or supersededBy replaces it. '
-  + 'supersededBy: key replaces the item by another one instead: what waited on it waits on that one, and the item is withdrawn (one that a member holds, when its claim ends; tell_worker stops that member now). '
+  + 'blocks in the answer are the items that depended on it and can no longer be claimed. Cancellation revokes an executing item immediately. Locks remain until execution stops. Use withdraw_work first for queued commits. '
+  + 'supersededBy: key replaces the item by another one instead: what waited on it waits on that one, and the old result immediately loses authority. Completed items cannot be replaced. '
   + 'enqueue_work with supersedes: [keys] adds the replacement and does this in one call. Revise a plan this way: do not add new keys and keep the old ones on hold. '
   + 'hold: true sets an item aside by your decision and needs reason (what for, and what would bring it back); false returns it. Do not hold an item to make it wait: name what it waits for in dependsOn. '
   + 'What it waits for is an item or, when nobody in the workflow does it (an event outside, a decision, a release), a gate: enqueue_work({key,title,input,gate:true}) adds a condition that nobody claims, '
@@ -586,7 +586,7 @@ export const workQueueTools: WorkflowToolPlugin = {
     {
       name: 'enqueue_work',
       main: {
-        doc: 'enqueue_work(key,title,input,queue?,priority?,dependsOn?,resources?,writes?,origin?,assignee?,maxAttempts?,gate?,supersedes?)',
+        doc: 'enqueue_work(key,title,input,queue?,priority?,requiresCapability?,dependsOn?,resources?,writes?,origin?,assignee?,maxAttempts?,gate?,supersedes?)',
         ...versioned((ctx, state, args) => {
           ctx.scripts.checkWorkKey(state, args.key);
           return enqueued(state, enqueueWork(state, operationInput(args), ctx.now()));

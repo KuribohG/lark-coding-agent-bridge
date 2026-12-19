@@ -789,8 +789,12 @@ describe('swarm', () => {
     expect(told).toContain('staff_swarm({revive: ["docs"]}) lets it retry its last turn in the session it had, replace gives it a new session under its name when the session is what fails, add brings another member, and retire gives it up');
     expect(state.todos?.open ?? []).toEqual([]);
     expect(h.notices('todo')).toEqual([]);
-    // The item that was for docs went to the rest of its queue once docs could not take it.
-    expect(state.workQueue!.items.find(item => item.key === 'b')).toMatchObject({ status: 'completed', result: 'parser' });
+    // The lead can add lexer before parser gets another turn. Either live
+    // consumer can take the work after docs stops. Only one can finish it.
+    const reassigned = state.workQueue!.items.find(item => item.key === 'b')!;
+    expect(['parser', 'lexer']).toContain(reassigned.doneBy);
+    expect(reassigned).toMatchObject({ status: 'completed', result: reassigned.doneBy });
+    expect(state.workQueue!.claims.filter(c => c.itemId === reassigned.id && c.status === 'completed')).toHaveLength(1);
     expect(h.specs.find(spec => /You are member "lexer"/.test(spec.prompt))).toMatchObject({
       prompt: expect.stringContaining('Same empty-input bug as the parser'), execution: { modelSettings: { model: 'm2' } } });
   });
@@ -2029,8 +2033,8 @@ describe('swarm', () => {
     // Rewriting an item with what it says already changes nothing.
     await op('update_work', { key: 'y', title: 'Y, with tests' });
     expect(item('y').revision).toBe(1);
-    // A claimed item is its member's to stop, and its member works from what it said; a finished or withdrawn one no longer changes.
-    await expect(op('update_work', { key: 'f', cancel: true })).rejects.toThrow('Work item is claimed by w2');
+    // Withdrawal fences the result immediately while the old execution retains its lock.
+    expect(await op('update_work', { key: 'f', cancel: true })).toMatchObject({ status: 'claimed', withdrawn: expect.stringContaining('Cancelled') });
     await expect(op('update_work', { key: 'f', title: 'F, again' })).rejects.toThrow('Work item is claimed by w2, which works from what the item said: tell that member what changed (tell_worker), or replace the item (supersededBy)');
     await expect(op('update_work', { key: 'x', hold: true })).rejects.toThrow('Work item is already cancelled');
     expect(await op('update_work', { key: 'x', cancel: true })).toMatchObject({ key: 'x', status: 'cancelled' });

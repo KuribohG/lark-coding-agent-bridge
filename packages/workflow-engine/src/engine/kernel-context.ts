@@ -20,6 +20,7 @@ export interface KernelContext {
   readonly scheduler: {
     /** `error` records why the kernel, rather than a caller, stopped the task. */
     cancelTask(task: TaskView, state: WorkflowView, error?: string): void;
+    isRunning(taskId: string): boolean;
     expireClaims(state: WorkflowView): void;
   };
   readonly children: {

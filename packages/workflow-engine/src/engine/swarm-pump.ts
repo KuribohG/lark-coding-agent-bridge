@@ -1,3 +1,4 @@
+import { reportGaps } from './swarm-manager';
 import { openAsksOf } from './asks';
 import { boardNews } from './board';
 import { checkpoint, receiveMessages, scheduleMemberTurn } from './durable-agents';
@@ -41,6 +42,7 @@ export function pumpSwarms(state: WorkflowView, nativeIdKind: (agentKind: string
       changed = true;
     }
   }
+  changed = reportGaps(state, running(state)) || changed;
   let demand = inspectSwarms(state, now, ready);
   // Clearing an assignment changes who can claim the item. Rebuild once, only on that path.
   let passed = false;
@@ -98,7 +100,7 @@ function passUp(state: WorkflowView, { swarm, work, busy }: Survey, now: number)
   const passed = swarm.members.flatMap(member => {
     const found = member.queue && !busy(member) && !member.retryPending && member.lastWake !== undefined ? work.get(member.queue) : undefined;
     const own = found?.kept.get(member.name);
-    return found && own?.size && member.lastWake === found.wake(member) ? [...own] : [];
+    return found && own?.size && member.lastWake === found.wake(member) ? [...own].filter(item => item.assignee === member.name) : [];
   });
   for (const item of passed) emit(state, { type: 'work_updated', itemId: item.id, assignee: null, at: now });
   return passed.length > 0;

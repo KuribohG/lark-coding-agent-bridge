@@ -70,6 +70,8 @@ export class WorkflowLifecycle {
     const governed = Boolean(this.ctx.host.executionLedger);
     emit(state, { type: governed ? 'workflow_cancel_requested' : 'workflow_cancelled' });
     if (governed) freezeWorkClaims(state, 'Workflow admission revoked; native quiescence is pending');
+    else for (const task of state.tasks) if (this.ctx.scheduler.isRunning(task.taskId))
+      freezeWorkClaims(state, 'Cancellation pending', task.taskId);
     cancelWork(state, this.ctx.now(), governed);
     for (const task of state.tasks) if (BUSY.has(task.status) || task.status === 'waiting_input' || task.status === 'waiting_workflow') this.ctx.scheduler.cancelTask(task, state);
     if (governed && !state.tasks.some(task => task.status === 'cancelling' || task.status === 'unknown')) {

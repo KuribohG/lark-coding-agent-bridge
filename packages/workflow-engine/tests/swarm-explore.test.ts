@@ -3,7 +3,7 @@ import { describe, it } from 'vitest';
 import { sendMessage } from '../src/engine/durable-agents';
 import { emit } from '../src/engine/kernel-store';
 import { rejoinSwarm } from '../src/engine/swarm-lifecycle';
-import { adoptWorkClaims, closeWorkQueue, enqueueWork, holdWorkClaims, mutateWork, releaseWorkClaims } from '../src/engine/work-queue';
+import { closeWorkQueue, enqueueWork, recoverSwarmClaims, mutateWork, releaseWorkClaims } from '../src/engine/work-queue';
 import { item, member, swarm } from './helpers/swarm';
 import { harness } from './helpers/swarm-turns';
 
@@ -56,13 +56,9 @@ function run(layout: Layout, path: Step[]): Step[] {
       assert.equal(claim.itemId, actual.id);
       assert.equal(claim.agentId, task.agentId);
       assert.equal(state.swarms!.flatMap(g => g.members).find(m => m.name === who)!.taskId, task.taskId);
-      if (claim.heldUntil === undefined) {
-        assert.equal(task.status, 'running');
-        assert.equal(claim.attemptId, task.attempts.at(-1)!.attemptId);
-      } else {
-        // An interrupted owner can wait for capacity before the host adopts its claim.
-        assert(restarted && (task.status === 'queued' || task.status === 'interrupted'));
-      }
+      assert.equal(claim.heldUntil, undefined);
+      assert.equal(task.status, 'running');
+      assert.equal(claim.attemptId, task.attempts.at(-1)!.attemptId);
       assert.equal(claim.generation, actual.generation);
       assert(job.dependsOn?.every(key => done.has(key)) ?? true);
       for (const resource of job.resources) {
@@ -85,7 +81,8 @@ function run(layout: Layout, path: Step[]): Step[] {
         if (action === 'restart') {
           restarted = true;
           faultUsed = true;
-          holdWorkClaims(state, state.deadlineAt);
+          recoverSwarmClaims(state, 1000, new Set());
+          owners.clear();
           emit(state, { type: 'workflow_interrupted' });
           for (const { task } of actors()) emit(state, { type: 'task_interrupted', taskId: task.taskId, error: 'restart' });
           emit(state, { type: 'script_replayed', runId: 'again', counted: false });
@@ -97,7 +94,6 @@ function run(layout: Layout, path: Step[]): Step[] {
         const { task } = actors().find(t => t.who === who)!;
         if (task.status === 'queued') {
           h.start(task);
-          if (owners.has(who)) adoptWorkClaims(state, task, task.attempts.at(-1)!.attemptId, 1000);
         }
         if (action === 'ignore') {
           h.finish(task);
@@ -168,7 +164,9 @@ function explore(layout: Layout) {
       const choices = run(layout, path);
       if (!choices.length) terminal++;
       else {
-        assert(path.length < 10, 'work still unfinished at the step bound');
+        // Losing both in-flight executions can add two pulls and another
+        // full rotation through the two specialists.
+        assert(path.length < (path.some(step => step.action === 'restart') ? 16 : 10), 'work still unfinished at the step bound');
         for (const step of choices) frontier.push([...path, step]);
       }
     } catch (error) {
@@ -329,43 +327,39 @@ it.each(['mail', 'other job'])('can retry a handoff after an ignored pickup and 
   assert.equal(h.state.swarms![0]!.stop, 'quiet');
 });
 
-it.each(['ready', 'preparing', 'out of calls'])('passes an aged job under continuous arrivals when the peer is %s', status => {
+it.each(['ready', 'preparing', 'out of calls'])('protects a returned job after one urgent grant when the peer is %s', status => {
   const h = harness([swarm('s', [member('giver', { queue: 'q' }), member('peer', { queue: 'q', workspace: 'tree' })])],
     [item('old', { queue: 'q', assignee: 'giver', priority: -100 })], 1);
   const { state } = h;
   h.pump();
   let task = h.queued()[0]!;
   h.start(task);
-  for (let step = 1; step <= 3; step++) {
-    const { claimId, generation } = h.claim(task);
-    const attempt = task.attempts.at(-1)!.attemptId;
-    h.tx(() => {
-      mutateWork(state, task, attempt, 'checkpoint_work', { claimId, generation, operationId: 'save' + step,
-        expectedProgressVersion: step - 1, state: { step } }, 1000);
-      mutateWork(state, task, attempt, 'release_claim', { claimId, generation, operationId: 'back' + step, reason: 'partial' }, 1000);
-    });
-    if (step === 2) {
-      h.replay(task);
-      h.pump();
-      task = h.queued()[0]!;
-      h.start(task);
-    }
-  }
+  const { claimId, generation } = h.claim(task);
+  const attempt = task.attempts.at(-1)!.attemptId;
+  h.tx(() => {
+    mutateWork(state, task, attempt, 'checkpoint_work', { claimId, generation, operationId: 'save',
+      expectedProgressVersion: 0, state: { step: 1 } }, 1000);
+    mutateWork(state, task, attempt, 'release_claim', { claimId, generation, operationId: 'back', reason: 'partial' }, 1000);
+  });
+  h.replay(task);
+  h.pump();
+  task = h.queued()[0]!;
+  h.start(task);
   h.pump();
   assert.equal(h.take(task), null);
   assert(!state.todos?.open.some(t => t.kind === 'spin'));
   assert.equal(state.workQueue!.items[0]!.failures ?? 0, 0);
   h.finish(task);
 
-  // Fresh work keeps the original consumer busy in a new turn until the old job is due.
-  for (let i = 0; i <= 4; i++) {
-    h.tx(() => enqueueWork(state, { key: 'fresh' + i, title: 'Fresh', priority: 100, queue: 'q' }, 1000));
+  // The second urgent arrival must yield even across a replay.
+  for (let i = 0; i <= 1; i++) {
+    h.tx(() => enqueueWork(state, { key: 'fresh' + i, title: 'Fresh', priority: 100, queue: 'q', assignee: 'giver' }, 1000));
     h.pump(status === 'preparing' ? ['tree'] : [], status === 'out of calls' && i > 0 ? 0 : Infinity);
     if (!i) {
       task = h.queued()[0]!;
       h.start(task);
     }
-    if (i < 4) {
+    if (i < 1) {
       const fresh = h.claim(task);
       assert.equal(fresh.item.key, 'fresh' + i);
       h.complete(task, fresh);
@@ -380,7 +374,7 @@ it.each(['ready', 'preparing', 'out of calls'])('passes an aged job under contin
   }
   const grant = h.claim(task);
   assert.equal(grant.item.key, 'old');
-  assert.deepEqual(grant.item.progress.state, { step: 3 });
+  assert.deepEqual(grant.item.progress.state, { step: 1 });
   h.complete(task, grant);
   assert.equal(state.workQueue!.items[0]!.doneBy, status === 'ready' ? 'peer' : 'giver');
 });

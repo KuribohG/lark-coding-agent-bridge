@@ -124,15 +124,17 @@ describe('workflow kernel with a host execution ledger', () => {
     expect(h.state().tasks[0]!.resultRefs).toHaveLength(1);
   });
 
-  it('cancels at once and releases the claim for a host without a ledger', async () => {
+  it('revokes at once and waits for termination even without a ledger', async () => {
     const h = await harness({ ledger: false });
     const { request } = await h.claimed();
     await h.call('cancel_workflow');
     expect(h.state().status).toBe('cancelled');
-    expect(h.state().workQueue!.claims[0]!.status).toBe('cancelled');
-    expect(h.state().workQueue!.items[0]!.status).toBe('cancelled');
+    expect(h.state().workQueue!.claims[0]).toMatchObject({ status: 'active', frozen: true });
+    expect(h.state().workQueue!.items[0]!.status).toBe('claimed');
     h.finishers.get(request.attemptId)!({ status: 'completed', text: 'late' });
     await h.settle('cancelled');
+    expect(h.state().workQueue!.claims[0]!.status).toBe('cancelled');
+    expect(h.state().workQueue!.items[0]!.status).toBe('cancelled');
   });
 
   it('keeps a turn unknown until the host proves it was never submitted', async () => {
@@ -176,19 +178,17 @@ describe('workflow kernel with a host execution ledger', () => {
     expect(h.requests).toHaveLength(1);
   });
 
-  it.each([[true, 'deadline', true], [false, undefined, undefined]])('fails a script at its deadline (ledger %s)', async (ledger, stopReason, frozen) => {
+  it.each([[true, 'deadline'], [false, undefined]])('fails a script at its deadline (ledger %s)', async (ledger, stopReason) => {
     const h = await harness({ ledger });
     const { request } = await h.claimed();
     h.advance(h.deadline() + 1);
     await h.kernel.tick();
     expect(h.state().script).toMatchObject({ status: 'failed', error: 'Workflow deadline reached' });
     expect(h.state().script!.stopReason).toBe(stopReason);
-    expect(h.state().workQueue!.claims[0]!.frozen).toBe(frozen);
-    if (ledger) {
-      expect(h.state().workQueue!.items[0]!.status).toBe('claimed');
-      h.finishers.get(request.attemptId)!({ status: 'stopped', quiescence: 'quiescent' });
-      await h.settle('cancelled');
-    }
+    expect(h.state().workQueue!.claims[0]!.frozen).toBe(true);
+    expect(h.state().workQueue!.items[0]!.status).toBe('claimed');
+    h.finishers.get(request.attemptId)!({ status: 'stopped', quiescence: 'quiescent' });
+    await h.settle('cancelled');
     expect(h.state().workQueue!.items[0]!.status).toBe('pending');
   });
 

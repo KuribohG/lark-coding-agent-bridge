@@ -98,3 +98,24 @@ describe('replaying a script whose swarm lost members', () => {
     expect(h.state().events.filter(event => event.summary?.includes('无法被唤醒'))).toHaveLength(0);
   }, 30_000);
 });
+
+it('keeps a confirmed vacancy through script replay and accepts one fresh worker for it', async () => {
+  const h = await harness({});
+  await h.call('run_script', { goal: 'Fill a vacancy', plan: 'Wait for work and replace a failed worker.', maxAgents: 8,
+    script: 'return await swarm("Queue", {key:"crew", members:[{name:"first", queue:"q", capabilities:["build"]}]});' });
+  await h.until(() => expect(h.member('first').queue).toBe('q'));
+  const confirmFailure = { member: 'first', evidence: 'worker instance permanently removed' };
+  expect(await h.call('staff_swarm', { confirmFailure })).toMatchObject({ failure: { member: 'first', job: null, needsStaff: true } });
+  const revision = h.state().workQueue!.teamRevisions!.q;
+  await h.call('pause');
+  await h.call('replay_script');
+  await h.until(() => expect(h.swarm().runId).toBe(h.state().script!.runId));
+  await h.call('staff_swarm', { confirmFailure });
+  expect(h.state().workQueue!.teamRevisions!.q).toBe(revision);
+  await h.call('enqueue_work', { key: 'x', title: 'build', queue: 'q', requiresCapability: 'build' });
+  await h.call('staff_swarm', { predecessor: 'first', add: ['second'] });
+  await h.until(() => expect(h.item('x')).toMatchObject({ status: 'completed', doneBy: 'second' }));
+  expect(h.member('second')).toMatchObject({ capabilities: ['build'], predecessor: 'first' });
+  await expect(h.call('staff_swarm', { predecessor: 'first', add: ['third'] })).rejects.toThrow(/vacancy/);
+  expect(h.turns).toEqual(['second:drain']);
+});

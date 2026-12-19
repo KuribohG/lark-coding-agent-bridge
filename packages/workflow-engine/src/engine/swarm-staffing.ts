@@ -1,3 +1,5 @@
+import { confirmFailure } from './swarm-manager';
+import { capabilities, membership } from './swarm-membership';
 import { postToBoard } from './board';
 import { evolve } from './evolve';
 import { inheritedWorkerExecution, workerSelection } from './execution';
@@ -31,7 +33,7 @@ const EXECUTION_OPTIONS = ['harness', 'model', 'reasoningEffort'];
 function staffSelection(state: WorkflowView, swarm: SwarmView, input: Record<string, unknown>, policy?: WorkerExecutionPolicy): WorkerExecutionSelection | undefined {
   if (!EXECUTION_OPTIONS.some(option => input[option] !== undefined)) return undefined;
   if (input.add === undefined) throw new Error('harness, model and reasoningEffort bind the members that add names');
-  const { execution } = likeMember(swarm, input.like);
+  const { execution } = likeMember(swarm, input.like ?? input.predecessor);
   const harness = input.harness ?? execution.agentKind;
   const { model, reasoningEffort } = harness === execution.agentKind ? execution.modelSettings : {} as WorkerExecution['modelSettings'];
   return workerSelection({ agentKind: harness, ...(model ? { model } : {}), ...(reasoningEffort ? { reasoningEffort } : {}),
@@ -96,7 +98,7 @@ export async function prepareStaffing(ctx: KernelContext, state: WorkflowView,
   if (plan.cleanup && !prior) ctx.store.pinCleanup(live.workflowId, key, { digest, swarmId: swarm.id, targets: plan.cleanup });
   if (options) {
     const currentSwarm = runningSwarm(live, swarm.key);
-    plan.workspaces = await staffWorkspaces(ctx, live, currentSwarm, likeMember(currentSwarm, input.like), options, checked.added!);
+    plan.workspaces = await staffWorkspaces(ctx, live, currentSwarm, likeMember(currentSwarm, input.like ?? input.predecessor), options, checked.added!);
   }
   if (plan.cleanup?.length) {
     // Creating worktrees can yield to another staffing operation. Recheck before removing anything.
@@ -111,6 +113,7 @@ interface StaffingResult {
   swarm: string;
   maxConcurrent?: number;
   maxTurns?: number;
+  failure?: ReturnType<typeof confirmFailure>;
   revived?: string[];
   replaced?: string[];
   retired?: string[];
@@ -127,7 +130,7 @@ type StaffingChange = ReturnType<typeof staffingChange>;
 
 function staffingChange(state: WorkflowView, plan: Staffing, lead: string | undefined, now: number, preview?: typeof emit) {
   const { input, execution } = plan;
-  if (Object.keys(input).some(key => !['swarm', 'add', 'like', 'workspace', 'queue', 'leads', 'under', 'role', 'brief', 'move', 'revive', 'replace', 'retire', 'cleanup', 'maxTurns', 'maxConcurrent', ...EXECUTION_OPTIONS].includes(key))) throw new Error('staff_swarm supports swarm, add, like, workspace, harness, model, reasoningEffort, queue, leads, under, role, brief, move, revive, replace, retire, cleanup, maxTurns and maxConcurrent');
+  if (Object.keys(input).some(key => !['swarm', 'add', 'confirmFailure', 'predecessor', 'capabilities', 'like', 'workspace', 'queue', 'leads', 'under', 'role', 'brief', 'move', 'revive', 'replace', 'retire', 'cleanup', 'maxTurns', 'maxConcurrent', ...EXECUTION_OPTIONS].includes(key))) throw new Error('staff_swarm supports swarm, add, confirmFailure, predecessor, capabilities, like, workspace, harness, model, reasoningEffort, queue, leads, under, role, brief, move, revive, replace, retire, cleanup, maxTurns and maxConcurrent');
   const workspaceWanted = input.workspace !== undefined && input.workspace !== false;
   if (workspaceWanted && state.script?.readOnly) throw new Error('Workspace operations are disabled in read-only workflows');
   if (workspaceWanted && input.add === undefined) throw new Error('workspace binds the members that add names');
@@ -139,7 +142,9 @@ function staffingChange(state: WorkflowView, plan: Staffing, lead: string | unde
   if (chosen && !execution) throw new Error('The harness and model of the new members were not resolved');
   const swarm = lead === undefined ? runningSwarm(state, input.swarm) : leadSwarm(state, lead);
   if (plan.target && (swarm.id !== plan.target.swarmId || swarm.runId !== plan.target.runId)) throw new Error('Swarm changed during staffing');
-  if (input.add === undefined && input.move === undefined && input.revive === undefined && input.replace === undefined && input.retire === undefined && input.cleanup === undefined && input.maxTurns === undefined && input.maxConcurrent === undefined) throw new Error('staff_swarm needs add, move, revive, replace, retire, cleanup, maxTurns or maxConcurrent');
+  if (input.confirmFailure !== undefined && lead !== undefined) throw new Error('Only the main agent can confirm permanent failure');
+  if (input.add === undefined && (input.predecessor !== undefined || input.capabilities !== undefined)) throw new Error('predecessor and capabilities require add');
+  if (input.confirmFailure === undefined && input.add === undefined && input.move === undefined && input.revive === undefined && input.replace === undefined && input.retire === undefined && input.cleanup === undefined && input.maxTurns === undefined && input.maxConcurrent === undefined) throw new Error('staff_swarm needs add, move, revive, replace, retire, cleanup, maxTurns or maxConcurrent, or confirmFailure');
   const result: StaffingResult = { swarm: swarm.key };
   return { state, swarm, plan, lead, now, preview, record: preview ?? emit, result, chosen, workspaceWanted };
 }
@@ -158,6 +163,7 @@ export function staffSwarm(state: WorkflowView, plan: Staffing, lead: string | u
   const { swarm, result } = change;
   const { input } = plan;
   // Preflight and commit follow the same order. Each step sees what earlier events have changed.
+  if (input.confirmFailure !== undefined) result.failure = confirmFailure(state, swarm, input.confirmFailure, now, change.record);
   adjustLimits(change);
   changeMembers(change);
   if (input.move !== undefined) moveMembers(change);
@@ -243,7 +249,11 @@ function addMembers(change: StaffingChange): void {
   const names = input.add.map(memberName);
   if (new Set(names).size !== names.length) throw new Error('Member names must be unique');
   assertRoomFor(swarm, names);
-  const like = likeMember(swarm, input.like);
+  const predecessor = input.predecessor === undefined ? undefined : memberName(input.predecessor);
+  const ticket = membership(swarm).tickets.find(entry => entry.name === predecessor);
+  if (predecessor && (!ticket || names.length !== 1 || input.leads !== undefined)) throw new Error('A predecessor requires one fresh worker for an open vacancy');
+  const like = likeMember(swarm, input.like ?? predecessor);
+  const skills = input.capabilities === undefined ? like.capabilities : capabilities(input.capabilities);
   const binding = chosen ? execution! : like.execution as WorkerExecution;
   const led = input.leads === undefined ? undefined : ledQueues(input.leads);
   if (led) {
@@ -261,7 +271,8 @@ function addMembers(change: StaffingChange): void {
     throw new Error(`under names a running member that leads queues; "${under.slice(0, 60)}" is not one (a lead answers to the swarm lead when it names none)`);
   }
   // A member that leads queues takes over the binding of the member it is added like, but neither its queue nor its role.
-  const queue = led ? undefined : input.queue === undefined ? like.queue ?? (swarm.lead ? 'default' : undefined) : queueName(input.queue);
+  const queue = led ? undefined : input.queue === undefined ? ticket?.queue ?? like.queue ?? (swarm.lead ? 'default' : undefined) : queueName(input.queue);
+  if (ticket && ticket.queue !== queue) throw new Error('A successor must join its predecessor’s queue');
   const brief = input.brief === undefined ? undefined : scriptText(input.brief, 'member brief', 4000);
   const described = input.role === undefined ? (led ? undefined : like.role) : role(input.role);
   if (workspaceWanted && like.workflowTool) throw new Error('Workspace v1 does not support nested workflow delegation');
@@ -271,6 +282,7 @@ function addMembers(change: StaffingChange): void {
     if (nameTaken(state, name)) throw new Error('Member name is already used in this workflow: ' + name);
     const workspace = workspaceWanted ? workspaces?.[name] : undefined;
     record(state, { type: 'swarm_member_added', swarmId: swarm.id, member: { name, execution: binding, turns: 0, added: true,
+      ...(predecessor ? { predecessor } : {}), ...(skills ? { capabilities: [...skills] } : {}),
       ...(workspace ? { workspace } : {}),
       ...(described !== undefined ? { role: described } : {}), ...(brief !== undefined ? { brief } : {}), ...(like.workflowTool ? { workflowTool: true } : {}), ...(queue ? { queue } : {}),
       ...(led ? { leads: led, ...(under ? { under } : {}) } : {}) } });

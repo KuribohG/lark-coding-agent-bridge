@@ -81,8 +81,6 @@ export interface DurableAgent {
   checkpointRef?: string;
   lastTurnId?: string;
   activeTurnId?: string;
-  /** Workflow grant number of this member's latest pickup, across turns and queues. */
-  lastGrant?: number;
   wait?: WaitState;
   /** Posts the board held when the member's latest turn was scheduled. */
   boardSeq?: number;
@@ -206,7 +204,18 @@ export interface OpenAsk {
   /** How the post begins, for those told of it. */
   excerpt: string;
 }
+export interface AgentFailure {
+  member: string;
+  job: string | null;
+  evidence: string;
+  needsStaff: boolean;
+  at: number;
+}
+
 export interface SwarmMember {
+  capabilities?: string[];
+  failure?: AgentFailure;
+  predecessor?: string;
   name: string;
   role?: string;
   execution: WorkerExecution;
@@ -404,6 +413,8 @@ export interface AgentMailbox {
 
 /** Work and progress survive replacement of the member that claims them. */
 export interface WorkflowWorkItem {
+  requiresCapability?: string;
+  gap?: { revision: number; team: string[] };
   id: string;
   key: string;
   queue?: string;
@@ -417,8 +428,8 @@ export interface WorkflowWorkItem {
   origin?: string;
   /**
    * The member the item is for: named by whoever added it, or else the member that completed `origin`. While that
-   * member can still take work from the item's queue the item is kept for it and handed to it before the queue's
-   * other items of equal age. Once it stops or uses its wake-ups, any member of the queue can claim it.
+   * member can still take work from the item's queue a fresh item is kept for it in FIFO order.
+   * A returned item follows the retry ring.
    */
   assignee?: string;
   /** The member that completed the item. */
@@ -440,17 +451,12 @@ export interface WorkflowWorkItem {
   failures?: number;
   /** Claims in a row that ended with neither saved progress nor a counted failure: the item goes round without moving. */
   idleClaims?: number;
-  /** Unfinished returns before rotation begins. A checkpoint survives a change of worker. */
-  returnsBeforeHandoff?: number;
-  /**
-   * A voluntary release lowers this attempt's preference until the item ages.
-   * The last return guides dispatch. Each live attempt remembers its own handoffs separately.
-   */
+  /** Last unsuccessful consumer. Retry starts at its successor in roster order. */
   handedBack?: { by: string; attempt: string; failed?: boolean };
-  /** Workers that handed this item back, least recent first. One entry per member, independent of receipt archival. */
-  handoffOrder?: string[];
-  /** Number of grants across the workflow when this item most recently entered the queue. */
-  waitingSince?: number;
+  /** FIFO position, shared by queues competing for the same resources. */
+  position?: number;
+  /** Withdrawal fences the result immediately. The live writer keeps its slot. */
+  withdrawn?: string;
   /** How often the item was amended since it was added (title, input, writes, resources). */
   revision?: number;
   status: 'pending' | 'claimed' | 'completed' | 'failed' | 'cancelled';
@@ -536,8 +542,10 @@ export interface WorkClaim {
 }
 
 export interface WorkflowWorkQueue {
-  /** Logical clock for fair selection. Claim archival and wall clock changes cannot reset it. */
-  grants?: number;
+  teamRevisions?: Record<string, number>;
+  tail?: number;
+  /** An urgent bypass protects the oldest ready item until its next grant. */
+  owed?: boolean;
   /** Dispatches since the last grant, including turns spent on mail or retries. */
   turnsWithoutClaim?: number;
   items: WorkflowWorkItem[];
@@ -770,7 +778,7 @@ export type StoredArtifact = Omit<WorkflowArtifact, 'text'> & { chars: number };
 export type StoredTask = Omit<AgentTurn, 'objective'> & {
   objective: TextRef;
   /** Present after the first grant or adoption. Survives archival of the claim receipts. */
-  workAttempt?: { handedOff: string[] };
+  tookWork?: true;
 };
 export type WorkflowData = Omit<WorkflowState, 'tasks' | 'artifacts'> & { tasks: StoredTask[]; artifacts: StoredArtifact[] };
 

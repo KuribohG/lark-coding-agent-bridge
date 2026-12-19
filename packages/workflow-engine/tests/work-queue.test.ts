@@ -77,6 +77,11 @@ describe('workflow work queue', () => {
     await h.finish(a!);
     expect(h.state().workQueue!.items[0]).toMatchObject({ status: 'pending', progress: { version: 1, state: { prepared: 'partial-work' } } });
     await h.send(b!, 'complete_work', { ...token(initial[1]!), result: 1 });
+    for (let n = 3; n < 10; n++) {
+      const older = (await h.claim(b!))!;
+      expect(older.item.key).toBe('item-' + n);
+      await h.send(b!, 'complete_work', { ...token(older), result: n * n });
+    }
     const replacement = (await h.claim(b!))!;
     expect(replacement.item.id).toBe(first.item.id);
     expect(replacement.generation).toBe(2);
@@ -155,9 +160,9 @@ describe('workflow work queue', () => {
     await h.finish(a!);
     expect(h.state().workQueue!.items[0]!.status).toBe('pending');
     const adopted = (await h.claim(c!))!;
-    expect(adopted.item.key).toBe('one');
+    expect(adopted.item.key).toBe('two');
     await h.send(c!, 'complete_work', { ...token(adopted), result: 'done' });
-    expect((await h.claim(c!))!.item.key).toBe('two');
+    expect((await h.claim(c!))!.item.key).toBe('one');
   });
 
   it('preserves item progress across pause/restart and requires explicit replay before consuming again', async () => {
@@ -336,7 +341,7 @@ describe('workflow work queue', () => {
       await h.send(worker, 'complete_work', { ...token(grant), result: 'done' });
     }
     expect(taken[0]).toBe('new0');
-    expect(taken.slice(0, 5)).toContain('old');
+    expect(taken.slice(0, 2)).toEqual(['new0', 'old']);
   });
 
   it('preserves pending work at the deadline and resumes only after explicit extension and replay', async () => {
@@ -352,6 +357,9 @@ describe('workflow work queue', () => {
     await expect(h.call('replay_script')).rejects.toThrow('deadline');
     await h.call('extend_deadline', { minutes: 5 }); await h.call('replay_script'); h.begin();
     await h.create('B'); await h.run(2);
+    const older = (await h.claim(h.requests[1]!))!;
+    expect(older.item.key).toBe('second');
+    await h.send(h.requests[1]!, 'complete_work', { ...token(older), result: 'done' });
     const next = (await h.claim(h.requests[1]!))!;
     expect(next.item.id).toBe(held.item.id);
     expect(next.generation).toBe(2);
@@ -374,9 +382,11 @@ describe('workflow work queue', () => {
     await h.create('A'); await h.run(1); await h.claim(h.requests[0]!);
     const id = h.state().workflowId;
     await h.call('cancel_workflow');
-    const last = h.kernel.state('queue-test', id)!;
-    expect(last.workQueue!.items[0]!.status).toBe('cancelled');
-    expect(last.workQueue!.claims[0]!.status).toBe('cancelled');
+    await vi.waitFor(() => {
+      const last = h.kernel.state('queue-test', id)!;
+      expect(last.workQueue!.items[0]!.status).toBe('cancelled');
+      expect(last.workQueue!.claims[0]!.status).toBe('cancelled');
+    });
   });
 
   it('validates ownership, input limits, immutable keys and authorization without mutating state on failure', async () => {
@@ -417,14 +427,16 @@ describe('workflow work queue', () => {
 });
 
 describe('work that is for one member', () => {
-  it('hands a member its own items first and sends what follows from an item to the member that completed it', async () => {
+  it('keeps FIFO order and sends follow-up work to the member that completed the original item', async () => {
     const h = harness(); await h.start();
     await h.work('enqueue', { key: 'first', title: 'First', input: 1 });
     await h.work('enqueue', { key: 'mine', title: 'For B', input: 2, assignee: 'B', priority: -5 });
     for (const member of ['A', 'B']) await h.create(member);
     await h.run(2);
     const [a, b] = h.requests;
-    // B is handed the item that is for it although another one has the higher priority.
+    const first = (await h.claim(b!))!;
+    expect(first.item.key).toBe('first');
+    await h.send(b!, 'complete_work', { ...token(first), result: 'done' });
     const own = (await h.claim(b!))!;
     expect(own.item).toMatchObject({ key: 'mine', assignee: 'B' });
     await h.send(b!, 'complete_work', { ...token(own), result: 'built' });
@@ -435,7 +447,7 @@ describe('work that is for one member', () => {
     expect(found).toMatchObject({ key: 'bug', queue: 'default', assignee: 'B', assigneeNote: expect.stringContaining('any member of the queue can claim it') });
     expect(h.state().workQueue!.items[2]).toMatchObject({ key: 'bug', by: 'A', origin: 'mine', assignee: 'B' });
     expect(((await h.claim(b!))!).item.key).toBe('bug');
-    expect(((await h.claim(a!))!).item.key).toBe('first');
+    expect(await h.claim(a!)).toBeNull();
     await expect(h.send(a!, 'enqueue_work', { key: 'x', title: 'X', input: 0, origin: 'nope' })).rejects.toThrow('origin must be the key of an existing work item');
     await expect(h.call('enqueue_work', { key: 'y', title: 'Y', assignee: 'not a name' })).rejects.toThrow('assignee is the name of a member');
     // The same call answers with the same item whatever its origin resolves to by then; another origin is another item.
@@ -451,9 +463,9 @@ describe('work that is for one member', () => {
     expect(await h.call('search_work', { query: 'mine built' })).toMatchObject({ items: [{ key: 'mine', doneBy: 'B' }] });
   });
 
-  it('hands a member the item it gave back after its other work for the rest of that turn, and to the others, after a new direction and in its next turn as before', async () => {
+  it('moves returns to the tail and preserves the failed owner through priority edits', async () => {
     const h = harness(); await h.start();
-    await h.work('enqueue', { key: 'x', title: 'X', assignee: 'B', priority: 5 });
+    await h.work('enqueue', { key: 'x', title: 'X', assignee: 'B' });
     await h.work('enqueue', { key: 'y', title: 'Y', assignee: 'B' });
     await h.work('enqueue', { key: 'z', title: 'Z' });
     for (const member of ['A', 'B']) await h.create(member);
@@ -479,21 +491,24 @@ describe('work that is for one member', () => {
     expect(item('x').idleClaims).toBe(1);
     // To another member the items B gave back are what they were.
     expect(((await h.claim(a!))!).item.key).toBe('y');
-    // Whoever plans an item says anew when it is due: it is no longer behind the rest for the member that gave it back.
+    // An edit must preserve the retry history of this key.
     await back(again);
     expect(item('x').handedBack).toMatchObject({ by: 'B' });
     expect(item('z').handedBack).toMatchObject({ by: 'B' });
     await h.call('update_work', { key: 'z', priority: 50 });
-    expect(item('z').handedBack).toBeUndefined();
+    expect(item('z').handedBack).toMatchObject({ by: 'B' });
     const z2 = (await h.claim(b!))!;
     expect(z2.item.key).toBe('z');
     await h.send(b!, 'complete_work', { ...token(z2), result: 'done' });
-    // In its next turn the item is where it was: it does not wait behind whatever the queue holds by then.
+    // One newer urgent item can overtake x, then x must go next.
     await h.work('enqueue', { key: 'later', title: 'Later', priority: 9 });
     expect(item('x').handedBack).toMatchObject({ by: 'B', attempt: b!.attemptId });
     await h.finish(b!);
     await h.create('B', 'consumer-B-2'); await h.run(3);
     expect(h.requests[2]!.attemptId).not.toBe(b!.attemptId);
+    const urgent = (await h.claim(h.requests[2]!))!;
+    expect(urgent.item.key).toBe('later');
+    await h.send(h.requests[2]!, 'complete_work', { ...token(urgent), result: 'done' });
     expect(((await h.claim(h.requests[2]!))!).item.key).toBe('x');
   });
 

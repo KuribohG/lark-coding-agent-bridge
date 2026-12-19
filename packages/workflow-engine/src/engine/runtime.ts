@@ -643,7 +643,7 @@ export class WorkflowRuntime {
           this.log.warn('worker-host-release-failed', { hostKey, error: String(error) });
         } finally {
           this.releasing.delete(hostKey);
-          if (ended === false) {
+          if (ended !== true) {
             const delayMs = Math.min((this.lingering.get(hostKey)?.delayMs ?? LINGER_RETRY_MS / 2) * 2, LINGER_RETRY_MAX_MS);
             this.lingering.set(hostKey, { until: Date.now() + delayMs, delayMs });
             this.log.warn('worker-host-termination-uncertain', { hostKey, retryInMs: delayMs });

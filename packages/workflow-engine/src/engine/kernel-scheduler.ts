@@ -88,10 +88,17 @@ export class WorkflowScheduler {
   }
 
   expireClaims(state: WorkflowView): void {
+    if (!this.ctx.host.executionLedger && state.workQueue?.claims.some(c => c.frozen && c.status === 'active')) {
+      const hosted = new Set(this.ctx.hosts.list().filter(row => row.workflowId === state.workflowId).map(row => row.taskId));
+      for (const claim of state.workQueue.claims) {
+        if (!claim.frozen || claim.status !== 'active' || hosted.has(claim.taskId) || this.running.has(claim.taskId)) continue;
+        releaseWorkClaims(state, this.ctx.now(), 'Worker termination confirmed', claim.taskId, claim.attemptId);
+      }
+    }
     // A process that outlived the restart must not go on with a claim that is no longer its member's.
     const abandoned = abandonHeldClaims(state, this.ctx.now());
     if (abandoned.length) this.ctx.hosts.discardTasks(state.workflowId, abandoned.map(claim => claim.taskId));
-    if (this.ctx.host.executionLedger) {
+    if (this.ctx.host.executionLedger || this.ctx.now() >= state.deadlineAt) {
       for (const claim of state.workQueue?.claims ?? []) {
         if (claim.status !== 'active' || claim.frozen || claim.landing || claim.leaseUntil > this.ctx.now()) continue;
         const task = taskById(state, claim.taskId);
@@ -116,10 +123,10 @@ export class WorkflowScheduler {
   cancelTask(task: TaskView, state: WorkflowView, error?: string): void {
     const active = this.running.get(task.taskId);
     const uncertain = task.quiescence === 'unknown' || task.status === 'unknown';
-    if (this.ctx.host.executionLedger && (active || uncertain)) {
+    if (active || uncertain) {
       freezeWorkClaims(state, 'Cancellation requested; retain claim until native quiescence', task.taskId);
       if (!uncertain) {
-        emit(state, { type: 'execution_stop_requested', taskId: task.taskId });
+        if (this.ctx.host.executionLedger) emit(state, { type: 'execution_stop_requested', taskId: task.taskId });
         emit(state, { type: 'task_cancelled', taskId: task.taskId, pending: true, ...(error ? { error } : {}) });
       }
     } else {
@@ -315,6 +322,13 @@ export class WorkflowScheduler {
     const started = new Map<string, string>();
     try {
       store.transact(() => {
+        // Confirmation already revoked the grant in the staffing transaction.
+        // Stopping native work is asynchronous and cannot be part of that commit.
+        for (const group of state.swarms ?? []) for (const member of group.members) {
+          if (!member.failure) continue;
+          const task = taskById(state, member.taskId);
+          if (task && task.status !== 'cancelling' && BUSY.has(task.status)) this.cancelTask(task, state);
+        }
         settleEventWaits(state, ctx.now());
         pumpSwarms(state, kind => ctx.nativeIdKind(kind), ctx.now(), ctx.children.remainingTreeTasks(state),
           ctx.host.workspaceStanding && (id => ctx.host.workspaceStanding!(state.root, state.workflowId, id)),
@@ -332,6 +346,7 @@ export class WorkflowScheduler {
         let tree: { limit: number; running: number } | undefined;
         for (const task of state.tasks) {
           if (task.status !== 'queued' || active >= state.definition.maxConcurrentWorkers) continue;
+          if (state.workQueue?.claims.some(c => c.status === 'active' && c.frozen && c.agentId === task.agentId)) continue;
           // A retried task waits out its backoff; the periodic tick starts it once due.
           if (task.retryAt !== undefined && task.retryAt > this.ctx.now()) continue;
           if (task.waitingWorkflowId) {
@@ -563,7 +578,10 @@ export class WorkflowScheduler {
       // governed turn is not started again without proof that the first was not submitted, and a turn that waits for
       // a child workflow is resumed by the child, as with a retry.
       const renew = !ctx.host.executionLedger && !task.waitingWorkflowId && (failureKind === 'context' || failureKind === 'session') ? sessionRenewal(state, taskId) : undefined;
-      if (renew) holdWorkClaims(state, ctx.now() + RENEWAL_CLAIM_MS, taskId);
+      const lingering = !ctx.host.executionLedger && state.workQueue?.claims.some(c => c.taskId === taskId && c.status === 'active' && !c.landing)
+        && ctx.hosts.list().some(row => row.workflowId === workflowId && row.taskId === taskId && row.discard);
+      if (lingering) freezeWorkClaims(state, 'Waiting for the worker host to confirm termination', taskId);
+      else if (renew) holdWorkClaims(state, ctx.now() + RENEWAL_CLAIM_MS, taskId);
       else if (release) releaseWorkClaims(state, ctx.now(), 'Member turn ended without completing its claim', taskId, attemptId, broke);
       emit(state, { type: 'attempt_ended', taskId, at: ctx.now(), result: outcome, ...(stopReason ? { stopReason } : {}), status,
         ...(error !== undefined ? { error } : {}), ...(resultRef ? { resultRef } : {}),

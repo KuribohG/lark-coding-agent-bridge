@@ -19,7 +19,7 @@ import type { Immutable, WorkflowTodo, WorkflowView } from './types';
  * they stood when someone was first told.
  */
 
-export type TodoKind = 'dry' | 'idle' | 'member' | 'unstaffed' | 'ask' | 'aside' | 'dead' | 'gate' | 'spin';
+export type TodoKind = 'dry' | 'idle' | 'member' | 'unstaffed' | 'ask' | 'aside' | 'dead' | 'gate' | 'spin' | 'capability';
 
 /** A situation that holds now and that someone answers for. */
 export interface Situation {
@@ -66,6 +66,7 @@ const TIMING: Record<TodoKind, { grace: number; within: number; linger: number; 
   aside: { grace: 0, within: 60 * MIN, linger: 0 },
   dead: { grace: 0, within: 30 * MIN, linger: 0 },
   gate: { grace: 0, within: 60 * MIN, linger: 0 },
+  capability: { grace: 0, within: 30 * MIN, linger: 0 },
   spin: { grace: 0, within: 30 * MIN, linger: 0 },
 };
 /** A to-do that has reached the end of its chain and stays open is told there again this often. */

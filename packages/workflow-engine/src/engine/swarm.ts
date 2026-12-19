@@ -1,3 +1,4 @@
+import { capabilities, membership } from './swarm-membership';
 import { randomUUID } from 'node:crypto';
 import { postToBoard, readBoard } from './board';
 import { workflowDigest } from './digest';
@@ -59,7 +60,7 @@ export function ledQueues(value: unknown): string[] {
   return [...new Set(names.map(name => queueName(name)))].sort();
 }
 
-interface SpecMember { name: string; role?: string; selection: ReturnType<typeof parseScriptAgentCall>['selection']; workflowTool?: true; workspace?: string; queue?: string; leads?: string[]; under?: string }
+interface SpecMember { capabilities?: string[]; name: string; role?: string; selection: ReturnType<typeof parseScriptAgentCall>['selection']; workflowTool?: true; workspace?: string; queue?: string; leads?: string[]; under?: string }
 
 export function parseSwarm(input: Record<string, unknown>, state: WorkflowView, policy?: WorkerExecutionPolicy) {
   if (Object.keys(input).some(key => !['key', 'task', 'lead', 'members', 'maxTurns'].includes(key))) throw new Error('swarm supports key, lead, members and maxTurns only');
@@ -73,11 +74,11 @@ export function parseSwarm(input: Record<string, unknown>, state: WorkflowView, 
   if (listed.length > SWARM_DECLARED_MEMBERS) throw new Error(`swarm needs 1–${SWARM_DECLARED_MEMBERS} members, the lead included`);
   const members = listed.map((value: unknown): SpecMember => {
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid swarm member');
-    const { name, role: description, ...options } = value as Record<string, unknown>;
+    const { name, role: description, capabilities: skills, ...options } = value as Record<string, unknown>;
     if (Object.keys(options).some(option => !['harness', 'model', 'reasoningEffort', 'workflowTool', 'workspace', 'queue', 'leads', 'under'].includes(option))) throw new Error('Unsupported swarm member option');
     const { queue, leads, under, ...execution } = options;
     const call = parseScriptAgentCall({ ...execution, key, member: memberName(name), prompt: task }, state.script!.defaults, state.root, policy);
-    return { name: call.member!, role: role(description), selection: call.selection, ...(call.workflowTool ? { workflowTool: true } : {}), ...(call.workspace ? { workspace: call.workspace } : {}), ...(queue !== undefined ? { queue: queueName(queue) } : {}),
+    return { name: call.member!, ...(skills !== undefined ? { capabilities: capabilities(skills) } : {}), role: role(description), selection: call.selection, ...(call.workflowTool ? { workflowTool: true } : {}), ...(call.workspace ? { workspace: call.workspace } : {}), ...(queue !== undefined ? { queue: queueName(queue) } : {}),
       ...(leads !== undefined ? { leads: ledQueues(leads) } : {}), ...(under !== undefined ? { under: memberName(under) } : {}) };
   });
   if (new Set(members.map(member => member.name)).size !== members.length) throw new Error('Swarm member names must be unique');
@@ -238,6 +239,7 @@ export function bindSwarm(state: WorkflowView, spec: ReturnType<typeof parseSwar
   const created: WorkflowSwarm = { id: randomUUID(), key: spec.key, digest, runId, promptVersion: 2, task: spec.task, maxTurns: spec.maxTurns, status: 'running',
     firstPost: brief.seq, turns: [], ...(spec.lead ? { lead: spec.lead } : {}),
     members: spec.members.map((member, index) => ({ name: member.name, execution: executions[index]!, turns: 0,
+      ...(member.capabilities ? { capabilities: member.capabilities } : {}),
       ...(member.role !== undefined ? { role: member.role } : {}), ...(member.workflowTool ? { workflowTool: true } : {}), ...(member.workspace ? { workspace: member.workspace } : {}), ...(member.queue ? { queue: member.queue } : {}),
       ...(member.leads ? { leads: member.leads } : {}), ...(member.under ? { under: member.under } : {}) })) };
   emit(state, { type: 'swarm_created', swarm: created });
@@ -340,7 +342,9 @@ function memberSummary(state: WorkflowView, swarm: SwarmView, member: MemberView
     : swarm.status === 'running' ? 'waiting' : !hasWakeups(swarm, member) ? 'max_turns' : 'idle';
   const usual = likeMember(swarm, undefined).execution;
   const model = member.execution.modelSettings.model;
-  return { name: member.name, ...(member.name === swarm.lead ? { lead: true } : {}), ...(member.leads?.length ? { leads: member.leads } : {}), ...(member.queue ? { queue: member.queue } : {}), ...(member.added ? { added: true } : {}), ...(member.sessions ? { sessions: member.sessions } : {}), ...(member.cleaned ? { cleaned: true } : {}),
+  return { name: member.name, ...(member.capabilities ? { capabilities: member.capabilities } : {}),
+    ...(member.failure ? { failure: member.failure } : {}), ...(member.predecessor ? { predecessor: member.predecessor } : {}),
+    ...(member.name === swarm.lead ? { lead: true } : {}), ...(member.leads?.length ? { leads: member.leads } : {}), ...(member.queue ? { queue: member.queue } : {}), ...(member.added ? { added: true } : {}), ...(member.sessions ? { sessions: member.sessions } : {}), ...(member.cleaned ? { cleaned: true } : {}),
     // Only the members bound unlike the rest carry their binding, which keeps a large swarm's summary short.
     ...(member.execution.agentKind !== usual.agentKind ? { harness: member.execution.agentKind } : {}),
     ...(model && (model !== usual.modelSettings.model || member.execution.agentKind !== usual.agentKind) ? { model } : {}), turns: member.turns, status,
@@ -375,7 +379,8 @@ function queueSummary(state: WorkflowView, swarm: SwarmView, work: Survey['work'
 
 export function swarmSummary(state: WorkflowView, swarm: SwarmView, now?: number, work: Survey['work'] = inspectSwarms(state, now ?? 0).work): unknown {
   const queues = swarm.status === 'running' ? queueSummary(state, swarm, work, now) : undefined;
-  return { key: swarm.key, status: swarm.status, stop: swarm.stop, failure: swarm.failure, reason: swarm.reason, lead: swarm.lead, maxTurns: swarm.maxTurns, turns: turnCount(swarm),
+  const { tickets, needsStaff } = membership(swarm);
+  return { key: swarm.key, ...(tickets.length ? { tickets: tickets.map(worker => worker.name), needsStaff } : {}), status: swarm.status, stop: swarm.stop, failure: swarm.failure, reason: swarm.reason, lead: swarm.lead, maxTurns: swarm.maxTurns, turns: turnCount(swarm),
     posts: boardTotal(state) - swarm.firstPost + 1, ...(queues ? { queues } : {}), members: swarm.members.map(member => memberSummary(state, swarm, member)) };
 }
 

@@ -90,7 +90,8 @@ export const swarmTools: WorkflowToolPlugin = {
   id: 'swarm',
   swarmLeadInstructions: [
     'The next two operations are for the lead of a swarm; from any other member they are refused.',
-    'staff_swarm({operationId,add?,like?,workspace?,queue?,role?,brief?,move?,revive?,replace?,retire?,cleanup?,maxTurns?}) changes who works in your swarm. add is an array of new member names (1–40 letters, digits, _ . or -). '
+    'staff_swarm({operationId,add?,predecessor?,capabilities?,like?,workspace?,queue?,role?,brief?,move?,revive?,replace?,retire?,cleanup?,maxTurns?}) changes who works in your swarm. add is an array of new member names (1–40 letters, digits, _ . or -). '
+      + 'To fill a permanent vacancy, add one fresh name and set predecessor to the failed name. capabilities is an array of skill names inherited from like by default. '
       + 'A new member takes the harness, model, role and queue of the member like names (by default the first member that is not a lead); a lead cannot choose another harness or model, so ask the main agent to add the member when one is needed. '
       + 'Its first turn shows it the task, its role and brief. queue makes it consume that work queue, and it then starts when the queue has work it can claim. '
       + 'workspace (true, or {base?,repo?,isolation?}) gives each added member a Git worktree of its own, made like the worktree of the member like names: from the same repository, at its HEAD unless base names a commit, and with the same isolation. '
@@ -108,7 +109,7 @@ export const swarmTools: WorkflowToolPlugin = {
   ].join('\n'),
   tools: [
     { name: 'staff_swarm',
-      main: { doc: 'staff_swarm(swarm?,add?,like?,workspace?,harness?,model?,reasoningEffort?,queue?,leads?,under?,role?,brief?,move?,revive?,replace?,retire?,cleanup?,maxTurns?,maxConcurrent?)',
+      main: { doc: 'staff_swarm(swarm?,confirmFailure?:{member,evidence},add?,predecessor?,capabilities?,like?,workspace?,harness?,model?,reasoningEffort?,queue?,leads?,under?,role?,brief?,move?,revive?,replace?,retire?,cleanup?,maxTurns?,maxConcurrent?)',
         ...versioned((ctx, state, _args, resolved) => staffSwarm(state, resolved as Staffing, undefined, ctx.now()), {
           // Other workers advance stateVersion while the host prepares worktrees. Recheck the bound
           // request at commit instead of rejecting unrelated progress.
@@ -120,6 +121,7 @@ export const swarmTools: WorkflowToolPlugin = {
         run: async (ctx, caller, args, bound) => {
           // A lead names neither harness nor model and cannot change concurrency; refuse before making worktrees that a
           // rejected change would strand.
+          if (args.confirmFailure !== undefined) throw new Error('Only the main agent can confirm permanent failure');
           const forbidden = ['harness', 'model', 'reasoningEffort', 'maxConcurrent'].find(option => args[option] !== undefined);
           if (forbidden) throw new Error(forbidden === 'maxConcurrent' ? 'Only the main agent can change maxConcurrent' : 'Only the main agent can choose the harness or model of new members; a lead adds members like an existing one');
           const key = 'worker:' + caller.taskId + ':' + requiredText(args.operationId, 160);

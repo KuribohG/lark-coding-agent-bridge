@@ -319,7 +319,7 @@ describe('hosted workers in managed worktrees', () => {
     expect(h.lease()).toBeUndefined();
   }, 30_000);
 
-  it('keeps every swarm member in its own worktree and on its own work item across a restart', async () => {
+  it('stops old swarm processes and requires fresh grants after restart', async () => {
     const h = await harness();
     await h.run(`const spaces = [await createWorkspace({key:"w0"}), await createWorkspace({key:"w1"})];
       for (const n of [0, 1]) await enqueueWork({key:"item-" + n, title:"Item " + n, input:n});
@@ -337,18 +337,30 @@ describe('hosted workers in managed worktrees', () => {
     for (const spec of before) expect(h.leases().get(spec.workspace!.path)).toMatchObject({ hostKey: spec.host!.key });
     await h.resume();
     await h.until(() => expect(h.specs).toHaveLength(4));
-    // Each member's process is continued where it runs, whichever order the replay reaches the members in.
+    const resumed = h.specs.slice(2);
+    expect(resumed.map(spec => spec.host!.attach)).toEqual([false, false]);
+    expect([...h.released].sort()).toEqual(h.specs.slice(0, 2).map(spec => spec.host!.key).sort());
+    expect(h.state().workQueue!.claims.map(claim => claim.status)).toEqual(['cancelled', 'cancelled']);
     for (const spec of before) {
-      const again = h.specs.slice(2).find(item => item.host!.key === spec.host!.key)!;
-      expect(again.host).toEqual({ key: spec.host!.key, attach: true });
+      const again = resumed.find(next => next.sessionKey === spec.sessionKey)!;
       expect(again.workspace).toEqual(spec.workspace);
+      expect(again.host!.key).not.toBe(spec.host!.key);
     }
-    expect(h.released).toEqual([]);
-    expect(h.state().workQueue!.claims.map(claim => claim.status)).toEqual(['active', 'active']);
     for (const [index, grant] of grants.entries()) {
-      await callWorkflow('complete_work', { operationId: 'done-1', claimId: grant.claimId, generation: grant.generation, result: grant.item.key }, before[index]!.env);
+      await expect(callWorkflow('complete_work', { operationId: 'late', claimId: grant.claimId, generation: grant.generation, result: 'late' }, h.specs[index]!.env)).rejects.toThrow();
     }
-    expect(h.state().workQueue!.items.map(item => item.status)).toEqual(['completed', 'completed']);
+    // A retry goes to the successor of its old worker. The first poll may
+    // have to yield to the owner of the earlier retry.
+    for (const index of [0, 1]) {
+      const pending = h.state().workQueue!.items.filter(item => item.status === 'pending').sort((a,b) => a.position! - b.position!)[0]!;
+      const old = grants.findIndex(g => g.item.key === pending.key);
+      const next = resumed.find(spec => spec.sessionKey !== h.specs[old]!.sessionKey)!;
+      const grant = await callWorkflow('claim_work', { operationId: 'take-' + index }, next.env) as typeof grants[number];
+      expect(grant).toMatchObject({ generation: 2, item: { key: pending.key } });
+      expect(grant.claimId).not.toBe(grants[old]!.claimId);
+      await callWorkflow('complete_work', { operationId: 'done-' + index, claimId: grant.claimId, generation: grant.generation, result: grant.item.key }, next.env);
+    }
+    expect(h.state().workQueue!.items.map(item => [item.status, item.generation, item.result])).toEqual([['completed', 2, 'item-0'], ['completed', 2, 'item-1']]);
   }, 30_000);
 
   it('continues a reviewer in its frozen snapshot, which is verified when the review ends rather than while it runs', async () => {

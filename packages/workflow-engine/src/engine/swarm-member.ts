@@ -64,6 +64,7 @@ export function hasWakeups(swarm: Swarm, member: Member): boolean {
 
 /** A cleaned workspace or a lost retry target cannot be restored by reviving the same session. */
 export function revivalError(member: Member, task: Pick<WorkflowTask, 'status'> | undefined): string | undefined {
+  if (member.failure) return 'Permanently failed workers require a new member name';
   if (member.cleaned) return cleanedMessage(member);
   if ((member.taskId || member.retryPending) && !task) return 'The interrupted turn is missing. Replace the session or add a new member.';
 }

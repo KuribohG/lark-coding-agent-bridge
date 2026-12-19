@@ -1,3 +1,4 @@
+import { membership } from './swarm-membership';
 import { askSituations } from './asks';
 import { answersFor, leadsAbove, plannedBy, quoted } from './swarm';
 import { canRevive, canTakeTurn, coordinates, isStaffed } from './swarm-member';
@@ -51,6 +52,19 @@ const brief = (text: string | undefined, max = 120) => (text ?? '').replace(/\s+
 export function situations(state: WorkflowView, surveys: readonly Survey[], now: number): Map<string, Situation> {
   const found: Array<Situation & { swarm?: string }> = [...askSituations(state, now)];
   for (const each of surveys) found.push(...dry(state, each), ...stopped(state, each), ...unstaffed(state, each));
+  for (const job of state.workQueue?.items ?? []) {
+    if (!job.gap || job.withdrawn || job.supersededBy || !['pending', 'claimed'].includes(job.status)) continue;
+    const name = job.queue ?? 'default';
+    if (job.gap.revision !== (state.workQueue?.teamRevisions?.[name] ?? 0)) continue;
+    const group = surveys.find(each => each.queues.includes(name))?.swarm;
+    if (!group) continue;
+    const lead = answersFor(group, name);
+    found.push({ swarm: group.id, subject: `gap:${job.id}:${job.gap.revision}`, kind: 'capability',
+      chain: lead && isStaffed(lead) ? [lead.name, 'main'] : ['main'],
+      en: `No worker in queue "${name}" declares ${job.requiresCapability} for "${job.key}".`,
+      act: 'Add a qualified worker with staff_swarm or revise the work.',
+      zh: `队列 ${name} 中没有成员声明具备任务 ${job.key} 需要的能力 ${job.requiresCapability}。请补人或调整任务。` });
+  }
   found.push(...waits(state, surveys, now));
   // A swarm that has gone idle is told to its lead only when nobody else is on the hook for something in it.
   const table = new Map((state.todos?.open ?? []).map(todo => [todo.subject, todo]));
@@ -93,7 +107,14 @@ function dry(state: WorkflowView, { swarm, queues, work, busy, turnsLeft }: Surv
 function stopped(state: WorkflowView, { swarm }: Survey): Array<Situation & { swarm: string }> {
   if (swarm.finish) return [];
   const lead = swarm.members.find(member => member.name === swarm.lead && isStaffed(member));
-  return swarm.members.filter(member => member.stopped === 'failed').map(member => {
+  const { tickets } = membership(swarm);
+  return swarm.members.filter(member => member.stopped === 'failed' && (!member.failure || tickets.includes(member))).map(member => {
+    if (member.failure) return {
+      swarm: swarm.id, subject: `vacancy:${swarm.id}:${member.name}`, kind: 'member' as const, chain: lead ? [lead.name, 'main'] : ['main'],
+      en: `Worker ${member.name} permanently failed. Its resources remain locked until the old execution stops.`,
+      act: `Use staff_swarm with add and predecessor "${member.name}" to fill the vacancy.`,
+      zh: `成员 ${member.name} 永久失效。用 staff_swarm 的 add 和 predecessor 补人。旧执行停止后才能释放资源。`,
+    };
     const recoverable = canRevive(state, member);
     const what = member.name === swarm.lead ? ' (the lead)' : member.leads?.length ? ` (lead of ${quoted(member.leads)})` : member.queue ? ` of queue "${member.queue}"` : '';
     return { swarm: swarm.id, subject: `member:${swarm.id}:${member.name}`, kind: 'member' as const, chain: lead && lead !== member ? [lead.name, 'main'] : ['main'],

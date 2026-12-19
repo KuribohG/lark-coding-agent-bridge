@@ -333,10 +333,14 @@ describe('script workflow runtime', () => {
   it('releases the process pool while consumers wait, resumes native sessions for added work, and drains only after close', async () => {
     const h = await harness();
     const run = h.adapters.codex.run.bind(h.adapters.codex);
+    const turns: { name: string; resume?: string; id: string }[] = [];
     h.adapters.codex.run = opts => {
       const native = run(opts);
       const events = (async function* (): AsyncGenerator<AgentEvent> {
-        yield {type:'system',threadId:opts.threadId ?? randomUUID()};
+        const id = opts.threadId ?? randomUUID();
+        yield {type:'system',threadId:id};
+        const context = await callWorkflow('read_context',{},opts.env) as {member:{member:string}};
+        turns.push({ name: context.member.member, resume: opts.threadId, id });
         for (;;) {
           const grant = await callWorkflow('claim_work',{operationId:randomUUID()},opts.env) as {claimId:string;generation:number;item:WorkflowWorkItem}|null;
           if (!grant) break;
@@ -356,16 +360,24 @@ describe('script workflow runtime', () => {
     await h.until(()=>expect(h.state().workQueue?.items.filter(item=>item.status==='completed')).toHaveLength(10));
     await h.until(()=>expect(h.state().tasks.every(task=>task.status==='result_ready')).toBe(true));
     const runs=h.adapters.codex.runs.length;
-    const ids=h.state().sessions.map(session=>session.nativeSessionId);
+    const first = new Set(turns.map(turn => turn.name));
     expect(h.state().script?.status).toBe('running');expect(h.wakeMain).not.toHaveBeenCalled();
     expect(h.pool.snapshot()).toMatchObject({active:0,waiting:0});
     expect(await h.runtime.kernel.call({kind:'main',scopeId:'script-topic'},'status',{})).toMatchObject({swarms:[{key:'consumers',status:'running'}]});
     await h.runtime.tick();expect(h.adapters.codex.runs).toHaveLength(runs);
-    for(let i=10;i<15;i++) await h.call('enqueue_work',{key:'item-'+i,title:'Square '+i,input:i});
+    for(let i=10;i<15;i++) await h.call('enqueue_work',{key:'item-'+i,title:'Square '+i,input:i,
+      ...(i===10 ? {assignee:turns[0]!.name} : {})});
     await h.call('close_work_queue');
     await h.until(()=>expect(h.state().script?.status).toBe('result_ready'));
     expect(h.state().workQueue!.items.map(item=>item.result)).toEqual(Array.from({length:15},(_,i)=>i*i));
-    expect(h.adapters.codex.runOptions.slice(runs).every(options=>ids.includes(options.threadId))).toBe(true);
+    // A rotating wake can bring in a first-time consumer in the second batch.
+    expect(turns.slice(runs).some(turn => first.has(turn.name))).toBe(true);
+    const sessions = new Map<string, string>();
+    for (const turn of turns) {
+      expect(turn.resume, turn.name).toBe(sessions.get(turn.name));
+      sessions.set(turn.name, turn.id);
+    }
+    expect(new Set(sessions.values()).size).toBe(sessions.size);
     expect(h.pool.snapshot()).toMatchObject({active:0,waiting:0});
     const result=JSON.parse(h.state().artifacts.find(artifact=>artifact.ref===h.state().script!.resultRef)!.text);
     expect(result).toMatchObject({stop:'quiet',queues:{default:{completed:15,closed:true}}});

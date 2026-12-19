@@ -1,5 +1,5 @@
 import { RETIRED_EVENTS, type DomainEvent } from './events';
-import { BOARD_DEFAULT_TOPIC, BOARD_TOPIC_RECENT, SPIN_CLAIMS, SWARM_MAX_RESULTS, WORK_FLOW_SLOT_MS, WORK_FLOW_SLOTS } from './limits';
+import { BOARD_DEFAULT_TOPIC, BOARD_TOPIC_RECENT, SWARM_MAX_RESULTS, WORK_FLOW_SLOT_MS, WORK_FLOW_SLOTS } from './limits';
 import { CALL_KINDS, RECORDS } from './records';
 import type { BoardPost, Immutable, MailboxMessage, MailboxReceipt, OpenAsk, StoredTask, WorkFlowSlot, WorkflowData, WorkflowTodo, WorkflowView, WorkflowWait, WorkflowWorkItem, WorkflowWorkQueue } from './types';
 
@@ -150,7 +150,7 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       found.status = event.pending ? 'cancelling' : 'cancelled';
       return;
     }
-    case 'task_interrupted': { const found = task(state, event.taskId); delete found.workAttempt; found.status = 'interrupted'; found.error = event.error; return; }
+    case 'task_interrupted': { const found = task(state, event.taskId); delete found.tookWork; found.status = 'interrupted'; found.error = event.error; return; }
     case 'task_script_cancelled': task(state, event.taskId).scriptCancelled = true; return;
     case 'task_message_turn_marked': task(state, event.taskId).consumerMessageTurn = true; return;
     case 'task_child_requested': {
@@ -168,7 +168,7 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
     case 'attempt_started': {
       const found = task(state, event.taskId);
       found.status = 'starting'; found.attempts.push(event.attempt);
-      delete found.workAttempt;
+      delete found.tookWork;
       delete found.retryAt;
       return;
     }
@@ -197,7 +197,7 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
     case 'attempt_ended': {
       const found = task(state, event.taskId);
       const attempt = found.attempts.at(-1)!;
-      delete found.workAttempt;
+      delete found.tookWork;
       attempt.endedAt = event.at; attempt.result = event.result; attempt.stopReason = event.stopReason;
       if (event.failureKind !== undefined) attempt.failureKind = event.failureKind;
       found.status = event.status;
@@ -305,7 +305,10 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       return;
     }
 
-    case 'swarm_created': (state.swarms ??= []).push(event.swarm); return;
+    case 'swarm_created':
+      (state.swarms ??= []).push(event.swarm);
+      for (const name of new Set(event.swarm.members.map(member => member.queue))) reviseTeam(state, name);
+      return;
     case 'swarm_rebound': {
       const found = swarm(state, event.swarmId);
       found.runId = event.runId;
@@ -335,7 +338,23 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       return;
     }
     case 'swarm_member_wake_cleared': swarm(state, event.swarmId).members.find(item => item.name === event.member)!.lastWake = undefined; return;
-    case 'swarm_member_added': swarm(state, event.swarmId).members.push(event.member); return;
+    case 'swarm_agent_failed': {
+      const member = swarm(state, event.swarmId).members.find(entry => entry.name === event.failure.member)!;
+      member.failure = event.failure;
+      member.stopped = 'failed'; member.detail = event.failure.evidence;
+      delete member.lastWake; delete member.wakeAt; delete member.wakeNote; delete member.retryPending;
+      if (event.claimId) {
+        const held = claim(state, event.claimId);
+        held.frozen = true; held.reason = event.failure.evidence;
+      }
+      reviseTeam(state, member.queue);
+      return;
+    }
+    case 'swarm_capability_gap': item(state, event.itemId).gap = event.gap; return;
+    case 'swarm_member_added':
+      swarm(state, event.swarmId).members.push(event.member);
+      reviseTeam(state, event.member.queue);
+      return;
     case 'swarm_member_timer_set': {
       const member = swarm(state, event.swarmId).members.find(item => item.name === event.member)!;
       member.wakeAt = event.at; member.wakeNote = event.at === undefined ? undefined : event.note;
@@ -343,6 +362,7 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
     }
     case 'swarm_member_stopped': {
       const member = swarm(state, event.swarmId).members.find(item => item.name === event.member)!;
+      if (event.reason === 'retired') reviseTeam(state, member.queue);
       member.stopped = event.reason; member.detail = event.detail;
       return;
     }
@@ -360,6 +380,7 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
     }
     case 'swarm_member_replaced': {
       const member = swarm(state, event.swarmId).members.find(item => item.name === event.member)!;
+      if (member.stopped === 'retired') reviseTeam(state, member.queue);
       member.takeover = event.failed !== undefined ? { was: 'failed', detail: event.failed, engine: true }
         : { ...(event.by ? { by: event.by } : {}), ...(member.stopped ? { was: member.stopped } : {}), ...(member.detail ? { detail: member.detail } : {}), ...(event.brief ? { brief: event.brief } : {}) };
       member.sessions = (member.sessions ?? 1) + 1;
@@ -397,6 +418,8 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       if (member.taskId && member.movedFrom === undefined) member.movedFrom = member.queue;
       if (member.movedFrom === event.queue) member.movedFrom = undefined;
       // What it was last woken for was the work of the queue it leaves.
+      reviseTeam(state, member.queue);
+      reviseTeam(state, event.queue);
       member.queue = event.queue; member.lastWake = undefined;
       if (event.role !== undefined) member.role = event.role;
       return;
@@ -444,26 +467,29 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       return;
     }
     case 'work_enqueued':
-      queue(state).items.push({ ...event.item, waitingSince: queue(state).grants ?? 0 });
+      queue(state).items.push({ ...event.item, position: appendPosition(queue(state)) });
       // A gate is a condition, not work that enters and leaves a queue: the flow counts what members have to do.
       if (!event.item.gate) flowed(state, event.item, event.item.createdAt, 'enqueued');
       return;
     case 'work_retried': {
       const found = item(state, event.itemId);
+      if (found.status === 'failed') found.position = appendPosition(queue(state));
       found.maxAttempts = event.maxAttempts; found.status = 'pending'; found.error = undefined; found.updatedAt = event.at;
-      clearHandoffs(state, found);
+      delete found.handedBack;
       return;
     }
     case 'work_cancelled':
       for (const found of queue(state).items) {
         if (!event.itemIds.includes(found.id)) continue;
-        clearRotation(found);
+        delete found.handedBack;
         found.status = 'cancelled'; found.updatedAt = event.at;
         if (event.reason !== undefined) found.error = event.reason;
       }
       return;
     case 'work_updated': {
       const found = item(state, event.itemId);
+      if (event.protect) queue(state).owed = true;
+      if (event.withdrawn !== undefined) found.withdrawn = event.withdrawn;
       if (event.priority !== undefined) found.priority = event.priority || undefined;
       if (event.hold !== undefined) {
         found.hold = event.hold || undefined;
@@ -471,7 +497,14 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       }
       if (event.assignee !== undefined) found.assignee = event.assignee ?? undefined;
       if (event.dependsOn !== undefined) found.dependsOn = event.dependsOn.length ? event.dependsOn : undefined;
-      if (event.supersededBy !== undefined) found.supersededBy = event.supersededBy;
+      if (event.supersededBy !== undefined) {
+        const work = queue(state);
+        const next = work.items.find(entry => entry.key === event.supersededBy);
+        if (found.status === 'pending' && next?.status === 'pending') {
+          next.position = Math.min(found.position ?? work.items.indexOf(found), next.position ?? work.items.indexOf(next));
+        }
+        found.supersededBy = event.supersededBy;
+      }
       if (event.landing) found.landing = event.landing;
       if (event.amend) {
         if (event.amend.title !== undefined) found.title = event.amend.title;
@@ -483,10 +516,9 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       // Whoever plans the item has changed what it asks, whom it is for or what it waits on: the rounds it made before
       // say nothing of the item as it is now.
       if (event.amend || event.assignee || event.dependsOn !== undefined) found.idleClaims = undefined;
-      // Nor does it stay behind the other work of the member that handed it back: when it is due has been said anew.
-      if (event.amend || event.assignee || event.dependsOn !== undefined || event.priority !== undefined) clearHandoffs(state, found);
+      if (event.amend || event.assignee) delete found.handedBack;
       if (event.settled) {
-        clearRotation(found);
+        delete found.handedBack;
         found.status = 'completed'; found.result = event.settled.result; found.settledBy = event.settled.by;
         found.error = undefined; found.hold = undefined; found.held = undefined; found.landing = undefined;
         if (!found.gate) flowed(state, found, event.at, 'completed');
@@ -499,10 +531,8 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       const found = item(state, granted.itemId);
       const work = queue(state);
       work.claims.push(granted);
-      work.grants = (work.grants ?? 0) + 1;
+      if (event.bypass !== undefined) work.owed = event.bypass || undefined;
       work.turnsWithoutClaim = 0;
-      const agent = state.agents?.find(a => a.agentId === granted.agentId);
-      if (agent) agent.lastGrant = work.grants;
       trackClaim(state, granted);
       found.generation = granted.generation; found.claimId = granted.id; found.status = 'claimed';
       found.updatedAt = granted.createdAt; found.error = undefined; found.handedBack = undefined;
@@ -536,37 +566,21 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       ended.status = event.status; ended.endedAt = event.at; ended.reason = event.reason;
       found.claimId = undefined; found.updatedAt = event.at; found.error = ended.reason;
       // An item that was replaced while a member held it does not return to the queue: its replacement is the work now.
-      if (found.supersededBy) {
-        clearRotation(found);
-        found.status = 'cancelled'; found.error = `Superseded by "${found.supersededBy}"; the claim ended: ${ended.reason}`;
+      if (found.supersededBy || found.withdrawn) {
+        delete found.handedBack;
+        found.status = 'cancelled'; found.error = found.withdrawn ?? `Superseded by "${found.supersededBy}"; the claim ended: ${ended.reason}`;
         return;
       }
       if (event.counted) found.failures = (found.failures ?? 0) + 1;
       // A claim that left neither progress nor a failure behind is one more round the item made without moving.
       found.idleClaims = !event.counted && ended.progress === found.progress.version ? (found.idleClaims ?? 0) + 1 : undefined;
-      found.waitingSince = queue(state).grants ?? 0;
-      // Only a main-agent landing receipt has no worker to reclaim it.
+      found.position = appendPosition(queue(state));
       found.status = ended.landing && !event.retry ? 'failed' : 'pending';
       const failedHandoff = event.counted && (!event.retry || found.failures! >= found.maxAttempts);
-      // Checkpoints describe what to resume. They cannot tell us whether the
-      // current worker can finish. Once rotation starts, voluntary returns
-      // keep it going even when interleaved with reported failures.
-      const returned = !ended.landing && !event.counted;
-      if (returned && !found.handoffOrder) found.returnsBeforeHandoff = (found.returnsBeforeHandoff ?? 0) + 1;
-      const rotate = failedHandoff || (returned && (found.handoffOrder !== undefined || (found.returnsBeforeHandoff ?? 0) >= SPIN_CLAIMS));
-      if (!ended.landing && (event.status === 'released' || rotate)) {
+      if (!ended.landing) {
         const by = state.agents?.find(agent => agent.agentId === ended.agentId)?.key;
         if (by) found.handedBack = { by, attempt: ended.attemptId, ...(failedHandoff ? { failed: true } : {}) };
-      }
-      if (!ended.landing && rotate) {
-        delete found.returnsBeforeHandoff;
-        found.assignee = undefined;
-        const by = found.handedBack?.by;
-        if (by) found.handoffOrder = [...(found.handoffOrder ?? []).filter(name => name !== by), by];
-        const owner = byId(state.tasks, entry => entry.taskId, ended.taskId);
-        if (owner?.workAttempt && owner.attempts.at(-1)?.attemptId === ended.attemptId) {
-          owner.workAttempt.handedOff.push(found.id);
-        }
+        if (event.counted || event.status !== 'released') found.assignee = undefined;
       }
       if (failedHandoff || found.status === 'failed') settled(state, found, ended.agentId, event.at, 'failed');
       return;
@@ -580,8 +594,9 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
     case 'work_completed': {
       const completed = claim(state, event.claimId);
       const found = item(state, completed.itemId);
+      if (found.withdrawn || found.supersededBy || completed.frozen || found.claimId !== completed.id) throw new Error('Revoked work cannot complete');
       found.result = event.result; found.status = 'completed'; found.updatedAt = event.at; found.claimId = undefined; found.error = undefined; found.landing = undefined;
-      clearRotation(found);
+      delete found.handedBack;
       completed.status = 'completed'; completed.endedAt = event.at;
       // Kept on the item, which outlives its claims: what is later found wrong with the result goes back to this member.
       const by = state.agents?.find(agent => agent.agentId === completed.agentId)?.key;
@@ -625,25 +640,17 @@ export function byId<T>(items: readonly T[], id: (item: T) => string, wanted: st
 
 function trackClaim(state: WorkflowData, claim: { taskId: string; attemptId: string }): void {
   const owner = byId(state.tasks, entry => entry.taskId, claim.taskId);
-  if (owner?.attempts.at(-1)?.attemptId === claim.attemptId) owner.workAttempt ??= { handedOff: [] };
+  if (owner?.attempts.at(-1)?.attemptId === claim.attemptId) owner.tookWork = true;
 }
 
-function clearRotation(item: WorkflowWorkItem): void {
-  delete item.handoffOrder;
-  delete item.returnsBeforeHandoff;
+function reviseTeam(state: WorkflowData, name?: string) {
+  if (!name) return;
+  const versions = queue(state).teamRevisions ??= {};
+  versions[name] = (Object.hasOwn(versions, name) ? versions[name]! : 0) + 1;
 }
 
-/** A planner retry or a change of direction reopens the item for live attempts. */
-function clearHandoffs(state: WorkflowData, item: WorkflowWorkItem): void {
-  item.handedBack = undefined;
-  clearRotation(item);
-  if (!item.generation) return;
-  for (const task of state.tasks) {
-    const excluded = task.workAttempt?.handedOff;
-    if (!excluded?.length) continue;
-    const index = excluded.indexOf(item.id);
-    if (index !== -1) excluded.splice(index, 1);
-  }
+function appendPosition(work: WorkflowWorkQueue) {
+  return work.tail = (work.tail ?? work.items.length) + 1;
 }
 
 function task(state: WorkflowData, id: string): StoredTask {

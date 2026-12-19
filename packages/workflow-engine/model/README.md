@@ -2,7 +2,13 @@
 
 [中文版机制简介与运行时对照](SWARM.zh-CN.md)
 
-This is a proposed contract for a scheduler. The models run independently of the bridge.
+The models run independently of the bridge. With Node 22.18+ and
+`TLA2TOOLS` set, run `node check-choice.mjs "$OUT"` to compare
+[QueueChoice](QueueChoice.tla) directly with the [TypeScript selector](../src/engine/queue-choice.ts).
+[ChoiceOracle](ChoiceOracle.tla) enumerates four jobs with two locks,
+all three pool memberships per job and every four-worker retry ring input.
+This check covers FIFO and rotation. The priority override and event
+processing have separate runtime tests.
 Changing a scheduling policy should require a new check against the same contract.
 Start with [Swarm.tla](Swarm.tla) for the complete workflow or
 [QueueChoice.tla](QueueChoice.tla) for the selection rule. Run `staff-journey`
@@ -424,8 +430,8 @@ three or four keys, one possible dependency edge and one resource per job.
 Worker IDs are fixed for a run. A wake abstracts a chance to pull, including
 the next call within a running turn. Signalling all idle workers explores
 contention without requiring simultaneous launches. A timeout represents a
-supervised opportunity that ended without a call. Timing, the actual
-bridge's handoff threshold, priority, budget, workspaces and late messages
+supervised opportunity that ended without a call. Timing, the bridge's
+turn budgets, workspace admission and late messages
 need separate checks against implementation traces. The lease, service and journal models cover some of these boundaries
 independently.
 

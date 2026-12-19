@@ -29,7 +29,7 @@ describe('workflow-wide demand and completion', () => {
       h.finish(task);
       if (grant.item.key === 'cold') break;
     }
-    expect(taken.slice(0, 5)).toContain('cold');
+    expect(taken).toEqual(['hot0', 'cold']);
   });
 
   it.each(['slot', 'worktree', 'resource'])('yields a contested %s between claims of one long turn', conflict => {
@@ -40,10 +40,10 @@ describe('workflow-wide demand and completion', () => {
     h.pump();
     const t = h.queued()[0]!;
     h.start(t);
-    for (let n = 0; n < 5; n++) {
+    for (let n = 0; n < 2; n++) {
       const claim = h.tx(() => mutateWork(h.state, t, t.attempts[0]!.attemptId, 'claim_work',
         { operationId: 'take' + n }, 1000)) as ReturnType<typeof h.claim> | null;
-      if (n === 4) { expect(claim).toBeNull(); break; }
+      if (n === 1) { expect(claim).toBeNull(); break; }
       expect(claim).toBeTruthy();
       h.tx(() => {
         mutateWork(h.state, t, t.attempts[0]!.attemptId, 'complete_work',
@@ -141,7 +141,9 @@ describe('workflow-wide demand and completion', () => {
   it('shows speculative demand separately from the actual resource lock', () => {
     const h = harness([group('a'), group('b')], ['a', 'b'].map(queue => item(queue, { queue, resources: ['tree'] })));
     const summary = () => swarmSummary(h.state, h.state.swarms![1]!);
-    expect(summary()).toMatchObject({ queues: { b: { claimable: 1, unreserved: 1, claimed: 0 } } });
+    // The older queue protects this lock even before its worker receives a hint.
+    expect(summary()).toMatchObject({ queues: { b: { claimable: 1, unreserved: 0, claimed: 0 } } });
+    expect(h.state.workQueue!.claims).toHaveLength(0);
     h.pump();
     expect(summary()).toMatchObject({ queues: { b: { claimable: 1, unreserved: 0, claimed: 0 } } });
     const [t] = h.queued();
@@ -264,7 +266,9 @@ describe('workflow-wide demand and completion', () => {
     h.pump();
     const [a, b] = h.queued();
     h.start(a!); h.start(b!);
-    const peer = h.claim(b!), own = h.claim(a!);
+    // An urgent job is selected across the whole pool before filtering by caller.
+    expect(h.take(b!)).toBeNull();
+    const own = h.claim(a!), peer = h.claim(b!);
     expect(peer.item.key).toBe('shared');
     expect(own.item.key).toBe('forA');
     h.complete(a!, own); h.finish(a!);

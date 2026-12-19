@@ -2226,7 +2226,7 @@ describe('submit_work', () => {
       expect((await h.send(other, 'claim_work') as Taken).item.key).toBe('bug-1');
     });
 
-    it('hands the member what the queue turned back before what it gave back itself, and names the queue to whoever cancels what it holds', async () => {
+    it('orders worker and landing returns by collection time and fences withdrawal', async () => {
       const h = queue();
       const request = await h.start('ws-1'); await h.enqueue('bug-2');
       const main = (method: string, args: Record<string, unknown>) => h.kernel.call({ kind: 'main', scopeId: 'submit-test' }, method, { operationId: randomUUID(), ...args });
@@ -2243,12 +2243,14 @@ describe('submit_work', () => {
       expect(h.item('bug-2')).toMatchObject({ status: 'pending', handedBack: { by: 'fixer' } });
       h.answers[0]!.resolve({ status: 'conflict', targetRef: 'refs/heads/x', targetCommit: 'ccc', headCommit: 'bbb' });
       await vi.waitFor(() => expect(h.item()).toMatchObject({ status: 'pending', assignee: 'fixer', landing: { status: 'conflict' } }));
-      // What the queue turned back was not given back by the member: it comes before the item that was.
+      // The landing receipt returned after bug-2 and has no failed worker.
       expect(h.item().handedBack).toBeUndefined();
+      const earlier = await h.send(request, 'claim_work') as Taken;
+      expect(earlier.item.key).toBe('bug-2');
+      await h.send(request, 'complete_work', { claimId: earlier.claimId, generation: earlier.generation, result: 'done' });
       const again = await h.send(request, 'claim_work') as Taken;
       expect(again.item.key).toBe('bug-1');
-      // A member that is at work on the item is the one to stop, as ever; an item nobody holds is cancelled.
-      await expect(main('update_work', { key: 'bug-1', cancel: true })).rejects.toThrow('Work item is claimed by fixer; have that member stop');
+      expect(await main('update_work', { key: 'bug-1', cancel: true })).toMatchObject({ status: 'claimed', withdrawn: expect.any(String) });
       await h.send(request, 'release_claim', { claimId: again.claimId, generation: again.generation, reason: 'its planner withdraws it' });
       expect(await main('update_work', { key: 'bug-1', cancel: true })).toMatchObject({ key: 'bug-1', status: 'cancelled' });
     });

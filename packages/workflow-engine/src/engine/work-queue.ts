@@ -2,11 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { workflowDigest } from './digest';
 import { tellMember } from './durable-agents';
 import { byId } from './evolve';
-import { archivedRecord, pushEvent, workItemByKey, workOperationByKey } from './kernel-state';
+import { archivedRecord, pushEvent, taskById, workItemByKey, workOperationByKey } from './kernel-state';
 import { emit } from './kernel-store';
 import { WORK_FLOW_SLOT_MS, WORK_FLOW_SLOTS, WORK_MAX_BYTES, WORK_MAX_CLAIMS, WORK_MAX_ITEMS, WORK_MAX_OPERATIONS } from './limits';
 import { boundedInteger, scriptText } from './script-contract';
 import { matchFields, SEARCH_ARCHIVE_ROWS, searchTerms, searchText } from './search';
+import { capability } from './swarm-membership';
 import { availableWork, indexQueues, keptFor, nextWork, waitsOn, type ClaimContext, type ItemView } from './work-selection';
 import { MEMBER_NAME, memberQueue, queueControl, queueName, queueNames } from './work-routing';
 import type { Immutable, TaskView, WorkClaim, WorkflowView, WorkflowWorkItem, WorkLandingReturn } from './types';
@@ -123,7 +124,7 @@ function prerequisites(state: WorkflowView, item: Pick<ItemView, 'dependsOn'>): 
 const dependents = (state: WorkflowView, key: string) => (state.workQueue?.items ?? []).filter(other => (other.status === 'pending' || other.status === 'claimed' || other.status === 'failed') && other.dependsOn?.includes(key));
 
 /** What a caller that replaced an item a member holds is told of that item. */
-const HELD_NOTE = 'its member reads of this at its next turn (tell_worker reaches it now); the item is withdrawn when the claim ends, unless the member completes it first';
+const HELD_NOTE = 'The old result is invalid. Its resources remain locked until the execution stops.';
 const KEYS_SHOWN = 16;
 const keysShown = (keys: readonly string[], name: string, more: string) => keys.length ? { [name]: keys.slice(0, KEYS_SHOWN), ...(keys.length > KEYS_SHOWN ? { [more]: keys.length - KEYS_SHOWN } : {}) } : {};
 
@@ -154,29 +155,20 @@ function dependencyKeys(value: unknown): string[] {
 function replaceable(state: WorkflowView, key: string, next: string, before: ReadonlySet<string>, authority: WorkAuthority): ItemView {
   const old = workItemByKey(state, key);
   if (!old) throw new Error(`Only an existing work item can be replaced; unknown key "${key.slice(0, 80)}"`);
+  if (old.status === 'completed') throw new Error('A completed work item cannot be replaced');
   if (old.key === next) throw new Error('A work item cannot replace itself');
   if (old.supersededBy !== undefined && old.supersededBy !== next) throw new Error(`Work item "${old.key}" was already replaced by "${old.supersededBy}"`);
   const may = authority(old);
   if (may !== 'plans' && !(may === 'added' && (old.status === 'pending' || old.status === 'failed'))) {
     throw new Error(`Only whoever plans its queue, or the member that added it while nobody has claimed it, can replace work item "${old.key}"`);
   }
-  if (old.status !== 'completed' && before.has(old.key)) throw new Error(`"${next}" waits on "${old.key}", the item it replaces, and would never be handed out`);
+  if (before.has(old.key)) throw new Error(`"${next}" waits on "${old.key}", the item it replaces, and would never be handed out`);
   const loop = dependents(state, old.key).find(other => other.key !== next && before.has(other.key));
   if (loop) throw new Error(`Replacing "${old.key}" would make "${loop.key}" wait on itself: "${next}" waits on it`);
   return old;
 }
 
-/**
- * Replaces `old` by the item `next`: every unfinished item that waited on the old one waits on the new one instead,
- * and the old one, unless it is completed, is withdrawn. One that a member holds is withdrawn when that member's
- * claim ends without completing it; the member is told in a message, which it reads at its next turn, so whoever
- * replaced the item speaks to it with tell_worker when it must stop now. Returns the keys of the items that now wait
- * on the replacement.
- *
- * Cancelling an item leaves everything that waited on it unclaimable, and an item's input cannot change, so a plan
- * that is revised was once re-issued under new keys with the old ones kept on hold as a record. This is the revision
- * as one step: the old key stays what it was, a finished item that names its replacement.
- */
+// Redirect unfinished dependents immediately. A running predecessor retains only its resource lock.
 function replace(state: WorkflowView, old: ItemView, next: string, now: number, by: string): string[] {
   const moved = dependents(state, old.key).filter(other => other.key !== next);
   for (const other of moved) emit(state, { type: 'work_updated', itemId: other.id, dependsOn: [...new Set(other.dependsOn!.map(key => key === old.key ? next : key))].sort(), at: now });
@@ -188,7 +180,7 @@ function replace(state: WorkflowView, old: ItemView, next: string, now: number, 
   // A mailbox that cannot take the message leaves the item to say it: its member reads supersededBy on it.
   if (member) {
     tellMember(state, member, `Work item "${old.key}", which you held when this was sent, was replaced by "${next}" (by ${by === 'main' ? 'the main agent' : by}): what waited on it now waits on the replacement. `
-      + 'If you still hold it, stop and hand it back with release_claim; it is then withdrawn instead of returning to the queue. If you are about to finish, complete it: the result stands, though nothing waits on it any more.', now);
+      + 'Stop work and acknowledge with release_claim. The old item can no longer be completed.', now);
   }
   return moved.map(other => other.key);
 }
@@ -259,7 +251,7 @@ export function assigned(state: WorkflowView, item: ItemView): { assignee?: stri
  * what the caller may do to those; `by` is the member that adds the item.
  */
 export function enqueueWork(state: WorkflowView, args: Record<string, unknown>, now: number, by?: string, authority: WorkAuthority = () => 'plans'): unknown {
-  options(args, ['key', 'title', 'input', 'resources', 'writes', 'maxAttempts', 'queue', 'priority', 'dependsOn', 'origin', 'assignee', 'gate', 'supersedes']);
+  options(args, ['key', 'title', 'input', 'resources', 'writes', 'maxAttempts', 'queue', 'priority', 'dependsOn', 'origin', 'assignee', 'gate', 'supersedes', 'requiresCapability']);
   const key = scriptText(args.key, 'work key', 160);
   if (key.trim() !== key) throw new Error('Work key must not contain surrounding whitespace');
   const title = scriptText(args.title, 'work title', 500);
@@ -283,7 +275,9 @@ export function enqueueWork(state: WorkflowView, args: Record<string, unknown>, 
   const supersedes = [...new Set(replaced.map(value => scriptText(value, 'superseded key', 160)))].sort();
   // Absent when empty, like the others, so that the digest of an item that names none is what it was before items could.
   // The digest holds what the caller named, not the member `origin` resolves to, which a replay may find changed.
-  const routing = { ...(name !== 'default' ? { queue: name } : {}), ...(priority ? { priority } : {}), ...(dependsOn.length ? { dependsOn } : {}), ...(writes.length ? { writes } : {}),
+  const requiresCapability = args.requiresCapability === undefined ? undefined : capability(args.requiresCapability);
+  if (gate && requiresCapability) throw new Error('A gate cannot require a worker capability');
+  const routing = { ...(requiresCapability ? { requiresCapability } : {}), ...(name !== 'default' ? { queue: name } : {}), ...(priority ? { priority } : {}), ...(dependsOn.length ? { dependsOn } : {}), ...(writes.length ? { writes } : {}),
     ...(origin !== undefined ? { origin } : {}), ...(gate ? { gate } : {}), ...(supersedes.length ? { supersedes } : {}) };
   const digest = workflowDigest({ key, title, input, maxAttempts, resources, ...routing, ...(named ? { assignee: named } : {}) });
   const items = state.workQueue?.items ?? [];
@@ -367,8 +361,7 @@ function changedView(state: WorkflowView, found: ItemView): Record<string, unkno
  * sets it aside (true, with the `reason`) or returns it (false), `assignee` gives it to one member (a name) or back
  * to the whole queue (null), `dependsOn` replaces what it waits on, `supersededBy` replaces it by another item (see
  * `replace`) and `cancel` withdraws it. Work that has become pointless otherwise stays in the queue
- * until a member claims it and gives it up. A claimed item is not cancelled here: its member is at work on it and is
- * the one to stop.
+ * until a member claims it and gives it up. Withdrawal revokes credit immediately and holds locks until the execution stops.
  *
  * A hold says that someone decided to set the item aside, and only that someone can lift it. An item that waits for
  * something is not held: what it waits for is named in `dependsOn`, an item or a gate, and the item is handed out by
@@ -409,7 +402,12 @@ export function updateWork(state: WorkflowView, args: Record<string, unknown>, n
       // Nobody is at work on an item the landing queue holds, so there is no member to stop: its commits are what is in the way.
       if (state.workQueue?.claims.some(claim => claim.id === item.claimId && claim.landing)) throw new Error(`Work item is with the landing queue, which holds the commits ${member ?? 'a member'} submitted for it: `
         + 'withdraw_work({key, reason}) takes them out of the queue and returns the item, which is cancelled then, before its member takes it up again; update_work({key, supersededBy}) replaces it where other work takes its place');
-      throw new Error(`Work item is claimed${member ? ' by ' + member : ''}; have that member stop and hand it back (tell_worker, for a lead and the main agent; ask otherwise), and cancel the item once it has returned to the queue`);
+      if (!item.withdrawn) {
+        const withdrawn = `Cancelled by ${by}` + (reason ? ': ' + reason : '');
+        emit(state, { type: 'work_updated', itemId: item.id, withdrawn, at: now });
+        if (member) tellMember(state, member, `Work item "${item.key}" was cancelled. Stop work and acknowledge with release_claim.`, now);
+      }
+      return { ...changedView(state, item), withdrawn: item.withdrawn, note: HELD_NOTE };
     }
     emit(state, { type: 'work_cancelled', itemIds: [item.id], at: now, reason: `Cancelled by ${by}` + (reason ? ': ' + reason : '') });
     // What waited on the item can no longer be claimed; whoever cancelled it decides what becomes of that work.
@@ -455,7 +453,8 @@ export function updateWork(state: WorkflowView, args: Record<string, unknown>, n
     ...(hold !== undefined && (hold !== Boolean(item.hold) || hold && reason !== item.held?.reason) ? { hold, ...(hold ? { held: { by, at: now, reason } } : {}) } : {}),
     ...(assignee !== undefined && assignee !== (item.assignee ?? null) ? { assignee } : {}),
     ...(dependsOn && dependsOn.join('\n') !== (item.dependsOn ?? []).join('\n') ? { dependsOn } : {}) };
-  if (Object.keys(changed).length) emit(state, { type: 'work_updated', itemId: item.id, ...changed, at: now });
+  const protect = priority !== undefined && priority <= 0 && (item.priority ?? 0) > 0 && indexQueues(state).available(item);
+  if (Object.keys(changed).length) emit(state, { type: 'work_updated', itemId: item.id, ...changed, ...(protect ? { protect } : {}), at: now });
   if (changed.amend) capacity(state, changed.amend);
   return { ...changedView(state, item), ...(changed.amend ? writeOverlaps(state, item) : {}) };
 }
@@ -526,12 +525,28 @@ export function expireWorkClaims(state: WorkflowView, now: number, held: (claim:
  */
 export function releaseWorkClaims(state: WorkflowView, now: number, reason: string, taskId?: string, attemptId?: string, counted = false): void {
   for (const claim of state.workQueue?.claims ?? []) {
-    if (taskId && (claim.landing || claim.heldUntil !== undefined)) continue;
+    if (taskId && (claim.landing || claim.heldUntil !== undefined && !claim.frozen)) continue;
     if (claim.status === 'active' && (!claim.frozen || attemptId === claim.attemptId)
       && (!taskId || claim.taskId === taskId) && (!attemptId || claim.attemptId === attemptId)) {
       endClaim(state, claim, now, 'cancelled', reason, true, counted);
     }
   }
+}
+
+// A swarm execution never transfers its grant across a host restart. The
+// hosting table retains discarded processes until termination is confirmed.
+export function recoverSwarmClaims(state: WorkflowView, now: number, hosted: ReadonlySet<string>) {
+  const workers = new Set(state.swarms?.flatMap(group => group.members.map(member => member.name)));
+  const ids = new Set(state.agents?.filter(agent => workers.has(agent.key)).map(agent => agent.agentId));
+  const discard: string[] = [];
+  for (const claim of state.workQueue?.claims ?? []) {
+    if (claim.status !== 'active' || claim.landing || !ids.has(claim.agentId)) continue;
+    if (hosted.has(claim.taskId)) {
+      freezeWorkClaims(state, 'Restarted with an outstanding worker process', claim.taskId);
+      discard.push(claim.taskId);
+    } else endClaim(state, claim, now, 'cancelled', 'Worker stopped on restart', true);
+  }
+  return discard;
 }
 
 export function freezeWorkClaims(state: WorkflowView, reason: string, taskId?: string): void {
@@ -558,7 +573,7 @@ export function holdWorkClaims(state: WorkflowView, until: number, taskId?: stri
  * it, so its lease does not count; a member whose next turn is queued is coming back.
  */
 export function abandonHeldClaims(state: WorkflowView, now: number): ClaimView[] {
-  const abandoned = state.workQueue?.claims.filter(claim => claim.status === 'active' && claim.heldUntil !== undefined && claim.heldUntil <= now
+  const abandoned = state.workQueue?.claims.filter(claim => claim.status === 'active' && !claim.frozen && claim.heldUntil !== undefined && claim.heldUntil <= now
     && !state.tasks.some(task => task.agentId === claim.agentId && task.status === 'queued')) ?? [];
   for (const claim of abandoned) {
     // What kept the claim says why nobody came back for it: a restart or a new session, or commits the landing queue returned three times.
@@ -574,7 +589,12 @@ export function abandonHeldClaims(state: WorkflowView, now: number): ClaimView[]
 export function adoptWorkClaims(state: WorkflowView, task: TaskView, attemptId: string, now: number): void {
   if (!task.agentId) return;
   for (const claim of state.workQueue?.claims ?? []) {
-    if (claim.status !== 'active' || claim.heldUntil === undefined || claim.agentId !== task.agentId) continue;
+    if (claim.status !== 'active' || claim.frozen || claim.heldUntil === undefined || claim.agentId !== task.agentId) continue;
+    const item = itemById(state, claim.itemId);
+    if (item.withdrawn || item.supersededBy) {
+      endClaim(state, claim, now, 'cancelled', 'Held work was withdrawn', false);
+      continue;
+    }
     emit(state, { type: 'claim_adopted', claimId: claim.id, by: { taskId: task.taskId, attemptId } });
     // The lease lapsed while no host ran; a renewal, unlike the adoption, is what a replay reads the lease from.
     emit(state, { type: 'claim_renewed', claimId: claim.id, leaseUntil: Math.min(now + HELD_LEASE_MS, state.deadlineAt) });
@@ -582,7 +602,10 @@ export function adoptWorkClaims(state: WorkflowView, task: TaskView, attemptId: 
 }
 
 export function cancelWork(state: WorkflowView, now: number, preserveClaims = false): void {
-  const unfinished = state.workQueue?.items.filter(item => item.status === 'pending' || !preserveClaims && item.status === 'claimed') ?? [];
+  const frozen = new Set(state.workQueue?.claims.filter(c => c.status === 'active' && c.frozen).map(c => c.itemId));
+  const unfinished = state.workQueue?.items.filter(item => item.status === 'pending' || !preserveClaims && item.status === 'claimed' && !frozen.has(item.id)) ?? [];
+  for (const itemId of frozen) if (!itemById(state, itemId).withdrawn)
+    emit(state, { type: 'work_updated', itemId, withdrawn: 'Workflow cancelled', at: now });
   if (!preserveClaims) releaseWorkClaims(state, now, 'Workflow cancelled');
   if (unfinished.length) emit(state, { type: 'work_cancelled', itemIds: unfinished.map(item => item.id), at: now });
 }
@@ -634,7 +657,7 @@ export function workStatus(state: WorkflowView, args: Record<string, unknown> = 
     const item = itemOf(state, args);
     if (name !== undefined && (item.queue ?? 'default') !== name) throw new Error('Work item belongs to another queue');
     const waits = item.status === 'pending' || item.status === 'failed' ? waitsOn(state, item) : [];
-    return { ...item, digest: undefined, handoffOrder: undefined, returnsBeforeHandoff: undefined, claim: state.workQueue?.claims.find(claim => claim.id === item.claimId), ...(waits.length ? { waitsOn: waits } : {}),
+    return { ...item, digest: undefined, claim: state.workQueue?.claims.find(claim => claim.id === item.claimId), ...(waits.length ? { waitsOn: waits } : {}),
       ...(item.status === 'completed' ? {} : keysShown(dependents(state, item.key).map(other => other.key), 'neededBy', 'moreNeededBy')), ...writeOverlaps(state, item) };
   }
   const { items, standing } = indexQueues(state).queue(name);
@@ -666,6 +689,8 @@ export function workStatus(state: WorkflowView, args: Record<string, unknown> = 
     const member = item.status === 'claimed' && claim ? members.get(claim.agentId) : undefined;
     const waits = item.status === 'pending' ? waitsOn(state, item) : [];
     return {
+    ...(item.requiresCapability ? { requiresCapability: item.requiresCapability, gap: item.gap } : {}),
+    ...(item.withdrawn ? { withdrawn: item.withdrawn } : {}),
     itemId: item.id, key: item.key, queue: item.queue ?? 'default', priority: item.priority ?? 0, dependsOn: item.dependsOn ?? [], title: item.title.slice(0, 120), ...(item.by ? { by: item.by } : {}),
     ...(item.origin ? { origin: item.origin } : {}), ...(item.assignee ? { assignee: item.assignee } : {}), ...(item.doneBy ? { doneBy: item.doneBy } : {}), status: item.status,
     generation: item.generation, ...(item.failures ? { failures: item.failures } : {}), maxAttempts: item.maxAttempts, progressVersion: item.progress.version,
@@ -707,17 +732,18 @@ function workHits(state: WorkflowView, archived: WorkflowWorkItem[], terms: stri
       ...(item.by ? { by: item.by } : {}), ...(item.doneBy ? { doneBy: item.doneBy } : {}), updatedAt: item.updatedAt, in: hit.field, snippet: hit.snippet })) };
 }
 
-function ownedClaim(state: WorkflowView, task: TaskView, attemptId: string, args: Record<string, unknown>, now: number): ClaimView {
+function ownedClaim(state: WorkflowView, task: TaskView, attemptId: string, args: Record<string, unknown>, now: number, stopping = false): ClaimView {
   const id = scriptText(args.claimId, 'claimId', 100);
   const claim = state.workQueue?.claims.find(claim => claim.id === id);
   if (claim?.status === 'active' && claim.landing && claim.agentId === task.agentId) throw new Error('This item is with the landing queue, which has your commits: '
     + 'it is completed when they land and comes back to you when they are turned back (withdraw_work takes them out of the queue when they should not land). Claim your next item');
-  if (!claim || claim.status !== 'active' || claim.frozen || claim.heldUntil !== undefined || claim.leaseUntil <= now || claim.agentId !== task.agentId
+  if (!claim || claim.status !== 'active' || claim.heldUntil !== undefined || !stopping && (claim.frozen || claim.leaseUntil <= now) || claim.agentId !== task.agentId
     || claim.taskId !== task.taskId || claim.attemptId !== attemptId || claim.generation !== args.generation) {
     throw new Error('Claim is stale, expired or belongs to another execution attempt');
   }
   const item = itemById(state, claim.itemId);
   if (item.claimId !== claim.id || item.generation !== claim.generation || item.status !== 'claimed') throw new Error('Claim no longer owns this work item');
+  if (!stopping && (item.supersededBy || item.withdrawn)) throw new Error('Claim withdrawn. Stop work and acknowledge with release_claim');
   return claim;
 }
 
@@ -778,6 +804,10 @@ function clipped(report: unknown): unknown {
 function turnBack(state: WorkflowView, claim: ClaimView, now: number, back: { status: string; reason?: string; report?: unknown }): void {
   const { targetCommit, headCommit } = claim.landing!, commits = `${targetCommit}..${headCommit}`;
   const item = itemById(state, claim.itemId), member = state.agents?.find(agent => agent.agentId === claim.agentId)?.key;
+  if (item.withdrawn || item.supersededBy) {
+    endClaim(state, claim, now, 'cancelled', 'Submission returned after withdrawal', false);
+    return;
+  }
   // The main agent's commits are in no worktree an item could go back to: its item ends here, and it is told.
   const mains = claim.agentId === MAIN_SUBMITTER;
   // What is said of a lost submission tells a member where its commits are; the main agent has them where it made them.
@@ -811,7 +841,7 @@ function turnBack(state: WorkflowView, claim: ClaimView, now: number, back: { st
       + `The item stays yours, but it is out of the landing queue: rebase it onto the landing branch or change what it does before submitting again; the same head will not be taken a fourth time. `
       + `If you do not come back within 30 minutes, the item returns to the queue.`
     : `The landing queue turned back the commits you submitted for work item "${item.key}" (${back.status})${reason ? ': ' + reason.split('\n')[0]!.slice(0, 300) : ''}. `
-      + `The item is yours again: finish what you are doing, then claim_work hands it to you before other work, with what the queue answered in item.landing. claim_work puts your commits ${commits} back into your worktree.`, now);
+      + `The item is back in the queue. When you claim it, read the answer in item.landing. claim_work puts your commits ${commits} back into your worktree.`, now);
 }
 
 /** What a submission is answered once the landing queue holds it, and the claim the engine holds for it from then on. */
@@ -936,6 +966,10 @@ export function holdSubmission(state: WorkflowView, args: Record<string, unknown
 /** The commits of a submission landed: its item is completed, as the work of the member that submitted it. */
 export function completeSubmission(state: WorkflowView, args: Record<string, unknown>, result: unknown, now: number): unknown {
   const claim = submission(state, args), item = itemById(state, claim.itemId);
+  if (item.supersededBy || item.withdrawn) {
+    endClaim(state, claim, now, 'cancelled', 'Landing ended after revocation', false);
+    return { itemId: item.id, status: item.status, revoked: true };
+  }
   emit(state, { type: 'work_completed', claimId: claim.id, result: json(result, 'Work result'), at: now });
   capacity(state, result);
   return { itemId: item.id, status: item.status, generation: item.generation };
@@ -1060,8 +1094,15 @@ export function mutateWork(state: WorkflowView, task: TaskView, attemptId: strin
   if (operations.length >= WORK_MAX_OPERATIONS) throw new Error('Work operation limit reached');
   let response: unknown;
   if (method === 'claim_work') {
-    const leaseMs = boundedInteger(args.leaseMs, 120_000, 1000, 300_000);
     const member = state.agents?.find(agent => agent.agentId === task.agentId)?.key;
+    const worker = member && state.swarms?.flatMap(group => group.members).find(entry => entry.name === member);
+    if (worker) {
+      if (worker.stopped || worker.failure) throw new Error('Stopped workers cannot claim work');
+      const current = taskById(state, worker.taskId);
+      if (!current || current.taskId !== task.taskId || current.attempts.at(-1)?.attemptId !== attemptId
+        || (current.status !== 'running' && current.status !== 'starting')) throw new Error('Stale swarm attempt cannot claim work');
+    }
+    const leaseMs = boundedInteger(args.leaseMs, 120_000, 1000, 300_000);
     const subscribed = memberQueue(state, member);
     const name = queueName(args.queue ?? subscribed);
     if (subscribed && name !== subscribed) throw new Error('A member that consumes a queue cannot claim from another queue');
@@ -1070,15 +1111,17 @@ export function mutateWork(state: WorkflowView, task: TaskView, attemptId: strin
     // this turn's: its member takes it over when its next attempt starts, not by claiming again in the same one.
     const held = claims.find(claim => claim.status === 'active' && !claim.landing && claim.heldUntil === undefined && claim.agentId === task.agentId);
     if (held && (held.taskId !== task.taskId || held.attemptId !== attemptId)) throw new Error('Member has a claim in another attempt');
+    if (held) ownedClaim(state, task, attemptId, { claimId: held.id, generation: held.generation }, now);
     if (held && (itemById(state, held.itemId).queue ?? 'default') !== name) throw new Error('Member already has a claim in another queue');
     let claim: Pick<WorkClaim, 'id' | 'generation'> | undefined = held;
     if (!claim) {
-      const item = nextWork(state, task, name, member, attemptId, context);
-      if (item) {
+      const grant = nextWork(state, task, name, member, context);
+      if (grant) {
+        const { item, bypass } = grant;
         if (claims.length >= WORK_MAX_CLAIMS) throw new Error('Work claim history limit reached');
         const granted: WorkClaim = { id: randomUUID(), itemId: item.id, agentId: task.agentId, taskId: task.taskId, attemptId,
           generation: item.generation + 1, progress: item.progress.version, leaseUntil: Math.min(now + leaseMs, state.deadlineAt), status: 'active', createdAt: now };
-        emit(state, { type: 'work_claimed', claim: granted });
+        emit(state, { type: 'work_claimed', claim: granted, bypass });
         claim = granted;
       }
     }
@@ -1090,9 +1133,15 @@ export function mutateWork(state: WorkflowView, task: TaskView, attemptId: strin
       if (swarm.members.find(consumer => consumer.name === member)!.lastWake !== undefined) emit(state, { type: 'swarm_member_wake_cleared', swarmId: swarm.id, member: member! });
     }
   } else {
-    const claim = ownedClaim(state, task, attemptId, args, now);
+    const stopping = method === 'complete_work' || method === 'release_claim' || method === 'fail_work';
+    const claim = ownedClaim(state, task, attemptId, args, now, stopping);
     const item = itemById(state, claim.itemId);
-    switch (method) {
+    // Only the exact owner can acknowledge a revoked execution. No payload,
+    // checkpoint or dependency edit from that execution is authoritative.
+    if (claim.frozen || claim.leaseUntil <= now || item.withdrawn || item.supersededBy) {
+      endClaim(state, claim, now, 'cancelled', 'Stopped after revocation', true);
+      response = { itemId: item.id, status: item.status, revoked: true };
+    } else switch (method) {
       case 'checkpoint_work':
         if (!Object.hasOwn(args, 'state')) throw new Error('Work progress requires state');
         if (args.expectedProgressVersion !== item.progress.version) throw new Error('progressVersion conflict; read work_status before updating');
@@ -1120,7 +1169,7 @@ export function mutateWork(state: WorkflowView, task: TaskView, attemptId: strin
         const assignee = item.assignee;
         endClaim(state, claim, now, 'released', scriptText(args.reason, 'release reason', 1000), true);
         if (waitFor.length && waits.join('\n') !== (item.dependsOn ?? []).join('\n')) {
-          // Naming a new prerequisite changes the work. Keep its assignment even on the third return.
+          // Preserve the assignment while the new prerequisite is pending.
           emit(state, { type: 'work_updated', itemId: item.id, dependsOn: waits, ...(assignee ? { assignee } : {}), at: now });
         }
         response = { itemId: item.id, status: item.status, ...(waitFor.length ? { waitsOn: waitsOn(state, item) } : {}) };

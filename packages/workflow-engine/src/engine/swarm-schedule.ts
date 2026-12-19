@@ -1,3 +1,4 @@
+import { membership } from './swarm-membership';
 import type { Survey } from './swarm-demand';
 import { taskById } from './kernel-state';
 import { chainAbove, plannedBy } from './swarm';
@@ -23,7 +24,7 @@ const LEAD_GAP_MAX_MS = 10 * 60_000;
 
 /** The claim that waits for a member's next turn: the one of the turn that failed in the session the engine replaced, or that a restart cut short. */
 export const keptClaim = (state: WorkflowView, agentId: string | undefined) => agentId === undefined ? undefined
-  : state.workQueue?.claims.find(claim => claim.status === 'active' && claim.heldUntil !== undefined && claim.agentId === agentId);
+  : state.workQueue?.claims.find(claim => claim.status === 'active' && !claim.frozen && claim.heldUntil !== undefined && claim.agentId === agentId);
 
 /** Only called when nobody is busy or due a turn. An open queue, a timer or a landing can still make progress. */
 export function idleOutcome(state: WorkflowView, { swarm, queues, work, turnsLeft, unread }: Survey, moving: ReadonlySet<string>): SwarmOutcome | undefined {
@@ -33,6 +34,9 @@ export function idleOutcome(state: WorkflowView, { swarm, queues, work, turnsLef
   // A lead gives the verdict. Until then, an idle swarm has a to-do, even if every queue is closed.
   if (lead || swarm.members.some(member => isStaffed(member) && member.wakeAt !== undefined && turnsLeft(member))
     || submittedWork(state, queues) || queues.some(name => moving.has(name) && unfinishedWork(state, name))) return;
+  // With an outstanding vacancy the main agent can still supply a worker.
+  if (membership(swarm).tickets.some(worker => unfinishedWork(state, worker.queue)
+    || queueControl(state, worker.queue!)?.closedAt === undefined)) return;
   if (queues.some(name => work.get(name)!.claimable)) {
     return { stop: 'failed', failure: 'stalled', reason: 'No member can take the available work: its consumers have stopped or used their wake-ups; inspect member failures and explicitly replay' };
   }
@@ -40,7 +44,7 @@ export function idleOutcome(state: WorkflowView, { swarm, queues, work, turnsLef
   if (queues.some(name => unfinishedWork(state, name) || state.workQueue?.items.some(item => (item.queue ?? 'default') === name && item.status === 'failed'))) {
     return { stop: 'failed', failure: 'stalled', reason: 'Swarm went idle with failed or unclaimable work items; inspect /workflow work, retry them, then explicitly replay' };
   }
-  const failed = swarm.members.find(member => member.stopped === 'failed');
+  const failed = swarm.members.find(member => !member.failure && member.stopped === 'failed');
   if (failed) return { stop: 'failed', failure: 'member', reason: `Member ${failed.name} failed. Inspect its last turn before replaying.` };
   const abandoned = swarm.members.find(m => m.queue && !queues.includes(m.queue) && !moving.has(m.queue) && unfinishedWork(state, m.queue));
   if (abandoned) return { stop: 'failed', failure: 'stalled', reason: 'No member left to consume queue ' + abandoned.queue };
@@ -111,6 +115,10 @@ export function planTurns(state: WorkflowView, found: Survey, now: number) {
     // Resuming a held claim takes no new queue demand.
     const carried = Boolean((member.takeover || retry) && keptClaim(state, agent?.agentId));
     const starts = opening && (coordinates(swarm, member) || !member.queue || carried);
+    // A broken turn with a pending retry may wait for the new owner to
+    // pull. Replayed turns keep their original call and wake-up.
+    if (retry?.status === 'failed' && member.queue && !carried && !hasWork(member)
+      && found.work.get(member.queue)?.claimable && !unread(member)) return;
     const due = retry || starts || timed || receive || hasWork(member)
       || toldSince(state, member.name, member.briefedAt ?? 0, now) || !fresh && gathered(member);
     if (!due) return;

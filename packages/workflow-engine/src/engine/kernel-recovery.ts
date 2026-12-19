@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { freezeWorkClaims, holdWorkClaims, keepSubmissions, releaseWorkClaims, returnSubmissions } from './work-queue';
+import { freezeWorkClaims, holdWorkClaims, keepSubmissions, recoverSwarmClaims, releaseWorkClaims, returnSubmissions } from './work-queue';
 import { workerSelection } from './execution';
 import { scriptArgs, scriptText, SCRIPT_MAX_REVISIONS } from './script-contract';
 import { acknowledge, addArtifact, BUSY, sameRoot } from './kernel-state';
@@ -29,7 +29,11 @@ export class RestartRecovery {
     for (const state of store.list()) store.transact(() => {
       recoverCleanups(this.ctx, state);
       const governed = Boolean(this.ctx.host.executionLedger);
-      // The replay runs the interrupted turns again, each by the member that had it: its claim waits for it.
+      if (!governed && state.swarms?.length) {
+        const hosted = new Set(this.ctx.hosts.list().filter(row => row.workflowId === state.workflowId).map(row => row.taskId));
+        this.ctx.hosts.discardTasks(state.workflowId, recoverSwarmClaims(state, this.ctx.now(), hosted));
+      }
+      // Standalone turns can continue a hosted process. Swarm workers must pull again.
       const keep = !governed && resuming.has(state.parent?.rootWorkflowId ?? state.workflowId) && ['active', 'interrupted'].includes(state.status);
       // Workflows a previous restart already interrupted have nothing left to retire.
       if (state.status !== 'interrupted' || state.script!.status !== 'interrupted') {

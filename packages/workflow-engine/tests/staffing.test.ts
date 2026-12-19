@@ -112,7 +112,13 @@ describe('staffing a running swarm from the main agent', () => {
     // The member runs again: the notice that it had stopped is settled without the main agent acknowledging it.
     await vi.waitFor(async () => { await runtime.tick(); expect(state().events.find(event => event.kind === 'todo')).toMatchObject({ acknowledged: true, subject: expect.stringMatching(/^todo:\d+$/) }); expect(state().todos!.open).toEqual([]); });
 
-    await vi.waitFor(async () => { await runtime.tick(); expect(state().workQueue!.items.filter(item => item.status === 'completed')).toHaveLength(5); }, { timeout: 5000 });
+    // w1 holds one job and retains the next turn for both items returned by w0.
+    await vi.waitFor(async () => {
+      await runtime.tick();
+      const items = state().workQueue!.items;
+      expect(items.filter(item => item.status === 'completed')).toHaveLength(3);
+      expect(items.filter(item => item.status === 'pending' && item.handedBack?.by === 'w0')).toHaveLength(2);
+    }, { timeout: 5000 });
     release();
     await vi.waitFor(async () => { await runtime.tick(); expect(state().script?.status).toBe('result_ready'); }, { timeout: 5000 });
     expect(state().workQueue!.items.every(item => item.status === 'completed')).toBe(true);

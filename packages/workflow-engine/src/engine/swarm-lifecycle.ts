@@ -7,7 +7,7 @@ import { queueControl } from './work-routing';
 
 /**
  * A retry keeps the task, session and wake-up. Replacement keeps the member but starts another session, spending
- * a wake-up when its first turn starts. Retirement leaves an in-flight turn alone. Cleanup is permanent.
+ * a wake-up when its first turn starts. Retirement fences an in-flight claim until its owner stops. Cleanup is permanent.
  * The journal records the decisions, so replaying old events never has to re-evaluate today's eligibility rules.
  */
 const AUTO_REVIVES = 1;
@@ -120,6 +120,7 @@ type StaffChange = { kind: 'revive' } | { kind: 'retire' } | { kind: 'replace'; 
 export function changeMember(state: WorkflowView, swarm: SwarmView, name: string, change: StaffChange, preview?: typeof emit, cleaning?: ReadonlySet<string>): void {
   const member = swarm.members.find(item => item.name === name);
   if (!member) throw new Error('Unknown swarm member: ' + name);
+  if (member.failure) throw new Error('A permanently failed member cannot rejoin. Add a fresh successor with predecessor');
   const record = preview ?? emit;
   if (change.kind !== 'retire' && member.workspace && cleaning?.has(member.workspace)) throw new Error(`Member ${name}'s worktree is being cleaned`);
   switch (change.kind) {
@@ -128,7 +129,11 @@ export function changeMember(state: WorkflowView, swarm: SwarmView, name: string
       return revive(state, swarm, member, 'staff', record);
     case 'retire':
       if (name === swarm.lead) throw new Error('The lead cannot be retired; it ends the swarm with swarm_finish');
-      if (member.stopped !== 'retired') record(state, { type: 'swarm_member_stopped', swarmId: swarm.id, member: name, reason: 'retired' });
+      if (member.stopped !== 'retired') {
+        record(state, { type: 'swarm_member_stopped', swarmId: swarm.id, member: name, reason: 'retired' });
+        const held = state.workQueue?.claims.find(c => c.taskId === member.taskId && c.status === 'active' && !c.landing);
+        if (held && !held.frozen) record(state, { type: 'claim_frozen', claimId: held.id, reason: 'Worker retired' });
+      }
       return;
     case 'replace': {
       if (member.cleaned) throw new Error(cleanedMessage(member));
