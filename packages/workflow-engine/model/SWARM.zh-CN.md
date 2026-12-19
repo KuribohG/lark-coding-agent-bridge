@@ -92,9 +92,13 @@
 
 **补人可以先做，资源要等回收。** 甲还没停时，乙就能加入，领取不冲突的任务。甲确认停止并回收后，乙才能接手同一任务。此时再收到甲的成功回报，既不能算乙成功，也不能算乙停了。乙若再次永久失效，就用乙的 ID 申请丙。备用实例用完时，空缺和未完成的任务都保留。
 
+**旧回报不能覆盖已经收到的新结果。** 假设乙是原班成员，接手甲的 A 后已经报告失败，主机还没回收。此时甲的成功回报才到达。`ReplayReady` 检查模型是否允许这份旧回报到达，即使团队没有备用实例。`NoAlias` 再检查回报到达后乙的失败记录和队列是否原样保留。只检查第二条，模型就可能靠排除这种情况通过测试。
+
 **队里有人，也可能没人能完成 A。** 规约用原始任务 A 检查这种情况。每个实例有事先声明的能力。如果剩余成员都没有这项能力，且这种情况持续存在，就记录任务、成员集合和成员版本。每次确认失效或接纳新人都会更新版本，同一版本只报一次。重启、暂时离队和普通失败不会触发新版本。全员失效时由 `needsStaff` 上报。已经取消、被替换或成功的 A 不再报警。
 
 例如，乙一直响应，每次都能做完 C，每次尝试 A 都失败。队列一直有进展，A 却在反复重试，B 一直等着。若乙是唯一的成员且没有声明完成 A 的能力，系统就应上报 A 缺人。乙仍能工作，无需将它判为永久失效。
+
+`staff-gap` 里，甲和接替它的乙都缺少完成 A 的能力。假设甲在岗时已经报过一次。乙加入后，如果 A 仍然待办、团队持续缺少这项能力，就需要再报一次。检查时直接核对任务、失效记录、接替记录和告警日志。这样可以发现沿用旧告警、漏算接替次数，或者要等有人上线才告警的问题。
 
 [连续失效路径](StaffingJourney.tla)把这些条件放在一起。甲持有 A 时失效，主机带着补人请求重启。乙在甲回收前加入。系统上报没人具备完成 A 的能力，乙仍能做完 C。乙接手 A 后，甲的旧回报到达，乙的执行不受影响。随后乙也在执行 A 时失效，丙补上并完成 A。
 
@@ -148,7 +152,9 @@
 ./check.sh "$OUT" combined-live combined-evolve combined-recovery
 ./check.sh "$OUT" stalled-pair stalled stalled-apart
 ./check.sh "$OUT" agent agent-solo agent-journey
-./check.sh "$OUT" staff staff-pair staff-journey
+./check.sh "$OUT" staff staff-pair staff-gap staff-journey
+./check.sh "$OUT" agent-no-replay staff-after-report staff-overwrite
+./check.sh "$OUT" staff-version staff-old-warning staff-absent
 ./check.sh "$OUT" agent-split staff-stale staff-away staff-partial
 ./check.sh "$OUT" combined-first-free combined-skip-busy
 ./check.sh "$OUT" staff-alias staff-amnesia staff-once staff-speculate staff-mute

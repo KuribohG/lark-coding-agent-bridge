@@ -32,9 +32,15 @@ Bypass == Workers \ Failed
 Reuse(w) == w \in Failed /\ FreshID \in Workers
 WaitDrain(w) == w \in Tickets /\ FreshID \in Workers /\ q.running[w] = 0
 FirstOnly(w) == w \in Tickets /\ FreshID \in Workers /\ hires = <<>>
+ReserveOnly(w) == Seats < WorkerCount /\ UNCHANGED reports
+InFlightOnly(w) == reports[w] = 0 /\ UNCHANGED reports
+Overwrite(w) == reports' = IF reports[w] = 1 THEN [reports EXCEPT ![w] = 2] ELSE reports
 Alias(fresh) == reports' = [reports EXCEPT ![fresh] = 2]
 Pretend == TRUE
-Speculate == Pending /\ Team # {} /\ (Team \ missed) \cap Qualified = {} /\ ~Warned
+Speculate == Pending /\ Team # {} /\ (Team \ missed) \cap Qualified = {}
+WaitPresent == Pending /\ present # {} /\ Team \cap Qualified = {}
+AnyWarning == Len(alerts) > 0
+LossClock == Len(events)
 Repeat == NoExpert /\ Len(alerts) < 2 * WorkerCount
 Mute == FALSE
 =============================================================================

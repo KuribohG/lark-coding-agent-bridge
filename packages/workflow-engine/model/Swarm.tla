@@ -28,23 +28,21 @@ WorkerBehavior ==
                reports'[w] = 1 \/ w \in revoked)
     /\ SkillRespected
 
-\* In replacement cases deliver a duplicate after the original slot
-\* drained. Only the observer bit should change.
-LateReport(fresh) == UNCHANGED reports
-Replay ==
-    /\ Seats < WorkerCount /\ online
-    /\ \E fresh \in Team, e \in DOMAIN events :
-        /\ events[e].job # 0 /\ q.running[events[e].agent] = 0
-        /\ q.running[fresh] = events[e].job /\ reports[fresh] = 0
-        /\ LateReport(fresh)
-    /\ late' = ~late
+\* An old success can arrive after a peer or a replacement took the key,
+\* including between the new owner's stop report and collection.
+LateReport(w) == UNCHANGED reports
+Replay(w) ==
+    /\ online /\ q.running[w] # 0
+    /\ \E i \in DOMAIN events :
+         events[i].job = q.running[w] /\ q.running[events[i].agent] = 0
+    /\ LateReport(w) /\ late' = ~late
     /\ UNCHANGED <<durable, online, awake, missed, scan, present,
                    owed, high, lost, membership, alerts>>
 
 Hire == (\E w \in Workers : Admit(w)) /\ UNCHANGED <<lost, late>>
 SwarmStep ==
-    \/ \E w \in Workers : LoseAgent(w) \/ Confirm(w)
-    \/ Hire \/ Replay
+    \/ \E w \in Workers : LoseAgent(w) \/ Confirm(w) \/ Replay(w)
+    \/ Hire
     \/ (Warn \/ (Serve /\ WorkerBehavior)) /\ UNCHANGED <<lost, late>>
 SwarmSpec == SwarmStart /\ [][SwarmStep]_swarm
 =============================================================================

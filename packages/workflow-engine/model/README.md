@@ -767,10 +767,13 @@ Provider internals and external notification delivery are outside this
 boundary.
 
 **Which result counts?** A late report for a revoked slot can still
-establish that the old writer stopped. After collection, `Replay` delivers
-a stale success when a different incarnation is running that same key.
-`NoAlias` requires every queue, staffing and report field to stay unchanged.
-An observer bit records the delivery. Lease identity within a single
+establish that the old writer stopped. After collection, `Replay(w)` can
+deliver a stale success while a different incarnation holds that key.
+The new owner may be an existing peer or a replacement and may already
+have reported failure or success. `ReplayReady` checks that the composed
+step permits delivery in each such online state. `NoAlias` checks that
+only the delivery observer bit changes. In particular, a stale success
+cannot overwrite a failure awaiting collection. Lease identity within a single
 incarnation is checked separately by the lease models.
 
 **When is a warning justified?** The watched key is the original parent
@@ -790,6 +793,15 @@ succeed on stream 3 and fail on every attempt at job 1. The stream keeps
 advancing, job 1 keeps returning to the queue and the child waits forever.
 There is no terminal agent failure to trigger a hire. The warning makes
 this condition visible without cancelling any job.
+
+The checks reconstruct the outstanding job from queued and active work,
+check the roster against the two histories, and look for a matching notice
+in the entire log. They count failed and replaced IDs to check the revision
+independently of the manager's counter. In `staff-gap` neither incarnation
+has the skill. Suppose the first member fails after a warning. Admitting
+its replacement creates another uncovered team. A continuing gap requires a new
+warning even if everyone is temporarily away. The completion premise of
+`Resumed` requires a qualified final worker and does not apply in this case.
 
 | Check | Obligation |
 | --- | --- |
@@ -921,7 +933,9 @@ TLAV=/absolute/path/to/tlav ./check.sh /path/to/results combined-evolve-all
 ./check.sh /path/to/results agent agent-solo agent-journey
 ./check.sh /path/to/results agent-transient agent-absent agent-revive agent-credit agent-strand
 TLAV=/absolute/path/to/tlav ./check.sh /path/to/results agent-live agent-trio
-./check.sh /path/to/results staff staff-pair staff-journey
+./check.sh /path/to/results staff staff-pair staff-gap staff-journey
+./check.sh /path/to/results agent-no-replay staff-after-report staff-overwrite
+./check.sh /path/to/results staff-version staff-old-warning staff-absent
 ./check.sh /path/to/results agent-split staff-stale staff-away staff-partial
 ./check.sh /path/to/results staff-alias staff-amnesia staff-once staff-speculate staff-mute
 TLAV=/absolute/path/to/tlav ./check.sh /path/to/results staff-chain staff-pool
@@ -1025,6 +1039,7 @@ the finite resource, eligibility and capability assignments.
 | agent-live, agent-trio | Permanent loss during stream priority changes, or with three agent identities |
 | staff | One seat, two incarnations and a specialist in reserve |
 | staff-pair | Two initial members with one specialist and no reserve, separating partial vacancies from total loss |
+| staff-gap | The initial member and the replacement both lack the watched skill. Check warnings across team revisions |
 | staff-journey | Loss, restart, admission before cleanup, a capability warning, stale success, another loss and eventual completion |
 | staff-chain | One seat with two replacements, only the last incarnation qualified for job 1 |
 | staff-pool | Two seats sharing one spare, with concurrent work, departures and outages |
@@ -1163,6 +1178,7 @@ parse failures, unrelated violations and unexpected successes as failures.
 | agent-forget | Lose the failure journal on restart | Journal |
 | agent-job | Report an occupied slot as idle | Journal |
 | agent-no-signal | Suppress the request for staff on the last failure | Journal |
+| agent-no-replay | Disable stale delivery when the original team has no reserves | ReplayReady |
 | agent-split | Publish the failure while leaving the owner on the roster | AtomicExit |
 | agent-revive | Allow a failed incarnation to rejoin | Isolated |
 | agent-absent | Ignore terminal evidence after a departure | Reported |
@@ -1178,9 +1194,14 @@ parse failures, unrelated violations and unexpected successes as failures.
 | staff-amnesia | Forget admissions on restart and reopen fulfilled tickets | StaffHistory |
 | staff-bypass | Admit a reserve through an ordinary rejoin | PositionsOK |
 | staff-duplicate | Reuse an already fulfilled ticket | StaffHistory |
+| staff-after-report | Disable stale delivery once the current owner reports a result | ReplayReady |
+| staff-overwrite | Replace a pending failure report with another incarnation's success | NoAlias |
 | staff-alias | Credit a stale success to another owner of the same key | NoAlias |
 | staff-pretend | Let an unqualified member complete the watched job | QualifiedResult |
 | staff-speculate | Treat temporary silence as a missing qualification | AlertHistory |
+| staff-version | Advance the warning revision only on loss and skip admissions | AlertHistory |
+| staff-old-warning | Let an earlier team's warning suppress the current one | Escalated |
+| staff-absent | Delay reporting a missing skill until someone is present | Escalated |
 | staff-repeat | Duplicate a warning in one team revision | AlertHistory |
 | staff-forget | Forget recorded warnings on restart | AlertHistory |
 | staff-mute | Suppress every capability warning | Escalated |

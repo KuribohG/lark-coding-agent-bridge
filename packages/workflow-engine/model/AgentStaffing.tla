@@ -3,6 +3,8 @@ EXTENDS AgentFailure
 
 PositionsOK ==
     /\ present \cup lost \subseteq Admitted /\ Admitted \subseteq Workers
+    /\ Team = {w \in Workers : w <= Seats + Len(hires)
+                               /\ \A i \in DOMAIN events : events[i].agent # w}
     /\ Replaced \subseteq Failed /\ Tickets \cap Replaced = {}
     /\ Cardinality(Replaced) = Len(hires)
     /\ Cardinality(Team) + Cardinality(Tickets) = Seats
@@ -21,17 +23,23 @@ StaffHistory == [][
          /\ present' = present \cup {Seats + Len(hires')}
          /\ UNCHANGED <<durable, missed, awake, reports, events, high, owed>>)
     ]_swarm
-NoAlias == [][late' # late =>
-    UNCHANGED <<managed, lost>>]_swarm
 QualifiedResult == [][1 \in q'.done \ q.done =>
     \E w \in Qualified : q.running[w] = 1 /\ w \notin revoked]_swarm
+
+\* Audit the public job and recorded notices independently of the
+\* manager's gap, revision and de-duplication predicates.
+Uncovered ==
+    /\ 1 \in (Queued(q) \cup Active(q)) \ (q.cancelled \cup Retired(q))
+    /\ Team # {} /\ \A w \in Qualified : w \notin Team
+Notice == [job |-> 1, team |-> Team, revision |-> Cardinality(Failed) + Cardinality(Replaced)]
+Notified == \E i \in DOMAIN alerts : alerts[i] = Notice
 AlertHistory == [][alerts' # alerts =>
-    /\ online /\ online' /\ NoExpert /\ ~Warned
-    /\ alerts' = Append(alerts, [job |-> 1, team |-> Team, revision |-> Revision])
+    /\ online /\ online' /\ Uncovered /\ ~Notified
+    /\ alerts' = Append(alerts, Notice)
     /\ UNCHANGED <<state, membership, lost, late>>]_swarm
 
 \* Reporting and provisioning need neither polling nor termination.
-Escalated == (Uptime /\ WF_managed(Warn)) => (NoExpert ~> (Warned \/ ~NoExpert))
+Escalated == (Uptime /\ WF_managed(Warn)) => (Uncovered ~> (Notified \/ ~Uncovered))
 Provision == Uptime /\ WF_swarm(Hire) /\ \A w \in Workers : WF_swarm(Confirm(w))
 Restaffed == Provision => \A w \in Workers :
     (w \in lost) ~> (w \in Failed /\ (w \in Replaced \/ Admitted = Workers))

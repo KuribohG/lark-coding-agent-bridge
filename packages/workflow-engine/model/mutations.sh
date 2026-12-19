@@ -20,9 +20,9 @@ lineage_properties="Finishable"
 priority_properties="Preferred Debt Picked Finished"
 combined_invariants="Linked Exclusive"
 stalled_properties="IndependentPickup JustifiedEmpty"
-agent_invariants="Isolated"
+agent_invariants="Isolated ReplayReady"
 agent_properties="Journal AtomicExit NoDeadCredit Reported Reclaimed Handoff Recovered AllDown"
-staff_invariants="PositionsOK DemandOK"
+staff_invariants="PositionsOK DemandOK ReplayReady"
 staff_properties="StaffHistory NoAlias QualifiedResult AlertHistory Escalated Restaffed Exhausted Resumed"
 combined_properties="HistoryOK RankEdit Protected Priority QuietPool Pickup Turns Finish Chain Progress RetryState WakeCoverage WakeResolved JustifiedEmpty WorkerEvidence"
 
@@ -90,6 +90,7 @@ mutants=(
     "agent-forget          Forget        Journal"
     "agent-job             WrongJob      Journal"
     "agent-no-signal       NoSignal      Journal"
+    "agent-no-replay       ReserveOnly   ReplayReady"
     "agent-split           SplitExit     AtomicExit"
     "agent-revive          Revive        Isolated"
     "agent-absent          Absent        Reported"
@@ -105,9 +106,14 @@ mutants=(
     "staff-amnesia         Amnesia       StaffHistory"
     "staff-bypass          Bypass        PositionsOK"
     "staff-duplicate       Reuse         StaffHistory"
+    "staff-after-report    InFlightOnly  ReplayReady"
+    "staff-overwrite       Overwrite     NoAlias"
     "staff-alias           Alias         NoAlias"
     "staff-pretend         Pretend       QualifiedResult"
     "staff-speculate       Speculate     AlertHistory"
+    "staff-version         LossClock     AlertHistory"
+    "staff-old-warning     AnyWarning    Escalated"
+    "staff-absent          WaitPresent   Escalated"
     "staff-repeat          Repeat        AlertHistory"
     "staff-forget          ForgetAlert   AlertHistory"
     "staff-mute            Mute          Escalated"
@@ -204,7 +210,7 @@ mutation_plan() {
            roster roster-trio lineage lineage-diamond lineage-journey
            priority priority-background priority-retry priority-chain
            combined combined-split combined-fifo combined-child combined-live combined-journey
-           stalled stalled-pair stalled-apart agent agent-solo agent-journey staff staff-pair staff-journey)
+           stalled stalled-pair stalled-apart agent agent-solo agent-journey staff staff-pair staff-gap staff-journey)
     for row in "${mutants[@]}"; do
         read -r name fault target <<< "$row"
         family=${name%%-*}
@@ -251,6 +257,7 @@ evolution_case() {
         combined|combined-split|stalled|stalled-pair|stalled-apart) ;;
         staff|agent) ;;
         staff-pair) seats=2 ;;
+        staff-gap) qualified="{}" ;;
         staff-chain) workers=3; qualified="{3}" ;;
         staff-pool) workers=3; seats=2; qualified="{1,3}" ;;
         staff-journey)
@@ -310,6 +317,7 @@ evolution_case() {
             case "$name" in
                 staff-duplicate|staff-once) workers=3; qualified="{3}" ;;
                 staff-partial) seats=2 ;;
+                staff-version|staff-old-warning) qualified="{}" ;;
                 staff-speculate) qualified="{1,2}" ;;
                 agent-transient|agent-forget|agent-job|agent-no-signal|agent-revive|agent-absent|agent-wait|agent-credit|agent-strand)
                     workers=1 ;;
@@ -336,6 +344,7 @@ evolution_case() {
                 properties="$properties AtomicExit NoDeadCredit Reclaimed Pickup Progress"
             else
                 seats=$workers
+                properties="$properties NoAlias"
             fi
             case "$fault" in
                 Normal|Unfence|WaitPeer|LoseSuccess|Strand) mode=$fault ;;
@@ -349,9 +358,12 @@ evolution_case() {
                 StaleSignal|Away|AnyVacancy) override=NeedsStaff ;;
                 Drop) override=Tickets ;;
                 Reuse|WaitDrain|FirstOnly) override=CanAdmit ;;
-                Alias) override=LateReport ;;
+                Alias|ReserveOnly|InFlightOnly|Overwrite) override=LateReport ;;
                 Pretend) override=SkillRespected ;;
-                Speculate|Repeat|Mute) override=WarningDue ;;
+                Speculate|WaitPresent) override=NoExpert ;;
+                AnyWarning) override=Warned ;;
+                LossClock) override=Revision ;;
+                Repeat|Mute) override=WarningDue ;;
                 *) echo "Unknown swarm fault: $fault" >&2; exit 2 ;;
             esac
             if [[ -n $override ]]; then module=SwarmFaults; fi

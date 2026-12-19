@@ -29,6 +29,14 @@ NoDeadCredit == [][\A w \in Failed :
         j \in Queued(q') /\ j \notin q'.done /\ last'[j] = w
     ]_swarm
 
+\* Unique ownership and permanent retirement imply the old slot drained.
+\* Check input coverage as well as the effect of an observed delivery.
+ReplayReady == \A w \in Workers :
+    (online /\ q.running[w] # 0 /\ \E i \in DOMAIN events :
+        events[i].agent # w /\ events[i].job = q.running[w]) =>
+        ENABLED (Replay(w) /\ late' # late /\ SwarmStep)
+NoAlias == [][late' # late => UNCHANGED <<managed, lost>>]_swarm
+
 \* Eventual evidence is an environmental assumption. Reporting a loss
 \* does not require cooperation, a free slot or any surviving worker.
 Detection == Uptime /\ \A w \in Workers : WF_swarm(Confirm(w))
