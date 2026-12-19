@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { emit } from '../src/engine/kernel-store';
 import { swarmSummary } from '../src/engine/swarm';
 import { membership } from '../src/engine/swarm-membership';
 import { staffSwarm } from '../src/engine/swarm-staffing';
@@ -28,6 +29,23 @@ describe('swarm manager', () => {
     h.start(next);
     expect(() => h.take(task)).toThrow(/stale/i);
     expect(h.claim(next)).toMatchObject({ generation: 1, item: { key: 'next' } });
+  });
+
+  it('lets the successor claim an unconsumed offer while the failed process is stopping', () => {
+    const h = harness([swarm('s', [worker('a')])], [job('x')], 2);
+    h.pump();
+    const old = h.queued()[0]!;
+    h.start(old);
+    h.staff(confirm('a'));
+    h.tx(() => emit(h.state, { type: 'task_cancelled', taskId: old.taskId, pending: true }));
+    h.staff({ add: ['b'], predecessor: 'a' });
+    h.pump();
+    expect(h.queued()).toHaveLength(1);
+    const successor = h.queued()[0]!;
+    h.start(successor);
+    expect(h.claim(successor)).toMatchObject({ generation: 1, item: { key: 'x' } });
+    expect(old.status).toBe('cancelling');
+    expect(() => h.take(old)).toThrow(/stopped/i);
   });
 
   it('fills a vacancy before the old worker stops, then rejects its replay against the successor', () => {

@@ -241,6 +241,8 @@ export interface SwarmMember {
   under?: string;
   /** The last offer until the member attempts a claim. An ignored offer cannot wake it twice. */
   lastWake?: string;
+  /** After a restart or join, only an actual poll can reserve a retry ahead of a peer. */
+  needsPoll?: true;
   /** When the member's latest turn was scheduled: what it is told of after that was not in the brief of that turn. */
   briefedAt?: number;
   /** Wake-ups used after the opening turn. */

@@ -12,7 +12,7 @@ A consumer pulls from one named queue. A wake only signals demand. At each pull 
 
 When the head cannot run, the queue protects all its resources, including any that are currently free. It then protects the first runnable job with disjoint resources. Another worker can still take unrelated work. A long turn can yield its last slot or workspace to another queue. Four dispatches spent on mail or planning without a claim give ready consumers precedence.
 
-An unsuccessful ordinary claim moves to the tail with its saved progress. The retry ring starts just after the last worker and skips unresponsive workers. A responsive worker busy on another job keeps its turn. A swarm restart revokes outstanding worker grants and waits for the old executions to stop before requeueing work. Landing receipts have their own lifecycle.
+An unsuccessful ordinary claim moves to the tail with its saved progress. The retry ring starts just after the last worker and skips unresponsive workers. A responsive worker busy on another job keeps its turn. After a restart or a new member joining, the affected worker must poll before it can hold a retry ahead of a peer. An empty pull counts. A wake alone does not. A swarm restart revokes outstanding worker grants and waits for the old executions to stop before requeueing work. Landing receipts have their own lifecycle.
 
 ### Membership and staffing
 

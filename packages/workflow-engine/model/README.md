@@ -7,12 +7,45 @@ The models run independently of the bridge. With Node 22.18+ and
 [QueueChoice](QueueChoice.tla) directly with the [TypeScript selector](../src/engine/queue-choice.ts).
 [ChoiceOracle](ChoiceOracle.tla) enumerates four jobs with two locks,
 all three pool memberships per job and every four-worker retry ring input.
-This check covers FIFO and rotation. The priority override and event
-processing have separate runtime tests.
+This check covers FIFO and rotation. For complete sequences of operations,
+run the [runtime trace check](#runtime-trace-check).
 Changing a scheduling policy should require a new check against the same contract.
 Start with [Swarm.tla](Swarm.tla) for the complete workflow or
 [QueueChoice.tla](QueueChoice.tla) for the selection rule. Run `staff-journey`
 to follow two replacements or `combined-fifo` to isolate job selection.
+
+## Runtime trace check
+
+From this directory, with the package dependencies installed and the same
+Java and TLC settings as [the model checks](#run-the-checks), run
+
+```sh
+./check-traces.sh "$OUT"
+SWARM_TRACE_RUNS=1024 ./check-traces.sh "$OUT"
+SWARM_TRACE_SEED=42 ./check-traces.sh "$OUT"
+```
+
+[The driver](../tests/swarm-trace.test.ts) runs the TypeScript pump, work
+operations and staffing transactions with controlled worker turns. It
+writes four fixed regressions plus 128 seeded schedules by default.
+A seed by itself runs just that random schedule alongside the regressions.
+Each schedule has 48 input choices. A restart can also cause several
+separately acknowledged exits.
+
+[SwarmTrace](SwarmTrace.tla) replays the inputs using the actions of
+[Swarm](Swarm.tla). TLC determines the grant, including an empty pull.
+It compares queue order, dependency, priority protection, retry owners,
+occupied and revoked slots, responsiveness, failures and vacancies at each
+commit. A disabled input deadlocks. A mismatch reports the trace name,
+one-based snapshot index and divergent fields in `tlc.log`. The runner also
+changes the first grant's owner and requires TLC to reject that trace.
+
+The projection uses one queue, two initial workers, two fresh IDs, two
+locks, one child and one replacement. Successful stream jobs refill the
+same logical slot. An extra empty poll without an available wake can
+stutter only when the model offers nothing. These finite traces test
+safety under simulated process loss. They do not establish liveness or
+exercise OS termination, capability warnings or cross-queue admission.
 
 ## One manager per workflow
 

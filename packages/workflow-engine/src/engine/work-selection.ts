@@ -117,7 +117,9 @@ export function indexQueues(state: WorkflowView, caller?: TaskView, context?: Cl
       }
     }
     staffed.add(peer.queue);
-    responsive.add(peer.name);
+    // A hint may wake a cold peer, but only the calling worker has just
+    // established contact. Join and restart alone confer no retry turn.
+    if (!caller || !peer.needsPoll || task === caller) responsive.add(peer.name);
   }
   const owners = new Map<ItemView, string | undefined>();
   function owner(item: ItemView) {

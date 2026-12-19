@@ -124,7 +124,9 @@ function offers(state: WorkflowView, queues: readonly string[], waiting?: Readon
   const awaiting = awaitingClaim(state);
   for (const other of state.swarms ?? []) for (const member of other.members) {
     const offer = member.queue && work.get(member.queue);
-    if (!offer) continue;
+    // A stopped worker may still occupy a process slot or hold a real
+    // claim, but can never act on an outstanding hint.
+    if (!offer || !isStaffed(member)) continue;
     const task = taskById(state, member.taskId);
     if (awaiting(task)) offer.reserve(member, task);
   }

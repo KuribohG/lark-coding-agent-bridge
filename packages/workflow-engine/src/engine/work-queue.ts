@@ -1095,7 +1095,8 @@ export function mutateWork(state: WorkflowView, task: TaskView, attemptId: strin
   let response: unknown;
   if (method === 'claim_work') {
     const member = state.agents?.find(agent => agent.agentId === task.agentId)?.key;
-    const worker = member && state.swarms?.flatMap(group => group.members).find(entry => entry.name === member);
+    const group = member ? state.swarms?.find(s => s.members.some(m => m.name === member)) : undefined;
+    const worker = group?.members.find(m => m.name === member);
     if (worker) {
       if (worker.stopped || worker.failure) throw new Error('Stopped workers cannot claim work');
       const current = taskById(state, worker.taskId);
@@ -1103,7 +1104,7 @@ export function mutateWork(state: WorkflowView, task: TaskView, attemptId: strin
         || (current.status !== 'running' && current.status !== 'starting')) throw new Error('Stale swarm attempt cannot claim work');
     }
     const leaseMs = boundedInteger(args.leaseMs, 120_000, 1000, 300_000);
-    const subscribed = memberQueue(state, member);
+    const subscribed = worker?.queue;
     const name = queueName(args.queue ?? subscribed);
     if (subscribed && name !== subscribed) throw new Error('A member that consumes a queue cannot claim from another queue');
     const claims = state.workQueue?.claims ?? [];
@@ -1126,11 +1127,10 @@ export function mutateWork(state: WorkflowView, task: TaskView, attemptId: strin
       }
     }
     response = claim ? { claimId: claim.id, generation: claim.generation } : null;
-    if (subscribed) {
-      // The member tried to take work. The offer can change between dispatch and claim:
-      // taking a different item (or finding none) does not mean it ignored the original one.
-      const swarm = state.swarms!.find(item => item.members.some(consumer => consumer.name === member))!;
-      if (swarm.members.find(consumer => consumer.name === member)!.lastWake !== undefined) emit(state, { type: 'swarm_member_wake_cleared', swarmId: swarm.id, member: member! });
+    // A real poll establishes contact even when the offer changed or another
+    // worker already took it. Dispatch alone never restores a retry turn.
+    if (group && worker?.queue && (worker.lastWake !== undefined || worker.needsPoll)) {
+      emit(state, { type: 'swarm_member_wake_cleared', swarmId: group.id, member: worker.name });
     }
   } else {
     const stopping = method === 'complete_work' || method === 'release_claim' || method === 'fail_work';

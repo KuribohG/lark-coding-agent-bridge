@@ -21,6 +21,9 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
     case 'workflow_completed': state.status = 'completed'; return;
     case 'binding_invalidated': return setStatus(state, 'binding_attention', 'interrupted');
     case 'workflow_interrupted':
+      for (const group of state.swarms ?? []) for (const member of group.members) {
+        if (member.queue) { member.needsPoll = true; delete member.lastWake; }
+      }
       if (event.restart) state.restart = event.restart;
       return setStatus(state, 'interrupted', 'interrupted');
     case 'restart_resume_disabled': state.restart = { ...state.restart!, resume: false }; return;
@@ -337,7 +340,12 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       found.turns.push({ key: event.key, member: event.member, taskId: event.taskId });
       return;
     }
-    case 'swarm_member_wake_cleared': swarm(state, event.swarmId).members.find(item => item.name === event.member)!.lastWake = undefined; return;
+    case 'swarm_member_wake_cleared': {
+      const member = swarm(state, event.swarmId).members.find(item => item.name === event.member)!;
+      delete member.lastWake;
+      delete member.needsPoll;
+      return;
+    }
     case 'swarm_agent_failed': {
       const member = swarm(state, event.swarmId).members.find(entry => entry.name === event.failure.member)!;
       member.failure = event.failure;
@@ -352,7 +360,7 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
     }
     case 'swarm_capability_gap': item(state, event.itemId).gap = event.gap; return;
     case 'swarm_member_added':
-      swarm(state, event.swarmId).members.push(event.member);
+      swarm(state, event.swarmId).members.push(event.member.queue ? { ...event.member, needsPoll: true } : event.member);
       reviseTeam(state, event.member.queue);
       return;
     case 'swarm_member_timer_set': {
@@ -374,6 +382,7 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
     case 'swarm_member_revived': {
       const member = swarm(state, event.swarmId).members.find(item => item.name === event.member)!;
       member.stopped = undefined; member.detail = undefined; member.lastWake = undefined;
+      if (member.queue) member.needsPoll = true;
       member.retryPending = event.retry || undefined;
       if (event.auto) member.autoRevived = (member.autoRevived ?? 0) + 1;
       return;
@@ -383,6 +392,7 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       if (member.stopped === 'retired') reviseTeam(state, member.queue);
       member.takeover = event.failed !== undefined ? { was: 'failed', detail: event.failed, engine: true }
         : { ...(event.by ? { by: event.by } : {}), ...(member.stopped ? { was: member.stopped } : {}), ...(member.detail ? { detail: member.detail } : {}), ...(event.brief ? { brief: event.brief } : {}) };
+      if (member.queue) member.needsPoll = true;
       member.sessions = (member.sessions ?? 1) + 1;
       member.renewed = event.failed !== undefined ? (member.renewed ?? 0) + 1 : undefined;
       // Without a latest turn the member is neither retried nor taken for failed: it starts like one that was added.
@@ -420,7 +430,7 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       // What it was last woken for was the work of the queue it leaves.
       reviseTeam(state, member.queue);
       reviseTeam(state, event.queue);
-      member.queue = event.queue; member.lastWake = undefined;
+      member.queue = event.queue; member.lastWake = undefined; member.needsPoll = true;
       if (event.role !== undefined) member.role = event.role;
       return;
     }
