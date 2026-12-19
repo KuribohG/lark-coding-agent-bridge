@@ -23,14 +23,27 @@ Java and TLC settings as [the model checks](#run-the-checks), run
 ./check-traces.sh "$OUT"
 SWARM_TRACE_RUNS=1024 ./check-traces.sh "$OUT"
 SWARM_TRACE_SEED=42 ./check-traces.sh "$OUT"
+SWARM_TRACE_LAYOUT=Both SWARM_TRACE_CAPACITY=1 SWARM_TRACE_RUNS=256 ./check-traces.sh "$OUT"
 ```
 
 [The driver](../tests/swarm-trace.test.ts) runs the TypeScript pump, work
 operations and staffing transactions with controlled worker turns. It
 writes four fixed regressions plus 128 seeded schedules by default.
 A seed by itself runs just that random schedule alongside the regressions.
-Each schedule has 48 input choices. A restart can also cause several
-separately acknowledged exits.
+Each random schedule has 48 input choices. A restart can also cause several
+separately acknowledged exits. The driver then stops injecting faults,
+replaces a cancelled parent if needed and fills a vacancy if the team is
+empty. Within 16 rounds of successful workers it requires the child to
+have finished and the recurring stream to make fresh progress.
+
+`SWARM_TRACE_CAPACITY` limits concurrent turns in the runtime to 1–4
+(default 4). `SWARM_TRACE_LAYOUT` sets the locks in both the runtime and TLC.
+With `Split` (default) the parent uses one lock and the child and stream
+share the other. With `Both` the parent needs both locks and each of the
+others uses a different one. `NoLocks` removes the locks. For settings
+other than `Split` at capacity 4 the driver sends a single initial grant
+to TLC in place of the four fixed regressions. To replay a seed, keep its
+layout and capacity.
 
 [SwarmTrace](SwarmTrace.tla) replays the inputs using the actions of
 [Swarm](Swarm.tla). TLC determines the grant, including an empty pull.
@@ -41,11 +54,20 @@ one-based snapshot index and divergent fields in `tlc.log`. The runner also
 changes the first grant's owner and requires TLC to reject that trace.
 
 The projection uses one queue, two initial workers, two fresh IDs, two
-locks, one child and one replacement. Successful stream jobs refill the
-same logical slot. An extra empty poll without an available wake can
-stutter only when the model offers nothing. These finite traces test
-safety under simulated process loss. They do not establish liveness or
-exercise OS termination, capability warnings or cross-queue admission.
+possible locks, one child and one replacement. Successful stream jobs refill
+the same logical slot. An extra empty poll without an available wake can
+stutter only when the model offers nothing. These finite traces test safety
+and bounded recovery under simulated process loss. They do not establish
+unbounded liveness or exercise OS termination or capability warnings.
+
+[Cross-queue tests](../tests/swarm-contention.test.ts) exercise the runtime
+separately. Two queues keep refilling while a third needs both locks and
+a fourth depends on its result. The tests vary shared workspaces, worker
+limits and swarm membership. They inject a return, restart, permanent
+failure with replacement, or supersession and allow 48 fair rounds for
+completion. From the package directory run
+`SWARM_EXPLORE_EXTENDED=1 corepack pnpm exec vitest run tests/swarm-contention.test.ts`
+to vary polling order and priority as well.
 
 ## One manager per workflow
 

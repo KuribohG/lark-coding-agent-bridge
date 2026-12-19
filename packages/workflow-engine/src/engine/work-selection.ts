@@ -90,6 +90,7 @@ export function indexQueues(state: WorkflowView, caller?: TaskView, context?: Cl
   const busy = new Set((state.workQueue?.claims ?? []).flatMap(c => c.status === 'active' && !c.landing ? [c.agentId] : []));
   const rings = new Map<string, string[]>();
   const responsive = new Set<string>();
+  const contending = new Set<string>();
   const holders = new Set<string>();
   const staffed = new Set<string>();
   const yielding = new Set<string>();
@@ -106,13 +107,23 @@ export function indexQueues(state: WorkflowView, caller?: TaskView, context?: Cl
     if (!canTakeTurn(current)) continue;
     if (task?.agentId && busy.has(task.agentId)) holders.add(peer.name);
     if (current.kind === 'busy') {
-      if (task !== caller && (task?.status === 'cancelling' || task?.status === 'waiting_workflow' || task?.consumerMessageTurn)) continue;
+      // Mail does not reserve an offer, but the worker can still poll and
+      // can even hold a grant. Its dispatch reason cannot erase its turn.
+      if (task !== caller && (task?.status === 'cancelling' || task?.status === 'waiting_workflow')) continue;
     } else {
       if (context?.waiting?.has(peer.name) || peer.lastWake && current.kind !== 'retry') continue;
       if (capacity) {
         const waiting = Boolean(peer.workspace && context?.worktree && context.worktree(peer.workspace) !== 'ready');
         const action = capacity.check({ member: peer, retry: current.kind === 'retry' ? current.task : undefined }, waiting);
-        if (action !== 'record' && action !== 'reuse') continue;
+        if (waiting || action === 'exhausted') continue;
+        // A ready worker waiting for someone else's slot or workspace
+        // still competes for the global head. Otherwise that other caller
+        // can clear protection every time it refills its own queue.
+        if (action === 'wait') {
+          staffed.add(peer.queue);
+          contending.add(peer.name);
+          continue;
+        }
         if (full || peer.workspace && peer.workspace === caller?.workspaceId) yielding.add(peer.queue);
       }
     }
@@ -136,7 +147,11 @@ export function indexQueues(state: WorkflowView, caller?: TaskView, context?: Cl
   const unlocked = (item: ItemView) => !item.resources.some(key => occupied.has(key));
   const pool = (item: ItemView) => unlocked(item) && !holders.has(owner(item) ?? '');
   const owed = Boolean(state.workQueue?.owed);
-  const global = ready.find(item => staffed.has(item.queue ?? 'default') && (!owner(item) || responsive.has(owner(item)!)));
+  const global = ready.find(item => {
+    if (!staffed.has(item.queue ?? 'default')) return false;
+    const worker = owner(item);
+    return !worker || responsive.has(worker) || contending.has(worker);
+  });
   // Named queues share locks. Drain the oldest staffed request even when it needs several locks at once.
   const draining = new Set<string>();
   if (global && !pool(global)) for (const key of global.resources) draining.add(key);

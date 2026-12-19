@@ -8,7 +8,7 @@ import { enqueueWork, mutateWork, recoverSwarmClaims, releaseWorkClaims, updateW
 import { item, member, swarm } from './helpers/swarm';
 import { harness } from './helpers/swarm-turns';
 
-// SwarmTrace.cfg uses two initial seats, two spare IDs and Split locks.
+// SwarmTrace.cfg uses two initial seats and two spare IDs.
 // A successful stream job is immediately followed by a fresh key in slot 3.
 const ids = [1, 2, 3, 4];
 const id = (name?: string) => name ? Number.parseInt(name.slice(1), 10) : 0;
@@ -44,13 +44,19 @@ function snapshot(state: WorkflowView) {
 
 type Grant = { task: TaskView; attempt: string; claimId: string; generation: number; key: string };
 type Input = 'pull' | 'ok' | 'back' | 'fail' | 'hire' | 'restart' | 'edit' | 'cancel' | 'replace' | 'late';
-function run(seed: number, prefix: [Input, number?][] = []) {
+const layouts = {
+  Split: { parent: ['x'], child: ['y'], stream: ['y'] },
+  Both: { parent: ['x', 'y'], child: ['y'], stream: ['x'] },
+  NoLocks: { parent: [], child: [], stream: [] },
+};
+function run(seed: number, prefix: [Input, number?][] = [], layout: keyof typeof layouts = 'Split', capacity = 4) {
+  const locks = layouts[layout];
   const initial = swarm('s', ['w1', 'w2'].map(name => member(name, { queue: 'q' })), { maxTurns: 100 });
   const h = harness([initial], [
-    item('j1', { queue: 'q', resources: ['x'] }),
-    item('j2', { queue: 'q', resources: ['y'], dependsOn: ['j1'] }),
-    item('j3', { queue: 'q', resources: ['y'] }),
-  ], 4, 512);
+    item('j1', { queue: 'q', resources: locks.parent }),
+    item('j2', { queue: 'q', resources: locks.child, dependsOn: ['j1'] }),
+    item('j3', { queue: 'q', resources: locks.stream }),
+  ], capacity, 512);
   const { state } = h;
   const group = state.swarms![0]!;
   const steps = [{ op: 'start', w: 0, view: snapshot(state) }];
@@ -78,6 +84,7 @@ function run(seed: number, prefix: [Input, number?][] = []) {
           throw new Error('Pull result disagrees with the journal for ' + worker);
         if (grant) active.set(w, { task, attempt: task.attempts.at(-1)!.attemptId,
           claimId: grant.claimId, generation: grant.generation, key: grant.item.key });
+        else if (seed) h.finish(task);
         break;
       }
       case 'ok':
@@ -91,7 +98,7 @@ function run(seed: number, prefix: [Input, number?][] = []) {
         active.delete(w);
         if (stream().status === 'completed') {
           const priority = stream().priority ?? 0;
-          h.tx(() => enqueueWork(state, { key: 'j3.' + ++refill, title: key, priority, resources: ['y'], queue: 'q' }, 1000));
+          h.tx(() => enqueueWork(state, { key: 'j3.' + ++refill, title: key, priority, resources: locks.stream, queue: 'q' }, 1000));
         }
         break;
       }
@@ -102,7 +109,7 @@ function run(seed: number, prefix: [Input, number?][] = []) {
         h.tx(() => updateWork(state, { key: 'j1', cancel: true }, 1000));
         break;
       case 'replace':
-        h.tx(() => enqueueWork(state, { key: 'j4', title: 'next', queue: 'q', resources: ['x'], supersedes: ['j1'] }, 1000));
+        h.tx(() => enqueueWork(state, { key: 'j4', title: 'next', queue: 'q', resources: locks.parent, supersedes: ['j1'] }, 1000));
         break;
       case 'fail':
         h.staff({ confirmFailure: { member: worker, evidence: 'removed' } });
@@ -142,6 +149,10 @@ function run(seed: number, prefix: [Input, number?][] = []) {
       }
     }
     record(op, w);
+    if (seed && w && group.members[w - 1]?.failure && !active.has(w)) {
+      const stopped = running(w);
+      if (stopped) h.finish(stopped);
+    }
     dispatch();
   }
 
@@ -169,6 +180,23 @@ function run(seed: number, prefix: [Input, number?][] = []) {
       }
       random = (Math.imul(random, 1664525) + 1013904223) >>> 0;
       step(...choices[Math.floor(random / 2 ** 32 * choices.length)]!);
+    }
+    if (seed) {
+      // Stop injecting faults, repair a cancelled prerequisite and supply
+      // a worker if necessary. Keep the recurring stream under contention.
+      const parent = state.workQueue!.items[0]!;
+      if (!parent.supersededBy && (parent.withdrawn || parent.status === 'cancelled')) step('replace');
+      const { team, tickets } = membership(group);
+      if (!team.length) step('hire', id(tickets[0]!.name));
+      const before = refill;
+      const done = () => state.workQueue!.items[1]!.status === 'completed' && refill > before;
+      for (let round = 0; round < 16 && !done(); round++) {
+        for (const w of ids) {
+          if (active.has(w)) step('ok', w);
+          else if (running(w) && !group.members[w - 1]!.failure) step('pull', w);
+        }
+      }
+      if (!done()) throw new Error('No recovery within 16 rounds: ' + JSON.stringify(snapshot(state)));
     }
     return steps;
   } catch (error) {
@@ -205,15 +233,18 @@ it('reserves a retry for a returning peer only after it actually polls, even if 
 
   const dir = process.env.SWARM_TRACE_DIR;
   if (!dir) return;
-  const traces = [
+  const layout = (process.env.SWARM_TRACE_LAYOUT ?? 'Split') as keyof typeof layouts;
+  const capacity = Number(process.env.SWARM_TRACE_CAPACITY ?? 4);
+  if (!Object.hasOwn(layouts, layout) || ![1, 2, 3, 4].includes(capacity)) throw new Error('Invalid trace layout or capacity');
+  const traces = layout === 'Split' && capacity === 4 ? [
     { name: 'cold restart', steps: restart }, { name: 'successor', steps: successor },
     { name: 'late report', steps: late }, { name: 'wake before cancellation', steps: cancelled },
-  ];
+  ] : [{ name: 'first grant', steps: run(0, [['pull', 1]], layout, capacity) }];
   const first = Number(process.env.SWARM_TRACE_SEED ?? 1);
   const count = Number(process.env.SWARM_TRACE_RUNS ?? (process.env.SWARM_TRACE_SEED ? 1 : 128));
   if (!Number.isSafeInteger(first) || first < 1 || first > 0xffffffff || !Number.isSafeInteger(count) || count < 1 || count > 2048)
     throw new Error('Invalid SWARM_TRACE_SEED or SWARM_TRACE_RUNS');
-  for (let i = first; i < first + count; i++) traces.push({ name: 'seed ' + i, steps: run(i) });
+  for (let i = first; i < first + count; i++) traces.push({ name: layout + '/' + capacity + ' seed ' + i, steps: run(i, [], layout, capacity) });
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'traces.json'), JSON.stringify(traces));
 });

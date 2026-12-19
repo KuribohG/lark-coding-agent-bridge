@@ -11,7 +11,10 @@ echo "Traces and TLC logs in $out"
 cd "$here/.."
 SWARM_TRACE_DIR="$out" corepack pnpm exec vitest run tests/swarm-trace.test.ts --testTimeout=300000
 cd "$out"
-cp "$here"/*.tla "$here/SwarmTrace.cfg" .
+cp "$here"/*.tla .
+layout=${SWARM_TRACE_LAYOUT:-Split}
+case "$layout" in Split|Both|NoLocks) ;; *) echo "Invalid layout" >&2; exit 2 ;; esac
+sed "s/Uses <- Split/Uses <- $layout/" "$here/SwarmTrace.cfg" > SwarmTrace.cfg
 check() {
   "${JAVA:-java}" -XX:+UseParallelGC -Xmx4g -cp "$TLA2TOOLS" tlc2.TLC \
     -workers 16 -noGenerateSpecTE SwarmTrace > tlc.log 2>&1

@@ -292,6 +292,35 @@ describe('bounded exploration of scheduler interleavings', () => {
   });
 });
 
+it.each(['idle', 'holding work'])('preserves the retry turn of a worker handling mail while %s', status => {
+  const h = harness([swarm('s', ['a', 'b'].map(name => member(name, { queue: 'q' })))],
+    ['x', 'y'].map(key => item(key, { queue: 'q' })), 2);
+  try {
+    h.pump();
+    const [a, b] = h.queued();
+    h.start(a!);
+    h.start(b!);
+    h.complete(a!, h.claim(a!));
+    const grant = h.claim(b!);
+    h.finish(a!);
+    h.tx(() => sendMessage(h.state, 'a', 'notice', 1000));
+    h.pump();
+    const mail = h.queued()[0]!;
+    assert(mail.consumerMessageTurn);
+    h.start(mail);
+    if (status === 'holding work') h.tx(() => enqueueWork(h.state, { key: 'z', title: 'z', queue: 'q' }, 1000));
+    const extra = status === 'holding work' ? h.claim(mail) : undefined;
+    h.tx(() => mutateWork(h.state, b!, b!.attempts.at(-1)!.attemptId, 'release_claim', {
+      operationId: 'back', claimId: grant.claimId, generation: grant.generation, reason: 'retry',
+    }, 1000));
+    assert.equal(h.take(b!), null);
+    if (extra) h.complete(mail, extra);
+    assert.equal(h.claim(mail).item.key, grant.item.key);
+  } finally {
+    h.close();
+  }
+});
+
 it.each(['mail', 'other job'])('can retry a handoff after an ignored pickup and a turn for %s', reason => {
   const h = harness([swarm('s', ['a', 'b'].map(name => member(name, { queue: 'q' })))], [item('x', { queue: 'q' })], 2);
   h.pump();
