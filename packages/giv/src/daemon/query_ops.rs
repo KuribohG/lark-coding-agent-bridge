@@ -9,7 +9,7 @@ use crate::ignore::IgnoreRules;
 use crate::merge;
 use crate::meta::{now_unix, Observation};
 use crate::oid::{ObjKind, Oid};
-use crate::store::{EntryKind, ObjectStore, TreeEntry};
+use crate::store::{EntryKind, ObjectStore};
 use crate::workspace::StatusKind;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -17,7 +17,6 @@ use std::io;
 use std::sync::atomic::Ordering;
 
 const MAX_WORKER_OBS_META_BYTES: usize = 64 << 10;
-type TreeFileList = Vec<(Vec<u8>, TreeEntry)>;
 
 fn resolve_snapshot_tree_for_obs(shared: &Shared, sid: &str) -> io::Result<Oid> {
     let mut snap_opt = shared.meta.get_snapshot(sid);
@@ -188,9 +187,10 @@ pub(crate) fn op_ls_files(shared: &Shared, req: &Value) -> io::Result<Value> {
             None
         };
         let mut raw_files = Vec::new();
-        if let Some(files) = list_literal_tree_paths(&shared.store, &root, &prefixes)? {
-            raw_files = files;
-        } else {
+        if !shared
+            .store
+            .list_files_for_literal_prefixes(&root, &prefixes, &mut raw_files)?
+        {
             shared.store.list_files_shallow(&root, b"", &mut raw_files)?;
         }
         for (p, entry) in raw_files {
@@ -325,41 +325,6 @@ fn resolve_tree_spec(
     } else {
         Ok((shared.store.commit_tree(&oid)?, false))
     }
-}
-
-fn list_literal_tree_paths(
-    store: &ObjectStore,
-    root: &Oid,
-    prefixes: &[String],
-) -> io::Result<Option<TreeFileList>> {
-    if prefixes.is_empty() {
-        return Ok(None);
-    }
-    let mut literal = Vec::with_capacity(prefixes.len());
-    for raw in prefixes {
-        let path = raw.trim_end_matches('/');
-        if path.is_empty()
-            || path == "."
-            || path.starts_with(':')
-            || path.contains(['*', '?', '[', '\\'])
-            || path.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
-        {
-            return Ok(None);
-        }
-        literal.push(path);
-    }
-    let mut files = Vec::new();
-    for path in literal {
-        let Some(entry) = store.lookup_path_shallow(root, path.as_bytes())? else {
-            continue;
-        };
-        if entry.kind == EntryKind::Dir {
-            store.list_files_shallow(&entry.oid, path.as_bytes(), &mut files)?;
-        } else {
-            files.push((path.as_bytes().to_vec(), entry));
-        }
-    }
-    Ok(Some(files))
 }
 
 fn diff_mode_needs_content(mode: &str, renames: bool) -> bool {
@@ -1751,7 +1716,7 @@ pub(crate) fn op_stat(shared: &Shared, is_worker: bool) -> io::Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::Tree;
+    use crate::store::{Tree, TreeEntry};
 
     #[test]
     fn literal_ls_files_paths_only_walk_selected_subtrees() {
@@ -1791,17 +1756,30 @@ mod tests {
         ]);
         let root = store.put_object(ObjKind::Tree, &root.encode_git()).unwrap();
 
-        let files = list_literal_tree_paths(&store, &root, &["src".into()])
-            .unwrap()
-            .unwrap();
+        let mut files = Vec::new();
+        assert!(store
+            .list_files_for_literal_prefixes(&root, &["src".into()], &mut files)
+            .unwrap());
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].0, b"src/a.rs");
-        assert!(list_literal_tree_paths(&store, &root, &[])
-            .unwrap()
-            .is_none());
-        assert!(list_literal_tree_paths(&store, &root, &["src/*.rs".into()])
-            .unwrap()
-            .is_none());
+        let mut overlapping = Vec::new();
+        assert!(store
+            .list_files_for_literal_prefixes(
+                &root,
+                &["src".into(), "src/a.rs".into()],
+                &mut overlapping,
+            )
+            .unwrap());
+        assert_eq!(
+            overlapping.iter().map(|(p, _)| p.as_slice()).collect::<Vec<_>>(),
+            files.iter().map(|(p, _)| p.as_slice()).collect::<Vec<_>>()
+        );
+        assert!(!store
+            .list_files_for_literal_prefixes(&root, &[], &mut Vec::new())
+            .unwrap());
+        assert!(!store
+            .list_files_for_literal_prefixes(&root, &["src/*.rs".into()], &mut Vec::new())
+            .unwrap());
 
         drop(store);
         std::fs::remove_dir_all(tmp).unwrap();

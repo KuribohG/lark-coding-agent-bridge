@@ -3247,6 +3247,57 @@ impl ObjectStore {
         self.list_files_inner(root_tree, prefix, out, false)
     }
 
+    /// Appends files only below literal path prefixes. Returns false when any prefix needs full
+    /// pathspec handling, in which case the caller should fall back to a complete tree walk.
+    pub fn list_files_for_literal_prefixes(
+        &self,
+        root_tree: &Oid,
+        prefixes: &[String],
+        out: &mut Vec<(Vec<u8>, TreeEntry)>,
+    ) -> io::Result<bool> {
+        if prefixes.is_empty() {
+            return Ok(false);
+        }
+        let mut literal = Vec::with_capacity(prefixes.len());
+        for raw in prefixes {
+            let path = raw.trim_end_matches('/');
+            if path.is_empty()
+                || path == "."
+                || path.starts_with(':')
+                || path.contains(['*', '?', '[', '\\'])
+                || path.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+            {
+                return Ok(false);
+            }
+            literal.push(path);
+        }
+        literal.sort_unstable();
+        literal.dedup();
+        let mut kept: Vec<&str> = Vec::with_capacity(literal.len());
+        for path in literal {
+            if kept.iter().any(|parent| {
+                path == *parent
+                    || path
+                        .strip_prefix(*parent)
+                        .is_some_and(|suffix| suffix.starts_with('/'))
+            }) {
+                continue;
+            }
+            kept.push(path);
+        }
+        for path in kept {
+            let Some(entry) = self.lookup_path_shallow(root_tree, path.as_bytes())? else {
+                continue;
+            };
+            if entry.kind == EntryKind::Dir {
+                self.list_files_shallow(&entry.oid, path.as_bytes(), out)?;
+            } else {
+                out.push((path.as_bytes().to_vec(), entry));
+            }
+        }
+        Ok(true)
+    }
+
     fn list_files_inner(
         &self,
         root_tree: &Oid,

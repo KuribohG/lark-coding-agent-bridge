@@ -867,7 +867,9 @@ pub fn write_posix_tar(
     out: &mut dyn Write,
 ) -> io::Result<usize> {
     let mut files = Vec::new();
-    store.list_files_shallow(root_tree, b"", &mut files)?;
+    if !store.list_files_for_literal_prefixes(root_tree, path_filters, &mut files)? {
+        store.list_files_shallow(root_tree, b"", &mut files)?;
+    }
     let mut count = 0usize;
     for (rel_bytes, entry) in files {
         let rel = String::from_utf8_lossy(&rel_bytes);

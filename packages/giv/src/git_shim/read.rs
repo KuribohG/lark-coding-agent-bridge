@@ -2598,8 +2598,14 @@ pub(super) fn handle_grep(
             return 128;
         };
         let mut files = Vec::new();
-        if store.list_files_shallow(&tree_oid, b"", &mut files).is_err() {
-            return 128;
+        match store.list_files_for_literal_prefixes(&tree_oid, &pathspecs, &mut files) {
+            Ok(true) => {}
+            Ok(false) => {
+                if store.list_files_shallow(&tree_oid, b"", &mut files).is_err() {
+                    return 128;
+                }
+            }
+            Err(_) => return 128,
         }
         for (p_bytes, entry) in files {
             let p = String::from_utf8_lossy(&p_bytes);
