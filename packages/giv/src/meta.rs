@@ -379,7 +379,7 @@ pub fn compute_inputs_digest(
     let mut buf = Vec::with_capacity(norm.len() * 64 + 32);
     buf.extend_from_slice(b"giv-obs-inputs-v1\n");
     for p in &norm {
-        match store.lookup_path(root_tree, p.as_bytes())? {
+        match store.lookup_path_shallow(root_tree, p.as_bytes())? {
             Some(entry) => {
                 buf.extend_from_slice(b"P\0");
                 buf.extend_from_slice(p.as_bytes());
@@ -453,7 +453,7 @@ pub fn compute_trace_digest(
             buf.push(b'\n');
             continue;
         }
-        match store.lookup_path(root_tree, norm.as_bytes())? {
+        match store.lookup_path_shallow(root_tree, norm.as_bytes())? {
             Some(entry) => {
                 buf.extend_from_slice(b"S\0");
                 buf.extend_from_slice(norm.as_bytes());
@@ -472,7 +472,7 @@ pub fn compute_trace_digest(
     }
 
     for p in read_files {
-        match store.lookup_path(root_tree, p.as_bytes())? {
+        match store.lookup_path_shallow(root_tree, p.as_bytes())? {
             Some(entry) => {
                 buf.extend_from_slice(b"R\0");
                 buf.extend_from_slice(p.as_bytes());
@@ -495,7 +495,7 @@ pub fn compute_trace_digest(
             Some(*root_tree)
         } else {
             store
-                .lookup_path(root_tree, d.as_bytes())?
+                .lookup_path_shallow(root_tree, d.as_bytes())?
                 .filter(|e| e.kind.is_dir())
                 .map(|e| e.oid)
         };
@@ -504,7 +504,7 @@ pub fn compute_trace_digest(
                 buf.extend_from_slice(b"D\0");
                 buf.extend_from_slice(d.as_bytes());
                 buf.push(0);
-                let tree = store.tree(&oid)?;
+                let tree = store.tree_shallow(&oid)?;
                 for e in &tree.entries {
                     buf.push(if e.kind.is_dir() { b'd' } else { b'f' });
                     buf.extend_from_slice(&e.name);
@@ -521,7 +521,7 @@ pub fn compute_trace_digest(
     }
 
     for m in missing_paths {
-        let present = store.lookup_path(root_tree, m.as_bytes())?.is_some();
+            let present = store.lookup_path_shallow(root_tree, m.as_bytes())?.is_some();
         buf.extend_from_slice(if present { b"N1\0" } else { b"N0\0" });
         buf.extend_from_slice(m.as_bytes());
         buf.push(b'\n');
@@ -2185,6 +2185,43 @@ mod recovery_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::{EntryKind, Tree, TreeEntry};
+
+    #[test]
+    fn input_and_trace_digests_do_not_resolve_blob_sizes() {
+        let tmp = std::env::temp_dir().join(format!("giv-digest-shallow-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let store = ObjectStore::open(&tmp, None).unwrap();
+        let missing_blob = Oid::from_bytes(&[0x61; 20]).unwrap();
+        let tree = Tree::from_entries(vec![TreeEntry {
+            name: b"file.txt".to_vec().into_boxed_slice(),
+            kind: EntryKind::File,
+            oid: missing_blob,
+            size: 0,
+        }]);
+        let tree_oid = store.put_object(ObjKind::Tree, &tree.encode_git()).unwrap();
+
+        let (digest, inputs) = compute_inputs_digest(&store, &tree_oid, &["file.txt".into()]).unwrap();
+        assert_eq!(inputs, vec!["file.txt"]);
+        assert_ne!(digest, Oid::ZERO);
+        let trace = compute_trace_digest(
+            &store,
+            &tree_oid,
+            "test-target",
+            None,
+            &[],
+            &["file.txt".into()],
+            &["".into()],
+            &["missing.txt".into()],
+        )
+        .unwrap();
+        assert_ne!(trace, Oid::ZERO);
+        assert!(store.tree(&tree_oid).is_err());
+
+        drop(store);
+        fs::remove_dir_all(tmp).unwrap();
+    }
 
     #[test]
     fn publication_rejects_stale_and_deleted_refs_without_publishing_a_revision() {

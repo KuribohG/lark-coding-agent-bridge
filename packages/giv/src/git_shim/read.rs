@@ -2598,7 +2598,7 @@ pub(super) fn handle_grep(
             return 128;
         };
         let mut files = Vec::new();
-        if store.list_files(&tree_oid, b"", &mut files).is_err() {
+        if store.list_files_shallow(&tree_oid, b"", &mut files).is_err() {
             return 128;
         }
         for (p_bytes, entry) in files {

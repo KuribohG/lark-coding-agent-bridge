@@ -67,7 +67,7 @@ fn batch(marker: &WorkspaceMarker, prefix: &str, data: bool, format: &str, buffe
                     Ok(Some(root))
                 } else {
                     Ok(store
-                        .lookup_path(&root, path.trim_end_matches('/').as_bytes())?
+                        .lookup_path_shallow(&root, path.trim_end_matches('/').as_bytes())?
                         .filter(|e| !path.ends_with('/') || e.kind == EntryKind::Dir)
                         .map(|e| e.oid))
                 };
@@ -169,7 +169,11 @@ struct Listing {
 
 impl Listing {
     fn walk(&self, store: &ObjectStore, oid: Oid, dir: &str, strip: &str, out: &mut dyn Write) -> io::Result<()> {
-        let t = store.tree(&oid)?;
+        let t = if self.long {
+            store.tree(&oid)?
+        } else {
+            store.tree_shallow(&oid)?
+        };
         for e in &t.entries {
             let name = std::str::from_utf8(&e.name).map_err(io::Error::other)?;
             let path = format!("{dir}{name}");

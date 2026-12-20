@@ -142,7 +142,7 @@ impl MergePolicyRules {
         let Some(root_oid) = ours_root else {
             return Ok(rules);
         };
-        if let Some(entry) = store.lookup_path(&root_oid, b".gitattributes")? {
+        if let Some(entry) = store.lookup_path_shallow(&root_oid, b".gitattributes")? {
             if matches!(entry.kind, EntryKind::File | EntryKind::Exec) {
                 let data = store.blob(&entry.oid)?;
                 rules.push_layer("", &data);
@@ -339,7 +339,7 @@ fn resolve_policy_with_ancestors(
         }
         prefix.push_str(seg);
         let attr_path = format!("{prefix}/.gitattributes");
-        if let Some(entry) = store.lookup_path(&root_oid, attr_path.as_bytes())? {
+        if let Some(entry) = store.lookup_path_shallow(&root_oid, attr_path.as_bytes())? {
             if matches!(entry.kind, EntryKind::File | EntryKind::Exec) {
                 let data = store.blob(&entry.oid)?;
                 scoped.push_layer(&prefix, &data);
@@ -474,11 +474,11 @@ fn diff_trees_rec(
     }
     let mut dir_shallow_changed = old_oid.is_none() || new_oid.is_none();
     let old_entries: Vec<TreeEntry> = match old_oid {
-        Some(o) => store.tree(o)?.entries.clone(),
+        Some(o) => store.tree_shallow(o)?.entries.clone(),
         None => Vec::new(),
     };
     let new_entries: Vec<TreeEntry> = match new_oid {
-        Some(n) => store.tree(n)?.entries.clone(),
+        Some(n) => store.tree_shallow(n)?.entries.clone(),
         None => Vec::new(),
     };
     let (mut i, mut j) = (0, 0);
@@ -831,7 +831,7 @@ fn infer_dir_renames(
         // Only treat `od` as a renamed directory if it no longer exists on the renaming side
         // (matching Git merge-ort: partial refactors that leave files in `od` must not hijack
         // new files added to `od` on the other branch).
-        if store.lookup_path(side_root, od.as_bytes())?.is_some() {
+        if store.lookup_path_shallow(side_root, od.as_bytes())?.is_some() {
             continue;
         }
         if let Some((best_nd, &best_cnt)) = dests.iter().max_by_key(|(_, &c)| c) {
@@ -865,7 +865,7 @@ fn lookup_dir_rename(dir_map: &HashMap<String, String>, path: &str) -> Option<St
 fn has_non_dir_ancestor(store: &ObjectStore, tree_oid: &Oid, path: &str) -> io::Result<bool> {
     let mut dir = path_dirname(path);
     while !dir.is_empty() {
-        if let Some(e) = store.lookup_path(tree_oid, dir.as_bytes())? {
+        if let Some(e) = store.lookup_path_shallow(tree_oid, dir.as_bytes())? {
             if !e.kind.is_dir() {
                 return Ok(true);
             }
@@ -1400,7 +1400,7 @@ fn merge_trees_inner(
                     continue;
                 }
 
-                match store.lookup_path(&tree_oid, new_path.as_bytes())? {
+                match store.lookup_path_shallow(&tree_oid, new_path.as_bytes())? {
                     None => {
                         dir_patches.push(TreePatch::Delete { path: e.path.as_bytes().to_vec() });
                         dir_patches.push(TreePatch::Set {
@@ -3096,7 +3096,7 @@ pub fn blame_file_indexed(
 ) -> io::Result<Vec<BlameLine>> {
     let tip_c = store.read_commit(tip_commit)?;
     let entry = store
-        .lookup_path(&tip_c.tree, path)?
+        .lookup_path_shallow(&tip_c.tree, path)?
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
@@ -3167,7 +3167,7 @@ pub fn blame_file_indexed(
 
         let parent_commit = store.read_commit(&parent_oid)?;
         let mut parent_path = cur_path.clone();
-        let mut parent_entry = store.lookup_path(&parent_commit.tree, parent_path.as_bytes())?;
+        let mut parent_entry = store.lookup_path_shallow(&parent_commit.tree, parent_path.as_bytes())?;
 
         // Follow renames across commits when `cur_path` did not exist in parent.
         if parent_entry.is_none() && follow {
@@ -3193,7 +3193,7 @@ pub fn blame_file_indexed(
                 }
             };
             if let Some(old_p) = prev_path {
-                if let Some(pe) = store.lookup_path(&parent_commit.tree, old_p.as_bytes())? {
+                if let Some(pe) = store.lookup_path_shallow(&parent_commit.tree, old_p.as_bytes())? {
                     parent_path = old_p;
                     parent_entry = Some(pe);
                 }
@@ -3337,6 +3337,44 @@ pub fn describe_commit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_trees_does_not_resolve_blob_sizes() {
+        let tmp = std::env::temp_dir().join(format!("giv-diff-shallow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let store = ObjectStore::open(&tmp, None).unwrap();
+        let old_blob = Oid::from_bytes(&[0x51; 20]).unwrap();
+        let new_blob = Oid::from_bytes(&[0x52; 20]).unwrap();
+        let old_tree = Tree::from_entries(vec![TreeEntry {
+            name: b"file.txt".to_vec().into_boxed_slice(),
+            kind: EntryKind::File,
+            oid: old_blob,
+            size: 0,
+        }]);
+        let new_tree = Tree::from_entries(vec![TreeEntry {
+            name: b"file.txt".to_vec().into_boxed_slice(),
+            kind: EntryKind::File,
+            oid: new_blob,
+            size: 0,
+        }]);
+        let old_oid = store
+            .put_object(crate::oid::ObjKind::Tree, &old_tree.encode_git())
+            .unwrap();
+        let new_oid = store
+            .put_object(crate::oid::ObjKind::Tree, &new_tree.encode_git())
+            .unwrap();
+
+        let diff = diff_trees(&store, Some(&old_oid), Some(&new_oid)).unwrap();
+        assert_eq!(diff.len(), 1);
+        assert_eq!(diff[0].status, "M");
+        assert_eq!(diff[0].old_oid, Some(old_blob));
+        assert_eq!(diff[0].new_oid, Some(new_blob));
+        assert!(store.tree(&old_oid).is_err());
+
+        drop(store);
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
 
     #[test]
     fn index_patch_preserves_new_head_and_refuses_uncertain_context() {

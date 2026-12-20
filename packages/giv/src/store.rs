@@ -147,7 +147,7 @@ pub struct TreeEntry {
     pub name: Box<[u8]>,
     pub kind: EntryKind,
     pub oid: Oid,
-    /// Uncompressed size for blobs/links; 0 for directories/modules.
+    /// Uncompressed size for blobs/links; 0 for directories/modules, `u64::MAX` while shallow.
     pub size: u64,
 }
 
@@ -2903,7 +2903,7 @@ impl ObjectStore {
         if let Some(cached) = self.gitignores.read().unwrap().get(root_tree) {
             return Ok(cached.clone());
         }
-        let t = self.tree(root_tree)?;
+        let t = self.tree_shallow(root_tree)?;
         let mut found = Vec::new();
         if let Some(e) = t.get(b".gitignore") {
             if matches!(e.kind, EntryKind::File | EntryKind::Exec) {
@@ -3184,6 +3184,16 @@ impl ObjectStore {
 
     /// Looks up a single path inside `root_tree`.
     pub fn lookup_path(&self, root_tree: &Oid, path: &[u8]) -> io::Result<Option<TreeEntry>> {
+        self.lookup_path_inner(root_tree, path, true)
+    }
+
+    /// Looks up a single path without resolving sibling blob sizes. Use this when the caller only
+    /// needs the entry kind and OID.
+    pub fn lookup_path_shallow(&self, root_tree: &Oid, path: &[u8]) -> io::Result<Option<TreeEntry>> {
+        self.lookup_path_inner(root_tree, path, false)
+    }
+
+    fn lookup_path_inner(&self, root_tree: &Oid, path: &[u8], with_sizes: bool) -> io::Result<Option<TreeEntry>> {
         if path.is_empty() {
             return Ok(Some(TreeEntry {
                 name: Box::default(),
@@ -3192,7 +3202,14 @@ impl ObjectStore {
                 size: 0,
             }));
         }
-        let mut cur = self.tree(root_tree)?;
+        let load_tree = |oid: &Oid| {
+            if with_sizes {
+                self.tree(oid)
+            } else {
+                self.tree_shallow(oid)
+            }
+        };
+        let mut cur = load_tree(root_tree)?;
         let mut start = 0;
         loop {
             let end = path[start..]
@@ -3209,14 +3226,39 @@ impl ObjectStore {
             if entry.kind != EntryKind::Dir {
                 return Ok(None);
             }
-            cur = self.tree(&entry.oid)?;
+            cur = load_tree(&entry.oid)?;
             start = end + 1;
         }
     }
 
     /// Lists all files (non-dir) under `root_tree` in canonical sorted order.
     pub fn list_files(&self, root_tree: &Oid, prefix: &[u8], out: &mut Vec<(Vec<u8>, TreeEntry)>) -> io::Result<()> {
-        let t = self.tree(root_tree)?;
+        self.list_files_inner(root_tree, prefix, out, true)
+    }
+
+    /// Lists file paths without resolving blob sizes. Use this for name/type/OID queries such as
+    /// `ls-files` and grep discovery.
+    pub fn list_files_shallow(
+        &self,
+        root_tree: &Oid,
+        prefix: &[u8],
+        out: &mut Vec<(Vec<u8>, TreeEntry)>,
+    ) -> io::Result<()> {
+        self.list_files_inner(root_tree, prefix, out, false)
+    }
+
+    fn list_files_inner(
+        &self,
+        root_tree: &Oid,
+        prefix: &[u8],
+        out: &mut Vec<(Vec<u8>, TreeEntry)>,
+        with_sizes: bool,
+    ) -> io::Result<()> {
+        let t = if with_sizes {
+            self.tree(root_tree)?
+        } else {
+            self.tree_shallow(root_tree)?
+        };
         for e in &t.entries {
             let mut p = Vec::with_capacity(prefix.len() + 1 + e.name.len());
             if !prefix.is_empty() {
@@ -3225,7 +3267,7 @@ impl ObjectStore {
             }
             p.extend_from_slice(&e.name);
             if e.kind == EntryKind::Dir {
-                self.list_files(&e.oid, &p, out)?;
+                self.list_files_inner(&e.oid, &p, out, with_sizes)?;
             } else {
                 out.push((p, e.clone()));
             }
@@ -3560,6 +3602,7 @@ mod tests {
         let store = ObjectStore::open(&tmp, None).unwrap();
         let missing_a = Oid::from_bytes(&[0x11; 20]).unwrap();
         let missing_b = Oid::from_bytes(&[0x22; 20]).unwrap();
+        let missing_ignore = Oid::from_bytes(&[0x44; 20]).unwrap();
         let tree = Tree::from_entries(vec![
             TreeEntry {
                 name: b"a.txt".to_vec().into_boxed_slice(),
@@ -3571,6 +3614,12 @@ mod tests {
                 name: b"b.txt".to_vec().into_boxed_slice(),
                 kind: EntryKind::Exec,
                 oid: missing_b,
+                size: 0,
+            },
+            TreeEntry {
+                name: b".gitignore".to_vec().into_boxed_slice(),
+                kind: EntryKind::File,
+                oid: missing_ignore,
                 size: 0,
             },
         ]);
@@ -3585,6 +3634,20 @@ mod tests {
         assert!(!shallow.sizes_complete());
         assert_eq!(shallow.get(b"a.txt").unwrap().size, u64::MAX);
         assert!(store.tree(&tree_oid).is_err());
+        let shallow_entry = store.lookup_path_shallow(&tree_oid, b"a.txt").unwrap().unwrap();
+        assert_eq!(shallow_entry.size, u64::MAX);
+        assert!(store.lookup_path(&tree_oid, b"a.txt").is_err());
+        let mut files = Vec::new();
+        store.list_files_shallow(&tree_oid, b"", &mut files).unwrap();
+        assert_eq!(files.len(), 3);
+        assert!(files.iter().any(|(p, e)| p == b"a.txt" && e.size == u64::MAX));
+        assert!(store
+            .list_files(&tree_oid, b"", &mut Vec::new())
+            .is_err());
+        assert_eq!(
+            store.gitignore_files(&tree_oid).unwrap().as_slice(),
+            &[("".to_string(), missing_ignore)]
+        );
 
         let blob_oid = store.write_blob(b"ok!").unwrap();
         let full_tree = Tree::from_entries(vec![TreeEntry {

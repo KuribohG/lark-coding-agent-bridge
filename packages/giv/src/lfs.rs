@@ -332,7 +332,7 @@ impl LfsStore {
         if let Some(cached) = self.rules_cache.read().unwrap().get(root_tree) {
             return Ok(cached.clone());
         }
-        let rules = match store.lookup_path(root_tree, b".gitattributes")? {
+        let rules = match store.lookup_path_shallow(root_tree, b".gitattributes")? {
             Some(entry) if matches!(entry.kind, EntryKind::File | EntryKind::Exec) => {
                 let bytes = store.blob(&entry.oid)?;
                 Arc::new(LfsRules::from_attributes_bytes(&bytes))

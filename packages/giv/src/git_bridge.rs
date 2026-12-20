@@ -695,7 +695,7 @@ fn collect_missing_tree(
     }
     let (kind, raw) = store.read_raw(&tree_oid)?;
     out.push((kind, raw));
-    let tree = store.tree(&tree_oid)?;
+    let tree = store.tree_shallow(&tree_oid)?;
     for e in &tree.entries {
         if e.kind == EntryKind::Dir {
             collect_missing_tree(store, target_repo, e.oid, visited, out)?;
@@ -867,7 +867,7 @@ pub fn write_posix_tar(
     out: &mut dyn Write,
 ) -> io::Result<usize> {
     let mut files = Vec::new();
-    store.list_files(root_tree, b"", &mut files)?;
+    store.list_files_shallow(root_tree, b"", &mut files)?;
     let mut count = 0usize;
     for (rel_bytes, entry) in files {
         let rel = String::from_utf8_lossy(&rel_bytes);

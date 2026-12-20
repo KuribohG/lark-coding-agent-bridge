@@ -74,7 +74,7 @@ impl IgnoreRules {
             } else {
                 format!("{base_dir}/.gitignore")
             };
-            match view.find(&ctx, rel.as_bytes())? {
+            match view.find_shallow(&ctx, rel.as_bytes())? {
                 None => continue, // Deleted/whited out (or ancestor dir removed).
                 Some(Found::Upper { dir: false, .. }) => {
                     if let Some(up) = upper_dir {

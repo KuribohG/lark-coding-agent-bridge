@@ -18,7 +18,7 @@ use crate::lfs::{self, LfsStore};
 use crate::longpath;
 use crate::meta::{now_unix, MetaStore, Snapshot, SnapshotDelta};
 use crate::oid::Oid;
-use crate::store::{sync_dir, EntryKind, ObjectStore, Tree, TreePatch};
+use crate::store::{sync_dir, EntryKind, ObjectStore, Tree, TreeEntry, TreePatch};
 use crate::submodule::SubmoduleRegistry;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
@@ -451,10 +451,14 @@ impl View {
                 let literal = !raw.starts_with(':') && !raw.contains(['*', '?', '[', '\\']);
                 if literal && !update_only {
                     let path = raw.trim_end_matches('/');
-                    if let Some(found) = self.find(ctx, path.as_bytes())? {
+                    if let Some(found) = self.find_shallow(ctx, path.as_bytes())? {
                         if !raw.ends_with('/') || found.is_dir() {
                             if ignore.is_some_and(|ig| ig.is_ignored(path, found.is_dir()))
-                                && (removed(path) || ctx.store.lookup_path(&self.root, path.as_bytes())?.is_none())
+                                && (removed(path)
+                                    || ctx
+                                        .store
+                                        .lookup_path_shallow(&self.root, path.as_bytes())?
+                                        .is_none())
                             {
                                 ignored.push(path.to_owned());
                             }
@@ -468,12 +472,13 @@ impl View {
                 if literal {
                     if update_only {
                         let path = raw.trim_end_matches('/');
-                        if let Some(entry) = ctx.store.lookup_path(&self.root, path.as_bytes())? {
+                        if let Some(entry) = ctx.store.lookup_path_shallow(&self.root, path.as_bytes())? {
                             if entry.kind.is_dir() {
                                 // All changed descendants were checked above. A clean
                                 // descendant also makes the directory a valid match.
                                 let mut files = Vec::new();
-                                ctx.store.list_files(&entry.oid, path.as_bytes(), &mut files)?;
+                                ctx.store
+                                    .list_files_shallow(&entry.oid, path.as_bytes(), &mut files)?;
                                 if files.iter().any(|(p, _)| {
                                     self.sparse_allows(p, false) && std::str::from_utf8(p).is_ok_and(|s| !removed(s))
                                 }) {
@@ -489,7 +494,7 @@ impl View {
                     }
                 } else {
                     if !scanned {
-                        ctx.store.list_files(&self.root, b"", &mut lower)?;
+                        ctx.store.list_files_shallow(&self.root, b"", &mut lower)?;
                         scanned = true;
                     }
                     let visible = lower
@@ -1539,7 +1544,7 @@ impl StagedEntry {
             }
             // Restoring an unchanged HEAD file removes its delta but still
             // installs that file in the index.
-            let base = store.lookup_path(root, path.as_bytes())?;
+            let base = store.lookup_path_shallow(root, path.as_bytes())?;
             if !index.contains_key(path) && base.as_ref().is_none_or(|e| e.kind.is_dir()) {
                 continue;
             }
@@ -1547,7 +1552,7 @@ impl StagedEntry {
                 let parent = &path[..end];
                 if parents.insert(parent) {
                     if store
-                        .lookup_path(root, parent.as_bytes())?
+                        .lookup_path_shallow(root, parent.as_bytes())?
                         .is_some_and(|e| !e.kind.is_dir())
                     {
                         index.insert(parent.to_owned(), Self::Delete);
@@ -1570,7 +1575,7 @@ impl StagedEntry {
             }
             if let Some(dir) = base.filter(|e| e.kind.is_dir()) {
                 let mut files = Vec::new();
-                store.list_files(&dir.oid, path.as_bytes(), &mut files)?;
+                store.list_files_shallow(&dir.oid, path.as_bytes(), &mut files)?;
                 for (child, _) in files {
                     index.insert(checked_path(&child)?, Self::Delete);
                 }
@@ -2231,7 +2236,7 @@ impl Workspace {
 
     fn worktree_lfs_rules(&self, ctx: &ReadCtx<'_>, view: &View) -> io::Result<Arc<lfs::LfsRules>> {
         let path = b".gitattributes";
-        match view.find(ctx, path)? {
+        match view.find_shallow(ctx, path)? {
             Some(Found::Upper { dir: false, .. }) => {
                 let (real, _hold, meta) = self.inspect_upper(path)?;
                 if meta.is_file() {
@@ -2594,7 +2599,7 @@ impl Workspace {
 
         let mut read_files = Vec::new();
         for p in raw_reads {
-            if let Some(e) = store.lookup_path(root, &p)? {
+            if let Some(e) = store.lookup_path_shallow(root, &p)? {
                 if !e.kind.is_dir() {
                     if let Ok(s) = String::from_utf8(p) {
                         read_files.push(s);
@@ -2610,7 +2615,7 @@ impl Workspace {
             let valid = if d.is_empty() {
                 true
             } else {
-                store.lookup_path(root, &d)?.is_some_and(|e| e.kind.is_dir())
+                store.lookup_path_shallow(root, &d)?.is_some_and(|e| e.kind.is_dir())
             };
             if valid {
                 if let Ok(s) = String::from_utf8(d) {
@@ -2626,14 +2631,16 @@ impl Workspace {
             if raw_ephemeral.contains(&m) {
                 continue;
             }
-            if store.lookup_path(root, &m)?.is_some() {
+            if store.lookup_path_shallow(root, &m)?.is_some() {
                 continue;
             }
             let parent = split(&m).0;
             let parent_in_root = if parent.is_empty() {
                 true
             } else {
-                store.lookup_path(root, parent)?.is_some_and(|e| e.kind.is_dir())
+                store
+                    .lookup_path_shallow(root, parent)?
+                    .is_some_and(|e| e.kind.is_dir())
             };
             if parent_in_root {
                 if let Ok(s) = String::from_utf8(m) {
@@ -3153,7 +3160,12 @@ impl Workspace {
             {
                 continue;
             }
-            if ctx.store.lookup_path(&view.root, &path)?.is_some() || staged.contains_key(&checked_path(&path)?) {
+            if ctx
+                .store
+                .lookup_path_shallow(&view.root, &path)?
+                .is_some()
+                || staged.contains_key(&checked_path(&path)?)
+            {
                 continue;
             }
             let rel = checked_path(&path)?;
@@ -3194,7 +3206,10 @@ impl Workspace {
                         ctx.submodules.resolve_module_tree(store, &view.root, 0, &mod_path, mod_commit)?
                     {
                         if let Some(sub_store) = ctx.submodules.store(sub_id) {
-                            if sub_store.lookup_path(&sub_tree, sub_rel)?.is_some() {
+                            if sub_store
+                                .lookup_path_shallow(&sub_tree, sub_rel)?
+                                .is_some()
+                            {
                                 let mp = checked_path(&mod_path)?;
                                 entries.entry(mp.clone()).or_insert(StatusEntry {
                                     path: mp,
@@ -3212,12 +3227,12 @@ impl Workspace {
                     continue;
                 }
             }
-            let Some(base_entry) = store.lookup_path(&view.root, &wp)? else {
+            let Some(base_entry) = store.lookup_path_shallow(&view.root, &wp)? else {
                 continue;
             };
             if base_entry.kind == EntryKind::Dir {
                 let mut sub = Vec::new();
-                store.list_files(&base_entry.oid, &wp, &mut sub)?;
+                store.list_files_shallow(&base_entry.oid, &wp, &mut sub)?;
                 for (fp, _) in sub {
                     let s = checked_path(&fp)?;
                     let conflicted = conflict_map.contains_key(&s);
@@ -3268,7 +3283,10 @@ impl Workspace {
                         ctx.submodules.resolve_module_tree(store, &view.root, 0, &mod_path, mod_commit)?
                     {
                         if let Some(sub_store) = ctx.submodules.store(sub_id) {
-                            if let Some(sub_e) = sub_store.lookup_path(&sub_tree, sub_rel)? {
+                            if let Some(mut sub_e) =
+                                sub_store.lookup_path_shallow(&sub_tree, sub_rel)?
+                            {
+                                resolve_entry_size(&sub_store, &mut sub_e)?;
                                 if !same_blob_content(&sub_store, &real, &meta, sub_e.kind, &sub_e.oid, sub_e.size)? {
                                     let mp = checked_path(&mod_path)?;
                                     entries.entry(mp.clone()).or_insert(StatusEntry {
@@ -3289,7 +3307,12 @@ impl Workspace {
                     continue;
                 }
             }
-            let base_entry = store.lookup_path(&view.root, &up_path)?.filter(|e| !e.kind.is_dir());
+            let mut base_entry = store
+                .lookup_path_shallow(&view.root, &up_path)?
+                .filter(|e| !e.kind.is_dir());
+            if let Some(entry) = base_entry.as_mut() {
+                resolve_entry_size(store, entry)?;
+            }
             let tracked = base_entry.is_some();
             let is_ignored = !tracked && !staged_map.contains_key(&rel) && ig.is_ignored(&rel, false);
             if is_ignored && !include_ignored {
@@ -3400,7 +3423,9 @@ impl Workspace {
         if !staged_map.is_empty() {
             for (rel, se) in staged_map.iter() {
                 let pb = rel.as_bytes();
-                let base_e = store.lookup_path(&view.root, pb)?.filter(|e| !e.kind.is_dir());
+                let base_e = store
+                    .lookup_path_shallow(&view.root, pb)?
+                    .filter(|e| !e.kind.is_dir());
                 let mut idx_ch = match se {
                     // Intent after a staged deletion keeps the deletion in the index.
                     StagedEntry::Intent { .. } | StagedEntry::Delete => base_e.as_ref().map(|_| 'D'),
@@ -3417,7 +3442,7 @@ impl Workspace {
 
                 let ignored_replacement = matches!(se, StagedEntry::Delete) && ig.is_ignored(rel, false);
                 let replacement_status = (include_ignored || !ignored_replacement).then_some('?');
-                let (mut wt_ch, executable) = match view.find(ctx, pb)? {
+                let (mut wt_ch, executable) = match view.find_shallow(ctx, pb)? {
                     None | Some(Found::GivMarker) | Some(Found::GivVirtual { .. }) | Some(Found::Upper { dir: true, .. }) => match se {
                         StagedEntry::Delete => (None, false),
                         StagedEntry::Intent { executable, .. } | StagedEntry::Set { executable, .. } => {
@@ -3631,8 +3656,10 @@ impl Workspace {
                 if clean.is_empty() || clean == "." {
                     continue;
                 }
-                if let Some(Found::Upper { dir: false, .. }) = view.find(ctx, clean.as_bytes())? {
-                    let tracked = store.lookup_path(&view.root, clean.as_bytes())?.is_some()
+                if let Some(Found::Upper { dir: false, .. }) = view.find_shallow(ctx, clean.as_bytes())? {
+                    let tracked = store
+                        .lookup_path_shallow(&view.root, clean.as_bytes())?
+                        .is_some()
                         || cur_staged.contains_key(clean);
                     if !tracked && ig.is_ignored(clean, false) {
                         if force {
@@ -3689,13 +3716,18 @@ impl Workspace {
                     continue;
                 }
             }
-            let base_e = store.lookup_path(&view.root, pb)?.filter(|e| !e.kind.is_dir());
+            let mut base_e = store
+                .lookup_path_shallow(&view.root, pb)?
+                .filter(|e| !e.kind.is_dir());
+            if let Some(entry) = base_e.as_mut() {
+                resolve_entry_size(store, entry)?;
+            }
             if intent {
                 // -N only affects additions. Tracked paths that disappeared
                 // must still be removed from the index.
                 if base_e.is_some()
                     && !matches!(staged.get(&rel), Some(StagedEntry::Delete))
-                    && matches!(view.find(ctx, pb)?, None | Some(Found::Upper { dir: true, .. }))
+                    && matches!(view.find_shallow(ctx, pb)?, None | Some(Found::Upper { dir: true, .. }))
                 {
                     staged.insert(rel.clone(), StagedEntry::Delete);
                     touched.push(rel);
@@ -3704,7 +3736,7 @@ impl Workspace {
                 if (base_e.is_none() && !staged.contains_key(&rel))
                     || matches!(staged.get(&rel), Some(StagedEntry::Delete))
                 {
-                    let (executable, symlink) = match view.find(ctx, pb)? {
+                    let (executable, symlink) = match view.find_shallow(ctx, pb)? {
                         Some(Found::Upper { dir: false, .. }) => {
                             let (_, _hold, meta) = self.inspect_upper(pb)?;
                             (
@@ -3722,7 +3754,7 @@ impl Workspace {
                 }
                 continue;
             }
-            match view.find(ctx, pb)? {
+            match view.find_shallow(ctx, pb)? {
                 None
                 | Some(Found::GivMarker)
                 | Some(Found::GivVirtual { .. })
@@ -3842,10 +3874,10 @@ impl Workspace {
                 continue;
             }
             let mut matched = false;
-            match store.lookup_path(&view.root, clean.as_bytes())? {
+            match store.lookup_path_shallow(&view.root, clean.as_bytes())? {
                 Some(e) if e.kind == EntryKind::Dir => {
                     let mut sub = Vec::new();
-                    store.list_files(&e.oid, clean.as_bytes(), &mut sub)?;
+                    store.list_files_shallow(&e.oid, clean.as_bytes(), &mut sub)?;
                     for (fp, _) in sub {
                         let s = checked_path(&fp)?;
                         staged.insert(s.clone(), StagedEntry::Delete);
@@ -3868,7 +3900,7 @@ impl Workspace {
                 .cloned()
                 .collect();
             for k in staged_new {
-                if store.lookup_path(&view.root, k.as_bytes())?.is_none() {
+                if store.lookup_path_shallow(&view.root, k.as_bytes())?.is_none() {
                     staged.remove(&k);
                     removed.push(k);
                     matched = true;
@@ -3915,7 +3947,7 @@ impl Workspace {
         let mut patches = Vec::new();
         for (rel, se) in staged.iter() {
             let pb = rel.as_bytes();
-            let base_e = store.lookup_path(&base_tree, pb)?;
+            let base_e = store.lookup_path_shallow(&base_tree, pb)?;
             match se {
                 StagedEntry::Intent { .. } | StagedEntry::Delete => {
                     if base_e.is_some() {
@@ -4087,7 +4119,12 @@ impl Workspace {
                             if ctx
                                 .submodules
                                 .store(sub_id)
-                                .is_some_and(|s| s.lookup_path(&sub_tree, sub_rel).ok().flatten().is_some())
+                                .is_some_and(|s| {
+                                    s.lookup_path_shallow(&sub_tree, sub_rel)
+                                        .ok()
+                                        .flatten()
+                                        .is_some()
+                                })
                             {
                                 let mp = checked_path(&mod_path)?;
                                 if matches_filter(&mp) {
@@ -4099,12 +4136,12 @@ impl Workspace {
                     continue;
                 }
             }
-            let Some(base_e) = store.lookup_path(&base_tree, &wp)? else {
+            let Some(base_e) = store.lookup_path_shallow(&base_tree, &wp)? else {
                 continue;
             };
             if base_e.kind == EntryKind::Dir {
                 let mut sub = Vec::new();
-                store.list_files(&base_e.oid, &wp, &mut sub)?;
+                store.list_files_shallow(&base_e.oid, &wp, &mut sub)?;
                 for (fp, _) in sub {
                     let s = checked_path(&fp)?;
                     if matches_filter(&s) {
@@ -4139,7 +4176,10 @@ impl Workspace {
                                 ctx.submodules.resolve_module_tree(store, &base_tree, 0, &mod_path, mod_commit)?
                             {
                                 if let Some(sub_store) = ctx.submodules.store(sub_id) {
-                                    if let Some(sub_e) = sub_store.lookup_path(&sub_tree, sub_rel)? {
+                                    if let Some(mut sub_e) =
+                                        sub_store.lookup_path_shallow(&sub_tree, sub_rel)?
+                                    {
+                                        resolve_entry_size(&sub_store, &mut sub_e)?;
                                         if !same_blob_content(
                                             &sub_store, &real, &meta, sub_e.kind, &sub_e.oid, sub_e.size,
                                         )? {
@@ -4161,7 +4201,10 @@ impl Workspace {
                 continue;
             }
             let (real, _hold, meta) = self.inspect_upper(&up_path)?;
-            let base_entry = store.lookup_path(&base_tree, &up_path)?;
+            let mut base_entry = store.lookup_path_shallow(&base_tree, &up_path)?;
+            if let Some(entry) = base_entry.as_mut() {
+                resolve_entry_size(store, entry)?;
+            }
             let tracked = base_entry.is_some();
             if !tracked && ig.is_ignored(&rel, false) && !self.staged.read().unwrap().contains_key(&rel) {
                 continue;
@@ -4339,6 +4382,13 @@ pub fn same_blob_content(
     size: u64,
 ) -> io::Result<bool> {
     same_blob_content_with_lfs(store, real, meta, kind, oid, size, false)
+}
+
+fn resolve_entry_size(store: &ObjectStore, entry: &mut TreeEntry) -> io::Result<()> {
+    if !entry.kind.is_dir() && entry.size == u64::MAX {
+        entry.size = store.object_size(&entry.oid)?;
+    }
+    Ok(())
 }
 
 pub fn same_blob_content_with_lfs(
@@ -4525,7 +4575,6 @@ fn materialize_tree_rec(
 mod tests {
     use super::*;
     use crate::oid::ObjKind;
-    use crate::store::TreeEntry;
 
     #[test]
     fn nodes_drop_releases_paths_and_non_natural_key_survives_release() {

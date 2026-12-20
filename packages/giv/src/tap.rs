@@ -622,7 +622,7 @@ pub fn load_tap_config(
         ".giv/tap.toml",
         ".giv/tap.json",
     ] {
-        if let Some(entry) = store.lookup_path(tree_oid, cand.as_bytes())? {
+        if let Some(entry) = store.lookup_path_shallow(tree_oid, cand.as_bytes())? {
             if !entry.kind.is_dir() {
                 let bytes = store.blob(&entry.oid)?;
                 let raw = String::from_utf8_lossy(&bytes);

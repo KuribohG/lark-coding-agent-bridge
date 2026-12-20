@@ -87,7 +87,7 @@ fn walk_tree(
     out: &mut Vec<Violation>,
     features: &mut TreeFeatures,
 ) -> io::Result<()> {
-    let tree = store.tree(tree_oid)?;
+    let tree = store.tree_shallow(tree_oid)?;
     for entry in &tree.entries {
         let mut path = Vec::with_capacity(prefix.len() + 1 + entry.name.len());
         if !prefix.is_empty() {

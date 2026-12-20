@@ -187,7 +187,7 @@ pub(crate) fn op_ls_files(shared: &Shared, req: &Value) -> io::Result<Value> {
             None
         };
         let mut raw_files = Vec::new();
-        shared.store.list_files(&root, b"", &mut raw_files)?;
+        shared.store.list_files_shallow(&root, b"", &mut raw_files)?;
         for (p, entry) in raw_files {
             if sparse.as_ref().is_some_and(|sp| !sp.allows_path(&p, false)) {
                 continue;
@@ -405,7 +405,7 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
         for (path, se) in &staged_map {
             let base_e = shared
                 .store
-                .lookup_path(&base_tree, path.as_bytes())?
+                .lookup_path_shallow(&base_tree, path.as_bytes())?
                 .filter(|e| !e.kind.is_dir());
             match se {
                 crate::workspace::StagedEntry::Intent { .. } | crate::workspace::StagedEntry::Delete => {
@@ -460,7 +460,7 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
                     Some(se @ crate::workspace::StagedEntry::Set { oid, .. }) => {
                         (Some(*oid), Some(se.kind().unwrap_or(EntryKind::File).git_mode()))
                     }
-                    None => match shared.store.lookup_path(&ws_root, pb)? {
+                    None => match shared.store.lookup_path_shallow(&ws_root, pb)? {
                         Some(be) => (Some(be.oid), Some(be.kind.git_mode())),
                         None => continue,
                     },
@@ -475,7 +475,7 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
                 Some(pair) => Some(pair),
                 None => shared
                     .store
-                    .lookup_path(&ws_root, pb)?
+                    .lookup_path_shallow(&ws_root, pb)?
                     .and_then(|be| shared.store.blob(&be.oid).ok().map(|b| (b.to_vec(), be.kind))),
             };
             let Some((bytes, kind)) = live else {
@@ -506,7 +506,10 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
             }
             let is_untracked = st.index_status == Some('?') && st.worktree_status == Some('?');
             let pb = st.path.as_bytes();
-            let base_e = shared.store.lookup_path(&base_tree, pb)?.filter(|e| !e.kind.is_dir());
+            let base_e = shared
+                .store
+                .lookup_path_shallow(&base_tree, pb)?
+                .filter(|e| !e.kind.is_dir());
             if is_untracked && !rev_a_is_snap && base_e.is_none() {
                 continue;
             }
@@ -528,7 +531,7 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
                 Some(pair) => Some(pair),
                 None => shared
                     .store
-                    .lookup_path(&ws_root, pb)?
+                    .lookup_path_shallow(&ws_root, pb)?
                     .and_then(|be| shared.store.blob(&be.oid).ok().map(|b| (b.to_vec(), be.kind))),
             };
             let Some((bytes, kind)) = live else {
@@ -567,7 +570,7 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
                 Some(crate::workspace::StagedEntry::Set { oid, .. }) => Some(*oid),
                 _ => shared
                     .store
-                    .lookup_path(&ws_root, path.as_bytes())?
+                    .lookup_path_shallow(&ws_root, path.as_bytes())?
                     .map(|entry| entry.oid),
             }
         } else {
@@ -1186,7 +1189,12 @@ pub(crate) fn op_log(shared: &Shared, req: &Value) -> io::Result<Value> {
                         for p in &path_filters {
                             let path = p.trim_end_matches('/').as_bytes();
                             let entry =
-                                |root: &Oid| shared.store.lookup_path(root, path).map(|e| e.map(|e| (e.oid, e.kind)));
+                                |root: &Oid| {
+                                    shared
+                                        .store
+                                        .lookup_path_shallow(root, path)
+                                        .map(|e| e.map(|e| (e.oid, e.kind)))
+                                };
                             if entry(&tree)? != entry(&c.tree)? {
                                 equal = false;
                                 break;
@@ -1349,7 +1357,7 @@ pub(crate) fn op_show_path(shared: &Shared, req: &Value) -> io::Result<Value> {
     };
     let entry = shared
         .store
-        .lookup_path(&tree_oid, path.as_bytes())?
+        .lookup_path_shallow(&tree_oid, path.as_bytes())?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("path `{path}` not found in `{rev}`")))?;
     let bytes = shared.store.blob(&entry.oid)?;
     Ok(json!({
@@ -1399,7 +1407,7 @@ fn index_object_oid(shared: &Shared, ws: &crate::workspace::Workspace, spec: &st
     let root = ws.view.read().unwrap().root;
     shared
         .store
-        .lookup_path(&root, path.as_bytes())?
+        .lookup_path_shallow(&root, path.as_bytes())?
         .filter(|entry| !entry.kind.is_dir())
         .map(|entry| entry.oid)
         .ok_or_else(missing)
@@ -1435,7 +1443,7 @@ pub(crate) fn op_cat_file(shared: &Shared, req: &Value) -> io::Result<Value> {
         } else {
             let entry = shared
                 .store
-                .lookup_path(&tree, path.trim_end_matches('/').as_bytes())?
+                .lookup_path_shallow(&tree, path.trim_end_matches('/').as_bytes())?
                 .filter(|entry| !path.ends_with('/') || entry.kind == EntryKind::Dir)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("path not found: {spec}")))?;
             entry.oid
@@ -1478,7 +1486,7 @@ pub(crate) fn op_ls_tree(shared: &Shared, req: &Value) -> io::Result<Value> {
     } else {
         let e = shared
             .store
-            .lookup_path(&root, subpath.as_bytes())?
+            .lookup_path_shallow(&root, subpath.as_bytes())?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("path `{subpath}` not found")))?;
         if e.kind != EntryKind::Dir {
             let kind_str = if e.kind == EntryKind::Module { "commit" } else { "blob" };
@@ -1497,7 +1505,9 @@ pub(crate) fn op_ls_tree(shared: &Shared, req: &Value) -> io::Result<Value> {
     let mut out = Vec::new();
     if recursive {
         let mut files = Vec::new();
-        shared.store.list_files(&target_tree, subpath.as_bytes(), &mut files)?;
+        shared
+            .store
+            .list_files_shallow(&target_tree, subpath.as_bytes(), &mut files)?;
         for (p, e) in files {
             let kind_str = match e.kind {
                 EntryKind::Dir => "tree",
@@ -1512,7 +1522,7 @@ pub(crate) fn op_ls_tree(shared: &Shared, req: &Value) -> io::Result<Value> {
             }));
         }
     } else {
-        let t = shared.store.tree(&target_tree)?;
+        let t = shared.store.tree_shallow(&target_tree)?;
         for e in &t.entries {
             let p = if subpath.is_empty() {
                 String::from_utf8_lossy(&e.name).into_owned()

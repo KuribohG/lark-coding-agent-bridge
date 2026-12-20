@@ -118,7 +118,7 @@ fn read_tree_blob(shared: &Shared, tree: Option<&Oid>, path: &[u8]) -> io::Resul
     let Some(t) = tree else {
         return Ok(None);
     };
-    let Some(e) = shared.store.lookup_path(t, path)? else {
+    let Some(e) = shared.store.lookup_path_shallow(t, path)? else {
         return Ok(None);
     };
     if e.kind.is_dir() || e.kind == EntryKind::Module {
@@ -170,7 +170,7 @@ fn materialize_merge_conflict(
     let pb = c.path.as_bytes();
     let modes = [c.base_kind, c.ours_kind, c.theirs_kind].map(|k| k.map(EntryKind::git_mode));
     let ours_is_dir = ours_tree
-        .and_then(|t| shared.store.lookup_path(t, pb).ok().flatten())
+        .and_then(|t| shared.store.lookup_path_shallow(t, pb).ok().flatten())
         .is_some_and(|e| e.kind.is_dir());
     if ours_is_dir {
         return Ok((
@@ -889,7 +889,7 @@ pub(crate) fn op_ws_clone(shared: &Arc<Shared>, req: &Value) -> io::Result<Value
                 let p_str = String::from_utf8_lossy(rel_path);
                 if !protected.contains(rel_path)
                     && ig.is_ignored(&p_str, *is_dir)
-                    && shared.store.lookup_path(&root, rel_path)?.is_none()
+                    && shared.store.lookup_path_shallow(&root, rel_path)?.is_none()
                 {
                     if *is_dir {
                         skipped_dirs.insert(rel_path.clone());
@@ -1298,7 +1298,9 @@ pub(crate) fn op_ws_reset(shared: &Shared, req: &Value) -> io::Result<Value> {
             }
             // Re-apply prior explicit staged entries on top, dropping any that now match `target_tree`.
             for (path, se) in old_staged {
-                let target_e = shared.store.lookup_path(&target_tree, path.as_bytes())?;
+                let target_e = shared
+                    .store
+                    .lookup_path_shallow(&target_tree, path.as_bytes())?;
                 match (&se, target_e) {
                     (StagedEntry::Delete, None) => {
                         new_staged.remove(&path);
@@ -1917,13 +1919,13 @@ fn restore_tree(
         .iter()
         .any(|p| p.is_empty() || p == "." || p.starts_with(':') || p.contains(['*', '?', '[', '\\']))
     {
-        shared.store.list_files(&root, b"", &mut files)?;
+        shared.store.list_files_shallow(&root, b"", &mut files)?;
     } else {
         for path in paths {
             let rel = path.trim_end_matches('/').as_bytes();
-            if let Some(entry) = shared.store.lookup_path(&root, rel)? {
+            if let Some(entry) = shared.store.lookup_path_shallow(&root, rel)? {
                 if entry.kind.is_dir() {
-                    shared.store.list_files(&entry.oid, rel, &mut files)?;
+                    shared.store.list_files_shallow(&entry.oid, rel, &mut files)?;
                 } else {
                     files.push((rel.to_vec(), entry));
                 }
@@ -2695,7 +2697,10 @@ pub(crate) fn op_ws_resolve(shared: &Shared, req: &Value) -> io::Result<Value> {
                 let path = ce.path.as_bytes().to_vec();
                 let wanted = oid.map(|oid| (kind_from_mode(mode), oid));
                 if let Some(index) = &mut index {
-                    let base = shared.store.lookup_path(&root, &path)?.map(|e| (e.kind, e.oid));
+                    let base = shared
+                        .store
+                        .lookup_path_shallow(&root, &path)?
+                        .map(|e| (e.kind, e.oid));
                     stage_choice(shared, index, &ce.path, base, wanted)?;
                 }
                 plan.files.push(match wanted {
@@ -2751,7 +2756,7 @@ pub(crate) fn op_ws_stash_push(shared: &Shared, req: &Value) -> io::Result<Value
     if opt_str(req, "op") == Some("git_stash_push") && paths.is_some() {
         let root = ws.view.read().unwrap().root;
         let mut files = Vec::new();
-        shared.store.list_files(&root, b"", &mut files)?;
+        shared.store.list_files_shallow(&root, b"", &mut files)?;
         let mut known: BTreeSet<String> = files
             .into_iter()
             .map(|(path, _)| String::from_utf8_lossy(&path).into_owned())
@@ -2863,7 +2868,7 @@ pub(crate) fn op_ws_stash_push(shared: &Shared, req: &Value) -> io::Result<Value
                 && matches!(value, StagedEntry::Set { .. })
                 && shared
                     .store
-                    .lookup_path(&selected_tree, path.as_bytes())?
+                    .lookup_path_shallow(&selected_tree, path.as_bytes())?
                     .is_some_and(|e| e.kind.is_dir())
                 && changed_paths.iter().any(|p| p.starts_with(&format!("{path}/")))
             {
@@ -2918,7 +2923,7 @@ pub(crate) fn op_ws_stash_push(shared: &Shared, req: &Value) -> io::Result<Value
         plan.files.push(OverlayOp::Delete { path: pb });
         let head = shared
             .store
-            .lookup_path(&snap.base_tree, path.as_bytes())?
+            .lookup_path_shallow(&snap.base_tree, path.as_bytes())?
             .filter(|e| !e.kind.is_dir())
             .map(|e| (e.kind, e.oid));
         let cleanup_index = plan.index.get_or_insert_with(|| ws.staged.read().unwrap().clone());
@@ -2928,7 +2933,7 @@ pub(crate) fn op_ws_stash_push(shared: &Shared, req: &Value) -> io::Result<Value
         let mut files = Vec::new();
         shared
             .store
-            .list_files(&index.tree_oid.expect("computed index tree"), b"", &mut files)?;
+            .list_files_shallow(&index.tree_oid.expect("computed index tree"), b"", &mut files)?;
         let known: Vec<_> = files.iter().map(|(path, _)| String::from_utf8_lossy(path)).collect();
         filter.unmatched_names(known.iter().map(|path| path.as_ref()))
     } else {
@@ -3029,7 +3034,10 @@ fn split_stash_types(
             if !paths.contains(&candidate)
                 && !conflicts.contains_key(&candidate)
                 && !staged.contains_key(&candidate)
-                && shared.store.lookup_path(&view.root, candidate.as_bytes())?.is_none()
+                && shared
+                    .store
+                    .lookup_path_shallow(&view.root, candidate.as_bytes())?
+                    .is_none()
             {
                 if view.find(&ctx, candidate.as_bytes())?.is_some() {
                     return Err(bad(format!("untracked path would be overwritten: {candidate}")));
@@ -3134,7 +3142,7 @@ pub(crate) fn op_ws_stash_apply(shared: &Shared, req: &Value) -> io::Result<Valu
     let lookup = |root: &Oid, path: &str| {
         shared
             .store
-            .lookup_path(root, path.as_bytes())
+            .lookup_path_shallow(root, path.as_bytes())
             .map(|entry| entry.filter(|e| !e.kind.is_dir()).map(|e| (e.kind, e.oid)))
     };
     let restore_index = flag(req, "restore_index");
@@ -3159,7 +3167,10 @@ pub(crate) fn op_ws_stash_apply(shared: &Shared, req: &Value) -> io::Result<Valu
         if base.is_none() && matches!(value, StagedEntry::Set { .. }) {
             // A missing addition can be recovered from the saved index. A
             // directory at that name already has its own worktree contents.
-            match shared.store.lookup_path(&stash_tree, path.as_bytes())? {
+            match shared
+                .store
+                .lookup_path_shallow(&stash_tree, path.as_bytes())?
+            {
                 None => {
                     paths.insert(path.clone());
                 }
@@ -4052,7 +4063,7 @@ pub(crate) fn op_ws_sparse(shared: &Shared, req: &Value) -> io::Result<Value> {
             })
             .collect();
         let root_id = ws.root_id();
-        if let Ok(root_tree) = shared.store.tree(&view.root) {
+        if let Ok(root_tree) = shared.store.tree_shallow(&view.root) {
             for e in &root_tree.entries {
                 pairs.push((root_id, e.name.to_vec()));
             }
@@ -4288,10 +4299,10 @@ pub(crate) fn op_ws_rewind(shared: &Shared, req: &Value) -> io::Result<Value> {
             std::collections::BTreeMap::new();
         for p in &paths {
             let pb = p.as_bytes();
-            if let Some(entry) = shared.store.lookup_path(&snap_tree, pb)? {
+            if let Some(entry) = shared.store.lookup_path_shallow(&snap_tree, pb)? {
                 if entry.kind == EntryKind::Dir {
                     let mut listed = Vec::new();
-                    shared.store.list_files(&entry.oid, pb, &mut listed)?;
+                    shared.store.list_files_shallow(&entry.oid, pb, &mut listed)?;
                     for (fp, fe) in listed {
                         snap_files.insert(fp, fe);
                     }
@@ -4318,10 +4329,10 @@ pub(crate) fn op_ws_rewind(shared: &Shared, req: &Value) -> io::Result<Value> {
             }
             for p in &paths {
                 let pb = p.as_bytes();
-                if let Some(entry) = shared.store.lookup_path(&cur_root, pb)? {
+                if let Some(entry) = shared.store.lookup_path_shallow(&cur_root, pb)? {
                     if entry.kind == EntryKind::Dir {
                         let mut listed = Vec::new();
-                        shared.store.list_files(&entry.oid, pb, &mut listed)?;
+                        shared.store.list_files_shallow(&entry.oid, pb, &mut listed)?;
                         for (fp, _) in listed {
                             if !white_set.contains(&fp) && !view.has_whited_ancestor(&fp) {
                                 cur_files.insert(fp);
@@ -4347,7 +4358,7 @@ pub(crate) fn op_ws_rewind(shared: &Shared, req: &Value) -> io::Result<Value> {
             if entry.kind == EntryKind::Module {
                 continue;
             }
-            let lower_hit = shared.store.lookup_path(&cur_root, path)?;
+            let lower_hit = shared.store.lookup_path_shallow(&cur_root, path)?;
             let matches_lower = lower_hit
                 .as_ref()
                 .is_some_and(|le| le.kind == entry.kind && le.oid == entry.oid);

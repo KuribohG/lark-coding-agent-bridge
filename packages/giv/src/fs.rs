@@ -684,7 +684,7 @@ impl Shared {
                             ws.check_upper_dir(&ws.view.read().unwrap(), path)?;
                             stat()?
                         }
-                        Err(_) if matches!(self.find(ws, path)?.0, Some(Found::Upper { .. })) => {
+                        Err(_) if matches!(self.find_shallow(ws, path)?.0, Some(Found::Upper { .. })) => {
                             return Err(Errno::EIO)
                         }
                         Err(e) => return Err(e.into()),
@@ -712,7 +712,7 @@ impl Shared {
     }
 
     fn stat(&self, ws: &Workspace, path: &[u8], id: u64) -> Res<FileAttr> {
-        let (found, gen) = self.find(ws, path)?;
+        let (found, gen) = self.find_shallow(ws, path)?;
         self.attr(ws, path, id, &found.ok_or(Errno::ENOENT)?, gen)
     }
 
@@ -744,12 +744,12 @@ impl Shared {
         let path = join(&dir, name);
         let view = ws.view.read().unwrap();
         let ctx = self.read_ctx();
-        match view.find(&ctx, &dir)? {
+        match view.find_shallow(&ctx, &dir)? {
             Some(f) if f.is_dir() => {}
             Some(_) => return Err(Errno::ENOTDIR),
             None => return Err(Errno::ENOENT),
         }
-        if view.find(&ctx, &path)?.is_some() {
+        if view.find_shallow(&ctx, &path)?.is_some() {
             return Err(Errno::EEXIST);
         }
         Ok(path)
@@ -767,7 +767,7 @@ impl Shared {
             return Err(Errno::EROFS);
         }
         let _one = ws.copy.lock().unwrap();
-        if matches!(self.find(ws, path)?.0, Some(Found::Upper { .. })) {
+        if matches!(self.find_shallow(ws, path)?.0, Some(Found::Upper { .. })) {
             return Ok(());
         }
         ws.ensure_dirs(split(path).0)?;
@@ -914,7 +914,10 @@ impl Shared {
             if sub.is_empty() {
                 return Err(Errno::EISDIR);
             }
-            let entry = self.store.lookup_path(&tree_oid, sub)?.ok_or(Errno::ENOENT)?;
+            let entry = self
+                .store
+                .lookup_path_shallow(&tree_oid, sub)?
+                .ok_or(Errno::ENOENT)?;
             if entry.kind.is_dir() {
                 return Err(Errno::EISDIR);
             }
@@ -954,7 +957,10 @@ impl Shared {
             let dir_oid = if sub.is_empty() {
                 tree_oid
             } else {
-                let entry = self.store.lookup_path(&tree_oid, sub)?.ok_or(Errno::ENOENT)?;
+                let entry = self
+                    .store
+                    .lookup_path_shallow(&tree_oid, sub)?
+                    .ok_or(Errno::ENOENT)?;
                 if !entry.kind.is_dir() {
                     return Err(Errno::ENOTDIR);
                 }
@@ -1062,7 +1068,7 @@ impl Shared {
                     continue;
                 }
                 Some(Orphan::Blob(low)) => return self.read_lower_data(&low),
-                None => match self.find(ws, &path)?.0 {
+                None => match self.find_shallow(ws, &path)?.0 {
                     None => return Err(Errno::ENOENT),
                     Some(Found::GivMarker) if write => return Err(Errno::EACCES),
                     Some(Found::GivMarker) => return Ok(Data::Blob(Arc::new(ws.marker_bytes.clone()))),
@@ -1070,10 +1076,14 @@ impl Shared {
                     Some(Found::GivVirtual { .. }) => return Ok(Data::Blob(Arc::new(self.read_virtual_bytes(ws, &path)?))),
                     Some(f) if f.is_dir() => return Err(Errno::EISDIR),
                     Some(Found::Lower(low)) if write => {
+                        let low = self.resolve_low(ws, &path, &low)?;
                         self.copy_up(ws, &path, &low)?;
                         continue;
                     }
-                    Some(Found::Lower(low)) => return self.read_lower_data(&low),
+                    Some(Found::Lower(low)) => {
+                        let low = self.resolve_low(ws, &path, &low)?;
+                        return self.read_lower_data(&low);
+                    }
                     Some(Found::Upper { .. }) => {
                         self.files
                             .get_rel(id, write, self.late_times, &self.dirty_mtime, ws, &path)
@@ -1250,14 +1260,17 @@ impl Mount {
             }
             Some(Orphan::File(kept)) => Ok(fs::read_link(&**kept)?.into_os_string().into_vec()),
             Some(_) => Err(Errno::EINVAL),
-            None => match shared.find(&ws, &path)?.0 {
+            None => match shared.find_shallow(&ws, &path)?.0 {
                 Some(Found::Lower(low)) if low.kind == EntryKind::Link => {
                     Ok(shared.read_ctx().blob(low.store_id, &low.oid)?.to_vec())
                 }
                 Some(Found::GivVirtual { .. }) => {
                     if let Some(rest) = path.strip_prefix(b".giv/snapshots/") {
                         let (tree_oid, sub) = shared.resolve_virtual_snapshot(rest)?;
-                        let entry = shared.store.lookup_path(&tree_oid, sub)?.ok_or(Errno::ENOENT)?;
+                        let entry = shared
+                            .store
+                            .lookup_path_shallow(&tree_oid, sub)?
+                            .ok_or(Errno::ENOENT)?;
                         if entry.kind == EntryKind::Link {
                             return Ok((*shared.store.blob(&entry.oid)?).clone());
                         }
@@ -1452,7 +1465,7 @@ impl Mount {
         if dir {
             let view = ws.view.read().unwrap();
             let ctx = shared.read_ctx();
-            if !view.list(&ctx, &path, &found)?.is_none_or(|l| l.is_empty()) {
+            if !view.list_shallow(&ctx, &path, &found)?.is_none_or(|l| l.is_empty()) {
                 return Err(Errno::ENOTEMPTY);
             }
         }
@@ -1671,7 +1684,7 @@ impl Mount {
                 }
                 let view = ws.view.read().unwrap();
                 let ctx = shared.read_ctx();
-                if !view.list(&ctx, &to, target)?.is_none_or(|l| l.is_empty()) {
+                if !view.list_shallow(&ctx, &to, target)?.is_none_or(|l| l.is_empty()) {
                     return Err(Errno::ENOTEMPTY);
                 }
             }

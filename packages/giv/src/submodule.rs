@@ -220,7 +220,7 @@ impl SubmoduleRegistry {
             return Ok(cached.clone());
         }
         let mut map = HashMap::new();
-        if let Some(entry) = store.lookup_path(root_tree, b".gitmodules")? {
+        if let Some(entry) = store.lookup_path_shallow(root_tree, b".gitmodules")? {
             if matches!(entry.kind, EntryKind::File | EntryKind::Exec) {
                 let bytes = store.blob(&entry.oid)?;
                 for spec in parse_gitmodules(&bytes) {
@@ -251,7 +251,7 @@ impl SubmoduleRegistry {
         let mut list = Vec::new();
         if !gm.is_empty() {
             for mod_path in gm.keys() {
-                if let Some(e) = main_store.lookup_path(root_tree, mod_path)? {
+                if let Some(e) = main_store.lookup_path_shallow(root_tree, mod_path)? {
                     if e.kind == EntryKind::Module {
                         list.push((mod_path.clone(), e.oid));
                     }
