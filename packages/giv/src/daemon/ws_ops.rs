@@ -2800,7 +2800,7 @@ pub(crate) fn op_ws_stash_push(shared: &Shared, req: &Value) -> io::Result<Value
         let view = ws.view.read().unwrap();
         for (path, se) in &staged {
             if matches!(se, StagedEntry::Intent { .. }) {
-                if view.find(&ctx, path.as_bytes())?.is_some() {
+                if view.find_shallow(&ctx, path.as_bytes())?.is_some() {
                     return Err(bad("cannot stash intent-to-add entries; stage or unstage them first"));
                 }
                 missing_intents.insert(path.clone());
@@ -3039,7 +3039,7 @@ fn split_stash_types(
                     .lookup_path_shallow(&view.root, candidate.as_bytes())?
                     .is_none()
             {
-                if view.find(&ctx, candidate.as_bytes())?.is_some() {
+                if view.find_shallow(&ctx, candidate.as_bytes())?.is_some() {
                     return Err(bad(format!("untracked path would be overwritten: {candidate}")));
                 }
                 break;

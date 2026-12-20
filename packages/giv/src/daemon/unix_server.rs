@@ -265,6 +265,26 @@ pub(crate) fn read_upper_diff_bytes(path: &Path) -> io::Result<Option<(Vec<u8>, 
     Ok(Some((bytes, kind)))
 }
 
+pub(crate) fn upper_diff_kind(path: &Path) -> io::Result<Option<EntryKind>> {
+    let md = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if md.file_type().is_symlink() {
+        return Ok(Some(EntryKind::Link));
+    }
+    if !md.file_type().is_file() {
+        return Ok(None);
+    }
+    use std::os::unix::fs::MetadataExt;
+    Ok(Some(if (md.mode() & 0o100) != 0 {
+        EntryKind::Exec
+    } else {
+        EntryKind::File
+    }))
+}
+
 pub(crate) fn bad(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.into())
 }

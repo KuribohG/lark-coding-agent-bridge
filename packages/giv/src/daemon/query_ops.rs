@@ -2,14 +2,14 @@
 
 use super::{
     bad, ensure_snapshot_tree, find_ws, flag, hex_encode, opt_str, proc_rss_kb, read_upper_diff_bytes, req_str,
-    resolve_rev_spec,
+    resolve_rev_spec, upper_diff_kind,
 };
 use crate::fs::Shared;
 use crate::ignore::IgnoreRules;
 use crate::merge;
 use crate::meta::{now_unix, Observation};
 use crate::oid::{ObjKind, Oid};
-use crate::store::{EntryKind, ObjectStore};
+use crate::store::{EntryKind, ObjectStore, TreeEntry};
 use crate::workspace::StatusKind;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -17,6 +17,7 @@ use std::io;
 use std::sync::atomic::Ordering;
 
 const MAX_WORKER_OBS_META_BYTES: usize = 64 << 10;
+type TreeFileList = Vec<(Vec<u8>, TreeEntry)>;
 
 fn resolve_snapshot_tree_for_obs(shared: &Shared, sid: &str) -> io::Result<Oid> {
     let mut snap_opt = shared.meta.get_snapshot(sid);
@@ -187,7 +188,11 @@ pub(crate) fn op_ls_files(shared: &Shared, req: &Value) -> io::Result<Value> {
             None
         };
         let mut raw_files = Vec::new();
-        shared.store.list_files_shallow(&root, b"", &mut raw_files)?;
+        if let Some(files) = list_literal_tree_paths(&shared.store, &root, &prefixes)? {
+            raw_files = files;
+        } else {
+            shared.store.list_files_shallow(&root, b"", &mut raw_files)?;
+        }
         for (p, entry) in raw_files {
             if sparse.as_ref().is_some_and(|sp| !sp.allows_path(&p, false)) {
                 continue;
@@ -322,6 +327,49 @@ fn resolve_tree_spec(
     }
 }
 
+fn list_literal_tree_paths(
+    store: &ObjectStore,
+    root: &Oid,
+    prefixes: &[String],
+) -> io::Result<Option<TreeFileList>> {
+    if prefixes.is_empty() {
+        return Ok(None);
+    }
+    let mut literal = Vec::with_capacity(prefixes.len());
+    for raw in prefixes {
+        let path = raw.trim_end_matches('/');
+        if path.is_empty()
+            || path == "."
+            || path.starts_with(':')
+            || path.contains(['*', '?', '[', '\\'])
+            || path.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return Ok(None);
+        }
+        literal.push(path);
+    }
+    let mut files = Vec::new();
+    for path in literal {
+        let Some(entry) = store.lookup_path_shallow(root, path.as_bytes())? else {
+            continue;
+        };
+        if entry.kind == EntryKind::Dir {
+            store.list_files_shallow(&entry.oid, path.as_bytes(), &mut files)?;
+        } else {
+            files.push((path.as_bytes().to_vec(), entry));
+        }
+    }
+    Ok(Some(files))
+}
+
+fn diff_mode_needs_content(mode: &str, renames: bool) -> bool {
+    renames
+        || !matches!(
+            mode,
+            "raw" | "raw_z" | "name_only" | "name_status" | "summary"
+        )
+}
+
 pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
     let ws_name = opt_str(req, "workspace");
     let rev_a = opt_str(req, "rev_a");
@@ -334,6 +382,7 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
+    let needs_content = diff_mode_needs_content(mode, flag(req, "renames"));
 
     let filters = crate::pathspec::Paths::query(&paths_filter, flag(req, "git_paths"))?;
     let matches_path = |p: &str| filters.matches(p);
@@ -375,6 +424,32 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
     let _gate = ws.gate.read().unwrap();
     let staged_map = ws.staged.read().unwrap().clone();
     let ws_root = ws.view.read().unwrap().root;
+    let load_live = |path: &[u8], with_bytes: bool| -> io::Result<Option<(EntryKind, Option<Vec<u8>>)>> {
+        let (real, _hold) = ws.upper_path(path)?;
+        if with_bytes {
+            if let Some((bytes, kind)) = read_upper_diff_bytes(&real)? {
+                return Ok(Some((kind, Some(bytes))));
+            }
+            let Some(entry) = shared
+                .store
+                .lookup_path_shallow(&ws_root, path)?
+            else {
+                return Ok(None);
+            };
+            let bytes = shared.store.blob(&entry.oid)?.to_vec();
+            return Ok(Some((entry.kind, Some(bytes))));
+        }
+        if let Some(kind) = upper_diff_kind(&real)? {
+            return Ok(Some((kind, None)));
+        }
+        let Some(entry) = shared
+            .store
+            .lookup_path_shallow(&ws_root, path)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((entry.kind, None)))
+    };
 
     let (base_tree, rev_a_is_snap) = match resolved_a {
         Some((t, is_snap)) => (t, is_snap),
@@ -392,9 +467,12 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
 
     if base_tree != ws_root {
         for d in merge::diff_trees(&shared.store, Some(&base_tree), Some(&ws_root))? {
-            let new_bytes = match d.new_oid {
-                Some(oid) => Some(shared.store.blob(&oid)?.to_vec()),
-                None => None,
+            let new_bytes = if needs_content {
+                d.new_oid
+                    .map(|oid| shared.store.blob(&oid).map(|b| b.to_vec()))
+                    .transpose()?
+            } else {
+                None
             };
             entries_map.insert(d.path, (d.status, d.old_oid, d.old_mode, d.new_mode, new_bytes));
         }
@@ -420,7 +498,14 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
                 }
                 crate::workspace::StagedEntry::Set { oid, .. } => {
                     let kind = se.kind().unwrap_or(EntryKind::File);
-                    let bytes = shared.store.blob(oid)?.to_vec();
+                    if base_e
+                        .as_ref()
+                        .is_some_and(|entry| entry.kind == kind && entry.oid == *oid)
+                    {
+                        entries_map.remove(path);
+                        continue;
+                    }
+                    let bytes = needs_content.then(|| shared.store.blob(oid).map(|b| b.to_vec())).transpose()?;
                     let status = if base_e.is_some() { "M" } else { "A" };
                     entries_map.insert(
                         path.clone(),
@@ -429,7 +514,7 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
                             base_e.as_ref().map(|e| e.oid),
                             base_e.as_ref().map(|e| e.kind.git_mode()),
                             Some(kind.git_mode()),
-                            Some(bytes),
+                            bytes,
                         ),
                     );
                 }
@@ -470,15 +555,7 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
                 entries_map.insert(st.path, ("D".into(), idx_oid, idx_mode, None, None));
                 continue;
             }
-            let (real, _hold) = ws.upper_path(pb)?;
-            let live = match read_upper_diff_bytes(&real)? {
-                Some(pair) => Some(pair),
-                None => shared
-                    .store
-                    .lookup_path_shallow(&ws_root, pb)?
-                    .and_then(|be| shared.store.blob(&be.oid).ok().map(|b| (b.to_vec(), be.kind))),
-            };
-            let Some((bytes, kind)) = live else {
+            let Some((kind, bytes)) = load_live(pb, needs_content)? else {
                 continue;
             };
             entries_map.insert(
@@ -493,7 +570,7 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
                     idx_oid,
                     idx_mode,
                     Some(kind.git_mode()),
-                    Some(bytes),
+                    bytes,
                 ),
             );
         }
@@ -526,15 +603,7 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
                 }
                 continue;
             }
-            let (real, _hold) = ws.upper_path(pb)?;
-            let live = match read_upper_diff_bytes(&real)? {
-                Some(pair) => Some(pair),
-                None => shared
-                    .store
-                    .lookup_path_shallow(&ws_root, pb)?
-                    .and_then(|be| shared.store.blob(&be.oid).ok().map(|b| (b.to_vec(), be.kind))),
-            };
-            let Some((bytes, kind)) = live else {
+            let Some((kind, bytes)) = load_live(pb, true)? else {
                 continue;
             };
             let status = if base_e.is_some() { "M" } else { "A" };
@@ -545,7 +614,7 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
                     base_e.as_ref().map(|e| e.oid),
                     base_e.as_ref().map(|e| e.kind.git_mode()),
                     Some(kind.git_mode()),
-                    Some(bytes),
+                    bytes,
                 ),
             );
         }
@@ -1622,7 +1691,7 @@ pub(crate) fn op_check_ignore(shared: &Shared, req: &Value) -> io::Result<Value>
             || (!clean.is_empty()
                 && !clean.split('/').any(|seg| seg == "..")
                 && view
-                    .find(&ctx, clean.as_bytes())
+                    .find_shallow(&ctx, clean.as_bytes())
                     .ok()
                     .flatten()
                     .is_some_and(|f| f.is_dir()));
@@ -1682,6 +1751,72 @@ pub(crate) fn op_stat(shared: &Shared, is_worker: bool) -> io::Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::Tree;
+
+    #[test]
+    fn literal_ls_files_paths_only_walk_selected_subtrees() {
+        let tmp = std::env::temp_dir().join(format!("giv-ls-prefix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let store = ObjectStore::open(&tmp, None).unwrap();
+        let missing = Oid::from_bytes(&[0x71; 20]).unwrap();
+        let make_tree = |name: &[u8]| {
+            Tree::from_entries(vec![TreeEntry {
+                name: name.to_vec().into_boxed_slice(),
+                kind: EntryKind::File,
+                oid: missing,
+                size: 0,
+            }])
+            .encode_git()
+        };
+        let src = store
+            .put_object(ObjKind::Tree, &make_tree(b"a.rs"))
+            .unwrap();
+        let other = store
+            .put_object(ObjKind::Tree, &make_tree(b"b.rs"))
+            .unwrap();
+        let root = Tree::from_entries(vec![
+            TreeEntry {
+                name: b"src".to_vec().into_boxed_slice(),
+                kind: EntryKind::Dir,
+                oid: src,
+                size: 0,
+            },
+            TreeEntry {
+                name: b"other".to_vec().into_boxed_slice(),
+                kind: EntryKind::Dir,
+                oid: other,
+                size: 0,
+            },
+        ]);
+        let root = store.put_object(ObjKind::Tree, &root.encode_git()).unwrap();
+
+        let files = list_literal_tree_paths(&store, &root, &["src".into()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0, b"src/a.rs");
+        assert!(list_literal_tree_paths(&store, &root, &[])
+            .unwrap()
+            .is_none());
+        assert!(list_literal_tree_paths(&store, &root, &["src/*.rs".into()])
+            .unwrap()
+            .is_none());
+
+        drop(store);
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn diff_modes_only_load_content_when_needed() {
+        for mode in ["raw", "raw_z", "name_only", "name_status", "summary"] {
+            assert!(!diff_mode_needs_content(mode, false), "{mode}");
+            assert!(diff_mode_needs_content(mode, true), "{mode} with renames");
+        }
+        for mode in ["patch", "patch_full", "stat", "shortstat", "numstat", "check"] {
+            assert!(diff_mode_needs_content(mode, false), "{mode}");
+        }
+    }
 
     #[test]
     fn format_diff_stat_matches_git_histogram_and_summary() {
