@@ -157,6 +157,8 @@ pub struct Tree {
     /// Indices into `entries`, sorted by raw name for O(log N) lookup.
     by_name: Vec<u32>,
     pub subdirs: u32,
+    /// True once every file-like entry has a known uncompressed size.
+    sizes_complete: bool,
 }
 
 impl Tree {
@@ -165,10 +167,12 @@ impl Tree {
         let mut by_name: Vec<u32> = (0..entries.len() as u32).collect();
         by_name.sort_by(|&a, &b| entries[a as usize].name.cmp(&entries[b as usize].name));
         let subdirs = entries.iter().filter(|e| e.kind.is_dir()).count() as u32;
+        let sizes_complete = entries.iter().all(|e| e.kind.is_dir() || e.size != u64::MAX);
         Tree {
             entries,
             by_name,
             subdirs,
+            sizes_complete,
         }
     }
 
@@ -177,6 +181,10 @@ impl Tree {
             .binary_search_by(|&at| self.entries[at as usize].name.as_ref().cmp(name))
             .ok()
             .map(|at| &self.entries[self.by_name[at] as usize])
+    }
+
+    pub fn sizes_complete(&self) -> bool {
+        self.sizes_complete
     }
 
     pub fn encode_git(&self) -> Vec<u8> {
@@ -2600,6 +2608,15 @@ impl ObjectStore {
         Err(io::Error::new(io::ErrorKind::NotFound, format!("object {oid} not found")))
     }
 
+    pub fn object_size(&self, oid: &Oid) -> io::Result<u64> {
+        if let Some(size) = self.sizes.read().unwrap().get(oid) {
+            return Ok(size);
+        }
+        let (_, size) = self.object_header(oid)?;
+        self.sizes.write().unwrap().insert(*oid, size);
+        Ok(size)
+    }
+
     fn next_tick(&self) -> u64 {
         self.cache_clock.fetch_add(1, AtomOrd::Relaxed)
     }
@@ -2794,22 +2811,57 @@ impl ObjectStore {
         Ok(arc)
     }
 
-    pub fn tree(&self, oid: &Oid) -> io::Result<Arc<Tree>> {
-        if let Some((t, tick)) = self.trees.read().unwrap().get(oid) {
-            tick.store(self.next_tick(), AtomOrd::Relaxed);
-            return Ok(t.clone());
-        }
-        let decoded = Arc::new(self.decode_tree(oid)?);
+    fn cache_tree(&self, oid: Oid, decoded: Arc<Tree>, replace: bool) -> Arc<Tree> {
         let now_t = self.next_tick();
         let mut trees = self.trees.write().unwrap();
         if trees.len() >= TREES_CAP {
             evict_oldest_atomic(&mut trees, TREES_CAP / 4);
         }
-        Ok(trees
-            .entry(*oid)
+        if replace {
+            trees.insert(oid, (decoded.clone(), AtomicU64::new(now_t)));
+            return decoded;
+        }
+        trees
+            .entry(oid)
             .or_insert_with(|| (decoded, AtomicU64::new(now_t)))
             .0
-            .clone())
+            .clone()
+    }
+
+    /// Returns a decoded tree without resolving file sizes. Directory traversal only needs names,
+    /// kinds and object ids; resolving every sibling blob's header here makes a cold readdir do
+    /// one metadata read per file.
+    pub fn tree_shallow(&self, oid: &Oid) -> io::Result<Arc<Tree>> {
+        if let Some((t, tick)) = self.trees.read().unwrap().get(oid) {
+            tick.store(self.next_tick(), AtomOrd::Relaxed);
+            return Ok(t.clone());
+        }
+        let decoded = Arc::new(self.decode_tree_shallow(oid)?);
+        Ok(self.cache_tree(*oid, decoded, false))
+    }
+
+    pub fn tree(&self, oid: &Oid) -> io::Result<Arc<Tree>> {
+        let cached = {
+            let trees = self.trees.read().unwrap();
+            trees.get(oid).map(|(t, tick)| {
+                tick.store(self.next_tick(), AtomOrd::Relaxed);
+                t.clone()
+            })
+        };
+        if let Some(tree) = cached {
+            if tree.sizes_complete() {
+                return Ok(tree);
+            }
+            let complete = Arc::new(self.complete_tree_sizes(&tree)?);
+            return Ok(self.cache_tree(*oid, complete, true));
+        }
+
+        let decoded = Arc::new(self.decode_tree_shallow(oid)?);
+        if decoded.sizes_complete() {
+            return Ok(self.cache_tree(*oid, decoded, true));
+        }
+        let complete = Arc::new(self.complete_tree_sizes(&decoded)?);
+        Ok(self.cache_tree(*oid, complete, true))
     }
 
     /// Proactively trims the coldest fraction of in-memory caches when RSS exceeds a configured watermark.
@@ -2942,7 +2994,7 @@ impl ObjectStore {
         Ok(None)
     }
 
-    fn decode_tree(&self, oid: &Oid) -> io::Result<Tree> {
+    fn decode_tree_shallow(&self, oid: &Oid) -> io::Result<Tree> {
         let (kind, raw) = self.read_raw(oid)?;
         if kind != ObjKind::Tree {
             return Err(io::Error::new(
@@ -2986,8 +3038,16 @@ impl ObjectStore {
                 });
             }
         }
+        Ok(Tree::from_entries(entries))
+    }
+
+    fn complete_tree_sizes(&self, tree: &Tree) -> io::Result<Tree> {
+        let mut entries = tree.entries.clone();
         let mut found_sizes = Vec::new();
-        for e in entries.iter_mut().filter(|e| e.size == u64::MAX) {
+        for e in entries
+            .iter_mut()
+            .filter(|e| !e.kind.is_dir() && e.size == u64::MAX)
+        {
             let (_, sz) = self.object_header(&e.oid)?;
             e.size = sz;
             found_sizes.push((e.oid, sz));
@@ -3036,7 +3096,7 @@ impl ObjectStore {
             let mut next: Vec<(Vec<u8>, Oid)> = Vec::new();
             if level.len() < 16 || max_workers <= 1 {
                 for (dir_path, oid) in &level {
-                    let t = self.tree(oid)?;
+                    let t = self.tree_shallow(oid)?;
                     if !collect_children {
                         continue;
                     }
@@ -3066,7 +3126,7 @@ impl ObjectStore {
                             scope.spawn(move || {
                                 let mut below = Vec::new();
                                 for (dir_path, oid) in part {
-                                    let t = self.tree(oid)?;
+                                    let t = self.tree_shallow(oid)?;
                                     if !collect_children {
                                         continue;
                                     }
@@ -3490,6 +3550,63 @@ fn compress_delta_payload(combined: &[u8]) -> io::Result<(u8, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shallow_tree_loading_does_not_resolve_blob_headers() {
+        let tmp = std::env::temp_dir().join(format!("giv-shallow-tree-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let store = ObjectStore::open(&tmp, None).unwrap();
+        let missing_a = Oid::from_bytes(&[0x11; 20]).unwrap();
+        let missing_b = Oid::from_bytes(&[0x22; 20]).unwrap();
+        let tree = Tree::from_entries(vec![
+            TreeEntry {
+                name: b"a.txt".to_vec().into_boxed_slice(),
+                kind: EntryKind::File,
+                oid: missing_a,
+                size: 0,
+            },
+            TreeEntry {
+                name: b"b.txt".to_vec().into_boxed_slice(),
+                kind: EntryKind::Exec,
+                oid: missing_b,
+                size: 0,
+            },
+        ]);
+        let tree_oid = store.put_object(ObjKind::Tree, &tree.encode_git()).unwrap();
+
+        assert_eq!(
+            store.load_trees_bounded(&tree_oid, 1, None, 1).unwrap(),
+            1,
+            "tree preload must not inspect file objects"
+        );
+        let shallow = store.tree_shallow(&tree_oid).unwrap();
+        assert!(!shallow.sizes_complete());
+        assert_eq!(shallow.get(b"a.txt").unwrap().size, u64::MAX);
+        assert!(store.tree(&tree_oid).is_err());
+
+        let blob_oid = store.write_blob(b"ok!").unwrap();
+        let full_tree = Tree::from_entries(vec![TreeEntry {
+            name: b"ok.txt".to_vec().into_boxed_slice(),
+            kind: EntryKind::File,
+            oid: blob_oid,
+            size: 0,
+        }]);
+        let full_tree_oid = store.put_object(ObjKind::Tree, &full_tree.encode_git()).unwrap();
+        drop(store);
+
+        let store = ObjectStore::open(&tmp, None).unwrap();
+        let shallow_full = store.tree_shallow(&full_tree_oid).unwrap();
+        assert!(!shallow_full.sizes_complete());
+        let full = store.tree(&full_tree_oid).unwrap();
+        assert!(full.sizes_complete());
+        assert_eq!(full.get(b"ok.txt").unwrap().size, 3);
+        assert_eq!(store.object_size(&blob_oid).unwrap(), 3);
+
+        drop(store);
+        fs::remove_dir_all(tmp).unwrap();
+    }
 
     #[test]
     fn block_deltas_survive_compaction_and_detach_from_collected_bases() {

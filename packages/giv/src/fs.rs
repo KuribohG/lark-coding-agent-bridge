@@ -546,15 +546,7 @@ impl Shared {
         let modified = time(st.st_mtime.max(0) as u64, st.st_mtime_nsec.max(0) as u32);
         let changed = time(st.st_ctime.max(0) as u64, st.st_ctime_nsec.max(0) as u32);
         let mode = st.st_mode;
-        let kind = match mode & libc::S_IFMT {
-            libc::S_IFDIR => FileType::Directory,
-            libc::S_IFLNK => FileType::Symlink,
-            libc::S_IFIFO => FileType::NamedPipe,
-            libc::S_IFSOCK => FileType::Socket,
-            libc::S_IFCHR => FileType::CharDevice,
-            libc::S_IFBLK => FileType::BlockDevice,
-            _ => FileType::RegularFile,
-        };
+        let kind = file_type_from_mode(mode);
         let is_dir = kind == FileType::Directory;
         FileAttr {
             ino: INodeNo(id),
@@ -578,7 +570,7 @@ impl Shared {
     fn dir_nlink(&self, ws: &Workspace, path: &[u8], found: &Found) -> u32 {
         let view = ws.view.read().unwrap();
         let ctx = self.read_ctx();
-        let Ok(Some(listing)) = view.list(&ctx, path, found) else {
+        let Ok(Some(listing)) = view.list_shallow(&ctx, path, found) else {
             return 2;
         };
         if let crate::workspace::Listing::Tree(_, tree, hidden) = &listing {
@@ -599,6 +591,52 @@ impl Shared {
         2u32.saturating_add(subdirs)
     }
 
+    fn resolve_low(&self, ws: &Workspace, path: &[u8], low: &Low) -> Res<Low> {
+        if low.kind.is_dir() {
+            return Ok(*low);
+        }
+        let ctx = self.read_ctx();
+        let mut resolved = *low;
+        if resolved.size == u64::MAX {
+            resolved.size = ctx.object_size(resolved.store_id, &resolved.oid)?;
+        }
+        if !resolved.lfs {
+            let root = ws.view.read().unwrap().root;
+            resolved = ctx.enrich_entry(
+                &root,
+                resolved.store_id,
+                path,
+                resolved.kind,
+                resolved.oid,
+                resolved.size,
+            );
+        }
+        Ok(resolved)
+    }
+
+    fn listed_kind(&self, ws: &Workspace, path: &[u8], found: &Found) -> Res<FileType> {
+        Ok(match found {
+            Found::GivMarker => FileType::RegularFile,
+            Found::GivVirtual { dir } => {
+                if *dir {
+                    FileType::Directory
+                } else {
+                    FileType::RegularFile
+                }
+            }
+            Found::Lower(low) => entry_kind(low.kind),
+            Found::Upper { dir: true, .. } => FileType::Directory,
+            Found::Upper { dir: false, .. } => {
+                let st = if longpath::needs_dirfd(&ws.upper_dir, path) {
+                    longpath::lstat(&ws.upper_dir, ws.upper_fd().raw(), path)?
+                } else {
+                    longpath::lstat(&ws.upper_dir, None, path)?
+                };
+                file_type_from_mode(st.st_mode)
+            }
+        })
+    }
+
     fn attr(&self, ws: &Workspace, path: &[u8], id: u64, found: &Found, generation: u64) -> Res<FileAttr> {
         Ok(match found {
             Found::GivMarker => FileAttr {
@@ -613,7 +651,8 @@ impl Shared {
             },
             Found::GivVirtual { .. } => self.virtual_attr(ws, path, id)?,
             Found::Lower(low) => {
-                let mut a = self.lower_attr(id, low, generation, ws.modified(path), ws.readonly);
+                let low = self.resolve_low(ws, path, low)?;
+                let mut a = self.lower_attr(id, &low, generation, ws.modified(path), ws.readonly);
                 if low.kind == EntryKind::Dir {
                     a.nlink = self.dir_nlink(ws, path, found);
                 }
@@ -664,6 +703,12 @@ impl Shared {
         let view = ws.view.read().unwrap();
         let ctx = self.read_ctx();
         Ok((view.find(&ctx, path)?, view.visible_generation()))
+    }
+
+    fn find_shallow(&self, ws: &Workspace, path: &[u8]) -> Res<(Option<Found>, u64)> {
+        let view = ws.view.read().unwrap();
+        let ctx = self.read_ctx();
+        Ok((view.find_shallow(&ctx, path)?, view.visible_generation()))
     }
 
     fn stat(&self, ws: &Workspace, path: &[u8], id: u64) -> Res<FileAttr> {
@@ -1083,6 +1128,26 @@ fn kind_of(meta: &Metadata) -> FileType {
     FileType::from_std(meta.file_type()).unwrap_or(FileType::RegularFile)
 }
 
+fn file_type_from_mode(mode: u32) -> FileType {
+    match mode & libc::S_IFMT {
+        libc::S_IFDIR => FileType::Directory,
+        libc::S_IFLNK => FileType::Symlink,
+        libc::S_IFIFO => FileType::NamedPipe,
+        libc::S_IFSOCK => FileType::Socket,
+        libc::S_IFCHR => FileType::CharDevice,
+        libc::S_IFBLK => FileType::BlockDevice,
+        _ => FileType::RegularFile,
+    }
+}
+
+fn entry_kind(kind: EntryKind) -> FileType {
+    match kind {
+        EntryKind::File | EntryKind::Exec => FileType::RegularFile,
+        EntryKind::Link => FileType::Symlink,
+        EntryKind::Dir | EntryKind::Module => FileType::Directory,
+    }
+}
+
 fn timespec(t: SystemTime) -> libc::timespec {
     let since = t.duration_since(UNIX_EPOCH).unwrap_or_default();
     libc::timespec {
@@ -1129,7 +1194,7 @@ impl Mount {
         let _gate = ws.gate.read().unwrap();
         let dir = shared.path(&ws, parent)?;
         let path = join(&dir, name);
-        let (found, gen) = shared.find(&ws, &path)?;
+        let (found, gen) = shared.find_shallow(&ws, &path)?;
         let Some(found) = found else {
             ws.record_missing_path(&path);
             return Err(Errno::ENOENT);
@@ -1762,7 +1827,7 @@ impl Mount {
         id: u64,
         offset: u64,
         plus: bool,
-        mut add: impl FnMut(u64, u64, &[u8], &FileAttr) -> bool,
+        mut add: impl FnMut(u64, u64, &[u8], FileType, Option<FileAttr>) -> bool,
     ) -> Res<()> {
         let shared = &self.0;
         if id == 1 {
@@ -1788,7 +1853,13 @@ impl Mount {
                     }
                     None => here,
                 };
-                if add(attr.ino.0, index as u64 + 1, name, &attr) {
+                if add(
+                    attr.ino.0,
+                    index as u64 + 1,
+                    name,
+                    attr.kind,
+                    plus.then_some(attr),
+                ) {
                     break;
                 }
             }
@@ -1825,7 +1896,13 @@ impl Mount {
                         (n.as_slice(), node, a)
                     }
                 };
-                if add(node, index as u64 + 1, name, &attr) {
+                if add(
+                    node,
+                    index as u64 + 1,
+                    name,
+                    attr.kind,
+                    plus.then_some(attr),
+                ) {
                     if index >= 2 && plus {
                         ws.nodes.lock().unwrap().forget(node, 1);
                     }
@@ -1837,8 +1914,8 @@ impl Mount {
         let (found, listing, gen) = {
             let view = ws.view.read().unwrap();
             let ctx = shared.read_ctx();
-            let found = view.find(&ctx, &path)?.ok_or(Errno::ENOENT)?;
-            let listing = view.list(&ctx, &path, &found)?.ok_or(Errno::ENOTDIR)?;
+            let found = view.find_shallow(&ctx, &path)?.ok_or(Errno::ENOENT)?;
+            let listing = view.list_shallow(&ctx, &path, &found)?.ok_or(Errno::ENOTDIR)?;
             (found, listing, view.visible_generation())
         };
         if offset == 0 {
@@ -1871,16 +1948,23 @@ impl Mount {
                     .peek(&child)
                     .unwrap_or(ws.root_id() | natural(&child)),
             };
-            let attr = match shared.attr(&ws, &child, node, &found, gen) {
-                Ok(a) => a,
-                Err(_) => {
-                    if named && plus {
-                        ws.nodes.lock().unwrap().forget(node, 1);
+            let (kind, attr) = if plus {
+                match shared.attr(&ws, &child, node, &found, gen) {
+                    Ok(a) => (a.kind, Some(a)),
+                    Err(_) => {
+                        if named && plus {
+                            ws.nodes.lock().unwrap().forget(node, 1);
+                        }
+                        continue;
                     }
-                    continue;
+                }
+            } else {
+                match shared.listed_kind(&ws, &child, &found) {
+                    Ok(kind) => (kind, None),
+                    Err(_) => continue,
                 }
             };
-            if add(node, index as u64 + 1, name, &attr) {
+            if add(node, index as u64 + 1, name, kind, attr) {
                 if named && plus {
                     ws.nodes.lock().unwrap().forget(node, 1);
                 }
@@ -1893,8 +1977,9 @@ impl Mount {
 
 impl Filesystem for Mount {
     fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
+        // Plain directory enumeration only needs names and d_type. Requesting READDIRPLUS here
+        // makes every small getdents64 fetch full attributes and blob sizes even for glob/listdir.
         let mut flags = vec![
-            InitFlags::FUSE_DO_READDIRPLUS,
             InitFlags::FUSE_PARALLEL_DIROPS,
             InitFlags::FUSE_CACHE_SYMLINKS,
             InitFlags::FUSE_NO_OPENDIR_SUPPORT,
@@ -2282,8 +2367,8 @@ impl Filesystem for Mount {
 
     fn readdir(&self, _req: &Request, id: INodeNo, _fh: FileHandle, offset: u64, mut reply: ReplyDirectory) {
         self.0.count(Count::List);
-        let r = self.list(id.0, offset, false, |node, next, name, attr| {
-            reply.add(INodeNo(node), next, attr.kind, OsStr::from_bytes(name))
+        let r = self.list(id.0, offset, false, |node, next, name, kind, _attr| {
+            reply.add(INodeNo(node), next, kind, OsStr::from_bytes(name))
         });
         answer!(r, reply, |()| reply.ok())
     }
@@ -2292,7 +2377,8 @@ impl Filesystem for Mount {
         self.0.count(Count::List);
         let ttl = if id.0 == 1 { BRIEF } else { KEEP };
         let ws_opt = if id.0 == 1 { None } else { self.0.workspace(id.0).ok() };
-        let r = self.list(id.0, offset, true, |node, next, name, attr| {
+        let r = self.list(id.0, offset, true, |node, next, name, _kind, attr| {
+            let attr = attr.expect("readdirplus entry without FileAttr");
             let gen = if id.0 == 1 {
                 if node == 1 {
                     0
@@ -2309,7 +2395,7 @@ impl Filesystem for Mount {
                     .map(|ws| ws.nodes.lock().unwrap().gen_of(node))
                     .unwrap_or(0)
             };
-            reply.add(INodeNo(node), next, OsStr::from_bytes(name), &ttl, attr, Generation(gen))
+            reply.add(INodeNo(node), next, OsStr::from_bytes(name), &ttl, &attr, Generation(gen))
         });
         answer!(r, reply, |()| reply.ok())
     }

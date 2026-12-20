@@ -159,8 +159,42 @@ impl<'a> ReadCtx<'a> {
             let sub = self
                 .submodules
                 .store(store_id)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("submodule store #{store_id} missing")))?;
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("submodule store #{store_id} missing"),
+                    )
+                })?;
             sub.tree(oid)
+        }
+    }
+
+    pub fn tree_shallow(&self, store_id: u16, oid: &Oid) -> io::Result<Arc<Tree>> {
+        if store_id == 0 {
+            self.store.tree_shallow(oid)
+        } else {
+            let sub = self
+                .submodules
+                .store(store_id)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("submodule store #{store_id} missing"),
+                    )
+                })?;
+            sub.tree_shallow(oid)
+        }
+    }
+
+    pub fn object_size(&self, store_id: u16, oid: &Oid) -> io::Result<u64> {
+        if store_id == 0 {
+            self.store.object_size(oid)
+        } else {
+            let sub = self
+                .submodules
+                .store(store_id)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("submodule store #{store_id} missing")))?;
+            sub.object_size(oid)
         }
     }
 
@@ -481,6 +515,14 @@ impl View {
     }
 
     pub fn find(&self, ctx: &ReadCtx<'_>, path: &[u8]) -> io::Result<Option<Found>> {
+        self.find_inner(ctx, path, true)
+    }
+
+    pub fn find_shallow(&self, ctx: &ReadCtx<'_>, path: &[u8]) -> io::Result<Option<Found>> {
+        self.find_inner(ctx, path, false)
+    }
+
+    fn find_inner(&self, ctx: &ReadCtx<'_>, path: &[u8], with_sizes: bool) -> io::Result<Option<Found>> {
         if path.is_empty() {
             return Ok(Some(Found::Upper {
                 dir: true,
@@ -496,7 +538,14 @@ impl View {
         let mut cur_store: u16 = 0;
         let mut cur_root_tree = self.root;
         let mut sub_prefix_len: usize = 0;
-        let (mut low, mut up, mut start) = (Some(ctx.store.tree(&self.root)?), true, 0usize);
+        let load_tree = |store_id: u16, oid: &Oid| {
+            if with_sizes {
+                ctx.tree(store_id, oid)
+            } else {
+                ctx.tree_shallow(store_id, oid)
+            }
+        };
+        let (mut low, mut up, mut start) = (Some(load_tree(0, &self.root)?), true, 0usize);
         loop {
             let end = path[start..]
                 .iter()
@@ -566,7 +615,7 @@ impl View {
                             oid,
                             store_id,
                             ..
-                        }) => Some(ctx.tree(store_id, &oid)?),
+                        }) => Some(load_tree(store_id, &oid)?),
                         _ => None,
                     };
                 }
@@ -575,20 +624,24 @@ impl View {
                         return Ok(None);
                     }
                     if last {
-                        let enriched = ctx.enrich_entry(
-                            &self.root,
-                            entry.store_id,
-                            path,
-                            entry.kind,
-                            entry.oid,
-                            entry.size,
-                        );
+                        let enriched = if with_sizes {
+                            ctx.enrich_entry(
+                                &self.root,
+                                entry.store_id,
+                                path,
+                                entry.kind,
+                                entry.oid,
+                                entry.size,
+                            )
+                        } else {
+                            entry
+                        };
                         return Ok(Some(Found::Lower(enriched)));
                     }
                     if entry.kind != EntryKind::Dir {
                         return Ok(None);
                     }
-                    low = Some(ctx.tree(entry.store_id, &entry.oid)?);
+                    low = Some(load_tree(entry.store_id, &entry.oid)?);
                     up = false;
                 }
                 (None, None) => return Ok(None),
@@ -609,12 +662,34 @@ impl View {
     }
 
     pub fn list(&self, ctx: &ReadCtx<'_>, path: &[u8], found: &Found) -> io::Result<Option<Listing>> {
+        self.list_inner(ctx, path, found, true)
+    }
+
+    pub fn list_shallow(&self, ctx: &ReadCtx<'_>, path: &[u8], found: &Found) -> io::Result<Option<Listing>> {
+        self.list_inner(ctx, path, found, false)
+    }
+
+    fn list_inner(
+        &self,
+        ctx: &ReadCtx<'_>,
+        path: &[u8],
+        found: &Found,
+        with_sizes: bool,
+    ) -> io::Result<Option<Listing>> {
         let deleted = self.white.get(path);
         let sparse_active = self.sparse.as_ref().is_some_and(SparseSpec::is_active);
-        let lfs_active = ctx
-            .lfs
-            .rules_for_tree(ctx.store, &self.root)
-            .is_ok_and(|r| r.is_active());
+        let lfs_active = with_sizes
+            && ctx
+                .lfs
+                .rules_for_tree(ctx.store, &self.root)
+                .is_ok_and(|r| r.is_active());
+        let load_tree = |store_id: u16, oid: &Oid| {
+            if with_sizes {
+                ctx.tree(store_id, oid)
+            } else {
+                ctx.tree_shallow(store_id, oid)
+            }
+        };
         match found {
             Found::Lower(Low {
                 kind: EntryKind::Dir,
@@ -622,7 +697,7 @@ impl View {
                 store_id,
                 ..
             }) => {
-                let tree = ctx.tree(*store_id, oid)?;
+                let tree = load_tree(*store_id, oid)?;
                 if (!lfs_active || *store_id != 0) && !sparse_active {
                     Ok(Some(Listing::Tree(
                         *store_id,
@@ -676,7 +751,7 @@ impl View {
                     ..
                 }) = under
                 {
-                    let tree = ctx.tree(*store_id, oid)?;
+                    let tree = load_tree(*store_id, oid)?;
                     for entry in &tree.entries {
                         if deleted.is_some_and(|names| names.contains(&entry.name))
                             || above.is_some_and(|names| names.contains_key(&entry.name))
@@ -4449,6 +4524,8 @@ fn materialize_tree_rec(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::oid::ObjKind;
+    use crate::store::TreeEntry;
 
     #[test]
     fn nodes_drop_releases_paths_and_non_natural_key_survives_release() {
@@ -4468,6 +4545,53 @@ mod tests {
         }
         // Dropping `Nodes` must release every remaining path ref in `Paths` (0 leaked entries).
         assert_eq!(paths.len(), 0);
+    }
+
+    #[test]
+    fn shallow_lookup_and_listing_do_not_resolve_file_sizes() {
+        let tmp = std::env::temp_dir().join(format!("giv-shallow-view-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let store = ObjectStore::open(&tmp, None).unwrap();
+        let missing_blob = Oid::from_bytes(&[0x33; 20]).unwrap();
+        let dir_tree = Tree::from_entries(vec![TreeEntry {
+            name: b"file.txt".to_vec().into_boxed_slice(),
+            kind: EntryKind::File,
+            oid: missing_blob,
+            size: 0,
+        }]);
+        let dir_oid = store.put_object(ObjKind::Tree, &dir_tree.encode_git()).unwrap();
+        let root_tree = Tree::from_entries(vec![TreeEntry {
+            name: b"dir".to_vec().into_boxed_slice(),
+            kind: EntryKind::Dir,
+            oid: dir_oid,
+            size: 0,
+        }]);
+        let root_oid = store.put_object(ObjKind::Tree, &root_tree.encode_git()).unwrap();
+        let view = View::new(Oid::ZERO, root_oid, 0);
+        let submodules = SubmoduleRegistry::empty();
+        let lfs = LfsStore::open(None, None);
+        let ctx = ReadCtx {
+            store: &store,
+            submodules: &submodules,
+            lfs: &lfs,
+        };
+
+        let dir_found = view.find_shallow(&ctx, b"dir").unwrap().unwrap();
+        let listing = view.list_shallow(&ctx, b"dir", &dir_found).unwrap().unwrap();
+        assert_eq!(listing.len(), 1);
+        let file_found = view.find_shallow(&ctx, b"dir/file.txt").unwrap().unwrap();
+        assert!(matches!(
+            file_found,
+            Found::Lower(Low { size: u64::MAX, .. })
+        ));
+
+        assert!(view.find(&ctx, b"dir/file.txt").is_err());
+        assert!(view.list(&ctx, b"dir", &dir_found).is_err());
+
+        drop(view);
+        drop(store);
+        fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]
