@@ -39,6 +39,7 @@ const OPEN_FILES: usize = 2048;
 const BLKSIZE: u32 = 128 * 1024;
 
 type Res<T> = Result<T, Errno>;
+type VirtualDirEntry = (Vec<u8>, FileType, Option<FileAttr>);
 
 fn stale() -> Errno {
     Errno::from_i32(libc::ESTALE)
@@ -884,10 +885,18 @@ impl Shared {
             if sub.is_empty() {
                 return Ok(self.directory(id, FILE_TIME, 0o555));
             }
-            let entry = self.store.lookup_path(&tree_oid, sub)?.ok_or(Errno::ENOENT)?;
+            let entry = self
+                .store
+                .lookup_path_shallow(&tree_oid, sub)?
+                .ok_or(Errno::ENOENT)?;
+            let size = if entry.kind.is_dir() {
+                0
+            } else {
+                self.store.object_size(&entry.oid)?
+            };
             return Ok(self.lower_attr(
                 id,
-                &Low::main(entry.kind, entry.oid, entry.size),
+                &Low::main(entry.kind, entry.oid, size),
                 0,
                 FILE_NANOS,
                 true,
@@ -926,29 +935,43 @@ impl Shared {
         Err(Errno::ENOENT)
     }
 
-    fn list_virtual_dir(&self, ws: &Workspace, path: &[u8]) -> Res<Vec<(Vec<u8>, FileAttr)>> {
+    fn list_virtual_dir(
+        &self,
+        ws: &Workspace,
+        path: &[u8],
+        plus: bool,
+    ) -> Res<Vec<VirtualDirEntry>> {
         let mut out = Vec::new();
         if path == crate::workspace::VIRTUAL_DIR {
-            for name in [
-                &b"HEAD"[..],
-                &b"base"[..],
-                &b"modified"[..],
-                &b"status"[..],
-                &b"snapshots"[..],
+            for (name, kind) in [
+                (&b"HEAD"[..], FileType::RegularFile),
+                (&b"base"[..], FileType::RegularFile),
+                (&b"modified"[..], FileType::RegularFile),
+                (&b"status"[..], FileType::RegularFile),
+                (&b"snapshots"[..], FileType::Directory),
             ] {
                 let child = join(path, name);
                 let node = ws.nodes.lock().unwrap().peek(&child).unwrap_or(ws.root_id() | natural(&child));
-                if let Ok(attr) = self.virtual_attr(ws, &child, node) {
-                    out.push((name.to_vec(), attr));
+                if plus {
+                    match self.virtual_attr(ws, &child, node) {
+                        Ok(attr) => out.push((name.to_vec(), attr.kind, Some(attr))),
+                        Err(_) => continue,
+                    }
+                } else {
+                    out.push((name.to_vec(), kind, None));
                 }
             }
             return Ok(out);
         }
         if path == b".giv/snapshots" {
             for sid in self.virtual_snapshot_ids(ws) {
-                let child = join(path, sid.as_bytes());
-                let node = ws.nodes.lock().unwrap().peek(&child).unwrap_or(ws.root_id() | natural(&child));
-                out.push((sid.into_bytes(), self.directory(node, FILE_TIME, 0o555)));
+                let kind = FileType::Directory;
+                let attr = plus.then(|| {
+                    let child = join(path, sid.as_bytes());
+                    let node = ws.nodes.lock().unwrap().peek(&child).unwrap_or(ws.root_id() | natural(&child));
+                    self.directory(node, FILE_TIME, 0o555)
+                });
+                out.push((sid.into_bytes(), kind, attr));
             }
             return Ok(out);
         }
@@ -966,12 +989,19 @@ impl Shared {
                 }
                 entry.oid
             };
-            let tree = self.store.tree(&dir_oid)?;
+            let tree = if plus {
+                self.store.tree(&dir_oid)?
+            } else {
+                self.store.tree_shallow(&dir_oid)?
+            };
             for e in &tree.entries {
                 let child = join(path, &e.name);
                 let node = ws.nodes.lock().unwrap().peek(&child).unwrap_or(ws.root_id() | natural(&child));
-                let attr = self.lower_attr(node, &Low::main(e.kind, e.oid, e.size), 0, FILE_NANOS, true);
-                out.push((e.name.to_vec(), attr));
+                let kind = entry_kind(e.kind);
+                let attr = plus.then(|| {
+                    self.lower_attr(node, &Low::main(e.kind, e.oid, e.size), 0, FILE_NANOS, true)
+                });
+                out.push((e.name.to_vec(), kind, attr));
             }
             return Ok(out);
         }
@@ -1882,7 +1912,7 @@ impl Mount {
         let _gate = ws.gate.read().unwrap();
         let path = shared.path(&ws, id)?;
         if crate::workspace::is_virtual_path(&path) {
-            let entries = shared.list_virtual_dir(&ws, &path)?;
+            let entries = shared.list_virtual_dir(&ws, &path, plus)?;
             let parent_path = split(&path).0.to_vec();
             let here_attr = shared.directory(id, FILE_TIME, 0o555);
             let parent_id = if path == crate::workspace::VIRTUAL_DIR {
@@ -1893,29 +1923,32 @@ impl Mount {
             let parent_attr = shared.directory(parent_id, FILE_TIME, 0o555);
             let fixed = 2;
             for index in offset as usize..fixed + entries.len() {
-                let (name, node, attr) = match index {
-                    0 => (&b"."[..], id, here_attr),
-                    1 => (&b".."[..], parent_id, parent_attr),
+                let (name, node, kind, attr) = match index {
+                    0 => (&b"."[..], id, FileType::Directory, plus.then_some(here_attr)),
+                    1 => (&b".."[..], parent_id, FileType::Directory, plus.then_some(parent_attr)),
                     _ => {
-                        let (ref n, a) = entries[index - fixed];
+                        let (ref n, kind, mut attr) = entries[index - fixed];
                         let child = join(&path, n);
                         let node = if plus {
                             ws.nodes.lock().unwrap().enter(&child)
                         } else {
-                            a.ino.0
+                            attr.as_ref()
+                                .map(|a| a.ino.0)
+                                .unwrap_or_else(|| {
+                                    ws.nodes
+                                        .lock()
+                                        .unwrap()
+                                        .peek(&child)
+                                        .unwrap_or(ws.root_id() | natural(&child))
+                                })
                         };
-                        let mut a = a;
-                        a.ino = INodeNo(node);
-                        (n.as_slice(), node, a)
+                        if let Some(a) = attr.as_mut() {
+                            a.ino = INodeNo(node);
+                        }
+                        (n.as_slice(), node, kind, attr)
                     }
                 };
-                if add(
-                    node,
-                    index as u64 + 1,
-                    name,
-                    attr.kind,
-                    plus.then_some(attr),
-                ) {
+                if add(node, index as u64 + 1, name, kind, attr) {
                     if index >= 2 && plus {
                         ws.nodes.lock().unwrap().forget(node, 1);
                     }

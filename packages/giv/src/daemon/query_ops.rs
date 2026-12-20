@@ -13,6 +13,7 @@ use crate::store::{EntryKind, ObjectStore};
 use crate::workspace::StatusKind;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
 use std::io;
 use std::sync::atomic::Ordering;
 
@@ -568,8 +569,50 @@ pub(crate) fn op_diff(shared: &Shared, req: &Value) -> io::Result<Value> {
                 }
                 continue;
             }
-            let Some((kind, bytes)) = load_live(pb, true)? else {
-                continue;
+            let (kind, bytes) = if needs_content {
+                let Some((kind, bytes)) = load_live(pb, true)? else {
+                    continue;
+                };
+                (kind, bytes)
+            } else {
+                let Some((kind, _)) = load_live(pb, false)? else {
+                    continue;
+                };
+                if let Some(base) = &base_e {
+                    if base.kind == kind {
+                        let (real, _hold) = ws.upper_path(pb)?;
+                        let same = match fs::symlink_metadata(&real) {
+                            Ok(meta) => {
+                                let size = if base.size == u64::MAX {
+                                    shared.store.object_size(&base.oid)?
+                                } else {
+                                    base.size
+                                };
+                                crate::workspace::same_blob_content(
+                                    &shared.store,
+                                    &real,
+                                    &meta,
+                                    base.kind,
+                                    &base.oid,
+                                    size,
+                                )?
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => shared
+                                .store
+                                .lookup_path_shallow(&ws_root, pb)?
+                                .is_some_and(|live| live.kind == base.kind && live.oid == base.oid),
+                            Err(e) => return Err(e),
+                        };
+                        if same {
+                            // The base-tree diff above provisionally records paths outside the
+                            // workspace base as deletions; drop that placeholder when the live
+                            // worktree matches the requested revision.
+                            entries_map.remove(&st.path);
+                            continue;
+                        }
+                    }
+                }
+                (kind, None)
             };
             let status = if base_e.is_some() { "M" } else { "A" };
             entries_map.insert(
