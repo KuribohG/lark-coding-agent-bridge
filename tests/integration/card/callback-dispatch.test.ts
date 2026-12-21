@@ -6,6 +6,7 @@ import { ChatModeCache } from '../../../src/channels/lark/chat-mode-cache.js';
 import { PendingQueue } from '../../../src/channels/lark/pending-queue.js';
 import { CallbackAuth } from '../../../src/card/callback-auth.js';
 import { CallbackNonceStore } from '../../../src/card/callback-store.js';
+import { forgetManagedCard, sendManagedCard } from '../../../src/card/managed.js';
 import { handleCardAction } from '../../../src/channels/lark/card-actions.js';
 import type { Controls } from '../../../src/commands/index.js';
 import { CommandRegistry } from '../../../src/commands/index.js';
@@ -121,6 +122,56 @@ describe('signed card callback dispatch', () => {
       profile: 'claude', operator: 'ou_operator', chatId: 'oc_group', threadId: 'omt_topic', messageId: 'om_card',
     });
     expect(h.pending.cancel('oc_group:omt_topic')).toHaveLength(0);
+  });
+
+  it('dispatches repeated versioned progress.refresh callbacks in place with fresh tokens', async () => {
+    const h = await createHarness({ chatMode: 'topic', callbackAuth: false });
+    const sent = await sendManagedCard(
+      h.channel as unknown as Parameters<typeof sendManagedCard>[0],
+      'oc_group',
+      { schema: '2.0', body: { elements: [] } },
+    );
+    cleanups.push(async () => { forgetManagedCard(sent.messageId); });
+    h.channel.rawThreadIds.set(sent.messageId, 'omt_topic');
+
+    const extractRefreshValue = (cardJson: unknown): Record<string, unknown> => {
+      const elements = (cardJson as { body: { elements: Array<{ tag?: string; columns?: Array<{ elements: Array<{ name?: string; behaviors?: Array<{ value?: Record<string, unknown> }> }> }> }> } }).body.elements;
+      const columnSet = elements.find((el) => el.tag === 'column_set');
+      const button = columnSet?.columns?.flatMap((c) => c.elements).find((el) => el.name === 'refresh_progress');
+      return button?.behaviors?.[0]?.value ?? {};
+    };
+
+    const dispatchOnCard = (value: Record<string, unknown>) => handleCardAction({
+      channel: h.channel as unknown as Parameters<typeof handleCardAction>[0]['channel'],
+      evt: { ...cardEvent(value), messageId: sent.messageId },
+      sessions: h.sessions,
+      workspaces: h.workspaces,
+      activeRuns: h.activeRuns,
+      agent: h.agent,
+      controls: h.controls,
+      pending: h.pending,
+      chatModeCache: h.chatModeCache,
+    });
+
+    await dispatchOnCard({ cmd: 'progress.refresh', v: '1700000000000-0' });
+    const firstUpdate = h.channel.rawClient.requests[0] as { method: string; params: { cardId: string; cardJson: unknown; sequence: number } };
+    expect(firstUpdate.method).toBe('cardkit.v1.card.update');
+    expect(firstUpdate.params.cardId).toBe(sent.cardId);
+    expect(firstUpdate.params.sequence).toBe(1);
+    const secondClickValue = extractRefreshValue(firstUpdate.params.cardJson);
+    expect(secondClickValue.cmd).toBe('progress.refresh');
+    expect(typeof secondClickValue.v).toBe('string');
+    expect(secondClickValue.v).not.toBe('1700000000000-0');
+
+    await dispatchOnCard(secondClickValue);
+    const secondUpdate = h.channel.rawClient.requests[1] as { method: string; params: { cardId: string; cardJson: unknown; sequence: number } };
+    expect(secondUpdate.method).toBe('cardkit.v1.card.update');
+    expect(secondUpdate.params.cardId).toBe(sent.cardId);
+    expect(secondUpdate.params.sequence).toBe(2);
+    const thirdClickValue = extractRefreshValue(secondUpdate.params.cardJson);
+    expect(thirdClickValue.cmd).toBe('progress.refresh');
+    expect(typeof thirdClickValue.v).toBe('string');
+    expect(thirdClickValue.v).not.toBe(secondClickValue.v);
   });
 
   it('runs built-in command callbacks only when the bridge token verifies', async () => {
