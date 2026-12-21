@@ -1,6 +1,7 @@
 import { boardTopics } from '../engine/board';
 import type { WorkflowArchive } from '../engine/kernel-store';
 import { BOARD_DEFAULT_TOPIC } from '../engine/limits';
+import { membership } from '../engine/swarm-membership';
 import { isStaffed, memberState } from '../engine/swarm-member';
 import { deferredUntil } from '../engine/todos';
 import { queueControl, queueNames } from '../engine/work-routing';
@@ -48,7 +49,7 @@ export interface WorkflowSummary {
   version: number;
   members: { total: number; running: number; stopped: number };
   /** `slot`: turns the host has not given an execution slot yet; they are not counted as running. */
-  turns: { total: number; running: number; slot: number; waiting: number; queued: number; failed: number; done: number };
+  turns: { total: number; running: number; slot: number; waiting: number; queued: number; failed: number; failedOpen: number; done: number };
   /** Submissions the landing queue holds, and work items whose commits it turned back and nobody has landed since. */
   landing?: { submitted: number; returned: number };
   work?: Record<WorkflowWorkItem['status'], number> & { total: number };
@@ -319,10 +320,23 @@ function workCounts(state: WorkflowState, queue?: string): Record<WorkflowWorkIt
 
 export function summarize(state: WorkflowState, now: number): WorkflowSummary {
   const seats = (state.swarms ?? []).flatMap(swarm => swarm.members);
+  const agents = new Map((state.agents ?? []).map(agent => [agent.key, agent.agentId]));
+  const memberAgents = new Set<string>();
+  let openMemberFailures = 0;
+  for (const swarm of state.swarms ?? []) {
+    const tickets = new Set(membership(swarm).tickets.map(member => member.name));
+    for (const member of swarm.members) {
+      const agentId = agents.get(member.name);
+      if (agentId) memberAgents.add(agentId);
+      if (member.stopped === 'failed' && (!member.failure || tickets.has(member.name))) openMemberFailures++;
+    }
+  }
   const slot = (task: WorkflowTask) => task.status === 'starting' && !task.attempts.at(-1)?.admittedAt;
   const active = (task: WorkflowTask) => RUNNING.has(task.status) && !slot(task);
   const running = new Set(state.tasks.filter(task => active(task) && task.agentId).map(task => task.agentId));
   const count = (test: (task: WorkflowTask) => boolean) => state.tasks.filter(test).length;
+  const failedOpen = openMemberFailures + state.tasks.filter(task =>
+    task.status === 'failed' && (!task.agentId || !memberAgents.has(task.agentId))).length;
   const work = state.workQueue && workCounts(state);
   const settings = state.root.modelSettings;
   return {
@@ -335,7 +349,7 @@ export function summarize(state: WorkflowState, now: number): WorkflowSummary {
     members: { total: Math.max(state.agents?.length ?? 0, seats.length), running: running.size, stopped: seats.filter(seat => !isStaffed(seat)).length },
     turns: {
       total: state.tasks.length + (state.archived?.tasks ?? 0), running: count(active), slot: count(slot), waiting: count(task => WAITING.has(task.status)),
-      queued: count(task => task.status === 'queued'), failed: count(task => task.status === 'failed') + (state.archived?.statuses.failed ?? 0),
+      queued: count(task => task.status === 'queued'), failed: count(task => task.status === 'failed') + (state.archived?.statuses.failed ?? 0), failedOpen,
       done: count(task => task.status === 'result_ready') + (state.archived?.statuses.result_ready ?? 0),
     },
     ...(work ? { work: { ...work, total: Object.values(work).reduce((sum, value) => sum + value, 0) } } : {}),

@@ -305,6 +305,7 @@ function may(todo: TodoView, who: string, above: (member: string) => string[]): 
 export function deferTodo(state: WorkflowView, who: string, input: { id?: unknown; minutes?: unknown; note?: unknown }, now: number, above: (member: string) => string[]): unknown {
   const todo = named(state, input);
   if (!may(todo, who, above)) throw new Error(`To-do ${todo.id} is held by ${holderOf(todo)}; whoever holds it, a lead above that member or the main agent defers it`);
+  if (todo.kind === 'member') throw new Error(`To-do ${todo.id} is a failed-member recovery and cannot be deferred; use staff_swarm to revive or replace the member, add a successor, or retire it`);
   const note = typeof input.note === 'string' && input.note.trim() ? scriptText(input.note, 'note', NOTE_MAX).trim() : '';
   if (!note) throw new Error('defer_todo needs a note: why it need not be acted on now, and what would change that');
   const minutes = input.minutes === undefined || input.minutes === null ? undefined : boundedInteger(input.minutes, 0, 1, DEFER_MAX_MINUTES);

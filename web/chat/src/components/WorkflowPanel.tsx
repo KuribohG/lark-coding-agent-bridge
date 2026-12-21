@@ -71,6 +71,7 @@ function useView<T>(path: string | null, everyMs = 3000): { data?: T; error?: st
 }
 
 function Card({ workflow, onOpen }: { workflow: WorkflowSummary; onOpen(): void }) {
+  const failedOpen = workflow.turns.failedOpen ?? workflow.turns.failed;
   if (workflow.unreadable) {
     return (
       <div className="rounded-xl border bg-card px-3.5 py-3 text-[12.5px] text-muted-foreground">
@@ -91,7 +92,9 @@ function Card({ workflow, onOpen }: { workflow: WorkflowSummary; onOpen(): void 
       <div className="mt-2 flex flex-wrap gap-x-3 gap-y-0.5 text-[11.5px] text-subtle">
         {workflow.work && workflow.work.total > 0 && <span>任务 {workflow.work.completed}/{workflow.work.total}</span>}
         <span>成员 {workflow.members.running}/{workflow.members.total} 在跑</span>
-        {workflow.turns.failed > 0 && <span className="text-destructive">{workflow.turns.failed} 轮失败</span>}
+        {failedOpen > 0
+          ? <span className="text-destructive">待处理失败 {failedOpen}{workflow.turns.failed > failedOpen ? ` · 已处理 ${workflow.turns.failed - failedOpen}` : ''}</span>
+          : workflow.turns.failed > 0 && <span>历史失败 {workflow.turns.failed}（已处理）</span>}
         {workflow.asks > 0 && <span className="text-warning">{workflow.asks} 个待答</span>}
         <span className="ml-auto">{ago(workflow.updatedAt ?? workflow.createdAt)}</span>
       </div>
@@ -283,7 +286,11 @@ function Detail({ source, id, onBack }: { source: string; id: string; onBack(): 
               <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-[12.5px]">
                 <dt className="text-muted-foreground">引擎</dt><dd>{data.summary.agent}{data.summary.model ? ` · ${data.summary.model}` : ''}</dd>
                 <dt className="text-muted-foreground">开始于</dt><dd>{clock(data.summary.createdAt)}</dd>
-                <dt className="text-muted-foreground">轮次</dt><dd>{data.summary.turns.done} 完成 · {data.summary.turns.running} 进行中{data.summary.turns.failed > 0 && ` · ${data.summary.turns.failed} 失败`}</dd>
+                <dt className="text-muted-foreground">轮次</dt><dd>{data.summary.turns.done} 完成 · {data.summary.turns.running} 进行中{data.summary.turns.failed > 0 && (
+                  (data.summary.turns.failedOpen ?? data.summary.turns.failed) > 0
+                    ? ` · ${data.summary.turns.failedOpen ?? data.summary.turns.failed} 待处理失败`
+                    : ` · 历史失败 ${data.summary.turns.failed}（已处理）`
+                )}</dd>
                 <dt className="text-muted-foreground">编号</dt><dd className="mono text-[12px]">{data.summary.id.slice(0, 8)}</dd>
               </dl>
             </Section>

@@ -20,7 +20,7 @@ export interface WorkflowSummary {
   updatedAt?: number;
   deadlineAt: number;
   members: { total: number; running: number; stopped: number };
-  turns: { total: number; running: number; slot: number; waiting: number; queued: number; failed: number; done: number };
+  turns: { total: number; running: number; slot: number; waiting: number; queued: number; failed: number; failedOpen?: number; done: number };
   work?: Record<WorkStatus, number> & { total: number };
   todos: number;
   asks: number;

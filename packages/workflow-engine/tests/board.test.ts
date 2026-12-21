@@ -1747,48 +1747,22 @@ describe('swarm', () => {
     await h.cancel();
   }, 30_000);
 
-  it('asks again after half an hour of a swarm with nothing to do when the answer named no time, and leaves a to-do of another kind put off for as long as its cause lasts', async () => {
+  it('does not let a failed member be deferred and escalates it to the main agent', async () => {
     const ahead = clock();
-    // A lead that puts off whatever is in front of it, and names a time only for the dry queue.
     const h = await play('await enqueueWork({key:"x", title:"X", input:1}); return await swarm("Wait", {key:"wait", lead:{name:"lead"}, members:[{name:"dev", queue:"q"},{name:"bad"}]});', {
       bad: [{ fail: true }, { fail: true }],
-      lead: (_turn, state) => ({ calls: (state.todos?.open ?? []).filter(todo => todo.told.at(-1)?.who === 'lead' && !todo.deferred)
-        .map(todo => ['defer_todo', { id: todo.id, note: 'Nothing to do about it now', ...(todo.kind === 'dry' ? { minutes: 180 } : {}) }] as [string, Record<string, unknown>]) }),
+      lead: () => ({}),
     });
-    const deferred = (kind: string) => h.todos(kind)[0]?.deferred;
-    await h.until(() => expect(deferred('member')).toMatchObject({ by: 'lead' }));
-    await h.asMain('update_work', { key: 'x', cancel: true, reason: 'Nobody is left to take it', expectedStateVersion: h.state().stateVersion });
-    await h.calm(); ahead.by(2 * MIN + 1000);
-    await h.until(() => { expect(deferred('dry')).toMatchObject({ by: 'lead' }); expect(deferred('idle')).toMatchObject({ by: 'lead' }); });
-    expect(h.errors).toEqual([]);
-    // A member that has stopped is put off for as long as it stays so; the dry queue for the time the lead named; the
-    // idle swarm, for which it named none, for half an hour.
-    const first = deferred('idle')!.at;
-    // The journal is updated before the worker receives the last defer_todo response.
-    await h.until(() => expect(h.results).toHaveLength(3));
-    expect(h.results).toMatchObject([{ deferred: true, until: 'its cause is gone' }, { deferred: true, until: new Date(deferred('dry')!.at + 180 * MIN).toISOString() },
-      { deferred: true, until: new Date(first + 30 * MIN).toISOString() }]);
-    expect(deferred('member')).not.toHaveProperty('until');
-    expect(deferred('idle')).not.toHaveProperty('until');
+    await h.until(() => expect(h.todos('member')).toMatchObject([{ told: [{ who: 'lead', at: expect.any(Number) }] }]));
     const main = h.runtime.bindMain(h.root.scopeId, 'continue'); cleanup.push(async () => main.release());
+    await expect(h.asMain('defer_todo', { id: h.todos('member')[0]!.id, note: 'Nothing to do about it now' }))
+      .rejects.toThrow('failed-member recovery and cannot be deferred');
+    expect(h.todos('member')[0]).not.toHaveProperty('deferred');
+
+    await h.calm(); ahead.by(16 * MIN);
+    await h.until(() => expect(h.notices('todo')).toEqual([expect.objectContaining({ summary: expect.stringContaining('失败并已停止') })]));
     const shown = async () => (await callWorkflow('status', { workflowId: h.state().workflowId }, main.env) as { todos: Array<{ kind: string; deferred?: Record<string, unknown> }> }).todos;
-    expect((await shown()).find(todo => todo.kind === 'idle')!.deferred).toMatchObject({ by: 'lead', until: first + 30 * MIN });
-    expect((await shown()).find(todo => todo.kind === 'member')!.deferred).not.toHaveProperty('until');
-    const turns = h.prompts('lead').length;
-    await h.calm(); ahead.by(29 * MIN);
-    await h.ticks(4);
-    expect(h.prompts('lead')).toHaveLength(turns);
-    expect(deferred('idle')).toMatchObject({ at: first });
-    // The half hour is over: the lead is asked again whether the swarm has come to its end, and puts it off once more.
-    await h.calm(); ahead.by(2 * MIN);
-    await h.until(() => { expect(h.prompts('lead')).toHaveLength(turns + 1); expect(deferred('idle')?.at).toBeGreaterThanOrEqual(first + 30 * MIN); });
-    expect(h.prompts('lead').at(-1)).toContain('Nobody in the swarm has anything to do');
-    expect(h.prompts('lead').at(-1)).not.toContain('has run dry');
-    expect(h.prompts('lead').at(-1)).not.toContain('failed and has stopped');
-    // What it put off without a time and is not about idle members stays put off, and so does what has time left.
-    expect(deferred('member')).toMatchObject({ by: 'lead' });
-    expect(deferred('dry')).toMatchObject({ by: 'lead' });
-    expect(h.notices('todo')).toEqual([]);
+    expect((await shown()).find(todo => todo.kind === 'member')!.deferred).toBeUndefined();
     expect(h.errors).toEqual([]);
     await h.cancel();
   }, 30_000);

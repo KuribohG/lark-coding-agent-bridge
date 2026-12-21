@@ -191,12 +191,24 @@ describe('dashboard views', () => {
   it('summarizes a workflow with what was archived counted in', () => {
     const summary = summarize(state, 2_000);
     expect(summary).toMatchObject({ id: 'w', name: 'the swarm', stage: 'running', tone: 'running', phase: 'phase two', model: 'm1', version: 42,
-      members: { total: 5, running: 1, stopped: 1 }, turns: { total: 8, running: 1, slot: 1, queued: 0, done: 5, failed: 1 },
+      members: { total: 5, running: 1, stopped: 1 }, turns: { total: 8, running: 1, slot: 1, queued: 0, done: 5, failed: 1, failedOpen: 1 },
       work: { pending: 2, claimed: 1, completed: 4, failed: 1, cancelled: 0, total: 8 }, todos: 1, asks: 1, notices: 1 });
     // Past its deadline a running workflow needs someone to look.
     expect(summarize(state, 10_000).tone).toBe('attention');
     expect(summarize({ ...state, status: 'paused' }, 2_000)).toMatchObject({ stage: 'paused', tone: 'attention' });
     expect(summarize({ ...state, script: { ...state.script!, status: 'failed' } }, 2_000)).toMatchObject({ stage: 'script_failed', tone: 'failed' });
+  });
+
+  it('does not present a failed turn as open after its member has recovered', () => {
+    const recovered = structuredClone(state);
+    recovered.archived!.statuses.failed = 0;
+    recovered.tasks.find(entry => entry.taskId === 't-w2')!.status = 'failed';
+    const member = recovered.swarms![0]!.members.find(entry => entry.name === 'w2')!;
+    delete member.stopped;
+    expect(summarize(recovered, 2_000).turns).toMatchObject({ failed: 1, failedOpen: 0 });
+
+    member.stopped = 'failed';
+    expect(summarize(recovered, 2_000).turns).toMatchObject({ failed: 1, failedOpen: 1 });
   });
 
   it('shows each queue with who leads it, who can still take work and what waits', () => {
