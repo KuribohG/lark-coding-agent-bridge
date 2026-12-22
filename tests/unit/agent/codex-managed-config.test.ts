@@ -47,8 +47,9 @@ it('drops Bridge routing when a launch resolves no provider', async () => {
   await writeFile(join(dir, 'config.toml'), 'model_provider="lark_high-five-ai_abc"\nmodel="model-a"\nmodel_verbosity="low"\n[model_providers.lark_high-five-ai_abc]\nbase_url="https://example.com/v1"\nenv_key="LARK_MODEL_PROVIDER_KEY_ABC"\n[model_providers.native]\nbase_url="https://native.example.com/v1"\n');
   const prepared = await prepareManagedCodexConfig(dir);
   expect(prepared.changed).toBe(true);
-  expect(prepared.id).toBe('lark_high-five-ai_abc');
-  expect(prepared.model).toBe('model-a');
+  expect(prepared.id).toBe('openai');
+  expect(prepared.model).toBeUndefined();
+  expect(prepared.previous).toEqual({ id: 'lark_high-five-ai_abc', model: 'model-a' });
   const text = await readFile(join(dir, 'config.toml'), 'utf8');
   expect(parse(text)).toMatchObject({ model_verbosity: 'low', model_providers: { native: { base_url: 'https://native.example.com/v1' } } });
   expect(parse(text)).not.toHaveProperty('model_provider');

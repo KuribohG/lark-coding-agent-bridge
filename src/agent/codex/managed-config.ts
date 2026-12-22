@@ -101,8 +101,9 @@ export async function prepareManagedCodexConfig(
   } catch (error) {
     if (!isPersonalHome && !options.readOnly) throw error;
   }
-  const previousRouting = { id: String(config.model_provider ?? 'openai'),
-    ...(typeof config.model === 'string' ? { model: config.model } : {}) };
+  const routing = () => ({ id: String(config.model_provider ?? 'openai'),
+    ...(typeof config.model === 'string' ? { model: config.model } : {}) });
+  const previousRouting = routing();
   const rewrite = async (next: string) => {
     const temporary = `${path}.${randomUUID()}.tmp`;
     await writeFile(temporary, next, { mode: 0o600 });
@@ -126,7 +127,7 @@ export async function prepareManagedCodexConfig(
     }
     await mkdir(home, { recursive: true, mode: 0o700 });
     await rewrite(rendered());
-    return { changed: true, id: previousRouting.id, model: previousRouting.model, previous: previousRouting, revert };
+    return { changed: true, ...routing(), previous: previousRouting, revert };
   }
 
   if (previous !== undefined && (await lstat(path)).isSymbolicLink()) {

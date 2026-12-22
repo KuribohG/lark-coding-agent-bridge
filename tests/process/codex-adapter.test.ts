@@ -1,6 +1,6 @@
 import { buildLarkChannelEnv } from '../../src/agent/lark-channel-env';
 import { buildBridgeSystemPrompt } from '../../src/channels/lark/system-prompt';
-import { chmod, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -127,6 +127,22 @@ describe('CodexAdapter app-server process contract', () => {
       threadSource: 'appServer',
     });
     expect(requests.some(r => r.method === 'thread/resume')).toBe(false);
+  });
+
+  it('uses native routing for a private home after removing the managed provider', async () => {
+    const h = await harness();
+    const home = join(h.dir, 'codex-home');
+    await mkdir(home);
+    const config = join(home, 'config.toml');
+    await writeFile(config, 'model_provider="old"\nmodel="old-model"\n[model_providers.old]\nenv_key="LARK_MODEL_PROVIDER_KEY_OLD"\n');
+    const prepared = await h.adapter.prepareRun({ runId: 'native', cwd: h.dir, prompt: 'hi' });
+    await collect(prepared.start());
+    expect(await readFile(config, 'utf8')).not.toContain('old');
+    expect(prepared.provider?.id).toBe('openai');
+    expect(await h.adapter.modelProviderState()).toMatchObject({ id: 'openai', model: undefined });
+    const thread = (await h.requests()).find(r => r.method === 'thread/start')?.params;
+    expect(thread.modelProvider).toBe('openai');
+    expect(thread.model).toBeUndefined();
   });
 
   it('applies a Responses provider through app-server config and environment auth', async () => {
