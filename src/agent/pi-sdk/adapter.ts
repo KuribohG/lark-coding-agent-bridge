@@ -33,6 +33,7 @@ import { PiHostClient, type PiHostLaunch, type PiHostRunAck, type PiHostSessionI
 import { PI_SDK_MIN_NODE, resolvePiAgentDir, resolvePiSdkPaths, type PiSdkPaths } from './paths';
 import { localWorkflowEndpoint, openWorkflowTunnel, remoteRunEnv, shellQuote, withoutLocalScratch, type PiRemoteTarget, type WorkflowTunnel } from './remote';
 import { WorkcellPool, workcellRuntimeLayout, WORKCELL_HOST_PORT, WORKCELL_IPC_PORT, type WorkcellRuntimeLayout } from './workcell';
+import { parseSshWorkcell } from './workcell-ssh';
 import { piHostSpawnCommand, type PiHostSandbox } from './sandbox';
 
 export interface PiSdkAdapterOptions {
@@ -488,16 +489,33 @@ export class PiSdkAdapter implements AgentAdapter {
       return { ok: false, error: failure, diagnostic: failure.diagnostic };
     }
 
-    if (this.config.workcell && !existsSync(this.config.workcell.provider)) {
-      const failure = new AgentPreflightError({
-        code: 'agent-binary-not-found',
-        agentId: 'pi',
-        agentName: this.displayName,
-        command: this.config.workcell.provider,
-        binaryPath: this.config.workcell.provider,
-        field: 'workcell.provider',
-      });
-      return { ok: false, error: failure, diagnostic: failure.diagnostic };
+    if (this.config.workcell) {
+      const provider = this.config.workcell.provider;
+      let ssh = false;
+      try {
+        ssh = parseSshWorkcell(provider) !== undefined;
+      } catch (error) {
+        const failure = new AgentPreflightError({
+          code: 'agent-binary-resolve-failed',
+          agentId: 'pi',
+          agentName: this.displayName,
+          command: provider,
+          field: 'workcell.provider',
+          ...(error instanceof Error ? { stderrExcerpt: error.message.slice(0, 500) } : {}),
+        });
+        return { ok: false, error: failure, diagnostic: failure.diagnostic };
+      }
+      if (!ssh && !existsSync(provider)) {
+        const failure = new AgentPreflightError({
+          code: 'agent-binary-not-found',
+          agentId: 'pi',
+          agentName: this.displayName,
+          command: provider,
+          binaryPath: provider,
+          field: 'workcell.provider',
+        });
+        return { ok: false, error: failure, diagnostic: failure.diagnostic };
+      }
     }
 
     if (this.sandbox) {

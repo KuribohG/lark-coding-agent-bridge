@@ -107,6 +107,9 @@ class WorkcellProviderClient implements WorkcellProvider {
       stdio: ['pipe', 'pipe', 'pipe'],
     }) as SpawnedProcessByStdio<Writable, Readable, Readable>;
     this.child = child;
+    child.on('error', (error) => {
+      this.fail(new Error(`workcell provider failed to start: ${error.message}`));
+    });
     child.stdin.on('error', (error) => {
       log.warn('agent', 'workcell-provider-stdin-error', { message: error.message });
     });

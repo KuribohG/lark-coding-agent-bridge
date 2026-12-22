@@ -335,4 +335,23 @@ describe('pi SDK host inside a workcell', () => {
     adapters.push(adapter);
     expect(await adapter.checkAvailability()).toMatchObject({ ok: false });
   });
+
+  it('accepts the builtin SSH provider during profile preflight', async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), 'pi-workcell-ssh-')));
+    dirs.push(dir);
+    const adapter = new PiSdkAdapter({
+      config: {
+        binaryPath: join(dir, 'pi'),
+        transport: 'sdk',
+        sdkPath: fakeHost,
+        nodePath: process.execPath,
+        hostScript: fakeHost,
+        agentDir: join(dir, 'agent'),
+        workcell: { provider: 'ssh://node01/lark-cells' },
+      },
+      profileStateDir: dir,
+    });
+    adapters.push(adapter);
+    expect(await adapter.checkAvailability()).toMatchObject({ ok: true });
+  });
 });
