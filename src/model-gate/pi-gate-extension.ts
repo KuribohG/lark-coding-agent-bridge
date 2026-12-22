@@ -10,8 +10,8 @@
  *
  * It is built to `dist/pi-model-gate.mjs` and loaded with
  * `pi --extension <that file>`; the bridge passes `LARK_MODEL_GATE_SOCKET`,
- * for workers `LARK_MODEL_GATE_PRIORITY`, and for a provider it registered
- * itself `LARK_MODEL_GATE_PROVIDER_NAMES`.
+ * `LARK_MODEL_GATE_FAIL_OPEN`, for workers `LARK_MODEL_GATE_PRIORITY`, and for
+ * a provider it registered itself `LARK_MODEL_GATE_PROVIDER_NAMES`.
  *
  * A limit belongs to a provider, so every model of one provider must ask under
  * one name. Pi reports the provider of a model from its own catalog by the
@@ -19,9 +19,9 @@
  * generated for it, which differs from model to model. The bridge therefore
  * passes the name behind each such id and the permit is asked under that.
  *
- * Nothing here may break a run: without the socket the extension is inert, and
- * an unreachable gate lets the request through (the provider's own rate limit
- * remains the backstop).
+ * Without the socket the extension is inert. By default an unreachable gate
+ * lets the request through (the provider's own rate limit remains the
+ * backstop); `fail_open = false` instead rejects that provider request.
  */
 import { request as httpRequest } from 'node:http';
 
@@ -50,6 +50,7 @@ export interface GateRequestOptions {
 
 export interface GateExtensionOptions {
   socketPath?: string;
+  failOpen?: boolean;
   request?: (options: GateRequestOptions) => Promise<Record<string, unknown>>;
   /** Provider name by the id Pi reports for it; read from `LARK_MODEL_GATE_PROVIDER_NAMES` when omitted. */
   providerNames?: Record<string, string>;
@@ -60,6 +61,7 @@ const PRIORITY_DEFAULT = 0;
 export default function modelGateExtension(pi: GateExtensionApi, options: GateExtensionOptions = {}): void {
   const socketPath = options.socketPath ?? process.env.LARK_MODEL_GATE_SOCKET;
   if (!socketPath) return;
+  const failOpen = options.failOpen ?? process.env.LARK_MODEL_GATE_FAIL_OPEN !== '0';
   const parsedPriority = Number.parseInt(process.env.LARK_MODEL_GATE_PRIORITY ?? '', 10);
   const priority = Number.isFinite(parsedPriority) ? Math.max(0, Math.min(9, parsedPriority)) : PRIORITY_DEFAULT;
   const call = options.request ?? gateRequest;
@@ -103,7 +105,11 @@ export default function modelGateExtension(pi: GateExtensionApi, options: GateEx
       });
       if (typeof granted?.permit === 'string') permit = granted.permit;
     } catch (error) {
-      // Fail open: a gate outage must not stop the bridge from working.
+      if (!failOpen) {
+        const detail = error instanceof Error ? error.message : error === undefined ? '' : String(error);
+        throw new Error(`model gate unavailable while fail_open=false${detail ? `: ${detail}` : ''}`);
+      }
+      // Fail open by default: a gate outage must not stop the bridge from working.
       warn('gate unreachable; continuing without a permit', error);
     }
   });

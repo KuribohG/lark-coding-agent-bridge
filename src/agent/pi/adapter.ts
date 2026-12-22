@@ -169,6 +169,7 @@ export class PiAdapter implements AgentAdapter {
         ...(this.agentDir ? { PI_CODING_AGENT_DIR: this.agentDir } : {}),
         ...(gate ? {
           LARK_MODEL_GATE_SOCKET: gate.socketPath,
+          LARK_MODEL_GATE_FAIL_OPEN: gate.failOpen ? '1' : '0',
           // Interactive runs (no deadline) go first; workflow workers queue behind them.
           LARK_MODEL_GATE_PRIORITY: String(opts.deadlineAt !== undefined ? 1 : 0),
           // The limit is the provider's: the id this model was registered under differs from model to model.

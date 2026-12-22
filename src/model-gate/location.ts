@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 /** The gate the running bridge exposes to agent processes, if any. */
 interface ModelGateTarget {
   socketPath: string;
+  failOpen: boolean;
 }
 
 let target: ModelGateTarget | undefined;

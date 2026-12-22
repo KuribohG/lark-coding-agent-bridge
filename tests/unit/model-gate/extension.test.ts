@@ -148,6 +148,16 @@ describe('modelGateExtension', () => {
     expect(transport.calls.filter(call => call.path === '/release')).toHaveLength(0);
   });
 
+  it('blocks the provider request when failOpen is false and the gate is unreachable', async () => {
+    const pi = fakePi();
+    const transport = fakeRequest(async () => { throw new Error('ECONNREFUSED'); });
+    modelGateExtension(pi, { ...options(transport.request), failOpen: false });
+
+    await expect(pi.emit('before_provider_request', {}, { model: { provider: 'p' } }))
+      .rejects.toThrow(/model gate unavailable while fail_open=false: ECONNREFUSED/);
+    expect(transport.calls.filter(call => call.path === '/release')).toHaveLength(0);
+  });
+
   it('does not gate a request with no model context', async () => {
     const pi = fakePi();
     const transport = fakeRequest();

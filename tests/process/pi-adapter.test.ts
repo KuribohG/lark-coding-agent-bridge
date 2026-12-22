@@ -254,7 +254,7 @@ describe('PiAdapter model gate wiring', () => {
   it('loads the gate extension and passes the socket when the bridge runs one', async () => {
     const harness = await createFakePi([{ type: 'system', id: 'sess-gate', cwd: '/repo' }, { type: 'agent_settled', aborted: false }]);
     dirs.push(harness.dir);
-    setModelGateTarget({ socketPath: '/tmp/model-gate.sock' });
+    setModelGateTarget({ socketPath: '/tmp/model-gate.sock', failOpen: false });
 
     const run = (await new PiAdapter({ binary: harness.binary }).prepareRun({
       runId: 'pi-gate', prompt: 'hello', cwd: harness.dir,
@@ -269,6 +269,7 @@ describe('PiAdapter model gate wiring', () => {
     expect(extensionIndex).toBeGreaterThanOrEqual(0);
     expect(record.argv[extensionIndex + 1]).toMatch(/pi-gate-extension/);
     expect(record.env.LARK_MODEL_GATE_SOCKET).toBe('/tmp/model-gate.sock');
+    expect(record.env.LARK_MODEL_GATE_FAIL_OPEN).toBe('0');
     // No deadline: an interactive run, first in the queue.
     expect(record.env.LARK_MODEL_GATE_PRIORITY).toBe('0');
   });
@@ -276,7 +277,7 @@ describe('PiAdapter model gate wiring', () => {
   it('queues a workflow worker behind interactive runs', async () => {
     const harness = await createFakePi([{ type: 'system', id: 'sess-gate', cwd: '/repo' }, { type: 'agent_settled', aborted: false }]);
     dirs.push(harness.dir);
-    setModelGateTarget({ socketPath: '/tmp/model-gate.sock' });
+    setModelGateTarget({ socketPath: '/tmp/model-gate.sock', failOpen: true });
 
     const run = (await new PiAdapter({ binary: harness.binary }).prepareRun({
       runId: 'pi-gate-worker', prompt: 'hello', cwd: harness.dir, deadlineAt: Date.now() + 60_000,
@@ -299,7 +300,7 @@ describe('PiAdapter model gate wiring', () => {
     const names = async (selection: string, gate: boolean): Promise<string | undefined> => {
       const harness = await createFakePi([{ type: 'system', id: 'sess-gate', cwd: '/repo' }, { type: 'agent_settled', aborted: false }]);
       dirs.push(harness.dir);
-      setModelGateTarget(gate ? { socketPath: '/tmp/model-gate.sock' } : undefined);
+      setModelGateTarget(gate ? { socketPath: '/tmp/model-gate.sock', failOpen: true } : undefined);
       const provider = await registry.resolve('pi', selection);
       const run = (await new PiAdapter({ binary: harness.binary, profileStateDir: harness.dir }).prepareRun({
         runId: 'pi-gate-names', prompt: 'hello', cwd: harness.dir, model: provider!.model, modelProvider: provider,
@@ -626,7 +627,7 @@ async function createFakePi(
     '  writeFileSync(path + ".tmp", JSON.stringify({',
     '    argv, stdin, commands, cwd: process.cwd(),',
     '    systemPrompt: promptIndex >= 0 ? readFileSync(argv[promptIndex + 1], "utf8") : "",',
-    '    env: { PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR, PI_SKIP_VERSION_CHECK: process.env.PI_SKIP_VERSION_CHECK, PI_TELEMETRY: process.env.PI_TELEMETRY, LARK_MODEL_GATE_SOCKET: process.env.LARK_MODEL_GATE_SOCKET, LARK_MODEL_GATE_PRIORITY: process.env.LARK_MODEL_GATE_PRIORITY, LARK_MODEL_GATE_PROVIDER_NAMES: process.env.LARK_MODEL_GATE_PROVIDER_NAMES, LARK_PI_BASH_DEFAULT_TIMEOUT: process.env.LARK_PI_BASH_DEFAULT_TIMEOUT, LARK_PI_BASH_MAX_TIMEOUT: process.env.LARK_PI_BASH_MAX_TIMEOUT },',
+    '    env: { PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR, PI_SKIP_VERSION_CHECK: process.env.PI_SKIP_VERSION_CHECK, PI_TELEMETRY: process.env.PI_TELEMETRY, LARK_MODEL_GATE_SOCKET: process.env.LARK_MODEL_GATE_SOCKET, LARK_MODEL_GATE_FAIL_OPEN: process.env.LARK_MODEL_GATE_FAIL_OPEN, LARK_MODEL_GATE_PRIORITY: process.env.LARK_MODEL_GATE_PRIORITY, LARK_MODEL_GATE_PROVIDER_NAMES: process.env.LARK_MODEL_GATE_PROVIDER_NAMES, LARK_PI_BASH_DEFAULT_TIMEOUT: process.env.LARK_PI_BASH_DEFAULT_TIMEOUT, LARK_PI_BASH_MAX_TIMEOUT: process.env.LARK_PI_BASH_MAX_TIMEOUT },',
     '    providerEnv: Object.entries(process.env).filter(([key]) => key.startsWith("LARK_MODEL_PROVIDER_")),',
     '  }));',
     '  renameSync(path + ".tmp", path);',
@@ -690,7 +691,7 @@ interface FakeRecord {
   cwd: string;
   systemPrompt: string;
   env: { PI_CODING_AGENT_DIR?: string; PI_SKIP_VERSION_CHECK?: string; PI_TELEMETRY?: string;
-    LARK_MODEL_GATE_SOCKET?: string; LARK_MODEL_GATE_PRIORITY?: string; LARK_MODEL_GATE_PROVIDER_NAMES?: string;
+    LARK_MODEL_GATE_SOCKET?: string; LARK_MODEL_GATE_FAIL_OPEN?: string; LARK_MODEL_GATE_PRIORITY?: string; LARK_MODEL_GATE_PROVIDER_NAMES?: string;
     LARK_PI_BASH_DEFAULT_TIMEOUT?: string; LARK_PI_BASH_MAX_TIMEOUT?: string };
   providerEnv: Array<[string, string]>;
 }

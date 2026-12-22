@@ -592,7 +592,7 @@ export class Supervisor {
       } else {
         this.modelGate.updateConfig(config);
       }
-      setModelGateTarget({ socketPath });
+      setModelGateTarget({ socketPath, failOpen: config.failOpen });
     } catch (error) {
       // A gate that cannot start must not keep the bridge offline: runs proceed
       // unthrottled and the provider's own 429s remain the backstop.
