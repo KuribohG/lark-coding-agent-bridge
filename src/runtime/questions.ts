@@ -99,6 +99,7 @@ const REJECTION_NOTICE: Record<Exclude<QuestionAnswerRejection, 'settled'>, stri
 const TTL_MS = 24 * 60 * 60 * 1000;
 /** A blocking question holds the whole turn; past this the agent continues on its own assumptions. */
 const BLOCKING_ANSWER_TIMEOUT_MS = 30 * 60 * 1000;
+const DECLINE_RETRY_MS = 30_000;
 const MAX_ANSWER_CHARS = 16_000;
 
 /**
@@ -136,8 +137,65 @@ export class QuestionBroker<O = unknown> {
       log.info('question', 'sent', { scope: request.identity.scopeId, runId: request.runId, mode: request.mode,
         questions: request.questions.length, messageId: request.ref });
     } catch (err) {
+      if (request.status) return;
+      if (this.closing || context.isCancelled() || request.mode !== 'blocking') {
+        this.drop(request);
+        throw err;
+      }
+      // The native run is still waiting. Close that wait before removing the
+      // request so a channel outage cannot leave an agent blocked forever.
+      request.status = '问题未能展示，正在通知任务继续。';
+      const released = await this.declineNative(request,
+        '问题未能显示给用户，无法取得回答。请按最合理的默认假设继续，并在最终答复中说明所作的假设。',
+        'presentation-decline-failed');
+      if (released === 'unknown') {
+        if (this.closing || context.isCancelled()) {
+          this.drop(request);
+          return;
+        }
+        request.status = undefined;
+        const remaining = request.expiresAt - Date.now();
+        if (!this.timers.has(request.id) && remaining > 0) {
+          this.armTimeout(
+            request,
+            Math.min(DECLINE_RETRY_MS, remaining),
+            this.deps.blockingTimeoutMs ?? BLOCKING_ANSWER_TIMEOUT_MS,
+          );
+        }
+        log.warn('question', 'presentation-failed-pending', {
+          scope: request.identity.scopeId,
+          runId: request.runId,
+          err: String(err),
+        });
+        throw err;
+      }
+      log.info('question', released === 'accepted' ? 'presentation-failed-released' : 'presentation-failed-inactive', {
+        scope: request.identity.scopeId,
+        runId: request.runId,
+      });
       this.drop(request);
-      throw err;
+      return;
+    }
+  }
+
+  private async declineNative(
+    request: QuestionRequest<O>,
+    declined: string,
+    failedEvent: string,
+  ): Promise<'accepted' | 'inactive' | 'unknown'> {
+    const handle = this.deps.activeRuns.get(request.identity.scopeId);
+    if (!handle || handle.run.runId !== request.runId || handle.interrupted || !handle.run.answerUserInput) {
+      return 'inactive';
+    }
+    try {
+      return await handle.run.answerUserInput(request.nativeId, { declined });
+    } catch (err) {
+      log.warn('question', failedEvent, {
+        scope: request.identity.scopeId,
+        runId: request.runId,
+        err: String(err),
+      });
+      return 'unknown';
     }
   }
 
@@ -265,23 +323,35 @@ export class QuestionBroker<O = unknown> {
     return { kind: 'settled', request };
   }
 
-  private armTimeout(request: QuestionRequest<O>): void {
-    const timeoutMs = this.deps.blockingTimeoutMs ?? BLOCKING_ANSWER_TIMEOUT_MS;
+  private armTimeout(request: QuestionRequest<O>, delayMs?: number, timeoutMs?: number): void {
+    const answerTimeoutMs = timeoutMs ?? this.deps.blockingTimeoutMs ?? BLOCKING_ANSWER_TIMEOUT_MS;
+    const waitMs = delayMs ?? answerTimeoutMs;
+    this.clearTimeout(request.id);
     const timer = setTimeout(() => {
       this.timers.delete(request.id);
-      void this.expire(request, timeoutMs).catch(err => log.warn('question', 'timeout-failed', { err: String(err) }));
-    }, timeoutMs);
+      void this.expire(request, answerTimeoutMs)
+        .catch(err => log.warn('question', 'timeout-failed', { err: String(err) }));
+    }, waitMs);
     timer.unref?.();
     this.timers.set(request.id, timer);
   }
 
   private async expire(request: QuestionRequest<O>, timeoutMs: number): Promise<void> {
     if (request.status) return;
-    const handle = this.deps.activeRuns.get(request.identity.scopeId);
-    if (!handle || handle.run.runId !== request.runId || !handle.run.answerUserInput) return;
     const minutes = Math.round(timeoutMs / 60_000);
     const declined = `用户 ${minutes} 分钟内没有回答。请按最合理的默认假设继续，并在最终答复中说明所作的假设。`;
-    if (await handle.run.answerUserInput(request.nativeId, { declined }) !== 'accepted') return;
+    const released = await this.declineNative(request, declined, 'timeout-decline-failed');
+    if (request.status) return;
+    if (released === 'unknown') {
+      const remaining = request.expiresAt - Date.now();
+      if (remaining > 0) this.armTimeout(request, Math.min(DECLINE_RETRY_MS, remaining), timeoutMs);
+      else this.drop(request);
+      return;
+    }
+    if (released === 'inactive') {
+      await this.settle(request, '原任务已结束，问题不再等待回答。');
+      return;
+    }
     log.info('question', 'timed-out', { scope: request.identity.scopeId, runId: request.runId });
     await this.settle(request, `${minutes} 分钟内未收到回答，任务已按默认假设继续。`);
   }
@@ -292,15 +362,8 @@ export class QuestionBroker<O = unknown> {
    */
   private async releaseStale(request: QuestionRequest<O>): Promise<boolean> {
     if (request.mode !== 'blocking') return false;
-    const handle = this.deps.activeRuns.get(request.identity.scopeId);
-    if (!handle || handle.run.runId !== request.runId || handle.interrupted || !handle.run.answerUserInput) return false;
     const declined = '用户的回答无法确认属于当前会话，未被采纳。请按最合理的默认假设继续，并在最终答复中说明所作的假设。';
-    try {
-      if (await handle.run.answerUserInput(request.nativeId, { declined }) !== 'accepted') return false;
-    } catch (err) {
-      log.warn('question', 'stale-decline-failed', { scope: request.identity.scopeId, err: String(err) });
-      return false;
-    }
+    if (await this.declineNative(request, declined, 'stale-decline-failed') !== 'accepted') return false;
     log.info('question', 'stale-declined', { scope: request.identity.scopeId, runId: request.runId });
     return true;
   }
