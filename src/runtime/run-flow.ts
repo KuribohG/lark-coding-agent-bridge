@@ -168,7 +168,12 @@ export async function resolveRunFlowContext(
       resumeFrom = threadId;
     }
   }
-  if (!resumeFrom && input.capability.legacySessionStore && input.scope.source !== 'channel') {
+  if (!resumeFrom && input.capability.legacySessionStore && input.scope.source !== 'channel'
+    && !input.sessionCatalog?.hasHistory({
+      scopeId: input.scopeId,
+      agentId: input.capability.agentId,
+      cwdRealpath: workspace.cwdRealpath,
+    })) {
     resumeFrom = input.sessions.resumeFor(input.scopeId, workspace.cwdRealpath);
     sessionId = resumeFrom;
     const stale = input.sessions.getRaw(input.scopeId);

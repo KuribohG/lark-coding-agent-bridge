@@ -141,6 +141,20 @@ export class SessionCatalog {
     return { ...entry };
   }
 
+  /**
+   * Whether this scope, agent and cwd already have agent-aware history at any
+   * policy fingerprint. A legacy session store has no fingerprint of its own,
+   * so it is only a migration fallback before this becomes true.
+   */
+  hasHistory(input: Pick<SessionCatalogIdentity, 'scopeId' | 'agentId' | 'cwdRealpath'>): boolean {
+    for (const entry of this.data.values()) {
+      if (entry.scopeId === input.scopeId
+        && entry.agentId === input.agentId
+        && entry.cwdRealpath === input.cwdRealpath) return true;
+    }
+    return false;
+  }
+
   upsertActive(input: UpsertSessionCatalogInput): SessionCatalogEntry {
     assertAgentIdentity(input);
     const key = sessionCatalogKey(input);

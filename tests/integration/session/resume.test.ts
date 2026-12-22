@@ -125,6 +125,41 @@ describe('agent-aware run-flow resume', () => {
     });
   });
 
+  it('does not fall back to a dual-written legacy session after policy changes', async () => {
+    const h = await createHarness('claude');
+    const first = await start(h);
+    expect(first.ok).toBe(true);
+    if (!first.ok) throw new Error('expected initial run');
+    await collect(first.execution.subscribe());
+
+    recordRunSessionEvent({
+      scopeId: 'chat-1',
+      sessions: h.sessions,
+      sessionCatalog: h.catalog,
+      capability: claudeCapability(h.profileConfig),
+      policy: first.policy,
+      event: { type: 'system', sessionId: 'sess-dual-written', cwd: first.cwdRealpath },
+    });
+    expect(h.sessions.resumeFor('chat-1', first.cwdRealpath)).toBe('sess-dual-written');
+    expect(h.catalog.hasHistory({
+      scopeId: 'chat-1',
+      agentId: 'claude',
+      cwdRealpath: first.cwdRealpath,
+    })).toBe(true);
+
+    h.profileConfig.permissions.defaultAccess = 'read-only';
+    const second = await start(h);
+
+    expect(second.ok).toBe(true);
+    if (!second.ok) throw new Error('expected fresh run');
+    expect(second.policy.policyFingerprint).not.toBe(first.policy.policyFingerprint);
+    expect(second.resumeFrom).toBeUndefined();
+    expect(h.agent.runOptions[1]).toMatchObject({
+      sessionId: undefined,
+      threadId: undefined,
+    });
+  });
+
   it('records system session identifiers into the agent-aware catalog', async () => {
     const claude = await createHarness('claude');
     const claudeRun = await start(claude);
