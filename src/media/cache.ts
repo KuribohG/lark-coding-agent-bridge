@@ -57,16 +57,20 @@ export class MediaCache {
     await mkdir(this.rootDir, { recursive: true });
 
     const candidates: AttachmentCandidate[] = [];
+    const createdPaths = new Set<string>();
     for (const item of items) {
       try {
-        const file = await this.resolveOne(item);
-        if (file) candidates.push(file);
+        const resolved = await this.resolveOne(item);
+        if (resolved) {
+          candidates.push(resolved.candidate);
+          if (resolved.created) createdPaths.add(resolved.candidate.absPath);
+        }
       } catch (err) {
         log.fail('media', err, { fileKey: item.resource.fileKey });
       }
     }
     const normalized = normalizeAttachments(candidates, options);
-    await removeRejectedResolvedFiles(normalized);
+    await removeRejectedResolvedFiles(normalized, createdPaths);
     if (typeof options.cacheMaxBytes === 'number') {
       await enforceCacheMaxBytes(
         this.rootDir,
@@ -107,7 +111,7 @@ export class MediaCache {
     return this.channel.downloadResourceToFile(messageId, fileKey, type, destPath);
   }
 
-  private async resolveOne(item: ResourceRequest): Promise<AttachmentCandidate | null> {
+  private async resolveOne(item: ResourceRequest): Promise<{ candidate: AttachmentCandidate; created: boolean } | null> {
     const { messageId, resource: r } = item;
     if (r.type === 'sticker') {
       log.info('media', 'skip', { reason: 'sticker', fileKey: r.fileKey });
@@ -135,12 +139,14 @@ export class MediaCache {
     const mime = contentType ?? defaultMime(kind);
     const ext = safeExtensionForMime(mime);
     const absPath = join(this.rootDir, `${hash}.${ext}`);
+    let created = false;
     try {
       await stat(absPath);
       await rm(tmpPath, { force: true });
       log.info('media', 'cache-hit', { path: absPath });
     } catch {
       await rename(tmpPath, absPath);
+      created = true;
     }
     const candidate: AttachmentCandidate = {
       absPath,
@@ -157,7 +163,7 @@ export class MediaCache {
       path: candidate.absPath,
       size: candidate.size,
     });
-    return candidate;
+    return { candidate, created };
   }
 }
 
@@ -245,10 +251,23 @@ async function enforceCacheMaxBytes(
   }
 }
 
-async function removeRejectedResolvedFiles(attachments: readonly NormalizedAttachment[]): Promise<void> {
-  await Promise.all(
+async function removeRejectedResolvedFiles(
+  attachments: readonly NormalizedAttachment[],
+  createdPaths: ReadonlySet<string>,
+): Promise<void> {
+  const acceptedPaths = new Set(
     attachments
-      .filter((attachment) => attachment.decision !== 'accepted')
-      .map((attachment) => rm(attachment.absPath, { force: true })),
+      .filter((attachment) => attachment.decision === 'accepted')
+      .map((attachment) => attachment.absPath),
+  );
+  const rejectedNewPaths = new Set(
+    attachments
+      .filter((attachment) => attachment.decision !== 'accepted' && createdPaths.has(attachment.absPath))
+      .map((attachment) => attachment.absPath),
+  );
+  await Promise.all(
+    [...rejectedNewPaths]
+      .filter((path) => !acceptedPaths.has(path))
+      .map((path) => rm(path, { force: true })),
   );
 }
