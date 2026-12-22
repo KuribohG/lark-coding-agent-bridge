@@ -68,6 +68,19 @@ it('leaves a native configuration alone when no provider is resolved', async () 
   expect(await readFile(join(dir, 'config.toml'), 'utf8')).toBe(native);
 });
 
+it('retires the old signature only when the native route is activated', async () => {
+  const dir = await directory();
+  const managed = { ...provider, codex: { ...provider.codex!, apiKeyEnv: 'LARK_MODEL_PROVIDER_KEY_TEST' } };
+  await (await prepareManagedCodexConfig(dir, managed)).commit?.();
+  const native = await prepareManagedCodexConfig(dir);
+  expect(native.changed).toBe(true);
+  expect(await readFile(join(dir, 'bridge-provider.sha256'), 'utf8')).toMatch(/^[0-9a-f]{64}$/);
+  await native.commit?.();
+  await expect(readFile(join(dir, 'bridge-provider.sha256'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+  expect((await prepareManagedCodexConfig(dir)).changed).toBe(false);
+  expect((await prepareManagedCodexConfig(dir, managed)).changed).toBe(true);
+});
+
 it('reports the routing it replaced and can restore the previous file', async () => {
   const dir = await directory();
   const native = 'model_provider="native"\nmodel="native-model"\n[model_providers.native]\nbase_url="https://native.example.com/v1"\n';

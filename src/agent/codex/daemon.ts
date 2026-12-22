@@ -1,6 +1,6 @@
 import type { ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { AgentRun } from '../types';
 import { writeFileAtomic } from '../../platform/atomic-write';
@@ -8,6 +8,7 @@ import { log } from '../../core/logger';
 import { spawnProcess } from '../../platform/spawn';
 import { terminateChild } from '../../platform/terminate';
 import { liveRunHosts } from '../run-host';
+import type { ManagedCodexConfig } from './managed-config';
 
 const COMMAND_TIMEOUT_MS = 30_000;
 const OUTPUT_LIMIT = 32_000;
@@ -139,18 +140,28 @@ export function ensureCodexAppServerDaemon(input: DaemonCheck): Promise<CodexApp
   return serializeDaemon(input, () => checkOrStart(input));
 }
 
-async function checkOrStart(input: DaemonCheck): Promise<CodexAppServerDaemonStatus> {
+/** The file snapshot, restart decision and activation receipt belong to one queue entry. */
+export function activateCodexDaemon(input: DaemonCheck, plan: () => Promise<ManagedCodexConfig>) {
+  return serializeDaemon(input, async () => {
+    const config = await plan();
+    const status = await checkOrStart({ ...input, restart: config.changed || input.restart }, config);
+    return { config, status };
+  });
+}
+
+async function checkOrStart(input: DaemonCheck, config?: ManagedCodexConfig): Promise<CodexAppServerDaemonStatus> {
   const timeoutMs = input.timeoutMs ?? COMMAND_TIMEOUT_MS;
   const current = await runDaemonCommand(input, ['app-server', 'daemon', 'version'], timeoutMs);
   const recorded = await readFingerprint(input.env);
+  let stop = false;
   if (current.exitCode === 0) {
     const status = parseDaemonStatus(current.stdout, current.stderr);
     // A daemon without a recorded fingerprint was launched by something else: its
     // environment is unknown, so it cannot be trusted to hold this run's credentials.
     const stale = Boolean(input.fingerprint && recorded !== input.fingerprint);
     const key = daemonKey(input);
-    const busy = (attached.get(key) ?? 0) > 0
-      || ((stale || Boolean(input.restart)) && await liveRunHosts(codexDaemonHostTag(input)) > 0);
+    const busy = (stale || Boolean(input.restart)) && (await liveRunHosts(codexDaemonHostTag(input)) > 0
+      || (attached.get(key) ?? 0) > 0);
     // Restarting the shared daemon would end every attached run, whatever the reason.
     if (status && (stale || input.restart) && busy) {
       if (!deferredLogged.has(`${key}\0${input.fingerprint}\0${input.restart}`)) {
@@ -164,12 +175,28 @@ async function checkOrStart(input: DaemonCheck): Promise<CodexAppServerDaemonSta
     // hide the mismatch forever instead of restarting into a matching environment.
     if (status && !stale && !input.restart) return status;
     if (stale) log.info('codex', 'app-server-daemon-env-changed', { action: 'restart' });
-    if (status && (input.restart || stale)) {
+    stop = Boolean(status && (input.restart || stale));
+  }
+
+  await config?.apply?.();
+  try {
+    if (stop) {
       const stopped = await runDaemonCommand(input, ['app-server', 'daemon', 'stop'], timeoutMs);
       if (stopped.exitCode !== 0) throw new Error(`Codex app-server daemon failed to stop${formatCommandFailure(stopped)}`);
     }
+    // If start succeeds but verification or commit fails, the old receipt must
+    // not let a subsequent caller adopt a daemon with unknown configuration.
+    if (input.fingerprint && recorded && input.env.CODEX_HOME) {
+      await rm(join(input.env.CODEX_HOME, FINGERPRINT_FILE), { force: true });
+    }
+    return await startDaemon(input, timeoutMs, config);
+  } catch (error) {
+    if (config?.apply) await config.revert();
+    throw error;
   }
+}
 
+async function startDaemon(input: DaemonCheck, timeoutMs: number, config?: ManagedCodexConfig) {
   const started = await runDaemonCommand(input, ['app-server', 'daemon', 'start'], timeoutMs);
   if (started.exitCode !== 0) {
     throw new Error(
@@ -188,6 +215,8 @@ async function checkOrStart(input: DaemonCheck): Promise<CodexAppServerDaemonSta
     throw new Error('Codex app-server daemon returned no readable running status');
   }
 
+  if (!status.socketPath) throw new Error('Codex app-server daemon returned no socket path');
+  await config?.commit?.();
   if (input.fingerprint) await writeFingerprint(input.env, input.fingerprint);
   log.info('codex', 'app-server-daemon-started', {
     pid: status.pid,

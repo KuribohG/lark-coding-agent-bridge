@@ -1,9 +1,10 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, lstat, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, readFile, lstat, realpath, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parse, stringify } from 'smol-toml';
 import type { ResolvedModelProvider } from '../../model-provider/types';
+import { writeFileAtomic } from '../../platform/atomic-write';
 
 function object(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -69,6 +70,8 @@ export interface ManagedCodexConfig {
   model?: string;
   /** Routing the file carried before this launch; a deferred daemon keeps serving it. */
   previous: { id: string; model?: string };
+  /** Publish a staged file only when the daemon can switch. */
+  apply?: () => Promise<void>;
   /** Called once the daemon was activated (or restarted) for this routing. */
   commit?: () => Promise<void>;
   /** Restore the pre-launch file when the daemon keeps its previous environment. */
@@ -81,6 +84,17 @@ export interface PrepareManagedCodexConfigOptions {
 
 /** Bridge owns provider routing; all other native settings stay editable here. */
 export async function prepareManagedCodexConfig(
+  home: string,
+  provider?: ResolvedModelProvider,
+  options: PrepareManagedCodexConfigOptions = {},
+): Promise<ManagedCodexConfig> {
+  const config = await planManagedCodexConfig(home, provider, options);
+  await config.apply?.();
+  return config;
+}
+
+/** Read a fresh snapshot for each activation, without changing a busy daemon's home. */
+export async function planManagedCodexConfig(
   home: string,
   provider?: ResolvedModelProvider,
   options: PrepareManagedCodexConfigOptions = {},
@@ -105,12 +119,10 @@ export async function prepareManagedCodexConfig(
     ...(typeof config.model === 'string' ? { model: config.model } : {}) });
   const previousRouting = routing();
   const rewrite = async (next: string) => {
-    const temporary = `${path}.${randomUUID()}.tmp`;
-    await writeFile(temporary, next, { mode: 0o600 });
-    await rename(temporary, path);
+    await mkdir(home, { recursive: true, mode: 0o700 });
+    await writeFileAtomic(path, next, { mode: 0o600 });
   };
-  // A deferred daemon restart leaves the old environment in place, so the file
-  // has to go back to what that daemon was launched with.
+  // A failed launch must not leave the candidate as the next caller's previous route.
   const revert = async () => {
     if (previous === undefined) await rm(path, { force: true });
     else await rewrite(previous);
@@ -121,19 +133,19 @@ export async function prepareManagedCodexConfig(
     return { changed: false, id: previousRouting.id, model: previousRouting.model, previous: previousRouting, revert: async () => {} };
   }
 
+  const signaturePath = join(home, 'bridge-provider.sha256');
   if (!provider?.codex) {
-    if (!clearManagedRouting(config)) {
-      return { changed: false, id: previousRouting.id, model: previousRouting.model, previous: previousRouting, revert };
-    }
-    await mkdir(home, { recursive: true, mode: 0o700 });
-    await rewrite(rendered());
-    return { changed: true, ...routing(), previous: previousRouting, revert };
+    const cleared = clearManagedRouting(config);
+    const changed = cleared || Boolean(await optional(signaturePath));
+    return { changed, ...routing(), previous: previousRouting, revert,
+      ...(cleared ? { apply: () => rewrite(rendered()) } : {}),
+      ...(changed ? { commit: () => rm(signaturePath, { force: true }) } : {}),
+    };
   }
 
   if (previous !== undefined && (await lstat(path)).isSymbolicLink()) {
     throw new Error('Bridge Codex config.toml must be an independent file, not a symlink.');
   }
-  await mkdir(home, { recursive: true, mode: 0o700 });
   const native = provider.codex;
   const providers = object(config.model_providers);
   const entry = { ...object(providers[native.providerId]),
@@ -158,13 +170,12 @@ export async function prepareManagedCodexConfig(
     config.profiles = profiles;
   }
   const next = rendered();
-  if (next !== previous) await rewrite(next);
-  const signaturePath = join(home, 'bridge-provider.sha256');
   const signature = createHash('sha256').update(JSON.stringify({ native, model: provider.model, env: provider.env })).digest('hex');
-  const changed = await optional(signaturePath) !== signature;
+  const changed = next !== previous || await optional(signaturePath) !== signature;
   // Written only after a successful daemon check by the caller, so failed
   // activation still retries the required daemon restart next time.
   return { changed, id: native.providerId, model: provider.model, previous: previousRouting, revert,
-    commit: () => writeFile(signaturePath, signature, { mode: 0o600 }),
+    ...(next !== previous ? { apply: () => rewrite(next) } : {}),
+    commit: () => writeFileAtomic(signaturePath, signature, { mode: 0o600 }),
   };
 }

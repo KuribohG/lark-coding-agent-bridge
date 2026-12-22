@@ -20,8 +20,8 @@ import { append1mSuffix, strip1mSuffix, validateModelId } from '../models';
 import { startAppServerRun } from './app-server';
 import { withExecutionContract } from '../execution';
 import { codexExecutionCapabilities } from './capabilities';
-import { attachedDaemonRuns, codexDaemonHostTag, daemonEnvironmentFingerprint, ensureCodexAppServerDaemon, trackDaemonRun } from './daemon';
-import { prepareManagedCodexConfig } from './managed-config';
+import { activateCodexDaemon, attachedDaemonRuns, codexDaemonHostTag, daemonEnvironmentFingerprint, trackDaemonRun } from './daemon';
+import { planManagedCodexConfig, prepareManagedCodexConfig, type ManagedCodexConfig } from './managed-config';
 import type { ResolvedModelProvider } from '../../model-provider/types';
 
 export type CodexAuthMode = AgentAuthMode;
@@ -78,7 +78,8 @@ export class CodexAdapter implements AgentAdapter {
   private readonly defaultStopGraceMs: number;
   private readonly profileEnv: Readonly<NodeJS.ProcessEnv>;
   private readonly startupProvider: CodexAdapterOptions['startupProvider'];
-  private startup?: Promise<{ provider?: ResolvedModelProvider; config: Awaited<ReturnType<typeof prepareManagedCodexConfig>> }>;
+  private startup?: Promise<ResolvedModelProvider | undefined>;
+  private deferredRouting?: ManagedCodexConfig['previous'];
   private botIdentity: AgentBotIdentity | undefined;
   private successfulAvailability: Promise<AgentAvailability> | undefined;
 
@@ -127,7 +128,7 @@ export class CodexAdapter implements AgentAdapter {
 
   /** The provider this adapter runs with (memoized) or would start with. */
   private async providerSignature(): Promise<string> {
-    const provider = await (this.startup ? this.startup.then(startup => startup.provider) : Promise.resolve(this.resolveStartupProvider()))
+    const provider = await (this.startup ?? this.resolveStartupProvider())
       .catch(() => undefined);
     return JSON.stringify(provider ? [provider.id, provider.model, provider.codex, Object.keys(provider.env ?? {}).sort()] : null);
   }
@@ -248,64 +249,55 @@ export class CodexAdapter implements AgentAdapter {
       throw new SpawnFailed('codex binary check failed', availability.error,
         availability.diagnostic.code, availability.diagnostic);
     }
-    const startup = await this.initializeProvider();
-    const requested = opts.modelProvider;
-    const rejectedProvider = requested && requested.id !== startup.provider?.id;
-    const effectiveOpts = snapshotRunOptions({
-      ...opts,
-      ...(rejectedProvider ? { model: startup.config.model, reasoningEffort: undefined } : {}),
-      systemPrompt: opts.systemPrompt ?? resolveSystemPrompt(this.systemPrompt, this.botIdentity),
-    });
+    const startupProvider = await this.initializeProvider();
     const home = this.home();
     const unsetEnv = this.effectiveUnsetEnv();
-    const backendEnv: NodeJS.ProcessEnv = { ...(startup.provider?.env ?? {}) };
+    const backendEnv: NodeJS.ProcessEnv = { ...(startupProvider?.env ?? {}) };
     if (this.authMode === 'api_key') {
-      const explicitKey = this.resolveExplicitApiKey(effectiveOpts.env);
-      const explicitBaseUrl = this.resolveExplicitBaseUrl(effectiveOpts.env);
-      if (!startup.provider && !explicitKey) {
+      const explicitKey = this.resolveExplicitApiKey(opts.env);
+      const explicitBaseUrl = this.resolveExplicitBaseUrl(opts.env);
+      if (!startupProvider && !explicitKey) {
         throw new Error('Codex api_key authMode requires apiKey, startupProvider, or OPENAI_API_KEY in env');
       }
-      if (explicitKey && !startup.provider) backendEnv.OPENAI_API_KEY = explicitKey;
-      if (explicitBaseUrl && !startup.provider) backendEnv.OPENAI_BASE_URL = explicitBaseUrl;
+      if (explicitKey && !startupProvider) backendEnv.OPENAI_API_KEY = explicitKey;
+      if (explicitBaseUrl && !startupProvider) backendEnv.OPENAI_BASE_URL = explicitBaseUrl;
     }
     const environment = codexExecutionEnvironment({
       profile: { ...this.profileEnv, CODEX_HOME: home },
-      attempt: effectiveOpts.env,
+      attempt: opts.env,
       backend: backendEnv,
       unsetEnv,
     });
     let daemonSocketPath: string | undefined;
-    // Routing this run must use; a deferred restart keeps the daemon on its previous one.
-    let deferred = false;
-    // A reattached run is already connected through its host; never restart the daemon for it.
-    if (this.appServerMode === 'daemon' && !effectiveOpts.host?.attach) {
-      const status = await ensureCodexAppServerDaemon({
-        binary: this.binary, env: environment.process, cwd: effectiveOpts.cwd,
-        timeoutMs: deadlineTimeout(effectiveOpts.deadlineAt), restart: startup.config.changed,
+    let config: ManagedCodexConfig;
+    let routingPending = false;
+    const readOnly = this.authMode === 'oauth' || Boolean(opts.host?.attach);
+    // A reattached run is already connected through its host. Never reconfigure it.
+    if (this.appServerMode === 'daemon' && !opts.host?.attach) {
+      const activation = await activateCodexDaemon({
+        binary: this.binary, env: environment.process, cwd: opts.cwd, timeoutMs: deadlineTimeout(opts.deadlineAt),
         fingerprint: daemonEnvironmentFingerprint(fingerprintEnv({ ...this.profileEnv, CODEX_HOME: home, ...backendEnv }, unsetEnv)),
-      });
-      if (!status.socketPath) throw new Error('Codex app-server daemon returned no socket path');
-      daemonSocketPath = status.socketPath;
-      // A deferred restart keeps the change pending so the next run retries it; the
-      // file must go back to the routing the still-running daemon was launched with.
-      if (!status.restartDeferred) {
-        await startup.config.commit?.();
-        startup.config.changed = false;
-      } else {
-        deferred = true;
-        await startup.config.revert();
-      }
+      }, () => planManagedCodexConfig(home, startupProvider, { readOnly }));
+      config = activation.config;
+      daemonSocketPath = activation.status.socketPath;
+      if (!daemonSocketPath) throw new Error('Codex app-server daemon returned no socket path');
+      routingPending = Boolean(activation.status.restartDeferred && config.changed);
+      this.deferredRouting = routingPending ? config.previous : undefined;
     } else {
-      startup.config.changed = false;
+      config = await prepareManagedCodexConfig(home, startupProvider, { readOnly });
     }
 
-    // A daemon that could not restart yet keeps serving its previous provider, and
-    // its environment only carries that provider's credentials.
-    const routing = deferred ? startup.config.previous
-      : { id: startup.config.id, model: startup.config.model };
-    const routingPending = deferred && startup.config.changed;
+    const routing = routingPending ? config.previous : config;
+    const providerId = routingPending ? routing.id : startupProvider?.id ?? routing.id;
+    const requested = opts.modelProvider;
+    const rejectedProvider = requested && requested.id !== providerId;
+    const effectiveOpts = snapshotRunOptions({
+      ...opts,
+      ...(routingPending || rejectedProvider ? { model: routing.model, reasoningEffort: undefined } : {}),
+      systemPrompt: opts.systemPrompt ?? resolveSystemPrompt(this.systemPrompt, this.botIdentity),
+    });
 
-    const provider = startup.provider?.codex;
+    const provider = startupProvider?.codex;
     const configOverrides: string[] = [];
     if (provider && this.appServerMode === 'per-run') {
       const prefix = `model_providers.${provider.providerId}`;
@@ -332,7 +324,7 @@ export class CodexAdapter implements AgentAdapter {
         model_auto_compact_token_limit: CODEX_1M_AUTO_COMPACT_LIMIT,
       } : {}),
     };
-    const modelSettings = { model: deferred ? routing.model : effectiveOpts.model, reasoningEffort: effectiveOpts.reasoningEffort };
+    const modelSettings = { model: effectiveOpts.model, reasoningEffort: effectiveOpts.reasoningEffort };
     const daemon = this.appServerMode === 'daemon' ? { binary: this.binary, env: environment.process } : undefined;
     const attach = (run: AgentRun) => daemon ? trackDaemonRun(daemon, run) : run;
     return preparedRun(modelSettings, () => attach(withExecutionContract(startAppServerRun({
@@ -345,20 +337,17 @@ export class CodexAdapter implements AgentAdapter {
       initialNotice: routingPending
         ? `模型 Provider 切换要等当前任务结束后生效，本轮继续使用 ${routing.id}${routing.model ? ` / ${routing.model}` : ''}。`
         : rejectedProvider
-          ? `Provider 未切换：当前继续使用 ${startup.provider?.displayName ?? startup.config.id ?? '原生默认'}${startup.config.model ? ` / ${startup.config.model}` : ''}。请修改 bridge 启动配置并重启后使用 ${requested.displayName}。`
+          ? `Provider 未切换：当前继续使用 ${startupProvider?.displayName ?? config.id ?? '原生默认'}${config.model ? ` / ${config.model}` : ''}。请修改 bridge 启动配置并重启后使用 ${requested.displayName}。`
           : undefined,
-    }), this.capabilities)), { id: startup.provider?.id ?? routing.id,
+    }), this.capabilities)), { id: providerId,
       ...(rejectedProvider ? { requestedId: requested.id } : {}) });
   }
 
   private initializeProvider() {
     if (this.startup) return this.startup;
-    const pending = (async () => {
-      const provider = await this.resolveStartupProvider();
-      const home = this.home();
-      const config = await prepareManagedCodexConfig(home, provider, { readOnly: this.authMode === 'oauth' });
-      return { provider, config };
-    })();
+    // The provider stays fixed for this adapter. The shared file and signature
+    // can change between any two preparations, including after a deferred restart.
+    const pending = this.resolveStartupProvider();
     this.startup = pending;
     void pending.catch(() => {
       if (this.startup === pending) this.startup = undefined;
@@ -367,7 +356,11 @@ export class CodexAdapter implements AgentAdapter {
   }
 
   async modelProviderState() {
-    const { provider, config } = await this.initializeProvider();
+    const provider = await this.initializeProvider();
+    if (this.deferredRouting) {
+      return { ...this.deferredRouting, displayName: this.deferredRouting.id, fixedUntilRestart: true };
+    }
+    const config = await planManagedCodexConfig(this.home(), provider, { readOnly: this.authMode === 'oauth' });
     return { id: provider?.id ?? config.id, displayName: provider?.displayName ?? config.id, fixedUntilRestart: true, model: config.model };
   }
 }

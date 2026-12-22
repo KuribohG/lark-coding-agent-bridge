@@ -1,8 +1,8 @@
 import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { WebSocketServer } from 'ws';
 import { CodexAdapter } from '../../src/agent/codex/adapter';
@@ -18,13 +18,14 @@ afterEach(async () => {
 });
 
 async function harness() {
-  const dir = await mkdtemp(join(tmpdir(), 'codex-daemon-'));
+  // Leave room for long CI temp roots in the Unix socket path.
+  const dir = await mkdtemp(tmpdir() + sep);
   dirs.push(dir);
   const binary = join(dir, process.platform === 'win32' ? 'codex.cmd' : 'codex');
   const script = process.platform === 'win32' ? join(dir, 'codex.cjs') : binary;
   const daemonState = join(dir, 'daemon-running');
   const lifecycle = join(dir, 'lifecycle.jsonl');
-  const socketPath = process.platform === 'win32' ? `\\\\.\\pipe\\codex-daemon-${randomUUID()}` : join(dir, 'app.sock');
+  const socketPath = process.platform === 'win32' ? `\\\\.\\pipe\\codex-daemon-${randomUUID()}` : join(dir, 's');
   const requests: Array<{ method: string; params: any }> = [];
 
   const httpServer = createServer();
@@ -81,6 +82,10 @@ if (args[0] === 'app-server' && args[1] === 'daemon') {
       process.exit(1);
     }
     process.stdout.write('warning before json\\n');
+    if (fs.existsSync(${JSON.stringify(join(dir, 'missing-socket'))})) {
+      process.stdout.write('{"status":"running"}\\n');
+      process.exit(0);
+    }
     process.stdout.write(JSON.stringify({ status: 'running', apiVersion: 1, socketPath: ${JSON.stringify(socketPath)} }) + '\\n');
     process.exit(0);
   }
@@ -89,6 +94,8 @@ if (args[0] === 'app-server' && args[1] === 'daemon') {
     process.exit(0);
   }
   if (args[2] === 'start') {
+    fs.copyFileSync(${JSON.stringify(join(dir, 'config.toml'))}, ${JSON.stringify(join(dir, 'config-at-start'))});
+    if (fs.existsSync(${JSON.stringify(join(dir, 'fail-start'))})) process.exit(1);
     fs.writeFileSync(${JSON.stringify(daemonState)}, String(process.pid));
     process.stdout.write('{"status":"started","pid":4242,"cliVersion":"0.162.1","appServerVersion":"0.162.1"}\\n');
     process.exit(0);
@@ -105,8 +112,14 @@ process.exit(2);
   await chmod(binary, 0o700);
 
   const provider = { id: 'probe', displayName: 'Probe', model: 'probe-model', env: { PROBE_API_KEY: 'must-not-be-serialized' }, codex: { providerId: 'probe', name: 'Probe', baseUrl: 'https://probe.example/v1', wireApi: 'responses' as const, apiKeyEnv: 'PROBE_API_KEY' } };
+  const other = { ...provider, id: 'other', displayName: 'Other', model: 'other-model',
+    codex: { ...provider.codex, providerId: 'other', name: 'Other', baseUrl: 'https://other.example/v1' } };
   return {
     dir,
+    binary,
+    other,
+    otherAdapter: new CodexAdapter({ binary, profileStateDir: dir, codexHome: dir, appServerMode: 'daemon',
+      startupProvider: async () => other }),
     frontendAdapter: (profile: string) => new CodexAdapter({
       binary, profileStateDir: dir, codexHome: dir, appServerMode: 'daemon', startupProvider: async () => provider,
       env: buildLarkChannelEnv({ profile, rootDir: dir, larkCliConfigDir: join(dir, 'profiles', profile, 'lark-cli') }),
@@ -142,6 +155,79 @@ async function collect(events: AsyncIterable<AgentEvent>): Promise<AgentEvent[]>
 }
 
 describe('Codex persistent app-server mode', () => {
+  it('previews a second provider without publishing its configuration over a running daemon', async () => {
+    const h = await harness();
+    await h.adapter.prepareRun(h.runOptions());
+    const original = await readFile(join(h.dir, 'config.toml'), 'utf8');
+    await h.otherAdapter.modelProviderState();
+    expect(await readFile(join(h.dir, 'config.toml'), 'utf8')).toBe(original);
+  });
+
+  it('serves the previous route while busy and activates the actual candidate once idle', async () => {
+    const h = await harness();
+    const active = (await h.adapter.prepareRun(h.runOptions())).start();
+    const signature = () => readFile(join(h.dir, 'bridge-provider.sha256'), 'utf8');
+    const original = await signature();
+    const next = { ...h.runOptions(), modelProvider: h.other, model: h.other.model, reasoningEffort: 'high' as const,
+      systemPrompt: 'next adapter' };
+    const deferred = await h.otherAdapter.prepareRun(next);
+    const events = await collect(deferred.start().events);
+    await collect(active.events);
+    const thread = h.requests.find(r => r.method === 'thread/start' && r.params.developerInstructions === 'next adapter');
+    expect.soft(thread?.params).toMatchObject({ modelProvider: 'probe', model: 'probe-model' });
+    expect.soft(deferred.provider).toEqual({ id: 'probe', requestedId: 'other' });
+    expect.soft(deferred.modelSettings).toEqual({ model: 'probe-model', reasoningEffort: undefined });
+    expect.soft(await h.otherAdapter.modelProviderState()).toMatchObject({ id: 'probe', model: 'probe-model' });
+    expect(events).toContainEqual(expect.objectContaining({ type: 'status', code: 'provider-restart-required' }));
+    expect(await signature()).toBe(original);
+    expect(await readFile(join(h.dir, 'config.toml'), 'utf8')).toContain('model_provider = "probe"');
+
+    const switched = await h.otherAdapter.prepareRun(next);
+    await collect(switched.start().events);
+    expect(switched.provider).toEqual({ id: 'other' });
+    expect(await h.otherAdapter.modelProviderState()).toMatchObject({ id: 'other', model: 'other-model' });
+    expect(h.requests.filter(r => r.method === 'thread/start').at(-1)?.params)
+      .toMatchObject({ modelProvider: 'other', model: 'other-model' });
+    expect(await signature()).toBe(createHash('sha256').update(JSON.stringify({
+      native: h.other.codex, model: h.other.model, env: h.other.env,
+    })).digest('hex'));
+    expect.soft(await readFile(join(h.dir, 'config-at-start'), 'utf8')).toContain('model_provider = "other"');
+    await h.adapter.prepareRun(h.runOptions());
+    expect(await signature()).toBe(original);
+    expect(await readFile(join(h.dir, 'config-at-start'), 'utf8')).toContain('model_provider = "probe"');
+    expect((await h.records()).filter(r => r.args[2] === 'start')).toHaveLength(3);
+  });
+
+  it('restores the last configuration after a failed switch and retries the activation', async () => {
+    const h = await harness();
+    await h.adapter.prepareRun(h.runOptions());
+    const original = await readFile(join(h.dir, 'config.toml'), 'utf8');
+    const fail = join(h.dir, 'fail-start');
+    await writeFile(fail, '');
+    const next = { ...h.runOptions(), modelProvider: h.other, model: h.other.model };
+    await expect(h.otherAdapter.prepareRun(next)).rejects.toThrow('failed to start');
+    expect(await readFile(join(h.dir, 'config.toml'), 'utf8')).toBe(original);
+    await rm(fail);
+    await h.otherAdapter.prepareRun(next);
+    expect(await readFile(join(h.dir, 'config-at-start'), 'utf8')).toContain('model_provider = "other"');
+  });
+
+  it('does not certify an unverified launch or let the old adapter adopt it', async () => {
+    const h = await harness();
+    await h.adapter.prepareRun(h.runOptions());
+    const signature = join(h.dir, 'bridge-provider.sha256');
+    const original = await readFile(signature, 'utf8');
+    const marker = join(h.dir, 'missing-socket');
+    await writeFile(marker, '');
+    await expect(h.otherAdapter.prepareRun({ ...h.runOptions(), modelProvider: h.other, model: h.other.model }))
+      .rejects.toThrow('no socket path');
+    expect(await readFile(signature, 'utf8')).toBe(original);
+    await rm(marker);
+    await h.adapter.prepareRun(h.runOptions());
+    expect(await readFile(join(h.dir, 'config-at-start'), 'utf8')).toContain('model_provider = "probe"');
+    expect((await h.records()).filter(r => r.args[2] === 'start')).toHaveLength(3);
+  });
+
   it('binds two Lark frontends independently when their threads share a daemon', async () => {
     const h = await harness();
     const a = h.frontendAdapter('frontend-a');
