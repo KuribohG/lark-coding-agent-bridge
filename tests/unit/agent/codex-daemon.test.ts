@@ -46,6 +46,26 @@ function controllableRun(): { run: AgentRun; finish(): void } {
 }
 
 describe('codex app-server daemon environment', () => {
+  it('serializes a concurrent restart behind a check of the same home', async () => {
+    const codex = await fakeCodex(true);
+    await writeFile(join(codex.home, '.bridge-app-server-env'), 'a\n');
+    const current = ensureCodexAppServerDaemon({ ...codex, fingerprint: 'a' });
+    const changed = ensureCodexAppServerDaemon({ ...codex, fingerprint: 'b', restart: true });
+    await Promise.all([current, changed]);
+    expect(await codex.calls()).toEqual(['version', 'version', 'stop', 'start', 'version']);
+    expect((await readFile(join(codex.home, '.bridge-app-server-env'), 'utf8')).trim()).toBe('b');
+  });
+
+  it('continues a queued check after a failed command', async () => {
+    const codex = await fakeCodex(true);
+    const failed = ensureCodexAppServerDaemon({ ...codex, cwd: join(codex.home, 'missing') });
+    const retry = ensureCodexAppServerDaemon(codex);
+    const [first, second] = await Promise.allSettled([failed, retry]);
+    expect(first.status).toBe('rejected');
+    expect(second.status).toBe('fulfilled');
+    expect(await codex.calls()).toEqual(['version']);
+  });
+
   it('restarts a daemon it cannot recognize instead of trusting its environment', async () => {
     const codex = await fakeCodex(true);
     const status = await ensureCodexAppServerDaemon({ binary: codex.binary, env: codex.env, fingerprint: 'a' });

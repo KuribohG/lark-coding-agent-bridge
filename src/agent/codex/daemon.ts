@@ -32,7 +32,7 @@ interface DaemonCommandResult {
   stderr: string;
 }
 
-const inFlight = new Map<string, Promise<CodexAppServerDaemonStatus>>();
+const inFlight = new Map<string, Promise<void>>();
 /** Runs attached to each daemon in this process; an env change restarts the daemon only at zero. */
 const attached = new Map<string, number>();
 const deferredLogged = new Set<string>();
@@ -109,11 +109,7 @@ export function trackDaemonRun(input: { binary: string; env: NodeJS.ProcessEnv }
   });
 }
 
-/**
- * Ensure the official Codex app-server daemon is alive. The daemon owns
- * background memory work; individual Bridge runs attach through a proxy.
- */
-export function ensureCodexAppServerDaemon(input: {
+interface DaemonCheck {
   binary: string;
   env: NodeJS.ProcessEnv;
   cwd?: string;
@@ -121,26 +117,29 @@ export function ensureCodexAppServerDaemon(input: {
   restart?: boolean;
   /** Digest of the launch environment; see {@link daemonEnvironmentFingerprint}. */
   fingerprint?: string;
-}): Promise<CodexAppServerDaemonStatus> {
-  const key = daemonKey(input);
-  const existing = inFlight.get(key);
-  if (existing) return existing;
+}
 
-  const pending = checkOrStart(input).finally(() => {
-    if (inFlight.get(key) === pending) inFlight.delete(key);
-  });
-  inFlight.set(key, pending);
+/** Serialize changes to a daemon, but never reuse another caller's result or failure. */
+function serializeDaemon<T>(input: DaemonCheck, operation: () => Promise<T>): Promise<T> {
+  const key = daemonKey(input);
+  const pending = (inFlight.get(key) ?? Promise.resolve()).then(operation);
+  const release = () => {
+    if (inFlight.get(key) === tail) inFlight.delete(key);
+  };
+  const tail = pending.then(release, release);
+  inFlight.set(key, tail);
   return pending;
 }
 
-async function checkOrStart(input: {
-  binary: string;
-  env: NodeJS.ProcessEnv;
-  cwd?: string;
-  timeoutMs?: number;
-  restart?: boolean;
-  fingerprint?: string;
-}): Promise<CodexAppServerDaemonStatus> {
+/**
+ * Ensure the official Codex app-server daemon is alive. The daemon owns
+ * background memory work; individual Bridge runs attach through a proxy.
+ */
+export function ensureCodexAppServerDaemon(input: DaemonCheck): Promise<CodexAppServerDaemonStatus> {
+  return serializeDaemon(input, () => checkOrStart(input));
+}
+
+async function checkOrStart(input: DaemonCheck): Promise<CodexAppServerDaemonStatus> {
   const timeoutMs = input.timeoutMs ?? COMMAND_TIMEOUT_MS;
   const current = await runDaemonCommand(input, ['app-server', 'daemon', 'version'], timeoutMs);
   const recorded = await readFingerprint(input.env);
