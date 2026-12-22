@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  activateCodexDaemon,
   daemonEnvironmentFingerprint,
   ensureCodexAppServerDaemon,
   attachedDaemonRuns,
@@ -46,6 +47,24 @@ function controllableRun(): { run: AgentRun; finish(): void } {
 }
 
 describe('codex app-server daemon environment', () => {
+  it('plans each concurrent activation only after the preceding signature is committed', async () => {
+    const codex = await fakeCodex(false);
+    const history: string[] = [];
+    const activate = (id: string) => activateCodexDaemon({ ...codex, attachmentFingerprint: id, fingerprint: id }, async () => {
+      history.push(`plan ${id}`);
+      return {
+        id, changed: true, previous: { id: 'native' },
+        apply: async () => { history.push(`apply ${id}`); },
+        commit: async () => { history.push(`commit ${id}`); },
+        revert: async () => { history.push(`revert ${id}`); },
+      };
+    });
+    const [first, second] = await Promise.all([activate('a'), activate('b')]);
+    expect(history).toEqual(['plan a', 'apply a', 'commit a', 'plan b', 'apply b', 'commit b']);
+    expect(first.assertCurrent).toThrow(/daemon.*changed/i);
+    expect(second.assertCurrent).not.toThrow();
+  });
+
   it('serializes a concurrent restart behind a check of the same home', async () => {
     const codex = await fakeCodex(true);
     await writeFile(join(codex.home, '.bridge-app-server-env'), 'a\n');

@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { WebSocketServer } from 'ws';
 import { CodexAdapter } from '../../src/agent/codex/adapter';
 import { buildLarkChannelEnv } from '../../src/agent/lark-channel-env';
-import type { AgentEvent, AgentRunOptions } from '../../src/agent/types';
+import type { AgentEvent, AgentRun, AgentRunOptions } from '../../src/agent/types';
 
 const dirs: string[] = [];
 const closers: Array<() => Promise<void>> = [];
@@ -155,6 +155,30 @@ async function collect(events: AsyncIterable<AgentEvent>): Promise<AgentEvent[]>
 }
 
 describe('Codex persistent app-server mode', () => {
+  it('defers replacement while an old adapter is preparing, including a failed preparation', async () => {
+    const h = await harness();
+    const current = new CodexAdapter({ binary: h.binary, profileStateDir: h.dir, codexHome: h.dir,
+      appServerMode: 'daemon', startupProvider: async () => { throw new Error('transient provider failure'); } });
+    const preparing = current.prepareRun(h.runOptions());
+    const blocked = await current.replacementBlocker(h.otherAdapter, { providersChanged: true });
+    await expect(preparing).rejects.toThrow('transient provider failure');
+    expect(blocked).toContain('1 个任务');
+    expect(await current.replacementBlocker(h.otherAdapter, { providersChanged: true })).toBeUndefined();
+  });
+
+  it('never sends an old prepared request through a replacement daemon', async () => {
+    const h = await harness();
+    const old = await h.adapter.prepareRun(h.runOptions());
+    await h.otherAdapter.prepareRun({ ...h.runOptions(), modelProvider: h.other, model: h.other.model });
+    let unexpected: AgentRun | undefined;
+    try {
+      expect(() => { unexpected = old.start(); }).toThrow(/daemon.*changed/i);
+    } finally {
+      if (unexpected) await collect(unexpected.events);
+    }
+    expect(h.requests).toHaveLength(0);
+  });
+
   it('previews a second provider without publishing its configuration over a running daemon', async () => {
     const h = await harness();
     await h.adapter.prepareRun(h.runOptions());
@@ -278,9 +302,13 @@ describe('Codex persistent app-server mode', () => {
   });
   it('restarts its private daemon only when startup credentials change', async () => {
     const h = await harness();
-    await h.adapter.prepareRun(h.runOptions());
+    const active = (await h.adapter.prepareRun(h.runOptions())).start();
+    const rotated = h.restartAdapter('rotated-private-key');
+    const blocked = await h.adapter.replacementBlocker(rotated, { providersChanged: false });
+    await collect(active.events);
+    expect(blocked).toContain('1 个任务');
     await h.restartAdapter('must-not-be-serialized').prepareRun(h.runOptions());
-    await h.restartAdapter('rotated-private-key').prepareRun(h.runOptions());
+    await rotated.prepareRun(h.runOptions());
     const records = await h.records();
     const commands = records.filter(record => record.args[1] === 'daemon');
     expect(commands.filter(record => record.args[2] === 'start')).toHaveLength(2);

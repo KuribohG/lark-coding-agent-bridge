@@ -34,6 +34,8 @@ interface DaemonCommandResult {
 }
 
 const inFlight = new Map<string, Promise<void>>();
+const preparing = new Map<string, number>();
+const generations = new Map<string, { socketPath?: string; attachmentFingerprint?: string }>();
 /** Runs attached to each daemon in this process; an env change restarts the daemon only at zero. */
 const attached = new Map<string, number>();
 const deferredLogged = new Set<string>();
@@ -44,7 +46,13 @@ export function attachedDaemonRuns(binary: string, codexHome: string | undefined
   return attached.get(daemonKey({ binary, env: { CODEX_HOME: codexHome } })) ?? 0;
 }
 
-/** Notified whenever a daemon's last attached run finishes. */
+/** Adapter replacement must also wait for attempts still resolving launch settings. */
+export function busyDaemonRuns(binary: string, home: string): number {
+  const key = daemonKey({ binary, env: { CODEX_HOME: home } });
+  return attachedDaemonRuns(binary, home) + (preparing.get(key) ?? 0);
+}
+
+/** Notified whenever a daemon's last attached run or preparation finishes. */
 export function onDaemonIdle(listener: () => void): () => void {
   idleListeners.add(listener);
   return () => { idleListeners.delete(listener); };
@@ -67,26 +75,29 @@ export function daemonEnvironmentFingerprint(env: Readonly<NodeJS.ProcessEnv>): 
   return createHash('sha256').update(JSON.stringify(entries)).digest('hex');
 }
 
-/**
- * Count a daemon-attached run until its event stream ends, so an environment
- * change never restarts the daemon underneath active runs.
- */
-export function trackDaemonRun(input: { binary: string; env: NodeJS.ProcessEnv }, run: AgentRun): AgentRun {
-  const key = daemonKey(input);
-  attached.set(key, (attached.get(key) ?? 0) + 1);
+function countRun(counts: Map<string, number>, key: string) {
+  counts.set(key, (counts.get(key) ?? 0) + 1);
   let released = false;
-  // Released when the stream ends, the run is stopped, or the process has exited,
-  // so an unconsumed stream cannot pin the daemon forever.
-  const release = () => {
+  return () => {
     if (released) return;
     released = true;
-    const left = (attached.get(key) ?? 1) - 1;
-    if (left > 0) { attached.set(key, left); return; }
-    attached.delete(key);
+    const left = (counts.get(key) ?? 1) - 1;
+    if (left > 0) { counts.set(key, left); return; }
+    counts.delete(key);
+    if (attached.has(key) || preparing.has(key)) return;
     for (const listener of [...idleListeners]) {
       try { listener(); } catch (error) { log.warn('codex', 'daemon-idle-listener-failed', { err: String(error) }); }
     }
   };
+}
+
+export function trackDaemonPreparation(binary: string, home: string): () => void {
+  return countRun(preparing, daemonKey({ binary, env: { CODEX_HOME: home } }));
+}
+
+/** Release on stream completion, stop or exit so an unconsumed stream cannot pin the daemon forever. */
+export function trackDaemonRun(input: { binary: string; env: NodeJS.ProcessEnv }, run: AgentRun): AgentRun {
+  const release = countRun(attached, daemonKey(input));
   const events = (async function* () {
     try { for await (const event of run.events) yield event; }
     finally { release(); }
@@ -141,11 +152,27 @@ export function ensureCodexAppServerDaemon(input: DaemonCheck): Promise<CodexApp
 }
 
 /** The file snapshot, restart decision and activation receipt belong to one queue entry. */
-export function activateCodexDaemon(input: DaemonCheck, plan: () => Promise<ManagedCodexConfig>) {
+export function activateCodexDaemon(
+  input: DaemonCheck & { attachmentFingerprint: string },
+  plan: () => Promise<ManagedCodexConfig>,
+) {
   return serializeDaemon(input, async () => {
+    const key = daemonKey(input);
+    const previous = generations.get(key);
     const config = await plan();
     const status = await checkOrStart({ ...input, restart: config.changed || input.restart }, config);
-    return { config, status };
+    // A prepared handle can be abandoned without starting. It must neither pin
+    // the daemon indefinitely nor attach to a replacement after async validation.
+    // A frontend-only restart is compatible on the same socket: those
+    // bindings are independently supplied to each thread.
+    const compatible = !config.changed && !input.restart && previous?.attachmentFingerprint === input.attachmentFingerprint;
+    const generation = previous && previous.socketPath === status.socketPath && (generations.has(key) || compatible)
+      ? previous : { socketPath: status.socketPath, attachmentFingerprint: status.restartDeferred ? undefined : input.attachmentFingerprint };
+    generations.set(key, generation);
+    const assertCurrent = () => {
+      if (generations.get(key) !== generation) throw new Error('Codex daemon changed after preparation; prepare the run again');
+    };
+    return { config, status, assertCurrent };
   });
 }
 
@@ -153,34 +180,29 @@ async function checkOrStart(input: DaemonCheck, config?: ManagedCodexConfig): Pr
   const timeoutMs = input.timeoutMs ?? COMMAND_TIMEOUT_MS;
   const current = await runDaemonCommand(input, ['app-server', 'daemon', 'version'], timeoutMs);
   const recorded = await readFingerprint(input.env);
-  let stop = false;
-  if (current.exitCode === 0) {
-    const status = parseDaemonStatus(current.stdout, current.stderr);
-    // A daemon without a recorded fingerprint was launched by something else: its
-    // environment is unknown, so it cannot be trusted to hold this run's credentials.
-    const stale = Boolean(input.fingerprint && recorded !== input.fingerprint);
-    const key = daemonKey(input);
-    const busy = (stale || Boolean(input.restart)) && (await liveRunHosts(codexDaemonHostTag(input)) > 0
-      || (attached.get(key) ?? 0) > 0);
-    // Restarting the shared daemon would end every attached run, whatever the reason.
-    if (status && (stale || input.restart) && busy) {
-      if (!deferredLogged.has(`${key}\0${input.fingerprint}\0${input.restart}`)) {
-        deferredLogged.add(`${key}\0${input.fingerprint}\0${input.restart}`);
-        log.warn('codex', 'app-server-daemon-restart-deferred', { attachedRuns: attached.get(key),
-          reason: input.restart ? 'provider' : 'environment', action: 'restart-when-idle' });
-      }
-      return { ...status, restartDeferred: true };
+  const status = current.exitCode === 0 ? parseDaemonStatus(current.stdout, current.stderr) : undefined;
+  // Never certify a daemon Bridge did not launch: an unknown environment must be replaced.
+  const stale = Boolean(input.fingerprint && recorded !== input.fingerprint);
+  if (status && !stale && !input.restart) return status;
+
+  const key = daemonKey(input);
+  // Check local attachments after the last asynchronous probe. Invalidate old
+  // handles synchronously with that check, before yielding to publish the file.
+  if (await liveRunHosts(codexDaemonHostTag(input)) > 0 || attached.has(key)) {
+    if (!status) throw new Error('Cannot verify the Codex daemon while runs are attached');
+    if (!deferredLogged.has(`${key}\0${input.fingerprint}\0${input.restart}`)) {
+      deferredLogged.add(`${key}\0${input.fingerprint}\0${input.restart}`);
+      log.warn('codex', 'app-server-daemon-restart-deferred', { attachedRuns: attached.get(key),
+        reason: input.restart ? 'provider' : 'environment', action: 'restart-when-idle' });
     }
-    // Never record a fingerprint for a daemon Bridge did not launch: that would
-    // hide the mismatch forever instead of restarting into a matching environment.
-    if (status && !stale && !input.restart) return status;
-    if (stale) log.info('codex', 'app-server-daemon-env-changed', { action: 'restart' });
-    stop = Boolean(status && (input.restart || stale));
+    return { ...status, restartDeferred: true };
   }
 
+  generations.delete(key);
   await config?.apply?.();
   try {
-    if (stop) {
+    if (status) {
+      if (stale) log.info('codex', 'app-server-daemon-env-changed', { action: 'restart' });
       const stopped = await runDaemonCommand(input, ['app-server', 'daemon', 'stop'], timeoutMs);
       if (stopped.exitCode !== 0) throw new Error(`Codex app-server daemon failed to stop${formatCommandFailure(stopped)}`);
     }

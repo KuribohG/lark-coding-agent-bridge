@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import type { CodexAppServerMode, SandboxMode } from '../../config/profile-schema';
 import type { AgentAuthMode } from '../launch-options';
 import { preparedRun, snapshotRunOptions } from '../prepared-run';
+import { LARK_CHANNEL_ENV_KEYS } from '../lark-channel-env';
 import { codexExecutionEnvironment } from './environment';
 import { SpawnFailed } from '../errors';
 import { resolveSystemPrompt, type AgentSystemPrompt } from '../system-prompt';
@@ -20,7 +21,9 @@ import { append1mSuffix, strip1mSuffix, validateModelId } from '../models';
 import { startAppServerRun } from './app-server';
 import { withExecutionContract } from '../execution';
 import { codexExecutionCapabilities } from './capabilities';
-import { activateCodexDaemon, attachedDaemonRuns, codexDaemonHostTag, daemonEnvironmentFingerprint, trackDaemonRun } from './daemon';
+import {
+  activateCodexDaemon, busyDaemonRuns, codexDaemonHostTag, daemonEnvironmentFingerprint, trackDaemonPreparation, trackDaemonRun,
+} from './daemon';
 import { planManagedCodexConfig, prepareManagedCodexConfig, type ManagedCodexConfig } from './managed-config';
 import type { ResolvedModelProvider } from '../../model-provider/types';
 
@@ -118,19 +121,20 @@ export class CodexAdapter implements AgentAdapter {
   /** The daemon is shared by every adapter on this home; restarting it would end attached runs. */
   async replacementBlocker(next: AgentAdapter, context: { providersChanged: boolean }): Promise<string | undefined> {
     if (this.appServerMode !== 'daemon' || !(next instanceof CodexAdapter)) return undefined;
-    const busy = attachedDaemonRuns(this.binary, this.home());
-    if (!busy) return undefined;
+    const home = this.home();
+    if (!busyDaemonRuns(this.binary, home)) return undefined;
     const same = !context.providersChanged && next.daemonIdentity() === this.daemonIdentity()
       && await next.providerSignature() === await this.providerSignature();
-    if (same) return undefined;
+    // Resolution can outlast the last run and its idle notification.
+    const busy = busyDaemonRuns(this.binary, home);
+    if (same || !busy) return undefined;
     return `Codex 后台服务仍有 ${busy} 个任务在运行，新的启动参数需要重启它；任务结束后自动应用`;
   }
 
   /** The provider this adapter runs with (memoized) or would start with. */
   private async providerSignature(): Promise<string> {
-    const provider = await (this.startup ?? this.resolveStartupProvider())
-      .catch(() => undefined);
-    return JSON.stringify(provider ? [provider.id, provider.model, provider.codex, Object.keys(provider.env ?? {}).sort()] : null);
+    const provider = await (this.startup ?? this.resolveStartupProvider()).catch(() => undefined);
+    return JSON.stringify(provider ? [provider.id, provider.model, provider.codex, daemonEnvironmentFingerprint(provider.env ?? {})] : null);
   }
 
   private home(): string {
@@ -229,6 +233,13 @@ export class CodexAdapter implements AgentAdapter {
   }
 
   async prepareRun(input: AgentRunOptions): Promise<PreparedAgentRun> {
+    if (this.appServerMode !== 'daemon') return this.prepareAttempt(input);
+    const release = trackDaemonPreparation(this.binary, this.home());
+    try { return await this.prepareAttempt(input); }
+    finally { release(); }
+  }
+
+  private async prepareAttempt(input: AgentRunOptions): Promise<PreparedAgentRun> {
     const context1m = input.context1m ?? this.context1m;
     const requestedModel = resolveCodexEffectiveModel(input.model ?? this.model, this.authMode, context1m);
     const opts = snapshotRunOptions({
@@ -269,16 +280,21 @@ export class CodexAdapter implements AgentAdapter {
       unsetEnv,
     });
     let daemonSocketPath: string | undefined;
+    let assertCurrent: (() => void) | undefined;
     let config: ManagedCodexConfig;
     let routingPending = false;
     const readOnly = this.authMode === 'oauth' || Boolean(opts.host?.attach);
     // A reattached run is already connected through its host. Never reconfigure it.
     if (this.appServerMode === 'daemon' && !opts.host?.attach) {
+      const launchEnv = fingerprintEnv({ ...this.profileEnv, CODEX_HOME: home, ...backendEnv }, unsetEnv);
+      const fingerprint = daemonEnvironmentFingerprint(launchEnv);
+      for (const key of LARK_CHANNEL_ENV_KEYS) delete launchEnv[key];
       const activation = await activateCodexDaemon({
         binary: this.binary, env: environment.process, cwd: opts.cwd, timeoutMs: deadlineTimeout(opts.deadlineAt),
-        fingerprint: daemonEnvironmentFingerprint(fingerprintEnv({ ...this.profileEnv, CODEX_HOME: home, ...backendEnv }, unsetEnv)),
+        fingerprint, attachmentFingerprint: daemonEnvironmentFingerprint(launchEnv),
       }, () => planManagedCodexConfig(home, startupProvider, { readOnly }));
       config = activation.config;
+      assertCurrent = activation.assertCurrent;
       daemonSocketPath = activation.status.socketPath;
       if (!daemonSocketPath) throw new Error('Codex app-server daemon returned no socket path');
       routingPending = Boolean(activation.status.restartDeferred && config.changed);
@@ -327,7 +343,7 @@ export class CodexAdapter implements AgentAdapter {
     const modelSettings = { model: effectiveOpts.model, reasoningEffort: effectiveOpts.reasoningEffort };
     const daemon = this.appServerMode === 'daemon' ? { binary: this.binary, env: environment.process } : undefined;
     const attach = (run: AgentRun) => daemon ? trackDaemonRun(daemon, run) : run;
-    return preparedRun(modelSettings, () => attach(withExecutionContract(startAppServerRun({
+    const start = () => attach(withExecutionContract(startAppServerRun({
       binary: this.binary, opts: effectiveOpts, env: environment.process, sandbox,
       appServerMode: this.appServerMode, daemonSocketPath,
       prompt: effectiveOpts.prompt, developerInstructions: effectiveOpts.systemPrompt,
@@ -339,7 +355,11 @@ export class CodexAdapter implements AgentAdapter {
         : rejectedProvider
           ? `Provider 未切换：当前继续使用 ${startupProvider?.displayName ?? config.id ?? '原生默认'}${config.model ? ` / ${config.model}` : ''}。请修改 bridge 启动配置并重启后使用 ${requested.displayName}。`
           : undefined,
-    }), this.capabilities)), { id: providerId,
+    }), this.capabilities));
+    return preparedRun(modelSettings, () => {
+      assertCurrent?.();
+      return start();
+    }, { id: providerId,
       ...(rejectedProvider ? { requestedId: requested.id } : {}) });
   }
 
