@@ -79,12 +79,12 @@ export class RestartRecovery {
     const interrupted = store.list().filter(state => !state.parent && state.status === 'interrupted' && state.restart?.resume)
       .map(state => ({ scopeId: state.root.scopeId, workflowId: state.workflowId }));
     for (const { scopeId, workflowId } of interrupted) {
-      const root = await this.ctx.host.resolveRoot(scopeId);
-      if (this.ctx.closed) break;
-      const state = store.state(scopeId, workflowId);
-      if (!state || state.status !== 'interrupted' || !state.restart?.resume) continue;
       let reason: string | undefined;
       try {
+        const root = await this.ctx.host.resolveRoot(scopeId);
+        if (this.ctx.closed) break;
+        const state = store.state(scopeId, workflowId);
+        if (!state || state.status !== 'interrupted' || !state.restart?.resume) continue;
         if (!root || !sameRoot(root, state.root)) throw new Error(RESUME_ROOT_CHANGED);
         store.transact(() => {
           this.resumeClock(state);
@@ -92,9 +92,12 @@ export class RestartRecovery {
           this.replayScript(state, {}, true);
         }, 'restart');
       } catch (error) { reason = error instanceof Error ? error.message : String(error); }
-      if (reason === undefined) { outcomes.push({ state: store.public(state), resumed: true }); continue; }
+      if (this.ctx.closed) break;
+      const current = store.state(scopeId, workflowId);
+      if (!current) continue;
+      if (reason === undefined) { outcomes.push({ state: store.public(current), resumed: true }); continue; }
+      if (current.status !== 'interrupted' || !current.restart?.resume) continue;
       // Leave it interrupted for an explicit decision; do not retry automatically on every restart.
-      const current = store.state(scopeId, workflowId)!;
       store.transact(() => {
         emit(current, { type: 'restart_resume_disabled' });
         // The claims were kept for a replay that is not coming, and so was what the landing queue held.

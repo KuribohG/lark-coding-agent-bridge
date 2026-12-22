@@ -262,7 +262,22 @@ export class WorkflowScheduler {
       const unfinished = store.list().filter(state => ['active', 'paused'].includes(state.status))
         .sort((a,b)=>(b.parent?.depth ?? 0)-(a.parent?.depth ?? 0)).map(state => ({ workflowId: state.workflowId, scope: state.root.scopeId }));
       for (const { workflowId, scope } of unfinished) {
-        const root = await ctx.host.resolveRoot(scope);
+        const pending = store.state(scope, workflowId);
+        if (!pending || !['active', 'paused'].includes(pending.status)) continue;
+        let root;
+        try {
+          root = await ctx.host.resolveRoot(scope);
+        } catch (error) {
+          if (ctx.closed) return;
+          this.verified.delete(scope);
+          ctx.lifecycle.invalidate(scope);
+          ctx.log.warn('root-resolve-failed', {
+            workflowId,
+            scopeId: scope,
+            error: (error instanceof Error ? error.message : String(error)).slice(0, 500),
+          });
+          continue;
+        }
         if (ctx.closed) return;
         const state = store.state(scope, workflowId);
         if (!state || !['active', 'paused'].includes(state.status)) continue;
