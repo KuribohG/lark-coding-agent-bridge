@@ -352,13 +352,18 @@ export class CodexAdapter implements AgentAdapter {
   }
 
   private initializeProvider() {
-    if (!this.startup) this.startup = (async () => {
+    if (this.startup) return this.startup;
+    const pending = (async () => {
       const provider = await this.resolveStartupProvider();
       const home = this.home();
       const config = await prepareManagedCodexConfig(home, provider, { readOnly: this.authMode === 'oauth' });
       return { provider, config };
     })();
-    return this.startup;
+    this.startup = pending;
+    void pending.catch(() => {
+      if (this.startup === pending) this.startup = undefined;
+    });
+    return pending;
   }
 
   async modelProviderState() {

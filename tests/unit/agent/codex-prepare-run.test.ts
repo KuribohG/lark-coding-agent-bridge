@@ -1,6 +1,6 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { CodexAdapter } from '../../../src/agent/codex/adapter.js';
 import { writeVersionExecutable } from '../../helpers/fake-executable.js';
@@ -57,6 +57,37 @@ describe('CodexAdapter prepareRun', () => {
     await expect(adapter.prepareRun({ runId: 'prepared', cwd: '.', prompt: 'test' })).rejects.toMatchObject({ code: 'agent-binary-not-found' });
     await writeVersionExecutable(dir, 'codex', 'codex 1.2.3');
     await expect(adapter.prepareRun({ runId: 'prepared', cwd: '.', prompt: 'test' })).resolves.toMatchObject({ start: expect.any(Function) });
+  });
+
+  it('shares provider resolution but retries after a transient rejection', async () => {
+    const binary = await writeCodexBinary('codex 1.2.3');
+    let calls = 0;
+    const adapter = new CodexAdapter({
+      binary, profileStateDir: dirname(binary),
+      startupProvider: async () => {
+        if (++calls === 1) throw new Error('provider temporarily unavailable');
+        return undefined;
+      },
+    });
+    const initial = await Promise.allSettled([adapter.modelProviderState(), adapter.modelProviderState()]);
+    expect(initial.map(result => result.status)).toEqual(['rejected', 'rejected']);
+    expect(calls).toBe(1);
+    const prepared = await adapter.prepareRun({ runId: 'retry', cwd: dirname(binary), prompt: 'test' });
+    expect(prepared.provider?.id).toBe('openai');
+    expect(await adapter.modelProviderState()).toMatchObject({ id: 'openai' });
+    expect(calls).toBe(2);
+  });
+
+  it('retries the private configuration after its contents are repaired', async () => {
+    const binary = await writeCodexBinary('codex 1.2.3');
+    const home = dirname(binary);
+    const adapter = new CodexAdapter({ binary, profileStateDir: home, codexHome: home });
+    const options = { runId: 'retry', cwd: home, prompt: 'test' };
+    await writeFile(join(home, 'config.toml'), 'model = [');
+    await expect(adapter.prepareRun(options)).rejects.toThrow();
+    await writeFile(join(home, 'config.toml'), 'model_provider="native"\nmodel="restored"\n');
+    expect((await adapter.prepareRun(options)).provider?.id).toBe('native');
+    expect(await adapter.modelProviderState()).toMatchObject({ id: 'native', model: 'restored' });
   });
 
   it('reports a preflight diagnostic when the configured Codex binary is missing', async () => {
