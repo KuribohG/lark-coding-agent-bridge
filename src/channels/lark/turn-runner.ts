@@ -23,7 +23,7 @@ import {
   MAX_RESUME_ATTEMPTS,
   type InterruptedTurn as JournaledTurn,
 } from '../../runtime/interrupted-turns';
-import type { PendingMessage, PendingQueue } from './pending-queue';
+import { compareLarkMessages, restoreLarkMessage, type PendingMessage, type PendingQueue } from './pending-queue';
 import type { ConversationTurns } from '../../runtime/turns';
 
 type InterruptedTurn = JournaledTurn<NormalizedMessage>;
@@ -157,7 +157,7 @@ export class LarkTurnRunner {
     if (this.journal) return;
     const journal: InterruptedTurns = new TurnJournal(
       this.deps.stateDir ? join(this.deps.stateDir, 'interrupted-turns.json') : undefined,
-      input => typeof (input as Partial<NormalizedMessage>).chatId === 'string');
+      restoreLarkMessage);
     const previous = await journal.load();
     // A workflow wake must also wait for any old execution in this scope.
     for (const turn of previous) this.deps.pending.block(turn.scope);
@@ -218,8 +218,7 @@ export class LarkTurnRunner {
       return;
     }
     const { channel } = this.deps;
-    const messages = [...turn.messages].sort((left, right) =>
-      (Number.isFinite(left.createTime) ? left.createTime : 0) - (Number.isFinite(right.createTime) ? right.createTime : 0));
+    const messages = [...turn.messages].sort(compareLarkMessages);
     const last = messages.at(-1)!;
     const notify = (markdown: string) => channel.send(last.chatId, { markdown },
       { replyTo: last.messageId, ...(last.threadId ? { replyInThread: true } : {}) })

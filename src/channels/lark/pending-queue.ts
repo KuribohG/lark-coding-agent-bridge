@@ -6,7 +6,33 @@ import { PendingQueue as InputQueue, type FlushHandler as InputFlushHandler } fr
 export { MAX_PENDING_CHARS_PER_SCOPE } from '../../runtime/pending-queue';
 
 /** Routing metadata is set by the bridge command handler, never parsed from message text. */
-export type PendingMessage = NormalizedMessage & { agentEntry?: AgentEntry; bridgeInputId?: string };
+export type PendingMessage = NormalizedMessage & { agentEntry?: AgentEntry; bridgeInputId?: string; arrivalSequence?: number };
+
+// Shared across overlapping channel connections. Both persisted queues and
+// interrupted turns can be joined by new input after a process restart.
+let lastArrival = 0;
+
+export function nextArrivalSequence(): number {
+  return ++lastArrival;
+}
+
+function sequence(message: Partial<PendingMessage>): number {
+  const value = message.arrivalSequence;
+  return value !== undefined && Number.isSafeInteger(value) && value > 0 ? value : 0;
+}
+
+export function restoreLarkMessage(item: Partial<PendingMessage>): boolean {
+  if (typeof item.chatId !== 'string') return false;
+  lastArrival = Math.max(lastArrival, sequence(item));
+  return true;
+}
+
+export function compareLarkMessages(left: PendingMessage, right: PendingMessage): number {
+  const leftTime = Number.isFinite(left.createTime) ? left.createTime : 0;
+  const rightTime = Number.isFinite(right.createTime) ? right.createTime : 0;
+  // Older journals lack the field. Stable sort preserves their recorded order.
+  return leftTime - rightTime || sequence(left) - sequence(right);
+}
 
 export type FlushHandler = InputFlushHandler<PendingMessage>;
 
@@ -25,7 +51,7 @@ export function bridgeInput(
     messageId: anchor.messageId, chatId: anchor.chatId, chatType: anchor.chatType,
     threadId: anchor.threadId, senderId: anchor.senderId, senderName: anchor.senderName,
     content, rawContentType: 'card_action', resources: [], mentions: [], mentionAll: false, mentionedBot: false,
-    createTime: Date.now(),
+    createTime: Date.now(), arrivalSequence: nextArrivalSequence(),
   };
 }
 
@@ -35,7 +61,7 @@ export function bridgeInput(
  */
 export class PendingQueue extends InputQueue<PendingMessage> {
   constructor(delayMs: number | (() => number), onFlush: FlushHandler, path?: string) {
-    super(delayMs, onFlush, path, item => typeof (item as Partial<NormalizedMessage>).chatId === 'string');
+    super(delayMs, onFlush, path, restoreLarkMessage);
   }
 
   protected override inputKey(message: PendingMessage): string {

@@ -3,7 +3,7 @@ import type { AgentCapability } from '../../agent/capability';
 import { buildLarkChatEnv } from '../../agent/lark-channel-env';
 import type { ChatMode } from './scope-types';
 import type { CotClient, CotPublisher } from './cot';
-import type { PendingMessage } from './pending-queue';
+import { compareLarkMessages, type PendingMessage } from './pending-queue';
 import {
   fetchQuotedContext,
   fetchTopicContext,
@@ -90,11 +90,7 @@ export async function runAgentBatch(
 /** The Lark half of a message turn: context import, prompt, notices and cards. */
 function larkMessageTurnFrontend(services: LarkRunServices, lease: MediaLease): MessageTurnFrontend<PendingMessage, LarkTurnRequest> {
   return {
-    order: batch => batch.sort((left, right) => {
-      const leftTime = Number.isFinite(left.createTime) ? left.createTime : 0;
-      const rightTime = Number.isFinite(right.createTime) ? right.createTime : 0;
-      return leftTime - rightTime;
-    }),
+    order: batch => batch.sort(compareLarkMessages),
     prepare: context => prepareTurn(services, context, lease),
     started: (_context, _prepared, flow) => { runMedia.set(flow.execution.handle, lease); },
     reject: (context, _prepared, reason) => rejectTurn(services, context, reason),

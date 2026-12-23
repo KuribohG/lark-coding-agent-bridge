@@ -6,7 +6,7 @@ import type { AgentAdapter } from '../../agent/types';
 import type { ChatModeCache } from './chat-mode-cache';
 import { CotPublisher, type CotClient } from './cot';
 import { FollowupPersistenceError, type FollowupRecorder, type FollowupRouter } from '../../runtime/followup';
-import { MAX_PENDING_CHARS_PER_SCOPE, type PendingQueue } from './pending-queue';
+import { MAX_PENDING_CHARS_PER_SCOPE, nextArrivalSequence, type PendingMessage, type PendingQueue } from './pending-queue';
 import { fetchQuotedContext } from './quote';
 import { createLarkCommandChannel } from './command-channel';
 import type { LarkUserReads } from './user-read';
@@ -170,9 +170,10 @@ export async function intakeMessage(deps: IntakeDeps): Promise<void> {
     preparedCots,
     userReads,
   } = deps;
+  const arrivalSequence = nextArrivalSequence();
   const preview = msg.content.length > 80 ? `${msg.content.slice(0, 80)}…` : msg.content;
   const { scope, threadId, mode: chatMode } = await chatModeCache.resolveScope(channel, msg);
-  let emsg: NormalizedMessage = threadId === msg.threadId ? msg : { ...msg, threadId };
+  let emsg: PendingMessage = { ...msg, threadId, arrivalSequence };
   if (emsg.content.length > MAX_PENDING_CHARS_PER_SCOPE) {
     log.warn('intake', 'message-too-large', {
       scope,

@@ -80,6 +80,69 @@ describe('turns cut off by a bridge shutdown', () => {
     expect(h.agent.options).toHaveLength(2);
   });
 
+  it.each(['live', 'pending restart', 'interrupted restart'])(
+    'keeps the intake order and reply anchor when equal timestamps resolve in reverse (%s)', async mode => {
+      const h = await harness();
+      const first = await h.start();
+      h.controls.channel!.pausePendingInput();
+      first.channel.rawThreadIds.set('om_z', 'topic');
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      vi.spyOn(first.channel, 'getChatMode').mockImplementationOnce(async () => { await gate; return 'topic'; });
+      const slow = first.receive({ ...h.input('first-input', 'om_z'), threadId: undefined, createTime: 42 });
+      try {
+        await first.receive({ ...h.input('second-input', 'om_a'), createTime: 42 });
+      } finally {
+        release();
+        await slow;
+      }
+      let current = first;
+      if (mode === 'pending restart') {
+        await first.stop();
+        current = await h.start();
+      } else {
+        h.controls.channel!.resumePendingInput();
+      }
+      const wait = { timeout: 3500 };
+      await vi.waitFor(() => expect(h.agent.options).toHaveLength(1), wait);
+      if (mode === 'interrupted restart') {
+        await first.stop();
+        current = await h.start();
+        await vi.waitFor(() => expect(h.agent.options).toHaveLength(2), wait);
+        expect(current.channel.sent.find(item => JSON.stringify(item.content).includes(RESUME_NOTE))?.options)
+          .toMatchObject({ replyTo: 'om_a', replyInThread: true });
+      }
+      const prompt = h.agent.options.at(-1)!.prompt;
+      expect(prompt).toMatch(/first-input[\s\S]*second-input/);
+      h.agent.finish(h.agent.options.length - 1);
+      await vi.waitFor(async () => expect(await h.journal()).toEqual([]), wait);
+      expect(current.channel.sent.at(-1)?.options).toMatchObject({ replyTo: 'om_a', replyInThread: true });
+    },
+  );
+
+  it('resumes above the stored sequence and keeps legacy ties stable behind earlier timestamps', async () => {
+    const h = await harness();
+    await mkdir(h.stateDir, { recursive: true });
+    const messages = [
+      { ...h.input('legacy-first'), createTime: 42 },
+      { ...h.input('legacy-next'), createTime: 42 },
+      { ...h.input('stored'), createTime: 42, arrivalSequence: 1000000 },
+      { ...h.input('earlier'), createTime: 41, arrivalSequence: 1000001 },
+    ];
+    await writeFile(join(h.stateDir, 'pending-queue.json'), JSON.stringify([{
+      scope: h.scope, messages, queuedAt: Date.now(),
+    }]));
+    const bridge = await h.start();
+    h.controls.channel!.pausePendingInput();
+    await bridge.receive({ ...h.input('new-input'), createTime: 42 });
+    h.controls.channel!.resumePendingInput();
+    await vi.waitFor(() => expect(h.agent.options).toHaveLength(1), { timeout: 3500 });
+    expect(h.agent.options[0]!.prompt).toMatch(/earlier.*legacy-first.*legacy-next.*stored.*new-input/);
+    h.agent.finish(0);
+    await vi.waitFor(async () => expect(await h.journal()).toEqual([]));
+    expect(bridge.channel.sent.at(-1)?.options).toMatchObject({ replyTo: 'm-new-input' });
+  });
+
   it('replays the interrupted input once on the next start and forgets it after completion', async () => {
     const h = await harness();
     const first = await h.start();
@@ -597,7 +660,7 @@ async function harness() {
       const stop = async () => { if (!stopped) { stopped = true; await bridge.disconnect(); } };
       cleanup.push(stop);
       return {
-        channel, stop,
+        channel, stop, receive: (msg: NormalizedMessage) => handlers.message!(msg),
         answer: () => {
           let choice: Record<string, unknown> | undefined;
           JSON.stringify(channel.sent, (_key, value) => {
