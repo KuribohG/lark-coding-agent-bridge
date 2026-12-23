@@ -538,7 +538,9 @@ fn default_branch_rename_survives_peer_refresh_and_checkpoint_with_stale_config(
 #[test]
 fn peer_refresh_follows_multiple_equal_length_checkpoints_of_both_logs() {
     let (repo, writer) = Repo::create();
-    writer.create_ref(OLD, Oid([1; 20]), "a", serde_json::json!({})).unwrap();
+    writer
+        .create_ref(OLD, Oid([1; 20]), "a", serde_json::json!({}))
+        .unwrap();
     let peer = MetaStore::open_readonly(&repo.0).unwrap();
     let mut guard = writer.state.write().unwrap();
     let state = &mut *guard;

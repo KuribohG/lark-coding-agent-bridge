@@ -31,7 +31,11 @@ impl Cursor {
         let ino = crate::sys::file_identity(&md).1;
         #[cfg(not(unix))]
         let ino = crate::sys::file_identity_of(file)?.1;
-        Ok(Self { offset: md.len(), ino, pin: None })
+        Ok(Self {
+            offset: md.len(),
+            ino,
+            pin: None,
+        })
     }
 
     fn replaced_by(&self, current: &Self) -> bool {
