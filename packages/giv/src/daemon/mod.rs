@@ -2,6 +2,8 @@
 //! thin workspaces (FUSE3 on Unix; WinFsp/ProjFS planned for Phase 2 on Windows), in-process
 //! 3-way merge, Git bridge, and sub-millisecond JSON-line RPC.
 
+#[cfg(all(test, unix))]
+mod lifecycle_fixture;
 #[cfg(unix)]
 pub mod query_ops;
 #[cfg(unix)]

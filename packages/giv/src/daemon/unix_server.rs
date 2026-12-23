@@ -124,10 +124,31 @@ struct ActiveRpcGuard<'a> {
 }
 
 impl<'a> ActiveRpcGuard<'a> {
-    fn enter(shared: &'a Shared) -> Self {
-        let (lock, _) = &shared.active_rpcs;
-        *lock.lock().unwrap() += 1;
-        ActiveRpcGuard { shared }
+    fn enter(shared: &'a Shared, shutdown: bool) -> Option<Self> {
+        // The accept loop's atomic check is only a hint. Admission and all
+        // transitions to draining serialize on the counter's mutex.
+        let mut count = shared.active_rpcs.0.lock().unwrap();
+        if shared.shutting_down.load(Ordering::Acquire) {
+            return None;
+        }
+        if shutdown {
+            shared.shutting_down.store(true, Ordering::Release);
+        }
+        *count += 1;
+        Some(ActiveRpcGuard { shared })
+    }
+}
+
+fn close_admission(shared: &Shared) {
+    let _counter = shared.active_rpcs.0.lock().unwrap();
+    shared.shutting_down.store(true, Ordering::Release);
+}
+
+fn drain_rpcs(shared: &Shared) {
+    let (lock, cv) = &shared.active_rpcs;
+    let mut active = lock.lock().unwrap();
+    while *active != 0 {
+        active = cv.wait(active).unwrap();
     }
 }
 
@@ -699,16 +720,14 @@ pub fn run_daemon(
 
     let maint_stop = Arc::new((Mutex::new(false), Condvar::new()));
     let session_done = Arc::new(AtomicBool::new(false));
-    let finalized = Arc::new(AtomicBool::new(false));
 
     let watcher_shared = shared.clone();
     let watcher_maint = maint_stop.clone();
     let watcher_done = session_done.clone();
-    let watcher_finalized = finalized.clone();
     let watcher_mount = mountpoint.clone();
     let watcher_control = control.clone();
     let watcher_worker_control = worker_control.clone();
-    std::thread::spawn(move || {
+    let watcher = std::thread::spawn(move || {
         let mut buf = [0u8; 16];
         loop {
             let n = unsafe { libc::read(wake_read_fd, buf.as_mut_ptr().cast(), buf.len()) };
@@ -721,7 +740,7 @@ pub fn run_daemon(
             break;
         }
         restore_default_signal_handlers();
-        watcher_shared.shutting_down.store(true, Ordering::Release);
+        close_admission(&watcher_shared);
         {
             let mut stopped = watcher_maint.0.lock().unwrap();
             *stopped = true;
@@ -748,19 +767,10 @@ pub fn run_daemon(
             // If an external process still holds cwd/fd inside the lazily-detached mount,
             // Linux will keep `/dev/fuse` open until we exit. Drain active RPCs, seal the slab,
             // clean up sockets, and exit cleanly instead of hanging unkillably on SIGTERM.
-            if !watcher_done.load(Ordering::Acquire) && !watcher_finalized.swap(true, Ordering::AcqRel) {
-                {
-                    let (lock, cv) = &watcher_shared.active_rpcs;
-                    let deadline = Instant::now() + Duration::from_secs(3);
-                    let mut g = lock.lock().unwrap();
-                    while *g > 0 {
-                        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                            log::warn!("busy-mount shutdown: {} active RPC(s) timed out", *g);
-                            break;
-                        };
-                        let (ng, _) = cv.wait_timeout(g, rem).unwrap();
-                        g = ng;
-                    }
+            if !watcher_done.load(Ordering::Acquire) {
+                drain_rpcs(&watcher_shared);
+                if watcher_done.load(Ordering::Acquire) {
+                    return;
                 }
                 if !watcher_shared.daemon_readonly {
                     if let Err(e) = watcher_shared.store.seal_on_shutdown() {
@@ -825,8 +835,9 @@ pub fn run_daemon(
     );
 
     let res = session.run();
+    close_admission(&shared);
     session_done.store(true, Ordering::Release);
-    shared.shutting_down.store(true, Ordering::Release);
+    trigger_shutdown_fd(wake_write_fd);
 
     {
         let mut stopped = maint_stop.0.lock().unwrap();
@@ -836,33 +847,20 @@ pub fn run_daemon(
     if let Some(h) = maint_handle {
         let _ = h.join();
     }
-    {
-        let (lock, cv) = &shared.active_rpcs;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut g = lock.lock().unwrap();
-        while *g > 0 {
-            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                log::warn!("shutdown: {} active RPC(s) did not finish within 5s", *g);
-                break;
-            };
-            let (ng, _) = cv.wait_timeout(g, rem).unwrap();
-            g = ng;
+    // A busy-mount fallback may already be draining. It must finish
+    // before the main thread seals the store or closes its wake pipe.
+    let _ = watcher.join();
+    drain_rpcs(&shared);
+    if !shared.daemon_readonly {
+        if let Err(e) = shared.store.seal_on_shutdown() {
+            log::warn!("seal_on_shutdown failed: {e}");
         }
     }
-
-    if !finalized.swap(true, Ordering::AcqRel) {
-        if !shared.daemon_readonly {
-            if let Err(e) = shared.store.seal_on_shutdown() {
-                log::warn!("seal_on_shutdown failed: {e}");
-            }
-        }
-        let _ = fs::remove_file(&control);
-        if let Some(ref wsock) = worker_control {
-            let _ = fs::remove_file(wsock);
-        }
+    let _ = fs::remove_file(&control);
+    if let Some(ref wsock) = worker_control {
+        let _ = fs::remove_file(wsock);
     }
     restore_default_signal_handlers();
-    trigger_shutdown_fd(wake_write_fd);
     unsafe {
         libc::close(wake_write_fd);
         libc::close(wake_read_fd);
@@ -1058,15 +1056,20 @@ fn authorize_worker(shared: &Shared, op: &str, req: &Value) -> io::Result<()> {
     Ok(())
 }
 
-fn serve_conn(
-    mut stream: UnixStream,
+fn serve_conn(stream: UnixStream, shared: &Arc<Shared>, wake_write_fd: i32, is_worker: bool) -> io::Result<()> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let reader = BufReader::new(stream.try_clone()?);
+    serve_lines(reader, stream, shared, wake_write_fd, is_worker)
+}
+
+fn serve_lines(
+    mut reader: impl BufRead,
+    mut stream: impl Write,
     shared: &Arc<Shared>,
     wake_write_fd: i32,
     is_worker: bool,
 ) -> io::Result<()> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-    let mut reader = BufReader::new(stream.try_clone()?);
     loop {
         let Some(line) = read_line_bounded(&mut reader, MAX_RPC_LINE_BYTES)? else {
             break;
@@ -1075,25 +1078,21 @@ fn serve_conn(
         if trimmed.is_empty() {
             continue;
         }
+        let active;
         let reply = match serde_json::from_str::<Value>(trimmed) {
             Ok(req) => {
                 let op = req.get("op").and_then(Value::as_str).unwrap_or("");
-                if op == "shutdown" {
-                    if is_worker {
-                        json!({ "ok": false, "error": "op `shutdown` is restricted to admin control socket" })
-                    } else {
-                        let resp = json!({"ok": true}).to_string();
-                        let _ = stream.write_all(resp.as_bytes());
-                        let _ = stream.write_all(b"\n");
-                        let _ = stream.flush();
-                        shared.shutting_down.store(true, Ordering::Release);
-                        trigger_shutdown_fd(wake_write_fd);
-                        return Ok(());
-                    }
-                } else if shared.shutting_down.load(Ordering::Acquire) {
+                let shutdown = op == "shutdown" && !is_worker;
+                active = ActiveRpcGuard::enter(shared, shutdown);
+                if active.is_none() {
                     json!({ "ok": false, "error": "givd is shutting down" })
+                } else if shutdown {
+                    trigger_shutdown_fd(wake_write_fd);
+                    stream.write_all(b"{\"ok\":true}\n")?;
+                    return stream.flush();
+                } else if op == "shutdown" {
+                    json!({ "ok": false, "error": "op `shutdown` is restricted to admin control socket" })
                 } else {
-                    let _active = ActiveRpcGuard::enter(shared);
                     let auth = if is_worker {
                         authorize_worker(shared, op, &req)
                     } else {
@@ -1811,3 +1810,6 @@ mod scratch_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod shutdown_tests;
