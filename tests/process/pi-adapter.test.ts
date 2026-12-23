@@ -12,6 +12,7 @@ import type { AgentEvent } from '../../src/agent/types';
 import { log } from '../../src/core/logger';
 import { ModelProviderRegistry } from '../../src/model-provider/provider';
 import { setModelGateTarget } from '../../src/model-gate/location';
+import { executeBackgroundRun } from '../../src/runtime/background-executor';
 
 const dirs: string[] = [];
 
@@ -21,6 +22,24 @@ afterEach(async () => {
 });
 
 describe('PiAdapter process contract', () => {
+  it('rejects a truncated background answer even when tool progress supplied nonempty text', async () => {
+    const harness = await createFakePi([
+      { type: 'message_end', message: { role: 'assistant', stopReason: 'toolUse',
+        content: [{ type: 'text', text: 'checking' }, { type: 'toolCall', id: 't', name: 'read' }] } },
+      { type: 'tool_execution_start', toolCallId: 't', toolName: 'read' },
+      { type: 'tool_execution_end', toolCallId: 't', result: 'ok' },
+      { type: 'message_start', message: { role: 'assistant' } },
+      { type: 'message_end', message: { role: 'assistant', stopReason: 'length', content: 'partial' } },
+      { type: 'agent_settled', aborted: false },
+    ]);
+    dirs.push(harness.dir);
+    const events: AgentEvent[] = [];
+    await expect(executeBackgroundRun(new PiAdapter({ binary: harness.binary }), {
+      runId: 'pi-background', prompt: 'go', cwd: harness.dir, answerIncludesInterimText: true,
+    }, new AbortController().signal, event => events.push(event))).rejects.toMatchObject({ code: 'runtime' });
+    expect(events).toContainEqual({ type: 'final_text', content: 'checking\n\npartial' });
+  });
+
   it.each([true, false])('fails after partial output at the length limit (agent_settled = %s)', async settled => {
     const harness = await createFakePi([
       { type: 'message_end', message: { role: 'assistant', stopReason: 'length', content: 'partial' } },

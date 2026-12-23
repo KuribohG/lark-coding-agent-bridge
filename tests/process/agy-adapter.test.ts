@@ -7,6 +7,7 @@ import { AgyAdapter } from '../../src/agent/agy/adapter';
 import { newRunHostKey, probeRunHost, readRunHostInput } from '../../src/agent/run-host';
 import type { AgentEvent } from '../../src/agent/types';
 import { isolateRunHosts } from '../helpers/run-hosts';
+import { executeBackgroundRun } from '../../src/runtime/background-executor';
 
 const dirs: string[] = [];
 afterEach(async () => { await Promise.all(dirs.splice(0).map(path => rm(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 25 }))); });
@@ -477,6 +478,11 @@ rl.on('line', line => {
       process.stdout.write('{not-valid-json\\n');
       return;
     }
+    if (mode === 'max_tokens') {
+      update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'partial' } });
+      send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: mode } });
+      return;
+    }
     if (mode === 'normal') {
       update(sessionId, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking...' } });
       update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Working on it.' } });
@@ -657,6 +663,16 @@ rl.on('close', () => { save(); process.exit(0); });
       data: Buffer.from('fake-png-bytes').toString('base64'),
       mimeType: 'image/png',
     });
+  });
+
+  it('rejects a truncated background answer even when ACP supplied nonempty text', async () => {
+    const h = await acpFixture('max_tokens');
+    const adapter = new AgyAdapter({ binary: h.binary, transport: 'acp', authMode: 'oauth' });
+    const events: AgentEvent[] = [];
+    await expect(executeBackgroundRun(adapter, h.options, new AbortController().signal, event => events.push(event)))
+      .rejects.toMatchObject({ code: 'runtime' });
+    expect(events).toContainEqual({ type: 'final_text', content: 'partial' });
+    expect(events.at(-1)).toMatchObject({ type: 'error', message: expect.stringContaining('max_tokens') });
   });
 
   it('steers an active ACP turn with correlated receipts, deduplicates messageId, and sums usage', async () => {
