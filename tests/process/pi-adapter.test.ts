@@ -403,7 +403,7 @@ describe.skipIf(process.platform === 'win32')('PiAdapter under a run host', () =
     const binary = join(dir, 'pi');
     await writeFile(binary, [
       '#!/usr/bin/env node',
-      'import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";',
+      'import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";',
       'const argv = process.argv.slice(2);',
       'if (argv.includes("--version")) { console.log("pi 999.0.0"); process.exit(0); }',
       `const dir = ${JSON.stringify(dir)};`,
@@ -413,7 +413,11 @@ describe.skipIf(process.platform === 'win32')('PiAdapter under a run host', () =
       'let stdin = "";',
       'let pending = "";',
       'const commands = [];',
-      'const record = () => writeFileSync(dir + "/record.json", JSON.stringify({ stdin, commands, promptPath, systemPrompt: readFileSync(promptPath, "utf8") }));',
+      'function record() {',
+      '  const path = dir + "/record.json";',
+      '  writeFileSync(path + ".tmp", JSON.stringify({ stdin, commands, promptPath, systemPrompt: readFileSync(promptPath, "utf8") }));',
+      '  renameSync(path + ".tmp", path);',
+      '}',
       'function watchRelease() {',
       '  const timer = setInterval(() => {',
       '    if (!existsSync(dir + "/release")) return;',

@@ -140,15 +140,16 @@ describe('ssh workcell provider', () => {
       const forwarded = await h.provider.request<{ port: number }>('forward', {
         workcell: cell.workcell, remotePort,
       });
-      const answer = await new Promise<string>((resolve, reject) => {
+      // Like the host client, allow a slow tunnel process to start listening.
+      const answer = await vi.waitUntil(() => new Promise<{ data: string } | undefined>((resolve, reject) => {
         const socket = connect(forwarded.port, '127.0.0.1');
         let data = '';
         socket.setEncoding('utf8');
         socket.on('data', (chunk: string) => { data += chunk; });
-        socket.on('end', () => resolve(data));
-        socket.on('error', reject);
-      });
-      expect(answer.trim()).toBe('pong');
+        socket.on('end', () => resolve({ data }));
+        socket.on('error', (error: NodeJS.ErrnoException) => error.code === 'ECONNREFUSED' ? resolve(undefined) : reject(error));
+      }), { timeout: 5000, interval: 100 });
+      expect(answer.data.trim()).toBe('pong');
       expect(forwarded.port).not.toBe(remotePort);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));

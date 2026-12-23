@@ -2887,15 +2887,18 @@ describe('claim, fix and land through the runtime', () => {
         runner: { async start(spec) {
           await spec.validateBeforeRun();
           const cwd = spec.workspace!.path;
+          // close() joins these in-process fixers before the next bridge can start.
+          // A final claim or submission racing shutdown cannot wait for that bridge.
+          const options = { restartWaitMs: 0 };
           /** One turn of a fixer: claim, fix, hand the fix to the queue and claim again, until there is nothing to claim. */
           const work = (async () => {
             for (;;) {
-              const grant = await callWorkflow('claim_work', {}, spec.env) as { item: { key: string; landing?: { status: string } } } | null;
+              const grant = await callWorkflow('claim_work', {}, spec.env, options) as { item: { key: string; landing?: { status: string } } } | null;
               if (!grant) return;
               if (grant.item.landing) returned.push(`${grant.item.key}: ${grant.item.landing.status}`);
               await writeFile(join(cwd, `fix-${grant.item.key}.txt`), grant.item.key + '\n');
               await git(cwd, 'add', '.'); await git(cwd, '-c', 'user.name=Fixer', '-c', 'user.email=fixer@localhost', 'commit', '-q', '-m', grant.item.key);
-              const report = await callWorkflow('submit_work', { result: { fixed: grant.item.key } }, spec.env) as { status: string };
+              const report = await callWorkflow('submit_work', { result: { fixed: grant.item.key } }, spec.env, options) as { status: string };
               if (report.status !== 'submitted') throw new Error(`submit_work answered ${report.status}`);
             }
           })();

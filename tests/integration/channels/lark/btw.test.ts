@@ -63,7 +63,7 @@ describe('/btw', () => {
     ['claude', 'codex', 'threadId'],
     ['codex', 'agy', 'sessionId'],
   ] as const)('runs the side question on the engine pinned to the thread (%s -> %s), not the profile default', async (defaultKind, pinnedKind, idField) => {
-    const h = await harness(defaultKind, [answer('pinned answer')], pinnedKind);
+    const h = await harness(defaultKind, [answer('pinned answer')], { pinnedKind });
     await h.manager.enqueue('question', h.ctx);
     expect(h.pinned?.runOptions).toHaveLength(1);
     expect(h.pinned?.runOptions[0]).toMatchObject({ forkSession: true, ephemeralSession: true, [idField]: 'parent' });
@@ -141,14 +141,13 @@ describe('/btw', () => {
   });
 
   it.each(['p2p', 'group'] as const)('delivers to the same %s chat after a withdrawn non-thread question', async chatType => {
-    const h = await harness('claude', [answer('recovered answer')]);
-    const ctx = { ...h.ctx, chatMode: chatType, msg: { ...h.ctx.msg, chatType, threadId: undefined, rootId: undefined } };
+    const h = await harness('claude', [answer('recovered answer')], { chatMode: chatType });
     const send = h.ctx.channel.send.bind(h.ctx.channel);
     vi.spyOn(h.ctx.channel, 'send').mockImplementation((chat, content, options) => {
       if (options?.replyTo) return Promise.reject(withdrawnMessage());
       return send(chat, content, options);
     });
-    await h.manager.enqueue('withdrawn question', ctx);
+    await h.manager.enqueue('withdrawn question', h.ctx);
     expect(h.sent).toEqual([{
       content: { markdown: '**旁问 /btw**\n\nrecovered answer' }, options: {},
     }]);
@@ -313,7 +312,11 @@ describe('/btw', () => {
 });
 
 /** `pinnedKind` reproduces a thread switched to another engine than the profile default. */
-async function harness(kind: 'claude' | 'codex' | 'agy', events: AgentEvent[][], pinnedKind?: 'claude' | 'codex' | 'agy') {
+async function harness(
+  kind: 'claude' | 'codex' | 'agy',
+  events: AgentEvent[][],
+  { pinnedKind, chatMode = 'topic' }: { pinnedKind?: 'claude' | 'codex' | 'agy'; chatMode?: CommandContext['chatMode'] } = {},
+) {
   const tmp = await createTmpProfile('btw-');
   cleanups.push(() => tmp.cleanup());
   const profile = createDefaultProfileConfig({ agentKind: kind,
@@ -350,8 +353,9 @@ async function harness(kind: 'claude' | 'codex' | 'agy', events: AgentEvent[][],
   const sessions = new SessionStore(join(tmp.profile, 'sessions.json'));
   const catalog = new SessionCatalog(join(tmp.profile, 'catalog.json'));
   const workspaces = new WorkspaceStore(join(tmp.profile, 'workspaces.json'));
+  const scope = chatMode === 'topic' ? 'chat:topic' : 'chat';
   // A switched engine has no profile workspace; pin the conversation to a real directory instead.
-  if (pinned) workspaces.setCwd('chat:topic', await realpath(tmp.workspace));
+  if (pinned) workspaces.setCwd(scope, await realpath(tmp.workspace));
   const activeRuns = new ActiveRuns();
   const pool = new ProcessPool(() => 1);
   // Mirrors ProfileExecutionController: no explicit kind means "whatever this scope is pinned to",
@@ -362,12 +366,16 @@ async function harness(kind: 'claude' | 'codex' | 'agy', events: AgentEvent[][],
   const path = join(tmp.profile, 'btw.json');
   const manager = new BtwManager(new BtwStore(path), channel);
   controls.channel = fakeChannelControls({ btw: manager });
-  const rawMsg = { chatId: 'chat', chatType: 'group', senderId: 'user', threadId: 'topic', rootId: 'root', messageId: 'q1', content: '', resources: [], mentions: [] } as unknown as NormalizedMessage;
-  const ctx: CommandContext = { channel: channel as unknown as CommandContext['channel'], scope: 'chat:topic', chatMode: 'topic', agent: adapters[activeKind]!,
+  const rawMsg = {
+    chatId: 'chat', chatType: chatMode === 'p2p' ? 'p2p' : 'group', senderId: 'user',
+    ...(chatMode === 'topic' ? { threadId: 'topic', rootId: 'root' } : {}),
+    messageId: 'q1', content: '', resources: [], mentions: [],
+  } as unknown as NormalizedMessage;
+  const ctx: CommandContext = { channel: channel as unknown as CommandContext['channel'], scope, chatMode, agent: adapters[activeKind]!,
     agentKind: activeKind, sessions, sessionCatalog: catalog, workspaces, activeRuns, runExecutor: executor, controls,
     msg: rawMsg,
   };
-  ctx.sessionCatalogIdentity = await commandSessionCatalogIdentity({ ...ctx, msg: rawMsg, mode: 'topic', access: { ok: true, reason: 'allowed-user' } });
+  ctx.sessionCatalogIdentity = await commandSessionCatalogIdentity({ ...ctx, msg: rawMsg, mode: chatMode, access: { ok: true, reason: 'allowed-user' } });
   const seed = (id: string) => {
     const identity = ctx.sessionCatalogIdentity!;
     if (activeKind === 'claude') { catalog.upsertActive({ ...identity, agentId: 'claude', sessionId: id }); sessions.set(ctx.scope, id, identity.cwdRealpath); }
