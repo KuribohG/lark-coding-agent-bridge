@@ -35,6 +35,16 @@ describe.skipIf(process.platform === 'win32')('launchd autostart lifecycle', () 
     forcePlatform(realPlatform);
   });
 
+  it('waits until launchctl confirms the service is gone and rejects unrelated errors', async () => {
+    const adapter = getServiceAdapter('supervisor')!;
+    mocks.spawnSync.mockReturnValueOnce({ status: 0, stdout: 'still loaded', stderr: '' })
+      .mockReturnValueOnce({ status: 113, stdout: '', stderr: 'Could not find service' });
+    await expect(adapter.waitUntilStopped()).resolves.toBe(true);
+    expect(launchctlCalls()).toHaveLength(2);
+    mocks.spawnSync.mockReturnValueOnce({ status: 1, stdout: '', stderr: 'permission denied' });
+    await expect(adapter.waitUntilStopped()).rejects.toThrow('permission denied');
+  });
+
   it('stop disables the job so RunAtLoad cannot revive it at the next login', () => {
     const label = launchAgentLabel('supervisor');
     const adapter = getServiceAdapter('supervisor', ['run', '--web-ui']);

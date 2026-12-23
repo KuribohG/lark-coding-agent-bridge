@@ -152,13 +152,14 @@ export function kickstart(profile: string): LaunchctlResult {
   return runLaunchctl(['kickstart', '-k', serviceTarget(profile)]);
 }
 
-/** `launchctl print <target>` returns 0 iff the service is loaded.
- * We discard the verbose stdout for the existence check. */
+/** Only a missing service (launchctl error 113) confirms unload. */
 export function isLoaded(profile: string): boolean {
   const r = spawnSync('launchctl', ['print', serviceTarget(profile)], {
-    stdio: ['ignore', 'ignore', 'ignore'],
+    stdio: ['ignore', 'ignore', 'pipe'], encoding: 'utf8', timeout: 5000,
   });
-  return r.status === 0;
+  if (r.status === 0) return true;
+  if (r.status === 113) return false;
+  throw new Error(`launchctl print: ${r.error?.message || r.stderr?.trim() || r.status}`);
 }
 
 /**

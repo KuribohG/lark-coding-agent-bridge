@@ -2,7 +2,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import {
   describeTask,
+  endAndDisable,
   installTask,
+  isTaskRegistered,
   isTaskRunning,
   restartTask,
   waitUntilStopped,
@@ -16,6 +18,23 @@ const result = (stdout: string, status = 0) => ({ status, stdout, stderr: '', er
 afterEach(() => { vi.resetAllMocks(); vi.useRealTimers(); });
 
 describe('Windows scheduled task state', () => {
+  it.each([[1, 0], [0, 1], [1, 1]])('checks both /End (%i) and /Disable (%i)', (end, disable) => {
+    spawn.mockReturnValueOnce({ ...result('', end), stderr: end ? 'end denied' : '' })
+      .mockReturnValueOnce({ ...result('', disable), stderr: disable ? 'disable denied' : '' });
+    const stopped = endAndDisable('bot');
+    expect(stopped.ok).toBe(false);
+    if (end) expect(stopped.stderr).toContain('end denied');
+    if (disable) expect(stopped.stderr).toContain('disable denied');
+    expect(spawn.mock.calls.map(([, args]) => (args as string[])[0])).toEqual(['/End', '/Change']);
+  });
+
+  it('distinguishes missing registration from a failed query', () => {
+    spawn.mockReturnValue({ ...result('', 1), stderr: 'access denied' });
+    expect(() => isTaskRegistered('bot')).toThrow('access denied');
+    spawn.mockReturnValueOnce(result('', 1)).mockReturnValueOnce(result('missing'));
+    expect(isTaskRegistered('bot')).toBe(false);
+  });
+
   it.each([['4', true], ['2', true], ['3', false], ['1', false]] as const)(
     'reads language-independent TASK_STATE %s', (state, running) => {
       spawn.mockReturnValue(result(`${state}\r\n`));
@@ -27,6 +46,7 @@ describe('Windows scheduled task state', () => {
       expect(script).toContain("GetFolder('\\')");
       expect(script).toContain("$name = 'LarkChannelBridge.Bot.");
       expect(script).toContain('.State');
+      expect(script).toContain('GetInstances(0)');
     },
   );
 
@@ -50,6 +70,7 @@ describe('Windows scheduled task state', () => {
     const script = Buffer.from((args as string[]).at(-1)!, 'base64').toString('utf16le');
     expect(script).toContain('GetInstances(0)');
     expect(script).toContain('EnginePID');
+    expect(script).not.toMatch(/\$pid\s*=/i); // PowerShell's $PID is read-only.
     expect(script).toContain('LastTaskResult');
     expect(script).not.toContain('schtasks /Query');
   });

@@ -161,9 +161,9 @@ export function endAndDisable(profile: string): SchtasksResult {
   const ended = endTask(profile);
   // If the task wasn't running, /End fails; we still want to disable.
   const disabled = disableTask(profile);
-  // Surface whichever signal is more informative — disable result wins
-  // because the autostart prevention is the user-visible effect.
-  return disabled.ok ? disabled : ended.ok ? disabled : ended;
+  if (ended.ok) return disabled;
+  if (disabled.ok) return ended;
+  return { ...ended, stderr: `/End: ${ended.stderr}\n/Disable: ${disabled.stderr}` };
 }
 
 /** Schtasks has no native restart — end, wait, run. */
@@ -175,31 +175,28 @@ export async function restartTask(profile: string): Promise<SchtasksResult> {
   return runTask(profile);
 }
 
-/**
- * `schtasks /Query` returns 0 iff the task is registered. We toss the
- * output (it's verbose); use describeTask for full state.
- */
+/** A failed /Query may mean either a missing task or a manager error. */
 export function isTaskRegistered(profile: string): boolean {
-  const r = spawnSync('schtasks', ['/Query', '/TN', windowsTaskName(profile)], {
-    stdio: ['ignore', 'ignore', 'ignore'],
-  });
-  return r.status === 0;
+  return runSchtasks(['/Query', '/TN', windowsTaskName(profile)]).ok || queryTaskState(profile) !== 'missing';
 }
 
-/**
- * Read TASK_STATE through COM; schtasks display output is localized.
- * Queued tasks also count as active so a restart waits for them to stop.
- */
-export function isTaskRunning(profile: string): boolean {
+function queryTaskState(profile: string): string {
+  // A disabled trigger can coexist with an instance still exiting.
   const r = runTaskScript(taskScriptPrelude(profile) +
-    `try { [int]$folder.GetTask($name).State } catch { ` +
+    `try { $task = $folder.GetTask($name) } catch { ` +
     `$cause = $_.Exception; while ($cause.InnerException) { $cause = $cause.InnerException }; ` +
-    `if ($cause.HResult -eq -2147024894) { 'missing' } else { throw } }`);
-  const state = r.stdout?.trim();
-  if (r.ok && state === 'missing') return false;
-  if (!r.ok || !/^[0-4]$/.test(state ?? '') || state === '0') {
+    `if ($cause.HResult -eq -2147024894) { 'missing'; return } else { throw } }; ` +
+    `if ($task.GetInstances(0).Count -gt 0) { 4 } else { [int]$task.State }`);
+  const state = r.stdout.trim();
+  if (!r.ok || (state !== 'missing' && !/^[1-4]$/.test(state))) {
     throw new Error(`cannot query scheduled task state: ${r.stderr.trim() || state || 'unknown'}`);
   }
+  return state;
+}
+
+/** Queued tasks also count as active so a restart waits for them to stop. */
+export function isTaskRunning(profile: string): boolean {
+  const state = queryTaskState(profile);
   return state === '2' || state === '4';
 }
 
@@ -208,10 +205,10 @@ export function describeTask(profile: string): string {
     `try { ` +
     `$task = $folder.GetTask($name); ` +
     `$instances = $task.GetInstances(0); ` +
-    `$pid = if ($instances.Count -gt 0) { [string]$instances.Item(1).EnginePID } else { '' }; ` +
+    `$enginePid = if ($instances.Count -gt 0) { [string]$instances.Item(1).EnginePID } else { '' }; ` +
     `$lastRun = if ($task.LastRunTime -and $task.LastRunTime.Year -gt 1900) { $task.LastRunTime.ToString('o') } else { '' }; ` +
-    `"STATE=$([int]$task.State)"; ` +
-    `"PID=$pid"; ` +
+    `"STATE=$(if ($instances.Count -gt 0) { 4 } else { [int]$task.State })"; ` +
+    `"PID=$enginePid"; ` +
     `"LAST_RESULT=$($task.LastTaskResult)"; ` +
     `"LAST_RUN_TIME=$lastRun" ` +
     `} catch { ` +

@@ -136,14 +136,6 @@ export function restart(profile: string): SystemctlResult {
   return runSystemctl(['restart', systemdUnitName(profile)]);
 }
 
-/**
- * `is-active` returns 0 iff service state is "active". inactive/failed
- * both yield non-zero (and the failure reason lands in stdout, not stderr).
- */
-function isActive(profile: string): boolean {
-  return readStatus(profile).activeState === 'active';
-}
-
 export interface SystemdServiceStatus {
   activeState: string;
   mainPid?: number;
@@ -158,6 +150,7 @@ export function readStatus(profile: string): SystemdServiceStatus {
     '--no-pager',
     '--property=ActiveState,MainPID,ExecMainStatus',
   ]);
+  if (!r.ok) return { activeState: '' };
   const values = new Map<string, string>();
   for (const line of r.stdout.split(/\r?\n/)) {
     const index = line.indexOf('=');
@@ -177,7 +170,8 @@ export function readStatus(profile: string): SystemdServiceStatus {
 export async function waitUntilInactive(profile: string, timeoutMs = 5000): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (!isActive(profile)) return true;
+    const { activeState, mainPid } = readStatus(profile);
+    if (!mainPid && (activeState === 'inactive' || activeState === 'failed')) return true;
     await new Promise((r) => setTimeout(r, 200));
   }
   return false;

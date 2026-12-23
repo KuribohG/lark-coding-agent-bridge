@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ServiceAdapter } from '../../../src/daemon/service-adapter';
 import type { ProcessEntry } from '../../../src/runtime/registry';
 
@@ -616,6 +616,83 @@ describe('profile-aware service commands', () => {
     expect(supervisor.stopAndDisableAutostart).not.toHaveBeenCalled();
     expect(classic.stopAndDisableAutostart).not.toHaveBeenCalled();
     expect(lines).toContain('bot 还没在后台运行过,无需停止。');
+  });
+
+  describe.each([
+    ['stop', runServiceStop],
+    ['unregister', runServiceUnregister],
+  ] as const)('%s completion', (name, action) => {
+    const run = () => action({ webUi: true });
+    beforeEach(() => {
+      vi.spyOn(console, 'log').mockImplementation(() => {});
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      vi.spyOn(process, 'exit').mockImplementation(code => { throw new Error(`exit:${code}`); });
+      vi.mocked(mocks.adapter.status).mockResolvedValue({ state: 'running', source: 'launchd', trigger: 'login' });
+    });
+    afterEach(() => vi.restoreAllMocks());
+
+    it('waits for asynchronous unload before announcing success or deleting the definition', async () => {
+      let finish!: (stopped: boolean) => void;
+      const unloaded = new Promise<boolean>(resolve => { finish = resolve; });
+      vi.mocked(mocks.adapter.waitUntilStopped).mockReturnValue(unloaded);
+      const pending = run();
+      await vi.waitFor(() => expect(mocks.adapter.waitUntilStopped).toHaveBeenCalledOnce());
+      expect(mocks.adapter.deleteFile).not.toHaveBeenCalled();
+      expect(console.log).not.toHaveBeenCalledWith(expect.stringContaining('已停止'));
+      finish(true);
+      await pending;
+      expect(console.log).toHaveBeenCalledWith(expect.stringContaining('已停止'));
+      expect(mocks.adapter.deleteFile).toHaveBeenCalledTimes(name === 'stop' ? 0 : 1);
+    });
+
+    it.each([false, new Error('query denied')])('fails on unconfirmed termination (%s)', async outcome => {
+      vi.mocked(mocks.adapter.waitUntilStopped).mockImplementation(async () => {
+        if (outcome instanceof Error) throw outcome;
+        return outcome;
+      });
+      await expect(run()).rejects.toThrow('exit:1');
+      expect(console.error).toHaveBeenCalledWith(expect.stringContaining(outcome instanceof Error ? outcome.message : '超时'));
+      expect(console.log).not.toHaveBeenCalledWith(expect.stringContaining('已停止'));
+      if (name === 'unregister') {
+        expect(mocks.adapter.deleteFile).toHaveBeenCalledOnce();
+        expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('已删除后台运行注册'));
+      }
+    });
+
+    it('requires disabling autostart even for a stopped service', async () => {
+      vi.mocked(mocks.adapter.status).mockResolvedValue({ state: 'stopped', source: 'systemd', trigger: 'login' });
+      vi.mocked(mocks.adapter.disableAutostart).mockReturnValue({ ok: false, stderr: 'disable denied' });
+      await expect(run()).rejects.toThrow('exit:1');
+      expect(mocks.adapter.stopAndDisableAutostart).not.toHaveBeenCalled();
+      expect(console.error).toHaveBeenCalledWith(expect.stringContaining('disable denied'));
+    });
+
+    it('stops unknown services and reports all failures during forced cleanup', async () => {
+      vi.mocked(mocks.adapter.status).mockResolvedValue({ state: 'unknown', source: 'schtasks', trigger: 'login' });
+      vi.mocked(mocks.adapter.stopAndDisableAutostart).mockReturnValue({ ok: false, stderr: 'end denied' });
+      vi.mocked(mocks.adapter.deleteFile).mockRejectedValue(new Error('delete denied'));
+      await expect(run()).rejects.toThrow('exit:1');
+      expect(console.error).toHaveBeenCalledWith(expect.stringContaining('end denied'));
+      if (name === 'unregister') expect(console.error).toHaveBeenCalledWith(expect.stringContaining('delete denied'));
+      expect(console.log).not.toHaveBeenCalledWith(expect.stringContaining('已清除'));
+    });
+  });
+
+  it('fails unregister when only deletion fails after a verified stop', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(process, 'exit').mockImplementation(code => { throw new Error(`exit:${code}`); });
+    try {
+      vi.mocked(mocks.adapter.status).mockResolvedValue({ state: 'running', source: 'schtasks', trigger: 'login' });
+      vi.mocked(mocks.adapter.deleteFile).mockRejectedValue(new Error('delete denied'));
+      await expect(runServiceUnregister({ webUi: true })).rejects.toThrow('exit:1');
+      expect(mocks.adapter.waitUntilStopped).toHaveBeenCalledOnce();
+      expect(console.error).toHaveBeenCalledWith(expect.stringContaining('delete denied'));
+      expect(console.log).not.toHaveBeenCalledWith(expect.stringContaining('已清除'));
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 
   it('allows cleanup of an explicitly named service after its profile was removed', async () => {

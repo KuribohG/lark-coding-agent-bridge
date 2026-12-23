@@ -120,6 +120,9 @@ function makeLaunchdAdapter(profile: string, runArgs: string[]): ServiceAdapter 
     stopAndDisableAutostart: () => {
       const out = launchd.bootout(profile);
       const disabled = launchd.disable(profile);
+      if (!out.ok && !disabled.ok) {
+        return { ok: false, stderr: `bootout: ${out.stderr}\ndisable: ${disabled.stderr}` };
+      }
       return out.ok ? disabled : out;
     },
     disableAutostart: () => launchd.disable(profile),
@@ -145,7 +148,7 @@ function makeSystemdAdapter(profile: string, runArgs: string[]): ServiceAdapter 
       }
       const status = systemd.readStatus(profile);
       return {
-        state: systemdServiceState(status.activeState),
+        state: status.mainPid ? 'running' : systemdServiceState(status.activeState),
         ...(status.mainPid ? { pid: status.mainPid } : {}),
         ...(status.lastExit !== undefined ? { lastExit: status.lastExit } : {}),
         source: 'systemd',
@@ -166,7 +169,8 @@ function makeSystemdAdapter(profile: string, runArgs: string[]): ServiceAdapter 
     waitUntilStopped: (timeoutMs) => systemd.waitUntilInactive(profile, timeoutMs),
     deleteFile: async () => {
       await systemd.deleteUnit(profile);
-      systemd.daemonReload();
+      const reload = systemd.daemonReload();
+      if (!reload.ok) throw new Error(reload.stderr.trim() || 'systemd daemon-reload failed');
     },
   };
 }
@@ -216,7 +220,8 @@ function makeSchtasksAdapter(profile: string, runArgs: string[]): ServiceAdapter
     restart: () => schtasks.restartTask(profile),
     waitUntilStopped: (timeoutMs) => schtasks.waitUntilStopped(profile, timeoutMs),
     deleteFile: async () => {
-      await schtasks.deleteTask(profile);
+      const result = await schtasks.deleteTask(profile);
+      if (!result.ok) throw new Error(result.stderr.trim() || 'scheduled task deletion failed');
     },
   };
 }

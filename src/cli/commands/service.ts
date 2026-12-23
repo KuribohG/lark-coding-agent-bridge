@@ -492,6 +492,24 @@ async function runServiceStartWebUi(opts: ServiceStartOptions): Promise<void> {
   console.log('  控制台由后台 supervisor 托管；用 `lark-channel-bridge ui` 打开');
 }
 
+/** A successful stop request can still leave an instance exiting asynchronously. */
+async function stopAndVerify(adapter: ServiceAdapter, alreadyStopped: boolean): Promise<string[]> {
+  const failures: string[] = [];
+  const operation = alreadyStopped ? '关闭开机自启' : '停止并关闭开机自启';
+  try {
+    const result = alreadyStopped ? await adapter.disableAutostart() : await adapter.stopAndDisableAutostart();
+    if (!result.ok) failures.push(`${operation}失败: ${formatServiceStderr(result.stderr)}`);
+  } catch (error) {
+    failures.push(`${operation}失败: ${String(error)}`);
+  }
+  try {
+    if (!await adapter.waitUntilStopped()) failures.push('等待服务停止超时，未能确认服务已退出');
+  } catch (error) {
+    failures.push(`无法确认服务已退出: ${String(error)}`);
+  }
+  return failures;
+}
+
 /**
  * `bridge stop` — stop AND prevent auto-restart on next boot.
  *
@@ -512,27 +530,20 @@ export async function runServiceStop(opts: ServiceProfileOptions = {}): Promise<
     console.log(webUi ? 'supervisor 还没在后台运行过,无需停止。' : 'bot 还没在后台运行过,无需停止。');
     return;
   }
-  const status = await adapter.status();
-  if (status.state !== 'running') {
-    // Not running now, but the registration may still carry login-time
-    // autostart (launchd RunAtLoad / systemd WantedBy) — which is exactly how
-    // a "stopped" daemon comes back on its own. Make `stop` mean stopped.
-    const r = await adapter.disableAutostart();
-    console.log(webUi ? 'supervisor 当前没在后台运行。' : 'bot 当前没在后台运行。');
-    if (r.ok) console.log('  已关闭开机自启。');
+  const { state } = await adapter.status();
+  const alreadyStopped = state === 'stopped' || state === 'failed';
+  // Snapshot the bot name before shutdown removes its registry entry.
+  const entry = !alreadyStopped && !webUi && profile ? await lookupProfileEntry(profile) : undefined;
+  const failures = await stopAndVerify(adapter, alreadyStopped);
+  if (failures.length) {
+    for (const failure of failures) console.error(`✗ ${failure}`);
+    process.exit(1);
     return;
   }
-
-  // Snapshot bot info BEFORE stop so the success message can name
-  // exactly which bot got stopped. Reading after would race the
-  // unregisterSync the daemon fires on shutdown. (Classic mode only —
-  // the supervisor hosts many bots, so there's no single name.)
-  const entry = !webUi && profile ? await lookupProfileEntry(profile) : undefined;
-
-  const r = await adapter.stopAndDisableAutostart();
-  if (!r.ok) {
-    console.error(`✗ 停止失败:\n${formatServiceStderr(r.stderr)}`);
-    process.exit(1);
+  if (alreadyStopped) {
+    console.log(webUi ? 'supervisor 当前没在后台运行。' : 'bot 当前没在后台运行。');
+    console.log('  已关闭开机自启。');
+    return;
   }
   if (webUi) {
     console.log('✓ 控制面 supervisor 已停止运行');
@@ -720,15 +731,23 @@ export async function runServiceUnregister(opts: ServiceProfileOptions = {}): Pr
     console.log(`${label} 还没在后台运行过,无需清理。`);
     return;
   }
-  if ((await adapter.status()).state === 'running') {
-    const r = await adapter.stopAndDisableAutostart();
-    if (!r.ok) {
-      console.warn(`⚠ 停止 ${label} 时有警告(继续清理):\n${formatServiceStderr(r.stderr)}`);
-    } else {
-      console.log(`✓ 已停止 ${label}`);
-    }
+  const { state } = await adapter.status();
+  const alreadyStopped = state === 'stopped' || state === 'failed';
+  const failures = await stopAndVerify(adapter, alreadyStopped);
+  if (!alreadyStopped && !failures.length) console.log(`✓ 已停止 ${label}`);
+  // Unregister is also the forced cleanup path. Keep any stop errors even
+  // when removing the definition succeeds.
+  try {
+    await adapter.deleteFile();
+    if (failures.length) console.warn('⚠ 已删除后台运行注册，但未能完成全部停止操作。');
+  } catch (error) {
+    failures.push(`删除后台运行注册失败: ${String(error)}`);
   }
-  await adapter.deleteFile();
+  if (failures.length) {
+    for (const failure of failures) console.error(`✗ ${failure}`);
+    process.exit(1);
+    return;
+  }
   console.log('✓ 已清除后台运行注册');
   console.log(`  (配置 / 日志 / 会话保留在 ${paths.rootDir})`);
 }
