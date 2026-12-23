@@ -9,6 +9,51 @@ use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(10);
 
+#[cfg(unix)]
+struct Foreground(libc::pid_t);
+
+#[cfg(unix)]
+impl Foreground {
+    // tcsetpgrp from the background would stop the caller with SIGTTOU.
+    // Only async-signal-safe operations are allowed in the pre-exec hook.
+    fn transfer(group: libc::pid_t) -> io::Result<()> {
+        unsafe {
+            let mut block = std::mem::zeroed();
+            let mut old = std::mem::zeroed();
+            libc::sigemptyset(&mut block);
+            libc::sigaddset(&mut block, libc::SIGTTOU);
+            let err = libc::pthread_sigmask(libc::SIG_BLOCK, &block, &mut old);
+            if err != 0 {
+                return Err(io::Error::from_raw_os_error(err));
+            }
+            let result = libc::tcsetpgrp(libc::STDIN_FILENO, group);
+            let error = (result != 0).then(io::Error::last_os_error);
+            libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
+            error.map_or(Ok(()), Err)
+        }
+    }
+
+    fn hand_off(cmd: &mut Command) -> Option<Self> {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            let group = libc::getpgrp();
+            if libc::tcgetpgrp(libc::STDIN_FILENO) != group {
+                return None;
+            }
+            // Transfer before the first read, not after spawn races the child.
+            cmd.pre_exec(|| Self::transfer(libc::getpgrp()));
+            Some(Self(group))
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Foreground {
+    fn drop(&mut self) {
+        let _ = Self::transfer(self.0);
+    }
+}
+
 pub(crate) fn run(
     cmd: &mut Command,
     sandbox: Option<PreparedSandbox>,
@@ -44,6 +89,12 @@ pub(crate) fn run(
             });
         }
     }
+    #[cfg(unix)]
+    let _foreground = if grouped && forward_signals {
+        Foreground::hand_off(cmd)
+    } else {
+        None
+    };
     super::check_cancelled()?;
     let mut child = cmd.spawn()?;
     drop(sandbox);

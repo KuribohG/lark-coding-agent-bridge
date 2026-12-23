@@ -1,8 +1,11 @@
 """Linux CLI regressions for exec and TAP. Run with python3 exec_timeouts.py /path/to/giv."""
 
 import ctypes
+import errno
 import json
 import os
+import pty
+import select
 from pathlib import Path
 import signal
 import subprocess
@@ -63,6 +66,38 @@ class ExecTimeouts(unittest.TestCase):
         self.escaped = escaped
         return ["sh", "-c", f'echo out; echo err >&2; {"setsid " if escaped else ""}sleep 5 & '
                 f'echo $! > "$1"; {last}', "fixture", str(self.pid)]
+
+    def test_foreground_input(self):
+        for flags in ([], ["--json"], ["--timeout-secs", "1"], ["--timeout-secs", "1", "--json"]):
+            with self.subTest(flags=flags):
+                pid, master = pty.fork()
+                if pid == 0:
+                    signal.signal(signal.SIGTTIN, signal.SIG_DFL)
+                    os.execve(GIV, [GIV, "exec", *self.common, *flags, "--", sys.executable, "-c",
+                                    "import os; assert os.tcgetpgrp(0) == os.getpgrp(); "
+                                    "assert input() == 'hello'; print('read-ok')"], self.env)
+                try:
+                    os.write(master, b"hello\n")
+                    output = bytearray()
+                    deadline = time.monotonic() + 5
+                    while select.select([master], [], [], max(0, deadline - time.monotonic()))[0]:
+                        try:
+                            data = os.read(master, 4096)
+                        except OSError as exc:
+                            if exc.errno != errno.EIO:
+                                raise
+                            break
+                        if not data:
+                            break
+                        output.extend(data)
+                    else:
+                        os.kill(pid, signal.SIGKILL)
+                        self.fail("command did not finish on the controlling terminal")
+                finally:
+                    os.close(master)
+                    _, status = os.waitpid(pid, 0)
+                self.assertEqual(os.waitstatus_to_exitcode(status), 0, output)
+                self.assertIn(b"read-ok", output)
 
     def test_plain_timeout(self):
         result = self.invoke("exec", *self.common, "--timeout-secs", "1", "--",
