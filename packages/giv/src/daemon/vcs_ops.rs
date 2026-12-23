@@ -714,6 +714,10 @@ pub(crate) fn op_land(shared: &Shared, req: &Value) -> io::Result<Value> {
         return Err(bad("changes must not be empty"));
     }
 
+    let orig_tip = shared
+        .meta
+        .get_ref(&target_ref)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("target ref `{target_ref}` not found")))?;
     // When `stack=true`, expand each requested ChangeId to include its open ancestor CL chain
     // in strict bottom-up topological order (parent before child). Use these same versions
     // for publication so a concurrent reparent cannot bypass the dependency check.
@@ -737,6 +741,17 @@ pub(crate) fn op_land(shared: &Shared, req: &Value) -> io::Result<Value> {
                         chain.push(id.clone());
                         cur = ch.parent_change_id.clone();
                         stack_changes.insert(id, ch);
+                    } else if !chain.is_empty() && ch.status == ChangeStatus::Landed {
+                        // Landed is global, but a dependency is satisfied only
+                        // on targets containing that exact landing.
+                        let landed = ch
+                            .landed_oid
+                            .or_else(|| ch.latest().map(|r| r.commit_oid))
+                            .ok_or_else(|| bad(format!("no landing commit for parent change `{id}`")))?;
+                        if !merge::is_ancestor(&shared.store, &landed, &orig_tip)? {
+                            return Err(bad(format!("parent change `{id}` is not in target `{target_ref}`")));
+                        }
+                        cur = ch.parent_change_id.clone();
                     } else if !chain.is_empty() && ch.status == ChangeStatus::Abandoned {
                         return Err(bad(format!("abandoned parent change `{id}`")));
                     } else {
@@ -762,10 +777,6 @@ pub(crate) fn op_land(shared: &Shared, req: &Value) -> io::Result<Value> {
         raw_items
     };
 
-    let orig_tip = shared
-        .meta
-        .get_ref(&target_ref)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("target ref `{target_ref}` not found")))?;
     let mut cur_tip = orig_tip;
     let orig_tree = shared.store.commit_tree(&cur_tip)?;
     let mut cur_tree = orig_tree;

@@ -212,6 +212,34 @@ fn stack_deduplicates_shared_parents_and_publishes_once() {
 }
 
 #[test]
+fn stack_requires_a_landed_parent_on_the_selected_target() {
+    let repo = Repo::new();
+    let side = "refs/heads/side";
+    let before = repo.main();
+    repo.0.meta.create_ref(side, before, "init", json!({})).unwrap();
+    repo.workspace("draft", before);
+    let parent = repo.commit("draft", "p", "parent", json!({}));
+    let child = repo.commit(
+        "draft",
+        "c",
+        "child",
+        json!({"new_change": true, "parent_change": parent.id}),
+    );
+    op_land(&repo.0, &json!({"changes": [parent.id], "target": side})).unwrap();
+    for dry_run in [true, false] {
+        let request = json!({"changes": [child.id], "stack": true, "dry_run": dry_run});
+        let error = op_land(&repo.0, &request).unwrap_err();
+        assert!(error.to_string().contains("not in target"), "{error}");
+        assert_eq!(repo.main(), before);
+        assert_eq!(repo.0.meta.get_change(&child.id).unwrap().status, ChangeStatus::Open);
+    }
+    op_land(&repo.0, &json!({"changes": [child.id], "stack": true, "target": side})).unwrap();
+    let tip = repo.0.meta.get_ref(side).unwrap();
+    repo.assert_file(tip, "p", "parent");
+    repo.assert_file(tip, "c", "child");
+}
+
+#[test]
 fn stack_refuses_an_abandoned_dependency() {
     let repo = Repo::new();
     repo.workspace("draft", repo.main());
