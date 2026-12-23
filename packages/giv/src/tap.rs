@@ -35,7 +35,7 @@ use std::env;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -642,9 +642,7 @@ pub fn load_tap_config(
 
 struct TapDaemon {
     sock: Option<PathBuf>,
-    child: Option<Child>,
-    #[cfg_attr(not(unix), allow(dead_code))]
-    mount: Option<PathBuf>,
+    ephemeral: Option<exec::ephemeral::Ephemeral>,
     tmp_dir: Option<PathBuf>,
 }
 
@@ -658,8 +656,7 @@ impl TapDaemon {
         if let Some(s) = external_sock {
             return Ok(TapDaemon {
                 sock: Some(s.to_path_buf()),
-                child: None,
-                mount: None,
+                ephemeral: None,
                 tmp_dir: None,
             });
         }
@@ -671,8 +668,7 @@ impl TapDaemon {
         if !want_fuse {
             return Ok(TapDaemon {
                 sock: None,
-                child: None,
-                mount: None,
+                ephemeral: None,
                 tmp_dir: None,
             });
         }
@@ -684,58 +680,14 @@ impl TapDaemon {
         }
 
         let tmp_dir = env::temp_dir().join(exec::make_unique_token("giv-tapd"));
-        let state_dir = tmp_dir.join("state");
-        let mount = tmp_dir.join("mnt");
-        let sock = tmp_dir.join("ro.sock");
-        let log_path = tmp_dir.join("givd.log");
-        fs::create_dir_all(&state_dir)?;
-        fs::create_dir_all(&mount)?;
-        let log_out = File::create(&log_path)?;
-        let log_err = log_out.try_clone()?;
-
-        let exe = env::current_exe()?;
-        let child = Command::new(&exe)
-            .args(["daemon", "--readonly", "--repo"])
-            .arg(repo_dir)
-            .arg("--state")
-            .arg(&state_dir)
-            .arg("--control")
-            .arg(&sock)
-            .args(["--threads", &threads.clamp(4, 32).to_string()])
-            .arg(&mount)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log_out))
-            .stderr(Stdio::from(log_err))
-            .spawn()?;
-
         let mut td = TapDaemon {
-            sock: Some(sock.clone()),
-            child: Some(child),
-            mount: Some(mount),
-            tmp_dir: Some(tmp_dir),
+            sock: None,
+            ephemeral: None,
+            tmp_dir: Some(tmp_dir.clone()),
         };
-
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            if sock.exists() && rpc_call(&sock, &json!({ "op": "stat" })).is_ok() {
-                break;
-            }
-            if let Some(st) = td.child.as_mut().unwrap().try_wait()? {
-                let tail = fs::read_to_string(&log_path).unwrap_or_default();
-                return Err(io::Error::other(format!(
-                    "tap ephemeral givd exited early ({st}): {}",
-                    tail.trim()
-                )));
-            }
-            if Instant::now() >= deadline {
-                let tail = fs::read_to_string(&log_path).unwrap_or_default();
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("tap ephemeral givd did not become ready within 30s: {}", tail.trim()),
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
+        let (daemon, ()) = exec::ephemeral::Ephemeral::start(&tmp_dir, repo_dir, threads.clamp(4, 32), |_, _| Ok(()))?;
+        td.sock = Some(daemon.sock.clone());
+        td.ephemeral = Some(daemon);
         Ok(td)
     }
 
@@ -746,38 +698,7 @@ impl TapDaemon {
 
 impl Drop for TapDaemon {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            if let Some(sock) = &self.sock {
-                let _ = rpc_call(sock, &json!({ "op": "shutdown" }));
-            }
-            let deadline = Instant::now() + Duration::from_secs(3);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) => break,
-                    Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
-                    _ => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break;
-                    }
-                }
-            }
-        }
-        #[cfg(unix)]
-        if let Some(mnt) = &self.mount {
-            for helper in ["fusermount3", "fusermount"] {
-                if Command::new(helper)
-                    .args(["-u", "-z"])
-                    .arg(mnt)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .is_ok_and(|s| s.success())
-                {
-                    break;
-                }
-            }
-        }
+        drop(self.ephemeral.take());
         if let Some(dir) = &self.tmp_dir {
             let _ = fs::remove_dir_all(dir);
         }

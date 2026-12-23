@@ -5,6 +5,10 @@
 #[cfg(all(test, unix))]
 mod lifecycle_fixture;
 #[cfg(unix)]
+mod deadline;
+#[cfg(unix)]
+pub(crate) use deadline::rpc_call_until;
+#[cfg(unix)]
 pub mod query_ops;
 #[cfg(unix)]
 mod remove_changes;
@@ -105,24 +109,32 @@ pub(crate) fn is_reference_error(error: &io::Error) -> bool {
 /// (Unix domain socket on Unix; token-authenticated loopback TCP descriptor file on Windows).
 pub fn rpc_call(control: &Path, req: &Value) -> io::Result<Value> {
     #[cfg(unix)]
-    let mut stream = {
+    let stream = {
         let s = std::os::unix::net::UnixStream::connect(control)?;
         let _ = s.set_write_timeout(Some(Duration::from_secs(30)));
         let _ = s.set_read_timeout(Some(Duration::from_secs(600)));
         s
     };
     #[cfg(windows)]
-    let mut stream = {
+    let stream = {
         let s = crate::sys::connect_loopback_ipc(control)?;
         let _ = s.set_write_timeout(Some(Duration::from_secs(30)));
         let _ = s.set_read_timeout(Some(Duration::from_secs(600)));
         s
     };
 
-    rpc_exchange(&mut stream, req)
+    rpc_exchange(stream, req)
 }
 
-pub(crate) fn rpc_exchange(stream: &mut (impl io::Read + Write), req: &Value) -> io::Result<Value> {
+#[cfg(not(unix))]
+pub(crate) fn rpc_call_until(_: &Path, _: &Value, _: std::time::Instant) -> io::Result<Value> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "ephemeral FUSE requires Unix",
+    ))
+}
+
+pub(crate) fn rpc_exchange(mut stream: impl io::Read + Write, req: &Value) -> io::Result<Value> {
     // Old daemons reject an unknown operation before doing any work. Never
     // retry a failed export with legacy semantics, even after reconnecting.
     let verified_op = match req.get("op").and_then(Value::as_str) {

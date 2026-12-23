@@ -15,8 +15,9 @@
 //!    `<repo.giv>/meta/obs/`.
 
 pub(crate) mod command;
+pub(crate) mod ephemeral;
 
-use crate::daemon::rpc_call;
+use crate::daemon::{rpc_call, rpc_call_until};
 use crate::git_shim;
 use crate::lfs::LfsStore;
 use crate::meta::{now_unix, process_nonce, MetaStore, Observation};
@@ -25,10 +26,10 @@ use crate::submodule::SubmoduleRegistry;
 use crate::workspace::{materialize_tree_with_ctx, ReadCtx, ReadTrace};
 use serde_json::{json, Value};
 use std::env;
-use std::fs::{self, File};
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -132,50 +133,21 @@ pub struct ExecResult {
 struct ExecGuard {
     daemon_sock: Option<PathBuf>,
     ws_name: Option<String>,
-    ephemeral_child: Option<Child>,
-    ephemeral_mount: Option<PathBuf>,
+    ephemeral: Option<ephemeral::Ephemeral>,
     tmp_dir: Option<PathBuf>,
 }
 
 impl Drop for ExecGuard {
     fn drop(&mut self) {
         if let (Some(sock), Some(ws)) = (&self.daemon_sock, &self.ws_name) {
-            let _ = rpc_call(sock, &json!({ "op": "ws_remove", "name": ws }));
-        }
-        if let Some(mut child) = self.ephemeral_child.take() {
-            if let Some(sock) = &self.daemon_sock {
-                let _ = rpc_call(sock, &json!({ "op": "shutdown" }));
-            }
-            let deadline = Instant::now() + Duration::from_secs(3);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) => break,
-                    Ok(None) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(25));
-                    }
-                    _ => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break;
-                    }
-                }
+            let req = json!({ "op": "ws_remove", "name": ws });
+            if self.ephemeral.is_some() {
+                let _ = rpc_call_until(sock, &req, Instant::now() + Duration::from_secs(1));
+            } else {
+                let _ = rpc_call(sock, &req);
             }
         }
-        #[cfg(unix)]
-        if let Some(mnt) = &self.ephemeral_mount {
-            for helper in ["fusermount3", "fusermount"] {
-                if Command::new(helper)
-                    .args(["-u", "-z"])
-                    .arg(mnt)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .is_ok_and(|s| s.success())
-                {
-                    break;
-                }
-            }
-        }
+        drop(self.ephemeral.take());
         if let Some(dir) = &self.tmp_dir {
             let _ = fs::remove_dir_all(dir);
         }
@@ -441,8 +413,7 @@ pub fn run_exec_result(opts: ExecOptions) -> io::Result<ExecResult> {
     let mut guard = ExecGuard {
         daemon_sock: None,
         ws_name: None,
-        ephemeral_child: None,
-        ephemeral_mount: None,
+        ephemeral: None,
         tmp_dir: Some(tmp_root.clone()),
     };
 
@@ -483,108 +454,39 @@ pub fn run_exec_result(opts: ExecOptions) -> io::Result<ExecResult> {
                     "--mode fuse requested, but /dev/fuse or fusermount3 is unavailable",
                 ));
             }
-            let mut start_ephemeral = || -> io::Result<PathBuf> {
-                let state_dir = tmp_root.join("state");
-                let mnt_dir = tmp_root.join("mnt");
-                let sock = tmp_root.join("ro.sock");
-                let log_path = tmp_root.join("givd.log");
-                fs::create_dir_all(&state_dir)?;
-                fs::create_dir_all(&mnt_dir)?;
-                let log_out = File::create(&log_path)?;
-                let log_err = log_out.try_clone()?;
-
-                let exe = env::current_exe()?;
-                let child = Command::new(&exe)
-                    .args(["daemon", "--readonly", "--repo"])
-                    .arg(&repo_dir)
-                    .arg("--state")
-                    .arg(&state_dir)
-                    .arg("--control")
-                    .arg(&sock)
-                    .args(["--threads", &opts.threads.clamp(2, 32).to_string()])
-                    .arg(&mnt_dir)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::from(log_out))
-                    .stderr(Stdio::from(log_err))
-                    .spawn()?;
-
-                // Register child & mount on guard immediately so startup timeout/error/SIGINT never leaks them!
-                guard.ephemeral_child = Some(child);
-                guard.ephemeral_mount = Some(mnt_dir.clone());
-                guard.daemon_sock = Some(sock.clone());
-
-                let deadline = Instant::now() + Duration::from_secs(30);
-                loop {
-                    if EXEC_GOT_SIGNAL.load(Ordering::Relaxed) != 0 {
-                        return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted during givd startup"));
+            let start =
+                ephemeral::Ephemeral::start(&tmp_root, &repo_dir, opts.threads.clamp(2, 32), |sock, deadline| {
+                    let ws_name = make_unique_token("exec");
+                    let mut req = json!({
+                        "op": "ws_create",
+                        "name": ws_name,
+                        "readonly": !opts.writable,
+                        "scratch": opts.writable,
+                        "trace_reads": opts.trace_reads,
+                    });
+                    if let Some(sid) = &snapshot_id {
+                        req["snapshot"] = Value::String(sid.clone());
+                    } else {
+                        req["base"] = Value::String(commit_oid.to_hex());
                     }
-                    if sock.exists() && rpc_call(&sock, &json!({ "op": "stat" })).is_ok() {
-                        break;
-                    }
-                    if let Some(st) = guard.ephemeral_child.as_mut().unwrap().try_wait()? {
-                        let tail = fs::read_to_string(&log_path).unwrap_or_default();
-                        return Err(io::Error::other(format!(
-                            "ephemeral givd exited early ({st}): {}",
-                            tail.trim()
-                        )));
-                    }
-                    if Instant::now() >= deadline {
-                        let tail = fs::read_to_string(&log_path).unwrap_or_default();
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            format!("ephemeral givd did not start in 30s: {}", tail.trim()),
-                        ));
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-
-                let ws_name = make_unique_token("exec");
-                let mut req = json!({
-                    "op": "ws_create",
-                    "name": ws_name,
-                    "readonly": !opts.writable,
-                    "scratch": opts.writable,
-                    "trace_reads": opts.trace_reads,
+                    let resp = rpc_call_until(sock, &req, deadline)?;
+                    let ws_path = resp["path"]
+                        .as_str()
+                        .map(PathBuf::from)
+                        .ok_or_else(|| io::Error::other("ws_create returned no path"))?;
+                    Ok((ws_name, ws_path))
                 });
-                if let Some(sid) = &snapshot_id {
-                    req["snapshot"] = Value::String(sid.clone());
-                } else {
-                    req["base"] = Value::String(commit_oid.to_hex());
-                }
-                let resp = rpc_call(&sock, &req)?;
-                let ws_path = resp["path"]
-                    .as_str()
-                    .map(PathBuf::from)
-                    .ok_or_else(|| io::Error::other("ws_create returned no path"))?;
-                guard.ws_name = Some(ws_name);
-                Ok(ws_path)
-            };
 
-            match start_ephemeral() {
-                Ok(ws_path) => {
+            match start {
+                Ok((daemon, (ws_name, ws_path))) => {
+                    guard.daemon_sock = Some(daemon.sock.clone());
+                    guard.ws_name = Some(ws_name);
+                    guard.ephemeral = Some(daemon);
                     use_shim = true;
                     (ws_path, "fuse")
                 }
                 Err(e) if opts.mode == ExecMode::Auto && EXEC_GOT_SIGNAL.load(Ordering::Relaxed) == 0 => {
                     log::warn!("giv exec: ephemeral FUSE unavailable ({e}); falling back to materialize");
-                    // Tear down any partial ephemeral child/mount before materializing.
-                    if let Some(mut c) = guard.ephemeral_child.take() {
-                        let _ = c.kill();
-                        let _ = c.wait();
-                    }
-                    #[cfg(unix)]
-                    if let Some(m) = guard.ephemeral_mount.take() {
-                        for helper in ["fusermount3", "fusermount"] {
-                            let _ = Command::new(helper)
-                                .args(["-u", "-z"])
-                                .arg(&m)
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::null())
-                                .status();
-                        }
-                    }
-                    guard.daemon_sock = None;
-                    guard.ws_name = None;
                     let src_dir = tmp_root.join("src");
                     materialize_tree_with_ctx(&read_ctx, &tree_oid, &src_dir, opts.threads)?;
                     (src_dir, "materialize")
