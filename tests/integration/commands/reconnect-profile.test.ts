@@ -12,6 +12,7 @@ import { FakeAgentAdapter, STREAMED_EXECUTION } from '../../helpers/fake-agent';
 import { createFakeChannel } from '../../helpers/fake-channel';
 import { createTmpProfile, type TmpProfile } from '../../helpers/tmp-profile';
 import { fakeCommandChannel } from '../../helpers/fake-command-channel';
+import { fakeChannelControls } from '../../helpers/channel-controls';
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -45,6 +46,31 @@ describe('/reconnect profile lifecycle', () => {
     expect(h.restart).toHaveBeenCalledWith({ wait: true });
   });
 
+  it.each(['timeout', 'rejection'])('cancels --wait on %s and reopens admission', async failure => {
+    const h = await createHarness();
+    const run = new ManualRun('run-1');
+    h.activeRuns.register('chat-1', run);
+    h.activeRuns.register('chat-2', new ManualRun('run-2'));
+    let paused = false;
+    const wait = vi.spyOn(run, 'waitForExit').mockImplementation(async () => {
+      paused = h.activeRuns.newRunsPaused()
+        && h.pausePendingInput.mock.calls.length === 1 && !h.resumePendingInput.mock.calls.length;
+      if (failure === 'rejection') throw new Error('wait failed');
+      return false;
+    });
+
+    await expect(h.command('/reconnect --wait')).resolves.toBe(true);
+
+    expect(paused).toBe(true);
+    expect(wait).toHaveBeenCalledWith(300_000);
+    expect(h.restart).not.toHaveBeenCalled();
+    expect(run.stopCalls).toBe(0);
+    expect(h.activeRuns.get('chat-1')?.run).toBe(run);
+    expect(h.activeRuns.newRunsPaused()).toBe(false);
+    expect(h.resumePendingInput).toHaveBeenCalledOnce();
+    expect(JSON.stringify(h.channel.sent.at(-1)?.content)).toContain('重连失败');
+  });
+
   it('starts the replacement bridge with replacement controls before swapping globals', async () => {
     // Connect-before-disconnect reconnect now lives in the supervisor's ManagedProfile.
     const source = await readFile(new URL('../../../src/runtime/supervisor.ts', import.meta.url), 'utf8');
@@ -74,6 +100,9 @@ describe('/reconnect profile lifecycle', () => {
 
 async function createHarness(): Promise<{
   tmp: TmpProfile;
+  channel: ReturnType<typeof createFakeChannel>;
+  pausePendingInput: ReturnType<typeof vi.fn>;
+  resumePendingInput: ReturnType<typeof vi.fn>;
   activeRuns: ActiveRuns;
   restart: ReturnType<typeof vi.fn>;
   command(content: string): Promise<boolean>;
@@ -91,7 +120,10 @@ async function createHarness(): Promise<{
     access: { admins: ['ou-admin'] },
   });
   const restart = vi.fn(async () => {});
+  const pausePendingInput = vi.fn();
+  const resumePendingInput = vi.fn();
   const controls = {
+    channel: fakeChannelControls({ pausePendingInput, resumePendingInput }),
     profile: 'claude',
     profileConfig,
     ownerRefreshState: 'ok',
@@ -105,6 +137,9 @@ async function createHarness(): Promise<{
 
   return {
     tmp,
+    channel,
+    pausePendingInput,
+    resumePendingInput,
     activeRuns,
     restart,
     command: (content: string) =>

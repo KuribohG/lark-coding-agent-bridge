@@ -197,6 +197,10 @@ export class ActiveRuns {
 
   async waitForAll(timeoutMs = 300_000): Promise<void> {
     const all = [...this.handles.values()];
-    await Promise.allSettled(all.map((h) => h.run.waitForExit(timeoutMs)));
+    const results = await Promise.allSettled(all.map((h) => h.run.waitForExit(timeoutMs)));
+    for (const result of results) {
+      if (result.status === 'rejected') throw new Error('等待当前运行结束时出错', { cause: result.reason });
+      if (!result.value) throw new Error('等待当前运行结束超时');
+    }
   }
 }
