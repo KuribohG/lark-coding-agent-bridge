@@ -7,6 +7,7 @@ import type { PendingQueue } from './pending-queue';
  */
 export class ConversationTurns {
   private readonly running = new Map<string, { controller: AbortController }>();
+  private readonly deferred = new Set<string>();
   private readonly work = new Set<Promise<void>>();
   private closed = false;
 
@@ -22,15 +23,21 @@ export class ConversationTurns {
 
   activeCount(): number { return this.running.size; }
 
+  /** Keep the lane closed until the next channel can safely recover its journal. */
+  deferUntilRestart(scope: string): void {
+    this.deferred.add(scope);
+    this.pending.block(scope);
+  }
+
   claim(scope: string) {
-    if (this.closed || this.running.has(scope)) throw new Error('Conversation turn is already active or closed');
+    if (this.closed || this.running.has(scope) || this.deferred.has(scope)) throw new Error('Conversation turn is already active or closed');
     const entry = { controller: new AbortController() };
     this.running.set(scope, entry);
     this.pending.block(scope);
     const release = () => {
       if (this.running.get(scope) !== entry) return;
       this.running.delete(scope);
-      this.pending.unblock(scope);
+      if (!this.deferred.has(scope)) this.pending.unblock(scope);
     };
     let started = false;
     return {

@@ -144,7 +144,8 @@ export async function sweepRunHosts(maxAgeMs: number, keep: ReadonlySet<string> 
     if (!KEY_PATTERN.test(key) || keep.has(key)) continue;
     try {
       if (Date.now() - statSync(hostDir(key)).mtimeMs < maxAgeMs) continue;
-      if (await probeRunHost(key) !== 'running') removeRunHost(key);
+      const state = await probeRunHost(key);
+      if (state === 'exited' || (state === 'missing' && !agentAlive(hostDir(key)))) removeRunHost(key);
     } catch { /* raced with another sweeper */ }
   }
 }

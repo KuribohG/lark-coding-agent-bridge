@@ -16,6 +16,7 @@ import {
   readRunHostInput,
   removeRunHost,
   spawnAgentProcess,
+  sweepRunHosts,
   terminateRunHost,
 } from '../../src/agent/run-host';
 import type { AgentEvent, AgentRun } from '../../src/agent/types';
@@ -543,8 +544,12 @@ describe.skipIf(process.platform === 'win32')('run host', () => {
     expect(await terminateRunHost(key, 500)).toBe(false);
     expect(existsSync(dir)).toBe(true);
 
+    // A different profile may sweep this shared root without knowing our journal.
+    await sweepRunHosts(0);
+    const kept = existsSync(dir);
     await writeFile(join(tmp.root, 'die'), '');
     await until(() => !alive(pid));
+    expect(kept).toBe(true);
     expect(await terminateRunHost(key, 500)).toBe(true);
     expect(existsSync(dir)).toBe(false);
   }, 20_000);

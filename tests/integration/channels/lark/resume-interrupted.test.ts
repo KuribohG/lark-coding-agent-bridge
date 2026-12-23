@@ -24,7 +24,7 @@ vi.mock('../../../../src/agent/run-host', async (original) => ({
   runHostsSupported: () => true,
   probeRunHost: async (key: string) => hosts.live.has(key) ? 'running' : 'missing',
   runHostAgent: (key: string) => hosts.live.has(key) ? 'codex' : undefined,
-  terminateRunHost: async (key: string) => { hosts.terminated.push(key); hosts.live.delete(key); },
+  terminateRunHost: async (key: string) => { hosts.terminated.push(key); hosts.live.delete(key); return true; },
   removeRunHost: (key: string) => { hosts.removed.push(key); },
   sweepRunHosts: async () => {},
 }));

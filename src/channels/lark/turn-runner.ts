@@ -114,7 +114,14 @@ export class LarkTurnRunner {
       input => typeof (input as Partial<NormalizedMessage>).chatId === 'string');
     const previous = await journal.load();
     this.journal = journal;
-    for (const turn of previous) await this.resumeTurn(turn, journal);
+    for (const turn of previous) {
+      try {
+        await this.resumeTurn(turn, journal);
+      } catch (err) {
+        this.deps.turns.deferUntilRestart(turn.scope);
+        log.fail('resume', err, { scope: turn.scope });
+      }
+    }
     const reattached = new Set(previous.flatMap(turn => turn.hostKey ? [turn.hostKey] : []));
     void sweepRunHosts(MAX_RESUME_AGE_MS, reattached).catch(err => log.warn('run-host', 'sweep-failed', { err: String(err) }));
   }
@@ -151,31 +158,28 @@ export class LarkTurnRunner {
       skip = 'bridge 重启前这条消息的任务被中断，且已超过 24 小时，不再自动续跑。如需继续，请重新发送。';
     }
     const reattach = skip === undefined && hostState !== 'missing' ? turn.hostKey : undefined;
+    // Even a missing host may have left a live agent. Keep the old record and
+    // fence off new work in this scope, including when the replay budget expired.
+    if (turn.hostKey && !reattach && !await terminateRunHost(turn.hostKey)) {
+      this.deps.turns.deferUntilRestart(turn.scope);
+      log.warn('resume', 'termination-uncertain', { scope: turn.scope, runHost: turn.hostKey });
+      return;
+    }
     const resume = reattach
       ? { attempt: turn.attempts, startedAt: turn.startedAt, attachHost: reattach }
       : { attempt: turn.attempts + 1, startedAt: turn.startedAt };
     log.info('resume', skip !== undefined ? 'skip' : reattach ? 'reattach' : 'start', { scope: turn.scope, attempt: resume.attempt,
       ...(turn.hostKey ? { runHost: turn.hostKey, hostState } : {}) });
-    // A host nobody reattaches to must not keep the native run going.
-    if (turn.hostKey && !reattach) await terminateRunHost(turn.hostKey);
     if (skip !== undefined) {
       journal.end(turn.scope);
       if (skip) await notify(skip);
       return;
     }
-    try {
-      const claimed = this.deps.turns.claim(turn.scope);
-      void claimed.run(signal => this.runConversationTurn(turn.scope, messages, signal, reattach
-        ? { attachHost: reattach, attempts: resume.attempt, startedAt: resume.startedAt }
-        : { resumeAttempt: resume.attempt, startedAt: resume.startedAt }))
-        .catch(err => log.fail('flush', err));
-    } catch (err) {
-      log.fail('resume', err, { scope: turn.scope });
-      journal.end(turn.scope);
-      if (reattach) await terminateRunHost(reattach);
-      await notify(`bridge 重启前这条消息的任务被中断，自动续跑失败：${err instanceof Error ? err.message : String(err)}`);
-      return;
-    }
+    const claimed = this.deps.turns.claim(turn.scope);
+    void claimed.run(signal => this.runConversationTurn(turn.scope, messages, signal, reattach
+      ? { attachHost: reattach, attempts: resume.attempt, startedAt: resume.startedAt }
+      : { resumeAttempt: resume.attempt, startedAt: resume.startedAt }))
+      .catch(err => log.fail('flush', err));
     if (!reattach) await notify(`bridge 重启前这条消息的任务被中断，正在自动续跑（第 ${resume.attempt} 次）。发送 /stop 可取消。`);
   }
 }
