@@ -123,7 +123,20 @@ pub fn rpc_call(control: &Path, req: &Value) -> io::Result<Value> {
 }
 
 pub(crate) fn rpc_exchange(stream: &mut (impl io::Read + Write), req: &Value) -> io::Result<Value> {
-    let mut s = req.to_string();
+    // Old daemons reject an unknown operation before doing any work. Never
+    // retry a failed export with legacy semantics, even after reconnecting.
+    let verified_op = match req.get("op").and_then(Value::as_str) {
+        Some("export_git" | "export_git_v2") => Some("export_git_v2"),
+        Some("sync_remote" | "sync_remote_v2") => Some("sync_remote_v2"),
+        _ => None,
+    };
+    let mut s = if let Some(op) = verified_op {
+        let mut request = req.clone();
+        request["op"] = Value::from(op);
+        request.to_string()
+    } else {
+        req.to_string()
+    };
     s.push('\n');
     stream.write_all(s.as_bytes())?;
     stream.flush()?;
@@ -144,6 +157,13 @@ pub(crate) fn rpc_exchange(stream: &mut (impl io::Read + Write), req: &Value) ->
         } else {
             error
         });
+    }
+    if let Some(op) = verified_op {
+        if val.get("verified_export") != Some(&Value::Bool(true)) {
+            return Err(io::Error::other(format!(
+                "givd did not confirm {op}, upgrade the daemon"
+            )));
+        }
     }
     Ok(val)
 }

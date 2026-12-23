@@ -1010,7 +1010,7 @@ pub(crate) fn op_export_git(shared: &Shared, req: &Value) -> io::Result<Value> {
             )?
         }
     };
-    Ok(json!({ "export": rep, "lfs_copied": rep.lfs_copied }))
+    Ok(json!({ "export": rep, "lfs_copied": rep.lfs_copied, "verified_export": true }))
 }
 
 pub(crate) fn op_sync_remote(shared: &Shared, req: &Value) -> io::Result<Value> {
@@ -1036,7 +1036,7 @@ pub(crate) fn op_sync_remote(shared: &Shared, req: &Value) -> io::Result<Value> 
         remote_ref,
         &real_git,
     )?;
-    Ok(json!({ "sync": rep }))
+    Ok(json!({ "sync": rep, "verified_export": true }))
 }
 
 pub(crate) fn op_compact(shared: &Shared, req: &Value) -> io::Result<Value> {

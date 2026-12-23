@@ -575,17 +575,25 @@ export class GivMounts {
     });
   }
 
-  async exportCommit(ws: GivOwner, commit: string, dstRef: string, signal: AbortSignal): Promise<void> {
+  // A reused legacy daemon must reject the operation before touching Git. A
+  // generic success without confirmation is insufficient for the train's CAS.
+  private async verifiedExport(ws: Mounted, commit: string, target: { dst_ref: string } | { objects_only: true }, signal: AbortSignal): Promise<void> {
     await this.served(ws, async place => {
-      await this.call(place, { op: 'export_git', git_path: ws.commonDir, commit, dst_ref: dstRef }, signal);
+      const op = 'export_git_v2';
+      const answer = await this.call(place, { op, git_path: ws.commonDir, commit, ...target }, signal);
+      if (answer.verified_export !== true || answer.export?.to_oid !== commit) {
+        throw new GivRpcError(op, 'givd did not confirm export_git_v2 for the requested commit, upgrade the daemon');
+      }
     });
   }
 
-  /** Streams only missing commits/trees/blobs into `ws.commonDir/objects/pack/` via ONE Git Packfile v2 (0 loose objects, no ref update). */
+  async exportCommit(ws: GivOwner, commit: string, dstRef: string, signal: AbortSignal): Promise<void> {
+    await this.verifiedExport(ws, commit, { dst_ref: dstRef }, signal);
+  }
+
+  /** Installs Git objects and verifies required LFS payloads without moving refs. */
   async exportObjects(ws: Mounted, commit: string, signal: AbortSignal): Promise<void> {
-    await this.served(ws, async place => {
-      await this.call(place, { op: 'export_git', git_path: ws.commonDir, commit, objects_only: true }, signal);
-    });
+    await this.verifiedExport(ws, commit, { objects_only: true }, signal);
   }
 
   async isAncestor(ws: Mounted, older: string, newer: string, signal: AbortSignal): Promise<boolean> {

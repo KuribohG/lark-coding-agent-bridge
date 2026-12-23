@@ -1275,6 +1275,12 @@ pub(crate) fn ensure_snapshot_tree(shared: &Shared, snap: &crate::meta::Snapshot
 }
 
 fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io::Result<Value> {
+    // Both wire versions share the same read-only checks, locking and verified implementation.
+    let op = match op {
+        "export_git_v2" => "export_git",
+        "sync_remote_v2" => "sync_remote",
+        other => other,
+    };
     let writes_repo = matches!(
         op,
         "ws_snap"

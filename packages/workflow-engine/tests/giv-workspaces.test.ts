@@ -4,7 +4,7 @@ import { access, mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } fro
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WorkflowKernel } from '../src/engine/kernel';
 import { GivMounts } from '../src/engine/workspace-giv';
 import { workspaceCommand } from '../src/engine/workspace-process';
@@ -241,6 +241,27 @@ describe.skipIf(!mounts)('giv workspaces', () => {
     expect((await readFile('/proc/self/mountinfo', 'utf8')).includes(mount)).toBe(false);
     for (const left of [mount, `${mount}.state`, `${mount}.giv`, `${mount}.json`]) expect(await exists(left)).toBe(false);
     expect((await run('pgrep', ['-f', `giv daemon .*${h.dir}/`])).stdout.trim()).toBe('');
+  }, 60_000);
+
+  const legacy = process.env.GIV_LEGACY;
+  if (legacy) it('rejects a reused pre-v2 daemon before freeze or landing can publish', async () => {
+    const h = await fixture({}, { retryDelaysMs: [] });
+    const landing = await h.configure();
+    vi.stubEnv('WORKFLOW_GIV_COMMAND', legacy);
+    const a = await h.member('legacy-export').finally(() => vi.unstubAllEnvs());
+    const head = await a.commit('sample.bin', 'new content');
+    const before = await git(h.repo, 'for-each-ref', '--format=%(refname) %(objectname)');
+    const client = new GivMounts(join(h.dir, 'worktrees'), {
+      spawn: () => { throw new Error('expected to reuse the old daemon'); }, killTree: () => {},
+    });
+    closes.push(async () => client.close());
+    await expect(client.exportCommit(a.ws, head, 'refs/heads/frozen', signal())).rejects.toThrow(/unknown op .*export_git_v2/);
+    await expect(client.exportObjects(a.ws, head, signal())).rejects.toThrow(/unknown op .*export_git_v2/);
+    await expect(a.land()).rejects.toThrow(/unknown op .*export_git_v2/);
+    expect(await git(h.repo, 'for-each-ref', '--format=%(refname) %(objectname)')).toBe(before);
+    expect((await run('git', ['cat-file', '-e', head], h.repo)).code).not.toBe(0);
+    expect(await git(h.repo, 'for-each-ref', '--format=%(objectname)', landing.targetRef)).not.toBe(head);
+    a.idle();
   }, 60_000);
 
   it('keeps the landing ref and GIV payload intact when LFS export fails, then lands on retry', async () => {
