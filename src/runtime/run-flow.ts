@@ -52,6 +52,7 @@ export interface StartRunFlowInput extends RunFlowContextInput {
   agent?: AgentAdapter;
   env?: Readonly<Record<string, string>>;
   signal?: AbortSignal;
+  executionId?: string;
   deadlineAt?: number;
   modelSettings?: import('../agent/model-settings').ModelSettings;
   context1m?: boolean;
@@ -226,6 +227,7 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
       ...(input.agent ? {} : { agentKind: input.capability.agentId }),
       env: input.env,
       signal: input.signal,
+      executionId: input.executionId,
       deadlineAt: input.deadlineAt,
       scopeId: input.fork?.executionScopeId ?? input.scopeId,
       policy,

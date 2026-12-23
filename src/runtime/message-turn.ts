@@ -24,6 +24,8 @@ export interface MessageTurn<M> {
   entry?: AgentEntry;
   workflows?: WorkflowRuntime;
   signal?: AbortSignal;
+  /** Assigned by hosts that expose a cancellable turn before admission. */
+  executionId?: string;
   /** Replay number of input whose earlier run was cut off by a bridge shutdown. */
   resumeAttempt?: number;
   /** Run host that keeps the agent alive across bridge restarts, or the one to reattach to. */
@@ -178,6 +180,7 @@ export async function startMessageTurn<M, T extends MessageTurn<M>>(
     env: mergeRunEnv(entryBinding?.env, prepared.runOptions?.env),
     ...(model.settings ? { modelSettings: model.settings } : {}),
     signal: turn.signal,
+    executionId: turn.executionId,
     scopeId: turn.scope,
     scope: prepared.scope,
     prompt,

@@ -426,6 +426,52 @@ describe('channel-independent conversations', () => {
 });
 
 describe('standalone Web plugin', () => {
+  it('binds Web state, stop, reset and deletion to a turn still in prepareRun', async () => {
+    const h = await harness();
+    await h.runtime.close();
+    const host = new ChannelHost(); cleanups.push(() => host.close());
+    const web = await host.connect(createWebPlugin({ ...h.options, stateDir: join(h.tmp.root, 'prepare-server') }));
+    const url = new URL(web.url);
+    const headers = { 'x-ui-token': new URLSearchParams(url.hash.slice(1)).get('token')! };
+    const post = (path: string, data: object) => fetch(`${url.origin}/api/${path}`, {
+      method: 'POST', headers, body: JSON.stringify({ conversationId: 'browser', ...data }),
+    });
+    const state = async () => (await fetch(`${url.origin}/api/state?conversationId=browser`, { headers })).json();
+    const first = await post('chat', { text: 'first' });
+    expect(first.status).toBe(200);
+    await first.text();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const prepare = h.agent.prepareRun.bind(h.agent);
+    const held = vi.spyOn(h.agent, 'prepareRun').mockImplementationOnce(async options => {
+      await gate;
+      return prepare(options);
+    });
+    const sending = post('send', { text: 'continue' });
+    try {
+      await vi.waitFor(() => expect(held).toHaveBeenCalledOnce());
+      const options = held.mock.calls[0]![0];
+      expect(options.sessionId).toBe('session-one');
+      expect.soft(await state()).toMatchObject({ activeRunId: options.runId });
+      expect.soft((await post('conversation/delete', {})).status).toBe(409);
+      expect.soft(await (await post('command', { text: '/new' })).json()).toMatchObject({
+        reply: expect.stringContaining('cannot reset'),
+      });
+      expect(await (await post('stop', { runId: 'stale' })).json()).toEqual({ stopped: false });
+      expect.soft(await (await post('stop', { runId: options.runId })).json()).toEqual({ stopped: true });
+    } finally {
+      release();
+    }
+    expect((await sending).status).toBe(409);
+    expect(h.agent.runs).toHaveLength(1);
+    expect(await state()).not.toHaveProperty('activeRunId');
+    expect(await (await post('command', { text: '/new' })).json()).toEqual({ reply: 'Started a new session in this thread.' });
+    const next = await post('chat', { text: 'fresh' });
+    expect(next.status).toBe(200);
+    await next.text();
+    expect(h.agent.runOptions[1]?.sessionId).toBeUndefined();
+  });
+
   it('serves the bundled page and authenticated streaming chat through the channel host', async () => {
     const h = await harness(); await h.runtime.close();
     const host = new ChannelHost(); cleanups.push(() => host.close());

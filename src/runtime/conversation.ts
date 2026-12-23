@@ -204,7 +204,7 @@ export class ConversationRuntime {
   private readonly active = new ActiveRuns();
   private readonly stores: TurnStores;
   private readonly turnMemory = new ScopeRunMemory();
-  private readonly pending = new Set<AbortController>();
+  private readonly pending = new Map<string, { runId: string; controller: AbortController }>();
   private readonly starts = new Set<Promise<unknown>>();
   private readonly outputs = new Set<Promise<void>>();
   private readonly questions: QuestionBroker<ConversationQuestionSink>;
@@ -318,13 +318,24 @@ export class ConversationRuntime {
     // A workflow wake carries no user input.
     const wake = entry.kind === 'workflow' && entry.trigger === 'event';
     if (!wake && (typeof input.prompt !== 'string' || !input.prompt.trim())) throw new Error('prompt is required');
+    // Own the scope before model lookup, pool admission and adapter preparation.
+    if (this.pending.has(scopeId) || this.active.isBusy(scopeId) || (!started.claimed && this.queue?.isBlocked(scopeId))) {
+      return { ok: false as const, rejectReason: {
+        code: 'run-already-active' as const, userVisible: '当前会话已有运行在执行，请稍后再试或先停止当前运行。',
+      } };
+    }
+    const agentKind = this.execution.kindFor(scopeId);
+    const agent = this.execution.get(scopeId);
+    const runId = randomUUID();
     const controller = new AbortController();
     const abort = () => controller.abort(input.signal?.reason);
     input.signal?.addEventListener('abort', abort, { once: true });
     if (input.signal?.aborted) abort();
-    this.pending.add(controller);
+    this.pending.set(scopeId, { runId, controller });
+    if (!started.claimed) this.queue?.block(scopeId);
     const dispose = () => {
-      this.pending.delete(controller);
+      this.pending.delete(scopeId);
+      if (!started.claimed) this.queue?.unblock(scopeId);
       input.signal?.removeEventListener('abort', abort);
     };
 
@@ -354,8 +365,6 @@ export class ConversationRuntime {
           },
         };
       },
-      // A turn that claimed the conversation's lane already holds its queue.
-      started: () => { if (!started.claimed) this.queue?.block(scopeId); },
       // Slack and Web report the rejection themselves; queued turns publish a notice.
       reject: async () => {},
       questions: (context, _prepared, flow) => input.questions
@@ -371,8 +380,9 @@ export class ConversationRuntime {
     const turn: ConversationTurn = {
       scope: scopeId,
       batch: [input],
-      agentKind: this.execution.kindFor(scopeId),
-      agent: this.execution.get(scopeId),
+      agentKind,
+      agent,
+      executionId: runId,
       entry,
       signal: controller.signal,
       workflows: this.workflows?.current,
@@ -383,10 +393,7 @@ export class ConversationRuntime {
       result = await startMessageTurn(this.turnDeps(input), frontend, turn);
     } catch (error) { dispose(); throw error; }
     if (!result.ok) { dispose(); return { ok: false as const, rejectReason: result.reason }; }
-    const done = result.turn.done.finally(() => {
-      dispose();
-      if (!started.claimed) this.queue?.unblock(scopeId);
-    });
+    const done = result.turn.done.finally(dispose);
     this.outputs.add(done);
     // Keep rejection observable on `done`, while close() tracks all active outputs.
     void done.then(() => this.outputs.delete(done), () => this.outputs.delete(done));
@@ -499,7 +506,13 @@ export class ConversationRuntime {
   async stop(identity: ConversationIdentity, runId: string): Promise<boolean> {
     const scope = await this.authorizedScope(identity);
     const handle = this.active.get(scope);
-    if (!handle || handle.run.runId !== runId) return false;
+    if (!handle) {
+      const pending = this.pending.get(scope);
+      if (!pending || pending.runId !== runId) return false;
+      pending.controller.abort(new RunStopped('cancelled'));
+      return true;
+    }
+    if (handle.run.runId !== runId) return false;
     await stopRun(handle, 'cancelled');
     return true;
   }
@@ -567,18 +580,18 @@ export class ConversationRuntime {
 
   /** Select the conversation's working directory; undefined returns to the profile default. */
   async setWorkingDirectory(identity: ConversationIdentity, cwd: string | undefined): Promise<string | undefined> {
-    const scope = await this.authorizedScope(identity);
-    if (this.active.get(scope)) throw new Error('cannot change the working directory while a run is active');
-    if (cwd === undefined) {
-      this.workspaces.removeCwd(scope);
+    return this.withExclusiveScope(identity, 'change the working directory', async scope => {
+      if (cwd === undefined) {
+        this.workspaces.removeCwd(scope);
+        await this.workspaces.flush();
+        return undefined;
+      }
+      const workspace = await resolveWorkingDirectory(cwd);
+      if (!workspace.ok) throw new Error(workspace.userVisible);
+      this.workspaces.setCwd(scope, workspace.cwdRealpath);
       await this.workspaces.flush();
-      return undefined;
-    }
-    const workspace = await resolveWorkingDirectory(cwd);
-    if (!workspace.ok) throw new Error(workspace.userVisible);
-    this.workspaces.setCwd(scope, workspace.cwdRealpath);
-    await this.workspaces.flush();
-    return workspace.cwdRealpath;
+      return workspace.cwdRealpath;
+    });
   }
 
   /** Native sessions of the current engine, working directory and policy that this conversation could continue. */
@@ -612,18 +625,17 @@ export class ConversationRuntime {
 
   /** Continue a listed native session; the conversation's next run resumes it. */
   async resume(identity: ConversationIdentity, sessionId: string): Promise<boolean> {
-    const scope = await this.authorizedScope(identity);
-    if (this.active.get(scope)) throw new Error('cannot resume another session while a run is active');
-    const listed = await this.nativeSessions(identity, { limit: 50 });
-    if (!listed.candidates.some(item => item.id === sessionId)) return false;
-    const { capability, catalogIdentity } = await this.catalogContext(scope, identity);
-    if (this.active.get(scope)) throw new Error('cannot resume another session while a run is active');
-    this.catalog.upsertActive({
-      ...catalogIdentity,
-      ...(capability.sessionIdField === 'threadId' ? { threadId: sessionId } : { sessionId }),
+    return this.withExclusiveScope(identity, 'resume another session', async scope => {
+      const listed = await this.nativeSessions(identity, { limit: 50 });
+      if (!listed.candidates.some(item => item.id === sessionId)) return false;
+      const { capability, catalogIdentity } = await this.catalogContext(scope, identity);
+      this.catalog.upsertActive({
+        ...catalogIdentity,
+        ...(capability.sessionIdField === 'threadId' ? { threadId: sessionId } : { sessionId }),
+      });
+      await this.catalog.flush();
+      return true;
     });
-    await this.catalog.flush();
-    return true;
   }
 
   async agentKind(identity: ConversationIdentity): Promise<AgentKind> {
@@ -632,9 +644,9 @@ export class ConversationRuntime {
   }
 
   async setAgentKind(identity: ConversationIdentity, kind: AgentKind): Promise<void> {
-    const scope = await this.authorizedScope(identity);
-    if (this.active.get(scope)) throw new Error('cannot switch execution engine while a run is active');
-    await this.execution.setScopeKind(scope, kind);
+    await this.withExclusiveScope(identity, 'switch execution engine', async scope => {
+      await this.execution.setScopeKind(scope, kind);
+    });
   }
 
   /** Whether conversations of this runtime choose their own model and effort. */
@@ -688,6 +700,10 @@ export class ConversationRuntime {
   /** Drops what the conversation chose, for every engine; for a host that is deleting the conversation. */
   async forgetModelSettings(identity: ConversationIdentity): Promise<void> {
     const scope = await this.authorizedScope(identity);
+    await this.forgetModelSettingsScope(scope);
+  }
+
+  private async forgetModelSettingsScope(scope: string): Promise<void> {
     if (!this.preferences) return;
     for (const kind of AGENT_KINDS) {
       const chosen = this.preferences.get(kind, scope);
@@ -750,7 +766,7 @@ export class ConversationRuntime {
 
   async status(identity: ConversationIdentity): Promise<ConversationStatus> {
     const scope = await this.authorizedScope(identity);
-    const activeRunId = this.active.get(scope)?.run.runId;
+    const activeRunId = this.active.get(scope)?.run.runId ?? this.pending.get(scope)?.runId;
     return {
       agentKind: this.execution.kindFor(scope),
       ...(activeRunId ? { activeRunId } : {}),
@@ -759,8 +775,23 @@ export class ConversationRuntime {
 
   /** Forget native session state for one conversation without changing cwd or policy. */
   async reset(identity: ConversationIdentity): Promise<boolean> {
-    const scope = await this.authorizedScope(identity);
-    if (this.active.get(scope)) throw new Error('cannot reset a conversation while a run is active');
+    return this.withExclusiveScope(identity, 'reset a conversation', scope => this.resetScope(scope));
+  }
+
+  /**
+   * Deletes a conversation's runtime state after the host removes its own record.
+   * The scope stays claimed across both changes, so no run can start midway.
+   */
+  async deleteConversation(identity: ConversationIdentity, removeRecord: () => Promise<boolean>): Promise<boolean> {
+    return this.withExclusiveScope(identity, 'delete a conversation', async scope => {
+      if (!await removeRecord()) return false;
+      await this.resetScope(scope);
+      await this.forgetModelSettingsScope(scope);
+      return true;
+    });
+  }
+
+  private async resetScope(scope: string): Promise<boolean> {
     const hadStoredSession = this.sessions.getRaw(scope) !== undefined;
     this.sessions.clear(scope);
     const archived = this.catalog.archiveScope(scope);
@@ -768,11 +799,26 @@ export class ConversationRuntime {
     return hadStoredSession || archived > 0;
   }
 
+  private async withExclusiveScope<T>(
+    identity: ConversationIdentity,
+    change: string,
+    operation: (scope: string) => Promise<T>,
+  ): Promise<T> {
+    const scope = await this.authorizedScope(identity);
+    const release = this.pending.has(scope) ? undefined : this.active.reserve(scope);
+    if (!release) throw new Error(`cannot ${change} while a run is active`);
+    try {
+      return await operation(scope);
+    } finally {
+      release();
+    }
+  }
+
   async close(): Promise<void> {
     this.closed = true;
     this.questions.close();
     this.turns?.close();
-    for (const controller of this.pending) controller.abort(new RunStopped('shutdown'));
+    for (const { controller } of this.pending.values()) controller.abort(new RunStopped('shutdown'));
     await this.active.stopAll('shutdown');
     await Promise.allSettled(this.starts);
     await Promise.allSettled(this.outputs);

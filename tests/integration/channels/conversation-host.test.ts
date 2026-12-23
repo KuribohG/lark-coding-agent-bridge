@@ -7,6 +7,7 @@ import {
   type ConversationRuntimeOptions,
 } from '../../../src/runtime/conversation';
 import { RunRejected } from '../../../src/runtime/errors';
+import { ProcessPool } from '../../../src/runtime/process-pool';
 import type { RunOutputPlugin } from '../../../src/runtime/run-output';
 import type { AgentEvent } from '../../../src/agent/types';
 import type { RunProfileConfig } from '../../../src/config/profile-schema';
@@ -146,6 +147,70 @@ describe('host-owned conversations', () => {
     expect(h.agent.runOptions).toHaveLength(2);
     expect(h.state().events[0]).toMatchObject({ notified: true, acknowledged: false,
       notificationReceipt: receipt === 'accepted' ? 'accepted' : 'unknown' });
+  });
+
+  it('cancels only the requested conversation while it waits for a pool slot', async () => {
+    const h = await harness({}, [answered('previous'), answered('other')]);
+    await run(h.runtime, alice);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const prepare = h.agent.prepareRun.bind(h.agent);
+    const held = vi.spyOn(h.agent, 'prepareRun').mockImplementationOnce(async options => {
+      await gate;
+      return prepare(options);
+    });
+    const other = run(h.runtime, bob);
+    let pool!: ProcessPool;
+    const original = ProcessPool.prototype.acquire;
+    const acquire = vi.spyOn(ProcessPool.prototype, 'acquire').mockImplementation(function (this: ProcessPool, ...args) {
+      pool = this;
+      return original.apply(this, args);
+    });
+    try {
+      await vi.waitFor(() => expect(held).toHaveBeenCalledOnce());
+      const waiting = h.runtime.submit({ ...alice, prompt: 'queued' });
+      await vi.waitFor(() => expect(pool.snapshot().waiting).toBe(1));
+      const id = (await h.runtime.status(alice)).activeRunId;
+      expect(id).toBeTruthy();
+      expect(await h.runtime.stop(bob, id!)).toBe(false);
+      await expect(h.runtime.reset(alice)).rejects.toThrow('cannot reset');
+      await expect(h.runtime.setAgentKind(alice, 'claude')).rejects.toThrow('run is active');
+      await expect(h.runtime.setWorkingDirectory(alice, undefined)).rejects.toThrow('run is active');
+      await expect(h.runtime.resume(alice, 'previous')).rejects.toThrow('run is active');
+      await expect(h.runtime.submit({ ...alice, prompt: 'overlap' })).resolves.toMatchObject({
+        ok: false, rejectReason: { code: 'run-already-active' },
+      });
+      expect(await h.runtime.stop(alice, id!)).toBe(true);
+      await expect(waiting).resolves.toMatchObject({ ok: false, rejectReason: { code: 'run-cancelled' } });
+      expect(pool.snapshot().waiting).toBe(0);
+      expect(await h.runtime.reset(alice)).toBe(true);
+    } finally {
+      acquire.mockRestore();
+      release();
+      await other;
+    }
+    await run(h.runtime, alice);
+    expect(h.agent.runOptions.map(o => o.sessionId)).toEqual([undefined, undefined, undefined]);
+  });
+
+  it('keeps a new turn out while its Web conversation is being removed', async () => {
+    const h = await harness({}, [answered('previous'), answered('fresh')]);
+    await run(h.runtime);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const remove = vi.fn(async () => { await gate; return true; });
+    const deletion = h.runtime.deleteConversation(alice, remove);
+    try {
+      await vi.waitFor(() => expect(remove).toHaveBeenCalledOnce());
+      await expect(h.runtime.submit({ ...alice, prompt: 'overlap' })).resolves.toMatchObject({
+        ok: false, rejectReason: { code: 'run-already-active' },
+      });
+    } finally {
+      release();
+      await deletion;
+    }
+    await run(h.runtime);
+    expect(h.agent.runOptions[1]?.sessionId).toBeUndefined();
   });
 
   it('resolves run settings for each conversation', async () => {

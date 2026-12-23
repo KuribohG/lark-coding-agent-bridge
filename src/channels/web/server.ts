@@ -199,10 +199,17 @@ async function handle(req: IncomingMessage, res: ServerResponse, site: Site, clo
     }
     if (url.pathname === '/api/conversation/delete') {
       if (!transcripts.get(id)) throw new HttpError(404, 'no such conversation');
-      if ((await runtime.status(identity)).activeRunId || !await transcripts.remove(id)) throw new HttpError(409, '任务还在运行，先停止它再删除对话。');
-      // The agent's own session and what was chosen for it go with the conversation; a new one never continues it.
-      await runtime.reset(identity);
-      await runtime.forgetModelSettings(identity);
+      let deleted: boolean;
+      try {
+        // The host record, native session and choices go together; no run may start midway through.
+        deleted = await runtime.deleteConversation(identity, () => transcripts.remove(id));
+      } catch (error) {
+        if (error instanceof Error && /run is active/.test(error.message)) {
+          throw new HttpError(409, '任务还在运行，先停止它再删除对话。');
+        }
+        throw error;
+      }
+      if (!deleted) throw new HttpError(409, '任务还在运行，先停止它再删除对话。');
       site.begun.delete(id);
       sendJson(res, 200, { deleted: true });
       return;

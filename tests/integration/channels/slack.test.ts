@@ -239,6 +239,43 @@ describe('Slack channel plugin', () => {
     expect(h.api.posts.at(-1)?.text).toContain('not allowed');
   });
 
+  it('shows and stops a preparing turn and refuses /new until it has drained', async () => {
+    const h = await harness([
+      [{ type: 'system', sessionId: 'previous' }, { type: 'done', terminationReason: 'normal' }],
+      [{ type: 'done', terminationReason: 'normal' }],
+    ]);
+    await h.transport.emit(channelEvent({ type: 'app_mention', ts: '250.001' }));
+    const message = (ts: string, text: string) => h.transport.emit(channelEvent({
+      type: 'message', ts, thread_ts: '250.001', text,
+    }));
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const prepare = h.agent.prepareRun.bind(h.agent);
+    const held = vi.spyOn(h.agent, 'prepareRun').mockImplementationOnce(async options => {
+      await gate;
+      return prepare(options);
+    });
+    const turn = message('250.002', 'continue');
+    try {
+      await vi.waitFor(() => expect(held).toHaveBeenCalledOnce());
+      expect(held.mock.calls[0]?.[0].sessionId).toBe('previous');
+      await message('250.003', '/status');
+      expect.soft(h.api.posts.at(-1)?.text).toContain('running');
+      await message('250.004', '/new');
+      expect.soft(h.api.posts.at(-1)?.text).toContain('cannot reset');
+      await message('250.005', '/stop');
+      expect.soft(h.api.posts.at(-1)?.text).toContain('Stopping');
+    } finally {
+      release();
+      await turn;
+    }
+    expect(h.agent.runs).toHaveLength(1);
+    await message('250.006', '/new');
+    expect(h.api.posts.at(-1)?.text).toContain('new session');
+    await message('250.007', 'fresh');
+    expect(h.agent.runOptions[1]?.sessionId).toBeUndefined();
+  });
+
   it('reports status and ignores unknown channel messages', async () => {
     const h = await harness([]);
     await h.transport.emit(channelEvent({

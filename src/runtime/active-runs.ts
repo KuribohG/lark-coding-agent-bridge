@@ -118,6 +118,11 @@ export class ActiveRuns {
     return this.handles.get(chatId);
   }
 
+  /** Whether this scope has a registered run or one still being prepared. */
+  isBusy(chatId: string): boolean {
+    return this.handles.has(chatId) || this.reservations.has(chatId);
+  }
+
   lastProgress(chatId: string): RunProgressSnapshot | undefined {
     return this.recentProgress.get(chatId);
   }
