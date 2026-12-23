@@ -152,7 +152,7 @@ export class CodexJsonlTranslator {
         type: 'tool_result',
         id,
         output: stringValue(item.output ?? item.aggregated_output ?? item.stdout) ?? '',
-        isError: exitCode !== undefined && exitCode !== 0,
+        isError: item.status === 'failed' || item.status === 'declined' || (exitCode !== undefined && exitCode !== 0),
       },
     ]);
   }

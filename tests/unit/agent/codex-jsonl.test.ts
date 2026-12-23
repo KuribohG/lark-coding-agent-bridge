@@ -143,6 +143,23 @@ describe('Codex JSONL translator', () => {
     ]);
   });
 
+  it.each([
+    [{ status: 'failed', exit_code: null }, true],
+    [{ status: 'declined' }, true],
+    [{ status: 'failed', exit_code: 1 }, true],
+    [{ status: 'completed', exit_code: 0 }, false],
+    [{ status: 'failed', exit_code: 0 }, true],
+    [{ status: 'completed', exit_code: 1 }, true],
+  ] as const)('honors command status and exit code for %j', (result, isError) => {
+    const t = new CodexJsonlTranslator();
+    const item = { id: 'cmd', type: 'command_execution', command: 'pwd' };
+    t.translate({ type: 'item.started', item });
+    expect(t.translate({ type: 'item.completed', item: { ...item, ...result, output: 'details' } })).toEqual([
+      { type: 'tool_result', id: 'cmd', output: 'details', isError },
+    ]);
+    expect(t.terminalEmitted()).toBe(false);
+  });
+
   it('treats missing command exit codes as successful command results', () => {
     const t = new CodexJsonlTranslator();
 
