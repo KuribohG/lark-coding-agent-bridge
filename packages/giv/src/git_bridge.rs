@@ -305,43 +305,58 @@ fn import_git_objects(
         }
     }
 
-    let mut imported_objects = 0usize;
-    if copy_objects || !store.has_object(&commit_oid)? {
-        // Collect missing commits first, then ingest strictly bottom-up (blobs -> subtrees -> tree ->
-        // oldest commits -> tip) so a crash mid-import never leaves a parent in the slab with missing children!
-        let mut seen_commits = HashSet::new();
-        let mut cqueue = VecDeque::new();
-        let mut missing_commits: Vec<(Oid, Vec<u8>, CommitObj)> = Vec::new();
-        cqueue.push_back(commit_oid);
-        seen_commits.insert(commit_oid);
+    let imported_objects = ingest_gix_commits(&repo, store, [commit_oid], copy_objects)?;
+    Ok((commit_oid, root_tree, imported_objects))
+}
 
-        while let Some(cid) = cqueue.pop_front() {
-            if store.has_in_slab(&cid) || (!copy_objects && store.has_object(&cid)?) {
+fn ingest_gix_commits(
+    repo: &gix::Repository,
+    store: &ObjectStore,
+    tips: impl IntoIterator<Item = Oid>,
+    copy_objects: bool,
+) -> io::Result<usize> {
+    // Iterative postorder: shared parents can occur at different depths in a
+    // merge, so reversing a breadth-first walk does not order these writes.
+    enum Visit {
+        Enter(Oid),
+        Write(Oid, Vec<u8>),
+    }
+    let mut stack: Vec<_> = tips.into_iter().map(Visit::Enter).collect();
+    let mut seen_commits = HashSet::new();
+    let mut seen_objs = HashSet::new();
+    let mut count = 0;
+    while let Some(visit) = stack.pop() {
+        let cid = match visit {
+            Visit::Enter(cid) => cid,
+            Visit::Write(cid, raw) => {
+                store.put_object_with_oid(ObjKind::Commit, cid, &raw)?;
+                count += 1;
                 continue;
             }
-            let obj = repo.find_object(gix::ObjectId::from(cid)).map_err(other)?;
-            let raw = obj.data.clone();
-            let parsed = CommitObj::parse(&raw)?;
-            for &p in &parsed.parents {
-                if seen_commits.insert(p) {
-                    cqueue.push_back(p);
-                }
-            }
-            missing_commits.push((cid, raw, parsed));
+        };
+        if !seen_commits.insert(cid) {
+            continue;
         }
-
-        // Write oldest ancestors before children (reverse BFS order, refined by topological sort if merges exist).
-        missing_commits.reverse();
-        let mut seen_objs = HashSet::new();
-        for (cid, raw, parsed) in missing_commits {
-            ingest_gix_tree(&repo, store, parsed.tree, &mut seen_objs, &mut imported_objects, copy_objects)?;
-            store.put_object_with_oid(ObjKind::Commit, cid, &raw)?;
-            imported_objects += 1;
-        }
+        let commit = if store.has_in_slab(&cid) {
+            // Older interrupted imports could leave a child without its
+            // parents. Follow those edges even when the tip itself exists.
+            store.read_commit(&cid)?
+        } else if !copy_objects && store.has_object(&cid)? {
+            // The immutable base Git repository supplies this whole history.
+            continue;
+        } else {
+            let obj = repo.find_commit(gix::ObjectId::from(cid)).map_err(other)?;
+            let parsed = CommitObj::parse(&obj.data)?;
+            stack.push(Visit::Write(cid, obj.data.clone()));
+            parsed
+        };
+        ingest_gix_tree(repo, store, commit.tree, &mut seen_objs, &mut count, copy_objects)?;
+        stack.extend(commit.parents.into_iter().map(Visit::Enter));
+    }
+    if !seen_objs.is_empty() {
         store.sync_slab()?;
     }
-
-    Ok((commit_oid, root_tree, imported_objects))
+    Ok(count)
 }
 
 fn publish_import(

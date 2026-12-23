@@ -220,7 +220,7 @@ struct Divergence {
     remote: Oid,
     local_tree: Oid,
     remote_tree: Oid,
-    _tmp: TestDir,
+    tmp: TestDir,
 }
 
 impl Divergence {
@@ -243,7 +243,7 @@ impl Divergence {
             remote,
             local_tree,
             remote_tree,
-            _tmp: tmp,
+            tmp,
         }
     }
 
@@ -336,4 +336,92 @@ fn fast_forward_preserves_merge_and_its_resolution() {
     assert_eq!(git_ref(&f.target, MAIN), Some(m.to_hex()));
     assert_eq!(git_ok(&f.target, &["ls-tree", "--name-only", MAIN]).stdout, b"remote\n");
     fsck(&f.target);
+}
+
+// P's blob is missing. A reverse breadth-first traversal of M(P, X(P))
+// writes X before discovering the failure in P.
+fn interrupted_import(legacy_slab: bool, copy: bool) {
+    let tmp = TestDir::new("interrupted");
+    let git_path = tmp.join("source.git");
+    init_bare(&git_path);
+    let (src, _) = MetaStore::init_writer(&tmp.join("source"), RepoConfig::default()).unwrap();
+    let empty = src.empty_tree_oid().unwrap();
+    let p_tree = set_file(&src, empty, "original", b"required\n");
+    let blob = src.lookup_path_shallow(&p_tree, b"original").unwrap().unwrap().oid;
+    let p = commit(&src, p_tree, None, 1_000, "root");
+    let x = commit(&src, empty, Some(p), 1_001, "x");
+    let mut merge = src.read_commit(&x).unwrap();
+    merge.parents = vec![p, x];
+    let m = src.write_commit(&merge).unwrap();
+    let install = |ids: &[Oid]| {
+        let objects: Vec<_> = ids.iter().map(|id| src.read_raw(id).unwrap()).collect();
+        let pack = build_git_packfile_v2(&objects).unwrap();
+        install_pack_into_git(&git(), &open_git_repo(&git_path).unwrap(), &pack).unwrap();
+    };
+    install(&[p_tree, p, empty, x, m]);
+    let local = tmp.join("local");
+    {
+        let (store, meta) = MetaStore::init_writer(&local, RepoConfig::default()).unwrap();
+        if legacy_slab {
+            // Model the durable prefix left by the old importer.
+            for id in [empty, x] {
+                let (kind, raw) = src.read_raw(&id).unwrap();
+                store.put_object_with_oid(kind, id, &raw).unwrap();
+            }
+        } else {
+            let result = import_from_git(&store, &meta, &git_path, &m.to_hex(), MAIN, copy, false);
+            assert!(result.is_err());
+            assert!(!store.has_in_slab(&x), "child durable before parent");
+        }
+        assert!(!store.has_in_slab(&p));
+        assert!(meta.get_ref(MAIN).is_none());
+        store.sync_slab().unwrap();
+    }
+    if legacy_slab {
+        let (store, meta) = MetaStore::open_writer(&local).unwrap();
+        assert!(import_from_git(&store, &meta, &git_path, &x.to_hex(), MAIN, copy, false).is_err());
+        assert!(meta.get_ref(MAIN).is_none());
+    }
+    install(&[blob]);
+    {
+        let (store, meta) = MetaStore::open_writer(&local).unwrap();
+        let report = import_from_git(&store, &meta, &git_path, &x.to_hex(), MAIN, copy, false).unwrap();
+        assert_eq!(report.commit_oid, x);
+    }
+    fs::rename(&git_path, tmp.join("unavailable")).unwrap();
+    let (store, meta) = MetaStore::open_writer(&local).unwrap();
+    assert_eq!(meta.get_ref(MAIN), Some(x));
+    assert_eq!(store.read_commit(&x).unwrap().parents, vec![p]);
+    assert_eq!(store.read_commit(&p).unwrap().tree, p_tree);
+    assert_eq!(
+        store.lookup_path_shallow(&p_tree, b"original").unwrap().unwrap().oid,
+        blob
+    );
+    assert_eq!(store.read_raw(&blob).unwrap().1, b"required\n");
+}
+
+#[test]
+fn import_writes_parents_before_children_even_at_unequal_depth() {
+    interrupted_import(false, true);
+}
+
+#[test]
+fn import_repairs_legacy_incomplete_slab_on_retry() {
+    interrupted_import(true, true);
+    interrupted_import(true, false);
+}
+
+#[test]
+fn import_can_still_link_an_immutable_git_base_without_copying() {
+    let f = Divergence::new();
+    let config = RepoConfig {
+        base_git_dir: Some(f.target.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    let (store, meta) = MetaStore::init_writer(&f.tmp.join("linked"), config).unwrap();
+    let report = import_from_git(&store, &meta, &f.target, MAIN, MAIN, false, false).unwrap();
+    assert_eq!(report.imported_objects, 0);
+    assert!(report.fast_linked);
+    assert_eq!(store.read_commit(&f.remote).unwrap().parents, vec![f.base]);
+    assert!(!store.has_in_slab(&f.remote));
 }
