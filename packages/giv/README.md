@@ -119,6 +119,10 @@ git remote -v
 git push origin HEAD:refs/heads/feat-ec
 ```
 
+With the upgraded CLI and daemon, `giv daemon stop` waits up to 30 seconds after shutdown is accepted. On Linux it checks that the original process exited and the control socket, locks and mount were released. A query failure, rejected shutdown or timeout returns an error. Check `giv daemon status` before retrying. A raw `giv ctl shutdown` reply only acknowledges the request.
+
+With the upgraded daemon, `giv ws remove NAME --abandon` records the open Change IDs before retiring the workspace. If a storage error requires recovery, stop writers and restart the same daemon version with the original repository and state directory. Keep any `workspace-remove-*.json` records intact. Writable startup checks which workspace survived and finishes abandoning only the recorded Changes of a removed workspace. Check the workspace list and Change states before retrying.
+
 Upgrade the shim and daemon together before using Git writes. The shim checks daemon support before operations that depend on the new write semantics. Older daemons cannot interpret an index containing intent-to-add entries.
 
 In a human workspace, `git add --dry-run` and `git commit --dry-run` preview workspace status without staging or committing. Use `git stash push -u` to include untracked files and `git stash pop --index` to restore the staged versions recorded by this release. If a branch update reports that publication succeeded but installation failed, follow [the recovery steps](#concurrent-commits-and-recovery) before retrying.

@@ -1383,6 +1383,37 @@ impl MetaStore {
     /// Marks any Open changes belonging to `workspace` as `status` (e.g. `Abandoned` when a workspace
     /// is removed after landing/abandonment so its draft revisions and snapshots become GC-eligible).
     pub fn close_workspace_changes(&self, workspace: &str, status: ChangeStatus) -> io::Result<usize> {
+        self.close_changes_locked(workspace, None, status)
+    }
+
+    pub fn open_change_ids(&self, workspace: &str) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .state
+            .read()
+            .unwrap()
+            .changes
+            .values()
+            .filter(|c| c.status == ChangeStatus::Open && c.workspace.as_deref() == Some(workspace))
+            .map(|c| c.id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// Close only the exact changes captured for a workspace removal. Matching
+    /// both the stable ChangeId and the old workspace name makes recovery
+    /// idempotent without touching a later workspace that reuses the name.
+    pub fn close_changes_by_ids(&self, workspace: &str, ids: &[String], status: ChangeStatus) -> io::Result<usize> {
+        let ids: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        self.close_changes_locked(workspace, Some(&ids), status)
+    }
+
+    fn close_changes_locked(
+        &self,
+        workspace: &str,
+        ids: Option<&HashSet<&str>>,
+        status: ChangeStatus,
+    ) -> io::Result<usize> {
         if self.readonly {
             return Ok(0);
         }
@@ -1390,7 +1421,11 @@ impl MetaStore {
         let to_close: Vec<Change> = st
             .changes
             .values()
-            .filter(|c| c.status == ChangeStatus::Open && c.workspace.as_deref() == Some(workspace))
+            .filter(|c| {
+                c.status == ChangeStatus::Open
+                    && c.workspace.as_deref() == Some(workspace)
+                    && ids.is_none_or(|ids| ids.contains(c.id.as_str()))
+            })
             .cloned()
             .collect();
         let closed = to_close.len();

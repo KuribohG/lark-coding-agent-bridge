@@ -7,9 +7,7 @@ use super::{
 };
 use crate::fs::Shared;
 use crate::merge;
-use crate::meta::{
-    now_unix, ChangeRevision, ChangeStatus, RefUpdate, RevisionEdit, RevisionKind, SnapshotDelta, StashEntry,
-};
+use crate::meta::{now_unix, ChangeRevision, RefUpdate, RevisionEdit, RevisionKind, SnapshotDelta, StashEntry};
 use crate::oid::Oid;
 use crate::setbase::{self, CherryPickState, Operation, OverlayOp, OverlayPlan, RebaseState, SyncMode, SyncOutcome};
 use crate::store::{CommitObj, EntryKind, TreePatch};
@@ -1043,42 +1041,67 @@ pub(super) fn remove_with_io(
             return Err(io::Error::new(io::ErrorKind::NotFound, format!("no workspace `{name}`")));
         }
         // Keep the original registration and GC roots until retirement is durable.
-        if has_directory {
+        let original = has_directory.then(|| ws.dir.symlink_metadata()).transpose()?;
+        let journal = if abandon_changes && !shared.daemon_readonly {
+            super::remove_changes::prepare(&shared.meta, &shared.state, name, &ws.token, &ws.dir)?
+        } else {
+            None
+        };
+        let fence = |detail: String| {
+            ws.recovery_required.store(true, Ordering::Release);
+            io::Error::other(format!("could not remove `{name}`: {detail}; restart givd to recover"))
+        };
+        let clear_intent = || -> io::Result<()> {
+            if let Some(path) = &journal {
+                crate::transaction::remove(path).map_err(|e| fence(format!("cannot finalize removal intent: {e}")))?;
+            }
+            Ok(())
+        };
+        let moved = if let Some(original) = original {
             use std::os::unix::fs::MetadataExt;
-            let original = ws.dir.symlink_metadata()?;
             let same = |m: &fs::Metadata| (m.dev(), m.ino()) == (original.dev(), original.ino());
-            let moved = match rename(&ws.dir, &retired) {
+            match rename(&ws.dir, &retired) {
                 Ok(()) => sync_move(&ws.dir, &retired),
                 Err(error) => {
                     // EIO need not mean the rename was never applied. Only
                     // restore a positively identified directory into a free name.
                     match ws.dir.symlink_metadata() {
-                        Ok(meta) if same(&meta) => return Err(error),
+                        Ok(meta) if same(&meta) => {
+                            clear_intent()?;
+                            return Err(error);
+                        }
                         Err(e)
                             if e.kind() == io::ErrorKind::NotFound
                                 && retired.symlink_metadata().as_ref().is_ok_and(same) =>
                         {
                             Err(error)
                         }
-                        _ => {
-                            ws.recovery_required.store(true, Ordering::Release);
-                            return Err(io::Error::other(format!(
-                                "uncertain removal of `{name}`: {error}; restart givd to recover"
-                            )));
-                        }
+                        _ => return Err(fence(format!("uncertain rename: {error}"))),
                     }
                 }
-            };
-            if let Err(error) = moved {
-                if let Err(rollback) = rename(&retired, &ws.dir).and_then(|_| sync_move(&retired, &ws.dir)) {
-                    ws.recovery_required.store(true, Ordering::Release);
-                    return Err(io::Error::other(format!(
-                        "could not remove `{name}`: {error}; rollback uncertain: {rollback}; restart givd to recover"
-                    )));
-                }
-                return Err(error);
             }
+        } else {
+            Ok(())
+        };
+        let result = moved.and_then(|()| match &journal {
+            Some(path) => super::remove_changes::abandon_removed(&shared.meta, path),
+            None => Ok(()),
+        });
+        if let Err(error) = result {
+            if crate::transaction::uncertain(&error) {
+                // Restoring the directory could expose a workspace whose
+                // changes are already abandoned in the durable journal.
+                return Err(fence(format!("uncertain Change publication: {error}")));
+            }
+            if has_directory {
+                if let Err(rollback) = rename(&retired, &ws.dir).and_then(|_| sync_move(&retired, &ws.dir)) {
+                    return Err(fence(format!("{error}; rollback uncertain: {rollback}")));
+                }
+            }
+            clear_intent()?;
+            return Err(error);
         }
+        clear_intent()?;
         ws.gone.store(true, Ordering::Relaxed);
         tbl.by_name.remove(name);
         tbl.by_slot.remove(&ws.slot);
@@ -1094,9 +1117,6 @@ pub(super) fn remove_with_io(
         if let Err(e) = super::remove_disposable(&retired) {
             log::warn!("cleanup of {} deferred until restart: {e}", retired.display());
         }
-    }
-    if abandon_changes && !shared.daemon_readonly {
-        let _ = shared.meta.close_workspace_changes(name, ChangeStatus::Abandoned);
     }
     shared.changed_list();
     if let Some(n) = shared.notifier.get() {

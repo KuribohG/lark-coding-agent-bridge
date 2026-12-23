@@ -677,6 +677,7 @@ pub fn run_daemon(
     // A failed recovery must not expose a partial mount or start GC with
     // workspace roots missing from its reachability set.
     if !shared.daemon_readonly {
+        super::remove_changes::recover(&shared.meta, &shared.state)?;
         open_all_workspaces(&shared)?;
         super::rename::recover(&shared)?;
         shared.meta.finish_workspace_recovery();

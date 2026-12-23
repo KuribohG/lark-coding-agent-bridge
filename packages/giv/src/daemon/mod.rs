@@ -7,6 +7,8 @@ mod lifecycle_fixture;
 #[cfg(unix)]
 pub mod query_ops;
 #[cfg(unix)]
+mod remove_changes;
+#[cfg(unix)]
 mod rename;
 #[cfg(unix)]
 mod share;
