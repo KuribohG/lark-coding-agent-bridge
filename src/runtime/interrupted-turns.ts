@@ -37,6 +37,7 @@ export class InterruptedTurns<M extends TurnInput = TurnInput> {
   private readonly turns = new Map<string, InterruptedTurn<M>>();
   private writes: Promise<void> = Promise.resolve();
   private detached = false;
+  private dirty = false;
 
   constructor(
     private readonly path?: string,
@@ -62,47 +63,64 @@ export class InterruptedTurns<M extends TurnInput = TurnInput> {
 
   /** Resolves once the record is durable, so the run never starts unrecorded. */
   begin(turn: Omit<InterruptedTurn<M>, 'startedAt' | 'attempts'> & Partial<Pick<InterruptedTurn<M>, 'startedAt' | 'attempts'>>): Promise<void> {
-    if (this.detached) return Promise.reject(new Error('Turn journal is detached'));
-    return this.persist({ ...turn, messages: [...turn.messages],
-      startedAt: turn.startedAt ?? Date.now(), attempts: turn.attempts ?? 0 });
+    const staged = { ...turn, messages: [...turn.messages],
+      startedAt: turn.startedAt ?? Date.now(), attempts: turn.attempts ?? 0 };
+    return this.serialize(async () => {
+      // A failed begin must not replace the old host or leak into a later snapshot.
+      await this.writeSnapshot(new Map(this.turns).set(staged.scope, staged));
+      this.turns.set(staged.scope, staged);
+    });
   }
 
-  /** A follow-up accepted by the running native session must be replayed with it. */
-  append(scope: string, message: M): void {
-    const turn = this.turns.get(scope);
-    if (!turn || turn.messages.some(existing => existing.messageId === message.messageId)) return;
-    turn.messages.push(message);
-    void this.persist();
+  /** The native session already accepted this input. Keep it for retry if the write fails. */
+  append(scope: string, message: M): Promise<void> {
+    return this.serialize(async () => {
+      const turn = this.turns.get(scope);
+      if (!turn) return;
+      if (!turn.messages.some(existing => existing.messageId === message.messageId)) {
+        turn.messages.push(message);
+        this.dirty = true;
+      }
+      if (this.dirty) await this.writeSnapshot();
+    });
   }
 
-  /** False once the file belongs to the next channel, which then also owns the turn's run host. */
-  end(scope: string): boolean {
-    if (this.turns.delete(scope)) void this.persist();
+  /** The caller owns host cleanup only after durable removal and before detachment. */
+  async end(scope: string): Promise<boolean> {
+    if (this.detached) return false;
+    await this.serialize(async () => {
+      if (this.turns.delete(scope)) this.dirty = true;
+      if (this.dirty) await this.writeSnapshot();
+    });
     return !this.detached;
   }
 
-  /** Resolves after every write requested so far has finished. */
-  flush(): Promise<void> { return this.writes; }
+  /** Drain prior writes and retry any unsaved accepted input or terminal removal. */
+  flush(): Promise<void> {
+    if (this.detached) return this.writes;
+    return this.serialize(async () => {
+      if (this.dirty) await this.writeSnapshot();
+    });
+  }
 
   /** Hands the file to the next channel; late settlements of old turns are not written. */
   detach(): void { this.detached = true; }
 
-  private persist(begin?: InterruptedTurn<M>): Promise<void> {
-    const path = this.path;
-    if (this.detached) return this.writes;
-    const write = this.writes.then(async () => {
-      // Stage a begin inside the serial writer. A failed replacement must not
-      // overwrite the old host or leak into another scope's queued snapshot.
-      if (path) {
-        const turns = begin ? new Map(this.turns).set(begin.scope, begin) : this.turns;
-        const payload = `${JSON.stringify({ version: 1, turns: [...turns.values()] })}\n`;
-        await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-        await writeFileAtomic(path, payload, { mode: 0o600 });
-      }
-      if (begin) this.turns.set(begin.scope, begin);
-    });
+  private serialize(operation: () => Promise<void>): Promise<void> {
+    if (this.detached) return Promise.reject(new Error('Turn journal is detached'));
+    const write = this.writes.then(operation);
+    // Only the queue tail absorbs errors. Each caller receives its own write result.
     this.writes = write.catch(error => log.warn('resume', 'persist-failed', { error: String(error) }));
     return write;
+  }
+
+  private async writeSnapshot(turns = this.turns): Promise<void> {
+    if (this.path) {
+      const payload = `${JSON.stringify({ version: 1, turns: [...turns.values()] })}\n`;
+      await mkdir(dirname(this.path), { recursive: true, mode: 0o700 });
+      await writeFileAtomic(this.path, payload, { mode: 0o600 });
+    }
+    this.dirty = false;
   }
 
   private normalizeTurn(value: unknown): InterruptedTurn<M> | undefined {

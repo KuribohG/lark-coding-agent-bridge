@@ -240,3 +240,81 @@ it('removes a journaled card input without dropping a second click on the same L
   await first.close();
   expect(first.dispatch.mock.calls.map(([, batch]) => batch)).toEqual([[click], [other], [command]]);
 });
+
+it('does not discard a completed host before its journal removal commits', async () => {
+  const previous = { scope, hostKey: 'finished', messages: [input('m')], startedAt: Date.now(), attempts: 0 };
+  await journal().begin(previous);
+  vi.mocked(probeRunHost).mockResolvedValueOnce('exited').mockResolvedValueOnce('exited');
+  const write = atomic.writeFileAtomic;
+  const fault = vi.spyOn(atomic, 'writeFileAtomic').mockImplementation(async (path, data, options) => {
+    if (path.endsWith('interrupted-turns.json') && !JSON.parse(String(data)).turns.length) throw new Error('disk full');
+    await write(path, data, options);
+  });
+  const first = await start();
+  await first.turns.settled();
+  expect(first.pending.isBlocked(scope)).toBe(true);
+  await expect(first.close()).rejects.toThrow('disk full');
+  expect(await journal().load()).toEqual([previous]);
+  expect(removeRunHost).not.toHaveBeenCalled();
+  fault.mockRestore();
+
+  const next = await start();
+  await next.turns.settled();
+  await next.close();
+  expect(next.dispatch.mock.calls[0]?.[2].host).toEqual({ key: 'finished', attach: true });
+  expect(next.send).not.toHaveBeenCalled();
+  expect(await journal().load()).toEqual([]);
+  expect(removeRunHost).toHaveBeenCalledWith('finished');
+});
+
+it('holds the scope and host until the terminal write resolves', async () => {
+  await journal().begin({ scope, hostKey: 'finished', messages: [input('m')] });
+  vi.mocked(probeRunHost).mockResolvedValueOnce('exited');
+  const write = atomic.writeFileAtomic;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let ending = false;
+  vi.spyOn(atomic, 'writeFileAtomic').mockImplementation(async (path, data, options) => {
+    if (path.endsWith('interrupted-turns.json') && !JSON.parse(String(data)).turns.length) {
+      ending = true;
+      await gate;
+    }
+    await write(path, data, options);
+  });
+  const first = await start();
+  try {
+    await vi.waitFor(() => expect(ending).toBe(true));
+    expect(removeRunHost).not.toHaveBeenCalled();
+    expect(first.pending.isBlocked(scope)).toBe(true);
+    expect(first.turns.activeCount()).toBe(1);
+    expect(await journal().load()).toHaveLength(1);
+  } finally { release(); }
+  await first.turns.settled();
+  expect(removeRunHost).toHaveBeenCalledWith('finished');
+  expect(first.pending.isBlocked(scope)).toBe(false);
+  expect(await journal().load()).toEqual([]);
+});
+
+it('retries a transient failed end on close so an unhosted completion is not replayed', async () => {
+  await seed([input('m')]);
+  const write = atomic.writeFileAtomic;
+  let failed = false;
+  vi.spyOn(atomic, 'writeFileAtomic').mockImplementation(async (path, data, options) => {
+    if (!failed && path.endsWith('interrupted-turns.json') && !JSON.parse(String(data)).turns.length) {
+      failed = true;
+      throw new Error('disk full');
+    }
+    await write(path, data, options);
+  });
+  const first = await start();
+  await vi.waitFor(() => expect(failed).toBe(true));
+  await first.turns.settled();
+  expect(first.dispatch).toHaveBeenCalledTimes(1);
+  expect(first.pending.isBlocked(scope)).toBe(true);
+  expect(await journal().load()).toHaveLength(1);
+  await first.close();
+  expect(await journal().load()).toEqual([]);
+  const next = await start();
+  await next.close();
+  expect(next.dispatch).not.toHaveBeenCalled();
+});

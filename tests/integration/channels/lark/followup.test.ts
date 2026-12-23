@@ -1,6 +1,6 @@
 import { preparedRun } from '../../../../src/agent/prepared-run';
 import type { CardActionEvent, NormalizedMessage } from '@larksuite/channel';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
@@ -9,6 +9,7 @@ import type {
 import type { Controls } from '../../../../src/commands';
 import { createDefaultProfileConfig, type RootConfig } from '../../../../src/config/profile-schema';
 import { runtimeProfileConfig } from '../../../../src/config/profile-store';
+import * as atomic from '../../../../src/platform/atomic-write';
 import { SessionStore } from '../../../../src/session/store';
 import { SessionCatalog } from '../../../../src/session/catalog';
 import { WorkspaceStore } from '../../../../src/workspace/store';
@@ -32,6 +33,44 @@ afterEach(async () => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   for (const fn of cleanup.splice(0).reverse()) await fn();
+});
+
+it.each(['slow', 'failed'])('withholds the success reply for a %s follow-up journal write', async mode => {
+  const h = await harness();
+  await h.message('original task');
+  await vi.waitFor(() => expect(h.agent.options).toHaveLength(1), runWait);
+  const write = atomic.writeFileAtomic;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let journalPath = '';
+  vi.spyOn(atomic, 'writeFileAtomic').mockImplementation(async (path, data, options) => {
+    if (path.endsWith('interrupted-turns.json')
+      && JSON.parse(String(data)).turns[0]?.messages.some((msg: NormalizedMessage) => msg.messageId === 'supplement')) {
+      journalPath = path;
+      await gate;
+      if (mode === 'failed') throw new Error('disk full');
+    }
+    await write(path, data, options);
+  });
+  const receipt = h.message('more context', { messageId: 'supplement' });
+  try {
+    await vi.waitFor(() => expect(journalPath).toBeTruthy(), runWait);
+    expect(JSON.stringify(h.channel.sent)).not.toContain('已送入当前任务');
+  } finally {
+    release();
+    await receipt;
+  }
+  expect(h.agent.supplements).toHaveLength(1);
+  const saved = JSON.parse(await readFile(journalPath, 'utf8')).turns[0].messages.map((msg: NormalizedMessage) => msg.messageId);
+  if (mode === 'slow') {
+    expect(saved).toContain('supplement');
+    expect(JSON.stringify(h.channel.sent)).toContain('已送入当前任务');
+  } else {
+    expect(saved).not.toContain('supplement');
+    expect(JSON.stringify(h.channel.sent)).not.toContain('已送入当前任务');
+    expect(JSON.stringify(h.channel.sent)).toContain('恢复记录');
+  }
+  await h.message('/stop');
 });
 
 describe.each(['codex', 'claude'] as const)('in-flight %s IM delivery', agentKind => {

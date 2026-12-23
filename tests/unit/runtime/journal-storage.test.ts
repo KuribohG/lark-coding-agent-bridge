@@ -36,3 +36,41 @@ it('keeps the previous host and replay budget when a replacement record fails', 
   await journal.begin(record('n'));
   expect(await new InterruptedTurns(path).load()).toContainEqual(previous);
 });
+
+it.each(['append', 'end'] as const)('reports failed %s and retries the uncommitted change on flush', async step => {
+  const journal = new InterruptedTurns(path);
+  await journal.begin(record('m'));
+  vi.spyOn(atomic, 'writeFileAtomic').mockRejectedValueOnce(full);
+  const write = step === 'end' ? journal.end('m') : journal.append('m', { messageId: 'n', content: 'n' });
+  await expect(write).rejects.toBe(full);
+  expect(await new InterruptedTurns(path).load()).toEqual([expect.objectContaining(record('m'))]);
+  await journal.flush();
+  const turns = await new InterruptedTurns(path).load();
+  if (step === 'end') expect(turns).toEqual([]);
+  else expect(turns[0]?.messages.map(m => m.messageId)).toEqual(['m', 'n']);
+});
+
+it('serializes an append and end behind a slow begin, returning the result of each write', async () => {
+  const journal = new InterruptedTurns(path);
+  const write = atomic.writeFileAtomic;
+  const snapshots: string[][] = [];
+  const release: Array<() => void> = [];
+  vi.spyOn(atomic, 'writeFileAtomic').mockImplementation(async (file, data, options) => {
+    snapshots.push(JSON.parse(String(data)).turns[0]?.messages.map((m: { messageId: string }) => m.messageId) ?? []);
+    await new Promise<void>(resolve => release.push(resolve));
+    await write(file, data, options);
+  });
+  const settled: string[] = [];
+  const begin = journal.begin(record('m')).then(() => settled.push('begin'));
+  const append = Promise.resolve(journal.append('m', { messageId: 'n', content: 'n' })).then(() => settled.push('append'));
+  const end = Promise.resolve(journal.end('m')).then(() => settled.push('end'));
+  for (const [index, operation] of [begin, append, end].entries()) {
+    await vi.waitFor(() => expect(release).toHaveLength(index + 1));
+    expect(settled).toHaveLength(index);
+    release[index]!();
+    await operation;
+  }
+  expect(settled).toEqual(['begin', 'append', 'end']);
+  expect(snapshots).toEqual([['m'], ['m', 'n'], []]);
+  expect(await new InterruptedTurns(path).load()).toEqual([]);
+});

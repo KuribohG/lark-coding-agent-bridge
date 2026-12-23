@@ -124,7 +124,7 @@ async function sendForwardFetchFailedHint(
 interface IntakeDeps {
   followups: FollowupRouter;
   /** A follow-up accepted into the active run becomes part of its input. */
-  recordFollowup?(scope: string, message: NormalizedMessage): void;
+  recordFollowup?(scope: string, message: NormalizedMessage): Promise<void>;
   userQuestions?: UserQuestions;
   channel: LarkChannel;
   media: MediaCache;
@@ -335,7 +335,16 @@ export async function intakeMessage(deps: IntakeDeps): Promise<void> {
         };
       },
     });
-    if (result === 'accepted') deps.recordFollowup?.(scope, emsg);
+    if (result === 'accepted') {
+      try {
+        await deps.recordFollowup?.(scope, emsg);
+      } catch (err) {
+        log.fail('followup', err, { scope });
+        await channel.send(emsg.chatId, { markdown: '补充消息的恢复记录写入失败，重启后可能遗漏。请核对当前任务的进度，避免重复发送。' },
+          { replyTo: emsg.messageId, ...(chatMode === 'topic' ? { replyInThread: true } : {}) });
+        return;
+      }
+    }
     if (result !== 'queued') {
       const markdown = result === 'accepted' ? '已送入当前任务，等待模型处理。'
         : result === 'cancelled' ? '当前任务已收到停止请求，这条补充不会另起任务执行。'

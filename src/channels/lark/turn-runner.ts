@@ -68,8 +68,8 @@ export class LarkTurnRunner {
   constructor(private readonly deps: LarkTurnRunnerDeps) {}
 
   /** Adds input that arrived during a journaled turn, so a replay includes it. */
-  recordFollowup(scope: string, message: NormalizedMessage): void {
-    this.journal?.append(scope, message);
+  async recordFollowup(scope: string, message: NormalizedMessage): Promise<void> {
+    await this.journal?.append(scope, message);
   }
 
   runPending(scope: string, batch: PendingMessage[], retain: () => void, preparedCot?: CotPublisher): void {
@@ -122,7 +122,14 @@ export class LarkTurnRunner {
       } finally {
         if (recorded && journal && !await cutOffByShutdown(signal, execution)) {
           if (host?.attach && !execution) await this.finishUnattached(record, journal, signal.aborted);
-          else endJournaled(journal, scope, host);
+          else {
+            try {
+              if (await journal.end(scope) && host) removeRunHost(host.key);
+            } catch (err) {
+              this.deps.turns.deferUntilRestart(scope);
+              throw err;
+            }
+          }
         }
         log.info('flush', 'end');
       }
@@ -157,8 +164,10 @@ export class LarkTurnRunner {
 
   /** Persists the journal and stops writing it, once stopped turns have recorded whether to replay. */
   async closeJournal(): Promise<void> {
-    await this.journal?.flush();
+    // Fence late settlements before waiting for the last queued write.
+    const drained = this.journal?.flush();
     this.journal?.detach();
+    await drained;
   }
 
   /** Journaled turns run under a host, so a restart reattaches to them instead of replaying. */
@@ -174,7 +183,7 @@ export class LarkTurnRunner {
         // Older v1 readers ignore empty batches, so they cannot replay a stopped turn.
         await journal.begin({ ...turn, messages: [], cancelRequested: true });
         if (await terminateRunHost(turn.hostKey)) {
-          journal.end(turn.scope);
+          await journal.end(turn.scope);
           return;
         }
       } catch (err) { log.fail('resume', err, { scope: turn.scope }); }
@@ -188,7 +197,7 @@ export class LarkTurnRunner {
         this.deps.turns.deferUntilRestart(turn.scope);
         return;
       }
-      journal.end(turn.scope);
+      await journal.end(turn.scope);
       this.deps.pending.unblock(turn.scope);
       return;
     }
@@ -224,7 +233,7 @@ export class LarkTurnRunner {
     log.info('resume', skip !== undefined ? 'skip' : reattach ? 'reattach' : 'start', { scope: turn.scope, attempt: resume.attempt,
       ...(turn.hostKey ? { runHost: turn.hostKey, hostState } : {}) });
     if (skip !== undefined) {
-      journal.end(turn.scope);
+      await journal.end(turn.scope);
       this.deps.pending.unblock(turn.scope);
       if (skip) await notify(skip);
       return;
@@ -242,8 +251,4 @@ export class LarkTurnRunner {
 async function cutOffByShutdown(signal: AbortSignal, execution: RunExecution | undefined): Promise<boolean> {
   const reason = signal.aborted ? abortStopReason(signal) : execution?.handle.stopReason;
   return reason === 'shutdown' && (!execution || await execution.result !== 'completed');
-}
-
-function endJournaled(journal: InterruptedTurns | undefined, scope: string, host: RunHostBinding | undefined): void {
-  if (journal?.end(scope) && host) removeRunHost(host.key);
 }
