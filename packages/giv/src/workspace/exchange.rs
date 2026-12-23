@@ -24,7 +24,7 @@ fn identity(dir: &Path, path: &[u8]) -> io::Result<Option<u64>> {
     }
 }
 
-fn sync_parents(dir: &Path, path: &[u8]) -> io::Result<()> {
+pub(super) fn sync_parents(dir: &Path, path: &[u8]) -> io::Result<()> {
     let mut parent = split(path).0;
     loop {
         let fd = longpath::open_dir_fd(dir)?;
@@ -39,18 +39,19 @@ fn sync_parents(dir: &Path, path: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+pub(super) fn valid_path(path: &[u8]) -> bool {
+    !path.is_empty()
+        && !path.contains(&0)
+        && !is_virtual_path(path)
+        && path
+            .split(|&b| b == b'/')
+            .all(|part| !part.is_empty() && part != b"." && part != b".." && !part.starts_with(HIDDEN))
+}
+
 impl Exchange {
     fn paths(&self) -> io::Result<(Vec<u8>, Vec<u8>)> {
-        let valid = |path: &[u8]| {
-            !path.is_empty()
-                && !path.contains(&0)
-                && !is_virtual_path(path)
-                && path
-                    .split(|&b| b == b'/')
-                    .all(|part| !part.is_empty() && part != b"." && part != b".." && !part.starts_with(HIDDEN))
-        };
-        if !valid(&self.from)
-            || !valid(&self.to)
+        if !valid_path(&self.from)
+            || !valid_path(&self.to)
             || within(&self.from, &self.to)
             || within(&self.to, &self.from)
             || self.source == self.target

@@ -1,4 +1,5 @@
 """Detect lost persisted upper files after restart without replaying user unlink."""
+from contextlib import ExitStack
 import ctypes
 import json
 import os
@@ -54,6 +55,45 @@ def deleted_directory_fds(root):
     print("PASS native and FUSE deleted directory fstat, forced statx, readdir and fsync")
 
 
+def lower_rename_fence(root, overwrite):
+    repo = Repo(root)
+    with mounted(root):
+        ws = repo.create("w", "topic")
+        (ws / "f").write_text("local edit")
+        if overwrite:
+            (ws / "after").write_text("old target")
+    state = repo.state / "w"
+    with mounted(root) as daemon:
+        def rename():
+            try:
+                (ws / "f").rename(ws / "after")
+            except OSError as error:
+                return error
+            raise AssertionError("unconfirmed rename returned success")
+
+        with ExitStack() as files:
+            if overwrite:
+                source = files.enter_context((ws / "f").open("rb"))
+                target = files.enter_context((ws / "after").open("rb"))
+            error, command, trace, hits = inject_directory_fsync(
+                daemon, state / "upper", rename, root / "lower.strace")
+            print(json.dumps({"lower_rename": command, "hits": hits}), trace, flush=True)
+            assert error.errno == 5 and hits >= 1, error
+            assert (state / "upper/after").read_text() == "local edit"
+            assert not (state / "upper/f").exists()
+            assert json.loads((state / "upper-inventory.jsonl").read_bytes().splitlines()[-1])["op"] == "moving"
+            if overwrite:
+                assert source.read() == b"local edit" and target.read() == b"old target"
+    for attempt in range(2):
+        with mounted(root):
+            names = sorted(os.listdir(ws))
+            assert names == ["after"], (attempt, names)
+            assert not (ws / "f").exists()
+            assert (ws / "after").read_text() == "local edit"
+            assert (state / "white.log").read_bytes() == b"f\n"
+    print(f"PASS lower-backed rename overwrite={overwrite} and two restarts after directory EIO")
+
+
 def repeated_rename_fence(root):
     root.mkdir()
     repo = Repo(root)
@@ -88,6 +128,9 @@ def repeated_rename_fence(root):
 
 
 def main():
+    for overwrite in (False, True):
+        with tempfile.TemporaryDirectory(prefix="gil-") as directory:
+            lower_rename_fence(Path(directory), overwrite)
     with tempfile.TemporaryDirectory(prefix="gid-") as directory:
         deleted_directory_fds(Path(directory))
     with tempfile.TemporaryDirectory(prefix="gi-") as directory:

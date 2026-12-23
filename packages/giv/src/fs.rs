@@ -1697,21 +1697,24 @@ impl Mount {
             }
             materialize_side(&from, &source)?;
             materialize_side(&to, &target)?;
-            let whites = ws.prepare_whiteouts(
-                covered(&source).then_some(from.as_slice()),
-                covered(&target).then_some(to.as_slice()),
-            )?;
             // The exclusive gate also covers the journaled fallback on backing
             // filesystems without atomic exchange support.
-            ws.rename_upper_recorded(&from, &to, libc::RENAME_EXCHANGE)?;
-            let mut view = ws.view.write().unwrap();
-            view.exchange_upper(&from, source.is_dir(), &to, target.is_dir());
-            whites.commit(&mut view);
-            ws.nodes
-                .lock()
-                .unwrap()
-                .exchange(&from, source.is_dir(), &to, target.is_dir());
-            ws.mark_dirty();
+            ws.rename_upper_recorded(
+                &from,
+                &to,
+                libc::RENAME_EXCHANGE,
+                [covered(&source), covered(&target)],
+                |whites| {
+                    let mut view = ws.view.write().unwrap();
+                    view.exchange_upper(&from, source.is_dir(), &to, target.is_dir());
+                    whites.commit(&mut view);
+                    ws.nodes
+                        .lock()
+                        .unwrap()
+                        .exchange(&from, source.is_dir(), &to, target.is_dir());
+                    ws.mark_dirty();
+                },
+            )?;
             return Ok(());
         }
 
@@ -1742,20 +1745,18 @@ impl Mount {
             };
             ws.ensure_dirs(split(&to).0)?;
             materialize_side(&from, &source)?;
-            let whites = ws.prepare_whiteouts(
-                covered(&source).then_some(from.as_slice()),
-                target.as_ref().is_some_and(covered).then_some(to.as_slice()),
-            )?;
-            ws.rename_upper_recorded(&from, &to, 0)?;
-            let mut view = ws.view.write().unwrap();
-            view.remove_upper(&to);
-            view.rename_tree(&from, &to);
-            whites.commit(&mut view);
-            let mut nodes = ws.nodes.lock().unwrap();
-            nodes.orphan(&to, removed);
-            nodes.rename_tree(&from, &to);
-            ws.record_removed_path(&from);
-            ws.mark_dirty();
+            let hide = [covered(&source), target.as_ref().is_some_and(covered)];
+            ws.rename_upper_recorded(&from, &to, 0, hide, |whites| {
+                let mut view = ws.view.write().unwrap();
+                view.remove_upper(&to);
+                view.rename_tree(&from, &to);
+                whites.commit(&mut view);
+                let mut nodes = ws.nodes.lock().unwrap();
+                nodes.orphan(&to, removed);
+                nodes.rename_tree(&from, &to);
+                ws.record_removed_path(&from);
+                ws.mark_dirty();
+            })?;
             return Ok(());
         }
         if target.as_ref().is_some_and(Found::is_dir) {
@@ -1785,15 +1786,14 @@ impl Mount {
         materialize_side(&from, &source)?;
         let upper = ws.upper_fd();
         let ufd = upper.raw();
-        let white = ws.prepare_whiteouts(covered(&source).then_some(from.as_slice()), None)?;
         let mut target_had_alias = false;
         let mut replaced_orph_rel: Option<Vec<u8>> = None;
         let replaced = match &target {
             Some(Found::Upper { .. }) => {
                 let disk_multi_link = longpath::lstat(&ws.upper_dir, ufd, &to)
                     .is_ok_and(|st| st.st_nlink > 1);
-                let unlinked_alias = ws.nodes.lock().unwrap().unlink_alias(&to);
-                if unlinked_alias || disk_multi_link {
+                let has_alias = ws.nodes.lock().unwrap().has_other_alias(&to);
+                if has_alias || disk_multi_link {
                     // Destination has surviving hard links: let rename atomically unlink `to`
                     // so sibling nlink drops to 1 and ctime updates immediately without orphaning.
                     target_had_alias = true;
@@ -1814,27 +1814,28 @@ impl Mount {
             _ => None,
         };
         drop(upper);
-        let move_res = ws.rename_upper_recorded(&from, &to, 0);
-        if let Err(e) = move_res {
-            if let Some(ref orph_rel) = replaced_orph_rel {
-                let _ = longpath::unlink(&ws.upper_dir, ws.upper_fd().raw(), orph_rel);
+        let result = ws.rename_upper_recorded(&from, &to, 0, [covered(&source), false], |white| {
+            replaced_orph_rel = None;
+            let mut view = ws.view.write().unwrap();
+            view.remove_upper(&from);
+            view.add_upper(&to, false);
+            white.commit(&mut view);
+            let mut nodes = ws.nodes.lock().unwrap();
+            if let Some(r) = replaced {
+                nodes.orphan(&to, r);
+            } else if target_had_alias {
+                nodes.unlink_alias(&to);
+            } else if target.is_some() {
+                nodes.orphan(&to, Orphan::Gone);
             }
-            return Err(e.into());
+            nodes.rename(&from, &to);
+            ws.record_removed_path(&from);
+            ws.mark_dirty();
+        });
+        if let Some(orph_rel) = replaced_orph_rel {
+            let _ = longpath::unlink(&ws.upper_dir, ws.upper_fd().raw(), &orph_rel);
         }
-        let mut view = ws.view.write().unwrap();
-        view.remove_upper(&from);
-        view.add_upper(&to, false);
-        white.commit(&mut view);
-        let mut nodes = ws.nodes.lock().unwrap();
-        if let Some(r) = replaced {
-            nodes.orphan(&to, r);
-        } else if !target_had_alias && target.is_some() {
-            nodes.orphan(&to, Orphan::Gone);
-        }
-        nodes.rename(&from, &to);
-        ws.record_removed_path(&from);
-        ws.mark_dirty();
-        Ok(())
+        result.map_err(Errno::from)
     }
 
     fn link_in(&self, ino: u64, new_parent: u64, new_name: &[u8]) -> Res<(FileAttr, u64)> {

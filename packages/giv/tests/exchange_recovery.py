@@ -118,6 +118,52 @@ def cut_case(root, library, cut, action):
     return dict(cut=cut, action=action, hits=hits, successful_restarts=2)
 
 
+def lower_exchange_cut(root, library, after):
+    repo = Repo(root)
+    with mounted(root):
+        ws = repo.create("w", "topic")
+        (ws / "f").write_bytes(b"edit")
+        (ws / "b").write_bytes(b"target")
+    state = repo.state / "w"
+    # Both names survive either layout. Stop before the exchange or after it
+    # has reached the backing tree but before its parent sync completes.
+    target = state / ("upper" if after else "upper/b")
+    fault = Barrier(root, library, target, "fsync" if after else "rename", "crash")
+    fault.env["GIV_BARRIER_ARM"] = str(root / "armed")
+    with mounted(root, fault.env), ThreadPoolExecutor(1) as pool:
+        (root / "armed").touch()
+        future = pool.submit(exchange, ws / "f", ws / "b")
+        try:
+            fault.wait(future)
+        finally:
+            fault.release()
+        assert future.result(timeout=15)[0] == -1
+    assert fault.hits() == 1
+    journal = state / "upper-inventory.jsonl"
+    original = journal.read_bytes()
+    assert json.loads(original.splitlines()[-1])["op"] == "moving"
+    log = state / "white.log"
+    assert log.read_bytes() == b"f\n"
+    if after:
+        # The append had not been synced. Simulate loss of the final record.
+        log.write_bytes(b"")
+    retry = root / "retry"
+    retry.mkdir()
+    failure = Barrier(retry, library, log, "rename", "eio")
+    failure.release()
+    failed = subprocess.run([GIV, "daemon", "--repo", root / "repo", "--state", root / "state",
+                             "--control", root / "ctl", repo.mount], env=failure.env, cwd=root,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+    assert failed.returncode and failure.hits() == 1, failed
+    assert journal.read_bytes() == original
+    for _ in range(2):
+        with mounted(root):
+            assert (ws / "f").read_bytes() == (b"target" if after else b"edit")
+            assert (ws / "b").read_bytes() == (b"edit" if after else b"target")
+            assert log.read_bytes() == (b"f\n" if after else b"")
+    return dict(case="lower-exchange", after=after, failed_recovery=1, successful_restarts=2)
+
+
 def corrupt_case(root, library):
     repo = seed(root, "files")
     state = repo.state / "w"
@@ -193,6 +239,12 @@ def main():
                 result = cut_case(case, library, cut, action)
                 results.append(result)
                 print(json.dumps(result), flush=True)
+        for after in (False, True):
+            case = root / f"lower-{after}"
+            case.mkdir()
+            result = lower_exchange_cut(case, library, after)
+            results.append(result)
+            print(json.dumps(result), flush=True)
         case = root / "corrupt"
         case.mkdir()
         results.append(corrupt_case(case, library))

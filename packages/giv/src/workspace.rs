@@ -1855,6 +1855,17 @@ pub(crate) struct Whiteouts<'a> {
 }
 
 impl Whiteouts<'_> {
+    fn append(&mut self) -> io::Result<()> {
+        if let Some((file, _)) = &mut self.rollback {
+            let mut bytes = Vec::new();
+            for path in self.paths.into_iter().flatten() {
+                encode_whiteout(&mut bytes, path);
+            }
+            file.write_all(&bytes)?;
+        }
+        Ok(())
+    }
+
     pub fn commit(mut self, view: &mut View) {
         for path in self.paths.into_iter().flatten() {
             view.add_white(path);
@@ -1987,7 +1998,7 @@ impl Workspace {
         };
         #[cfg(unix)]
         let inventory = if persist && !readonly {
-            inventory::Inventory::open(&dir, &View::new(base, root, 1), false)?
+            inventory::Inventory::open(&dir, &mut View::new(base, root, 1), false)?
         } else {
             inventory::Inventory::default()
         };
@@ -2122,7 +2133,7 @@ impl Workspace {
 
         #[cfg(unix)]
         let inventory = if !meta.readonly {
-            inventory::Inventory::open(&dir, &view, meta.upper_inventory)?
+            inventory::Inventory::open(&dir, &mut view, meta.upper_inventory)?
         } else {
             inventory::Inventory::default()
         };
@@ -2946,20 +2957,20 @@ impl Workspace {
         first: Option<&'a [u8]>,
         second: Option<&'a [u8]>,
     ) -> io::Result<Whiteouts<'a>> {
-        let paths = [first, second];
+        let mut pending = self.open_whiteouts([first, second])?;
+        pending.append()?;
+        Ok(pending)
+    }
+
+    fn open_whiteouts<'a>(&self, paths: [Option<&'a [u8]>; 2]) -> io::Result<Whiteouts<'a>> {
         let mut pending = Whiteouts { paths, rollback: None };
         if !self.readonly && paths.iter().any(Option::is_some) {
-            let mut bytes = Vec::new();
-            for path in paths.into_iter().flatten() {
-                encode_whiteout(&mut bytes, path);
-            }
             let file = OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(self.dir.join("white.log"))?;
             let len = file.metadata()?.len();
-            let (file, _) = pending.rollback.insert((file, len));
-            file.write_all(&bytes)?;
+            pending.rollback = Some((file, len));
         }
         Ok(pending)
     }

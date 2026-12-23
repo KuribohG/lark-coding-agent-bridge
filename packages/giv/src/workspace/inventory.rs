@@ -10,9 +10,72 @@ struct Move {
     from: Vec<u8>,
     to: Vec<u8>,
     exchange: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    whites: Option<MoveWhites>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct MoveWhites {
+    hide: [bool; 2],
+    // Exchanges leave both names present, so names alone cannot select the layout.
+    exchange_source: Option<u64>,
 }
 
 impl Move {
+    fn recover_whites(&self, dir: &Path, view: &mut View) -> io::Result<()> {
+        let Some(whites) = &self.whites else {
+            return Ok(());
+        };
+        if !exchange::valid_path(&self.from) || !exchange::valid_path(&self.to) {
+            return Err(io::Error::other("invalid upper rename path"));
+        }
+        let moved = if self.exchange {
+            let upper = dir.join("upper");
+            let fd = longpath::open_dir_fd(&upper)?;
+            let inode = |path: &[u8]| -> io::Result<u64> {
+                if !view.has_upper(path) {
+                    return Err(io::Error::other("missing upper exchange endpoint"));
+                }
+                Ok(longpath::lstat(&upper, Some(fd.as_raw_fd()), path)?.st_ino)
+            };
+            let endpoints = (inode(&self.from)?, inode(&self.to)?);
+            if Some(endpoints.0) == whites.exchange_source {
+                false
+            } else if Some(endpoints.1) == whites.exchange_source {
+                true
+            } else {
+                return Err(io::Error::other("missing upper exchange source"));
+            }
+        } else {
+            !view.has_upper(&self.from)
+        };
+        if moved {
+            if !view.has_upper(&self.to) {
+                return Err(io::Error::other("missing upper rename destination"));
+            }
+            // A previous process may have failed before either parent was synced.
+            for path in [&self.from, &self.to] {
+                exchange::sync_parents(dir, &join(b"upper", path))?;
+            }
+        }
+        // Only previously visible lower entries are selected. Before the move
+        // none of these names was white, even if the append reached disk.
+        for (path, hide) in [&self.from, &self.to].into_iter().zip(whites.hide) {
+            if hide {
+                if moved {
+                    view.add_white(path);
+                } else {
+                    view.remove_white(path);
+                }
+            }
+        }
+        let mut bytes = Vec::new();
+        for path in view.whites() {
+            encode_whiteout(&mut bytes, &path);
+        }
+        crate::transaction::write_record(&dir.join("white.log"), &bytes)
+    }
+
     fn destination(&self, path: &[u8]) -> Option<Vec<u8>> {
         let (from, to) = if within(path, &self.from) {
             (&self.from, &self.to)
@@ -107,7 +170,7 @@ impl Inventory {
         Ok(())
     }
 
-    pub(super) fn open(dir: &Path, view: &View, required: bool) -> io::Result<Self> {
+    pub(super) fn open(dir: &Path, view: &mut View, required: bool) -> io::Result<Self> {
         let mut inventory = Self::default();
         match fs::read(dir.join(NAME)) {
             Ok(bytes) => {
@@ -124,6 +187,9 @@ impl Inventory {
                     return Err(io::Error::other("missing complete upper inventory checkpoint"));
                 }
                 inventory.validate(view)?;
+                if let Some(movement) = &inventory.moving {
+                    movement.recover_whites(dir, view)?;
+                }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound && !required => {}
             Err(e) => return Err(io::Error::new(e.kind(), format!("cannot read upper inventory: {e}"))),
@@ -247,7 +313,14 @@ impl Workspace {
         result
     }
 
-    pub(crate) fn rename_upper_recorded(&self, from: &[u8], to: &[u8], flags: u32) -> io::Result<()> {
+    pub(crate) fn rename_upper_recorded<'a>(
+        &self,
+        from: &'a [u8],
+        to: &'a [u8],
+        flags: u32,
+        hide: [bool; 2],
+        on_moved: impl FnOnce(Whiteouts<'a>),
+    ) -> io::Result<()> {
         let rename = || {
             let result = longpath::rename_rel(&self.upper_dir, self.upper_fd().raw(), from, to, flags);
             if flags == libc::RENAME_EXCHANGE
@@ -262,32 +335,65 @@ impl Workspace {
             }
             result
         };
+        let mut whites = self.open_whiteouts([hide[0].then_some(from), hide[1].then_some(to)])?;
         if !self.persist || self.readonly {
-            return rename();
+            whites.append()?;
+            rename()?;
+            on_moved(whites);
+            return Ok(());
         }
+        let exchange = flags == libc::RENAME_EXCHANGE;
         let mut inventory = self.inventory.lock().unwrap();
         let movement = Move {
             from: from.to_vec(),
             to: to.to_vec(),
-            exchange: flags == libc::RENAME_EXCHANGE,
-        };
-        self.inventory_result(inventory.append(&self.dir, Record::Moving { movement }))?;
-        let result = rename();
-        if self.recovery_required.load(Ordering::Acquire) {
-            return result;
-        }
-        if result.is_ok() {
-            // If a directory sync fails retain both allowed layouts for restart.
-            self.inventory_result(self.sync_upper_parents(from))?;
-            self.inventory_result(self.sync_upper_parents(to))?;
-        }
-        self.inventory_result(inventory.append(
-            &self.dir,
-            Record::Moved {
-                success: result.is_ok(),
+            exchange,
+            whites: if hide.contains(&true) {
+                Some(MoveWhites {
+                    hide,
+                    exchange_source: if exchange {
+                        Some(longpath::lstat(&self.upper_dir, self.upper_fd().raw(), from)?.st_ino)
+                    } else {
+                        None
+                    },
+                })
+            } else {
+                None
             },
-        ))?;
-        result
+        };
+        // The intent covers both the log append and the backing syscall.
+        self.inventory_result(inventory.append(&self.dir, Record::Moving { movement }))?;
+        let result = whites.append().and_then(|()| rename());
+        let recorded = (|| {
+            if self.recovery_required.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            if result.is_ok() {
+                self.inventory_result(self.sync_upper_parents(from))?;
+                self.inventory_result(self.sync_upper_parents(to))?;
+            }
+            if let Some((file, len)) = &whites.rollback {
+                if result.is_err() {
+                    self.inventory_result(file.set_len(*len))?;
+                }
+                self.inventory_result(file.sync_data())?;
+                self.inventory_result(crate::transaction::sync_dir(&self.dir))?;
+                whites.rollback = None;
+            }
+            self.inventory_result(inventory.append(
+                &self.dir,
+                Record::Moved {
+                    success: result.is_ok(),
+                },
+            ))
+        })();
+        drop(inventory);
+        // A sync failure fences writes but cannot undo the syscall. Existing
+        // descriptors and the in-memory view must follow the actual move.
+        if result.is_ok() {
+            on_moved(whites);
+        }
+        recorded.and(result)
     }
 }
 
@@ -315,7 +421,7 @@ mod tests {
                     view.add_upper(b"b", false);
                 }
                 let allowed = mask == 3 || (!exchange && mask == 2);
-                let result = Inventory::open(&dir, &view, true);
+                let result = Inventory::open(&dir, &mut view, true);
                 if result.is_ok() != allowed {
                     unexpected.push((exchange, mask));
                 } else if !allowed {
@@ -342,6 +448,7 @@ mod tests {
                     from: b"a".to_vec(),
                     to: b"b".to_vec(),
                     exchange: false,
+                    whites: None,
                 },
             })
             .unwrap();
