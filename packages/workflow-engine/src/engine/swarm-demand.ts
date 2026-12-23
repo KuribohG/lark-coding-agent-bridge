@@ -4,7 +4,7 @@ import { canTakeTurn, coordinates, hasWakeups, isStaffed, memberBusy, memberStat
 import { toldSince } from './todos';
 import type { AgentView, MemberView, SwarmView, TaskView, WorkflowView } from './types';
 import { urgent } from './queue-choice';
-import { awaitingClaim, indexQueues, itemsByKey, mayRetry, offerDigest, type QueueStanding, type ItemView } from './work-selection';
+import { awaitingClaim, indexQueues, itemsByKey, mayRetry, offerDigest, waitsOn, type QueueStanding, type ItemView } from './work-selection';
 /** The swarms of the current run that are running. */
 export const running = (state: WorkflowView) => state.status === 'active' && state.script?.status === 'running'
   ? (state.swarms ?? []).filter(swarm => swarm.runId === state.script!.runId && swarm.status === 'running') : [];
@@ -238,7 +238,7 @@ function progressingQueues(state: WorkflowView, surveys: readonly Survey[], rese
     const name = item.queue ?? 'default';
     if (item.status === 'claimed' || item.status === 'pending' && item.gate) { ready.push(item); continue; }
     if (item.status !== 'pending' || item.hold || !staffed.has(name)) continue;
-    const needs = item.dependsOn?.filter(key => find(key)?.status !== 'completed');
+    const needs = item.dependsOn && waitsOn(state, item, find).map(entry => entry.key);
     if (!needs?.length) {
       independent.push(item);
       if (item.resources.some(key => occupied.has(key))) moving.add(name);

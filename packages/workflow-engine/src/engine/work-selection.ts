@@ -22,9 +22,25 @@ export function itemsByKey(state: WorkflowView): (key: string) => ItemView | und
   return key => index.get(key) ?? archivedRecord<WorkflowWorkItem>(state, 'workItem', { key });
 }
 
+/** Old snapshots can still name a predecessor. A broken or cyclic chain cannot satisfy a dependency. */
+export function workDependency(state: WorkflowView, key: string, find: (key: string) => ItemView | undefined = key => workItemByKey(state, key)): ItemView | undefined {
+  let item = find(key);
+  if (item?.supersededBy === undefined) return item;
+  const seen = new Set<string>();
+  while (item?.supersededBy !== undefined) {
+    if (seen.has(item.key)) return undefined;
+    seen.add(item.key);
+    item = find(item.supersededBy);
+  }
+  return item;
+}
+
 /** The dependencies an item still waits on, each with how it stands. */
 export function waitsOn(state: WorkflowView, item: ItemView, find: (key: string) => ItemView | undefined = key => workItemByKey(state, key)): Array<{ key: string; status: string }> {
-  return (item.dependsOn ?? []).flatMap(key => { const status = find(key)?.status ?? 'missing'; return status === 'completed' ? [] : [{ key, status }]; });
+  return (item.dependsOn ?? []).flatMap(key => {
+    const dependency = workDependency(state, key, find);
+    return dependency?.status === 'completed' ? [] : [{ key: dependency?.key ?? key, status: dependency?.status ?? 'missing' }];
+  });
 }
 
 /**
@@ -143,7 +159,7 @@ export function indexQueues(state: WorkflowView, caller?: TaskView, context?: Cl
     return owners.get(item);
   }
   const ready = all.filter(item => item.status === 'pending' && !item.gate && !item.hold
-    && !item.dependsOn?.some(key => find(key)?.status !== 'completed')).sort((a, b) => positions.get(a)! - positions.get(b)!);
+    && !item.dependsOn?.some(key => workDependency(state, key, find)?.status !== 'completed')).sort((a, b) => positions.get(a)! - positions.get(b)!);
   const unlocked = (item: ItemView) => !item.resources.some(key => occupied.has(key));
   const pool = (item: ItemView) => unlocked(item) && !holders.has(owner(item) ?? '');
   const owed = Boolean(state.workQueue?.owed);

@@ -8,7 +8,7 @@ import { WORK_FLOW_SLOT_MS, WORK_FLOW_SLOTS, WORK_MAX_BYTES, WORK_MAX_CLAIMS, WO
 import { boundedInteger, scriptText } from './script-contract';
 import { matchFields, SEARCH_ARCHIVE_ROWS, searchTerms, searchText } from './search';
 import { capability } from './swarm-membership';
-import { availableWork, indexQueues, keptFor, nextWork, waitsOn, type ClaimContext, type ItemView } from './work-selection';
+import { availableWork, indexQueues, keptFor, nextWork, waitsOn, workDependency, type ClaimContext, type ItemView } from './work-selection';
 import { MEMBER_NAME, memberQueue, queueControl, queueName, queueNames } from './work-routing';
 import type { Immutable, TaskView, WorkClaim, WorkDelivery, WorkflowView, WorkflowWorkItem, WorkLandingReturn } from './types';
 import { MAIN_WORKSPACE } from './workspace-types';
@@ -114,8 +114,10 @@ function prerequisites(state: WorkflowView, item: Pick<ItemView, 'dependsOn'>): 
   while (open.length) {
     const key = open.pop()!;
     if (found.has(key)) continue;
-    found.add(key);
-    open.push(...workItemByKey(state, key)?.dependsOn ?? []);
+    const dependency = requiredDependency(state, key);
+    if (dependency.key !== key && found.has(dependency.key)) continue;
+    found.add(dependency.key);
+    open.push(...dependency.dependsOn ?? []);
   }
   return found;
 }
@@ -128,19 +130,15 @@ const HELD_NOTE = 'The old result is invalid. Its resources remain locked until 
 const KEYS_SHOWN = 16;
 const keysShown = (keys: readonly string[], name: string, more: string) => keys.length ? { [name]: keys.slice(0, KEYS_SHOWN), ...(keys.length > KEYS_SHOWN ? { [more]: keys.length - KEYS_SHOWN } : {}) } : {};
 
-/**
- * The keys to wait on in place of the ones named: an item that was replaced stands for its replacement, so that work
- * added later under the old key's name waits on what is to be done, not on an item that never will be.
- */
+/** A read can report a missing dependency, but a mutation must not install one. */
+function requiredDependency(state: WorkflowView, key: string): ItemView {
+  const item = workDependency(state, key);
+  if (!item) throw new Error(`Missing or cyclic work replacement for "${key}"`);
+  return item;
+}
+
 function current(state: WorkflowView, keys: readonly string[]): string[] {
-  return [...new Set(keys.map(key => {
-    for (let hops = 0; hops < 16; hops++) {
-      const next = workItemByKey(state, key)?.supersededBy;
-      if (next === undefined || !workItemByKey(state, next)) break;
-      key = next;
-    }
-    return key;
-  }))].sort();
+  return [...new Set(keys.map(key => requiredDependency(state, key).key))].sort();
 }
 
 function dependencyKeys(value: unknown): string[] {
@@ -385,9 +383,12 @@ export function updateWork(state: WorkflowView, args: Record<string, unknown>, n
   if (!may || may === 'added' && routes) throw new Error(may ? 'A member can amend (title, input, writes, resources), withdraw (cancel) or replace (supersededBy) an item it added; its priority, hold, assignee and dependsOn are for the lead that plans the queue'
     : 'Only the main agent, the swarm lead, the lead of its queue or, to amend, cancel or replace it, the member that added it can change a work item');
   if (replaces) {
-    const next = workItemByKey(state, scriptText(args.supersededBy, 'supersededBy', 160));
-    if (!next) throw new Error('supersededBy is the key of an existing work item: add the replacement first, or add it with enqueue_work and supersedes');
+    const named = workItemByKey(state, scriptText(args.supersededBy, 'supersededBy', 160));
+    if (!named) throw new Error('supersededBy is the key of an existing work item: add the replacement first, or add it with enqueue_work and supersedes');
+    if (named.key === item.key) throw new Error('A work item cannot replace itself');
+    const next = named.supersededBy === undefined ? named : requiredDependency(state, named.key);
     if (next.status === 'cancelled') throw new Error(`Work item "${next.key}" is cancelled and can replace nothing`);
+    if (next.withdrawn) throw new Error(`Work item "${next.key}" is withdrawn and can replace nothing`);
     const claimedBy = holder(state, item);
     const moved = replace(state, replaceable(state, item.key, next.key, prerequisites(state, next), authority), next.key, now, by);
     return { ...changedView(state, item), supersededBy: next.key, ...keysShown(moved, 'nowWaitOnIt', 'moreNowWaitOnIt'),
@@ -1182,9 +1183,10 @@ export function mutateWork(state: WorkflowView, task: TaskView, attemptId: strin
       }
       case 'release_claim': {
         // What the item has to wait for before anyone takes it again: named here, it is not handed straight back out.
-        const waitFor = args.waitFor === undefined ? [] : dependencyKeys(args.waitFor).filter(key => key !== item.key);
-        if (waitFor.some(key => !workItemByKey(state, key))) throw new Error('waitFor names existing work keys: add the item or the gate it waits for first');
-        const waits = current(state, [...item.dependsOn ?? [], ...waitFor]);
+        const named = args.waitFor === undefined ? [] : dependencyKeys(args.waitFor);
+        if (named.some(key => !workItemByKey(state, key))) throw new Error('waitFor names existing work keys: add the item or the gate it waits for first');
+        const waitFor = current(state, named).filter(key => key !== item.key);
+        const waits = [...new Set([...current(state, item.dependsOn ?? []), ...waitFor])].sort();
         const loop = waits.find(key => { const other = workItemByKey(state, key); return other && prerequisites(state, other).has(item.key); });
         if (loop) throw new Error(`"${loop}" waits on this item, so this item cannot wait for it`);
         const assignee = item.assignee;
