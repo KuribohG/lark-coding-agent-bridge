@@ -95,17 +95,16 @@ export class LarkTurnRunner {
       // Workflow turns are recovered by the workflow kernel itself.
       const journal = entry.kind === 'direct' ? this.journal : undefined;
       const host = this.hostFor(journal, options.attachHost);
-      const attempts = options.resumeAttempt ?? options.attempts;
+      const record: InterruptedTurn = { scope, messages: batch,
+        ...(host ? { hostKey: host.key } : {}),
+        attempts: options.resumeAttempt ?? options.attempts ?? 0, startedAt: options.startedAt ?? Date.now() };
       let execution: RunExecution | undefined;
       let recorded = false;
       try {
         const queued = entry.kind === 'direct' && !options.resumeAttempt && !options.attachHost;
         if (entry.kind === 'direct' && !journal) throw new Error('Turn journal is not ready');
         if (queued) await this.deps.pending.flushPersistence();
-        await journal?.begin({ scope, messages: batch,
-          ...(host ? { hostKey: host.key } : {}),
-          ...(attempts ? { attempts } : {}),
-          ...(options.startedAt ? { startedAt: options.startedAt } : {}) });
+        await journal?.begin(record);
         if (queued) await this.deps.pending.acknowledge(scope, batch);
         recorded = true;
         if (signal.aborted) {
@@ -121,7 +120,10 @@ export class LarkTurnRunner {
         await options.preparedCot?.finish('error');
         log.fail('flush', err);
       } finally {
-        if (recorded && journal && !await cutOffByShutdown(signal, execution)) endJournaled(journal, scope, host);
+        if (recorded && journal && !await cutOffByShutdown(signal, execution)) {
+          if (host?.attach && !execution) await this.finishUnattached(record, journal, signal.aborted);
+          else endJournaled(journal, scope, host);
+        }
         log.info('flush', 'end');
       }
     });
@@ -165,7 +167,31 @@ export class LarkTurnRunner {
     return journal && runHostsSupported() ? { key: newRunHostKey() } : undefined;
   }
 
+  /** Preparation never submitted the attachment, so the old agent can still be running. */
+  private async finishUnattached(turn: InterruptedTurn, journal: InterruptedTurns, cancelled: boolean): Promise<void> {
+    if (cancelled && turn.hostKey) {
+      try {
+        // Older v1 readers ignore empty batches, so they cannot replay a stopped turn.
+        await journal.begin({ ...turn, messages: [], cancelRequested: true });
+        if (await terminateRunHost(turn.hostKey)) {
+          journal.end(turn.scope);
+          return;
+        }
+      } catch (err) { log.fail('resume', err, { scope: turn.scope }); }
+    }
+    this.deps.turns.deferUntilRestart(turn.scope);
+  }
+
   private async resumeTurn(turn: InterruptedTurn, journal: InterruptedTurns): Promise<void> {
+    if (turn.cancelRequested) {
+      if (turn.hostKey && !await terminateRunHost(turn.hostKey)) {
+        this.deps.turns.deferUntilRestart(turn.scope);
+        return;
+      }
+      journal.end(turn.scope);
+      this.deps.pending.unblock(turn.scope);
+      return;
+    }
     const { channel } = this.deps;
     const messages = [...turn.messages].sort((left, right) =>
       (Number.isFinite(left.createTime) ? left.createTime : 0) - (Number.isFinite(right.createTime) ? right.createTime : 0));

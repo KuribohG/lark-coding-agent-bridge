@@ -20,6 +20,8 @@ export interface InterruptedTurn<M extends TurnInput = TurnInput> {
   messages: M[];
   /** Run host keeping the native process alive; a live or finished host is reattached instead of replayed. */
   hostKey?: string;
+  /** Stop requested before reattachment, while the old host still needs reconciliation. */
+  cancelRequested?: boolean;
   /** When the original input first started running; replays keep it. */
   startedAt: number;
   /** Replays already started for this input. */
@@ -112,11 +114,12 @@ export class InterruptedTurns<M extends TurnInput = TurnInput> {
       && typeof message.messageId === 'string'
       && typeof message.content === 'string'
       && this.accepts(message));
-    if (messages.length === 0) return undefined;
+    if (messages.length === 0 && raw.cancelRequested !== true) return undefined;
     return {
       scope: raw.scope,
       messages,
       ...(typeof raw.hostKey === 'string' && raw.hostKey ? { hostKey: raw.hostKey } : {}),
+      ...(raw.cancelRequested === true ? { cancelRequested: true } : {}),
       startedAt: Number.isFinite(raw.startedAt) ? raw.startedAt! : 0,
       attempts: Number.isInteger(raw.attempts) && raw.attempts! >= 0 ? raw.attempts! : MAX_RESUME_ATTEMPTS,
     };

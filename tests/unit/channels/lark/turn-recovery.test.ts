@@ -2,19 +2,20 @@ import type { LarkChannel, NormalizedMessage } from '@larksuite/channel';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { removeRunHost, sweepRunHosts, terminateRunHost } from '../../../../src/agent/run-host';
+import { probeRunHost, removeRunHost, runHostAgent, sweepRunHosts, terminateRunHost } from '../../../../src/agent/run-host';
 import { bridgeInput, PendingQueue, type PendingMessage } from '../../../../src/channels/lark/pending-queue';
 import { LarkTurnRunner, type TurnDispatchOptions } from '../../../../src/channels/lark/turn-runner';
 import * as atomic from '../../../../src/platform/atomic-write';
 import { ActiveRuns } from '../../../../src/runtime/active-runs';
 import { InterruptedTurns, MAX_RESUME_AGE_MS, MAX_RESUME_ATTEMPTS } from '../../../../src/runtime/interrupted-turns';
+import type { RunExecution } from '../../../../src/runtime/run-executor';
 import { ConversationTurns } from '../../../../src/runtime/turns';
 import { createTmpProfile, type TmpProfile } from '../../../helpers/tmp-profile';
 
 vi.mock('../../../../src/agent/run-host', () => ({
   runHostsSupported: () => false,
-  runHostAgent: () => 'codex',
-  probeRunHost: async () => 'missing',
+  runHostAgent: vi.fn(() => 'codex'),
+  probeRunHost: vi.fn(async () => 'missing'),
   terminateRunHost: vi.fn(),
   removeRunHost: vi.fn(),
   sweepRunHosts: vi.fn(async () => {}),
@@ -35,13 +36,14 @@ afterEach(async () => {
   for (const close of cleanup.splice(0).reverse()) await close();
   vi.restoreAllMocks();
   vi.clearAllMocks();
+  vi.mocked(terminateRunHost).mockReset();
   await tmp.cleanup();
 });
 
 async function start(onDispatch?: () => Promise<void>) {
   const dispatch = vi.fn(async (_scope: string, _batch: NormalizedMessage[], _options: TurnDispatchOptions) => {
     await onDispatch?.();
-    return undefined;
+    return { handle: {}, result: Promise.resolve('completed') } as RunExecution;
   });
   const send = vi.fn(async () => {});
   const pending = new PendingQueue(0, (scope, batch, retain) => runner.runPending(scope, batch, retain), queuePath());
@@ -76,6 +78,48 @@ it('keeps the former journal and reports no replay if recording the attempt fail
   expect(first.dispatch).not.toHaveBeenCalled();
   expect(first.send).not.toHaveBeenCalled();
   expect(first.pending.isBlocked(scope)).toBe(true);
+});
+
+it.each(['failed', 'cancelled'] as const)('keeps the old host when attachment is %s before submission', async mode => {
+  const previous = { scope, hostKey: 'live', messages: [input('m')], startedAt: Date.now(), attempts: 0 };
+  await journal().begin(previous);
+  vi.mocked(probeRunHost).mockResolvedValueOnce('running');
+  vi.mocked(terminateRunHost).mockResolvedValueOnce(false);
+  const first = await start(async () => { throw new Error('preparation failed'); });
+  if (mode === 'cancelled') first.turns.cancel(scope);
+  await first.turns.settled();
+  await first.close();
+  expect(terminateRunHost).toHaveBeenCalledTimes(mode === 'cancelled' ? 1 : 0);
+  expect(removeRunHost).not.toHaveBeenCalled();
+  expect(first.pending.isBlocked(scope)).toBe(true);
+  if (mode === 'failed') {
+    expect(await journal().load()).toEqual([previous]);
+  } else {
+    expect(await journal().load()).toEqual([{ ...previous, messages: [], cancelRequested: true }]);
+    vi.mocked(terminateRunHost).mockResolvedValueOnce(true);
+    const next = await start();
+    await next.turns.settled();
+    await next.close();
+    expect(terminateRunHost).toHaveBeenCalledTimes(2);
+    expect(next.dispatch).not.toHaveBeenCalled();
+    expect(next.send).not.toHaveBeenCalled();
+    expect(await journal().load()).toEqual([]);
+  }
+});
+
+it('keeps a mismatched backend fenced when termination throws', async () => {
+  const turn = { scope, hostKey: 'old', messages: [input('m')], attempts: 0, startedAt: Date.now() };
+  await journal().begin(turn);
+  vi.mocked(runHostAgent).mockReturnValueOnce('claude');
+  vi.mocked(terminateRunHost).mockRejectedValueOnce(new Error('lost host'));
+  const first = await start();
+  await first.turns.settled();
+  expect(probeRunHost).not.toHaveBeenCalled();
+  expect(terminateRunHost).toHaveBeenCalledWith('old');
+  expect(first.dispatch).not.toHaveBeenCalled();
+  expect(() => first.turns.claim(scope)).toThrow();
+  await first.close();
+  expect(await journal().load()).toEqual([turn]);
 });
 
 it.each(['replay', 'expired', 'exhausted'] as const)('defers %s and queued work until the old agent is gone', async mode => {
