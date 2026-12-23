@@ -335,12 +335,16 @@ export class ClaudeAdapter implements AgentAdapter {
     // SIGKILL cascade. Callers (channel.ts, /doctor) override per-run with
     // a value derived from preferences.
     const stopGraceMs = opts.deadlineAt ? Math.max(1000, opts.stopGraceMs ?? 1000) : opts.stopGraceMs ?? 5000;
+    let termination: Promise<void> | undefined;
+    const terminate = (reason: string, turnInterrupted = false): Promise<void> =>
+      termination ??= terminateWithin(child, stopGraceMs, reason, turnInterrupted);
 
     return {
       runId: opts.runId,
       ...(hosted ? { detachOnShutdown: true } : {}),
       events: createEventStream(child, stderrChunks, () => runtimeError, input, questions, ledger, this.backgroundWaitMs,
-        this.backgroundDrainGraceMs, () => interrupted, opts.deadlineAt, opts.answerIncludesInterimText, opts.rawThinking),
+        this.backgroundDrainGraceMs, () => { void terminate('background-wait-expired'); }, () => interrupted,
+        opts.deadlineAt, opts.answerIncludesInterimText, opts.rawThinking),
       async sendInput({ text, messageId }) {
         return await input.steer(text, messageId) === 'accepted'
           ? { status: 'accepted', messageId, scope: 'active-session' }
@@ -348,6 +352,7 @@ export class ClaudeAdapter implements AgentAdapter {
       },
       ...(opts.userQuestions ? { answerUserInput: (id: string, answer: AgentQuestionAnswer) => questions.answer(id, answer) } : {}),
       async stop(reason) {
+        if (termination) return termination;
         interrupted = true;
         if (hosted && reason === 'shutdown') {
           // Detach before closing input so the agent's stdin stays open for the next bridge.
@@ -362,25 +367,7 @@ export class ClaudeAdapter implements AgentAdapter {
         input.close();
         // After an interrupted turn Claude exits on EOF, having stopped its tools, tasks and MCP servers.
         if (turnInterrupted ? await exitWithin(child, settleMs) : child.exitCode !== null || child.signalCode !== null) return;
-        log.info('agent', 'stop-sigterm', { pid: child.pid ?? null, graceMs: stopGraceMs, turnInterrupted });
-        terminateChild(child, 'SIGTERM');
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(() => {
-            if (child.exitCode === null && child.signalCode === null) {
-              log.warn('agent', 'stop-sigkill', {
-                pid: child.pid ?? null,
-                graceMs: stopGraceMs,
-                reason: 'grace-period-expired',
-              });
-              terminateChild(child, 'SIGKILL');
-            }
-            resolve();
-          }, stopGraceMs);
-          child.once('exit', () => {
-            clearTimeout(timer);
-            resolve();
-          });
-        });
+        await terminate('grace-period-expired', turnInterrupted);
       },
       waitForExit(timeoutMs: number): Promise<boolean> {
         return exitWithin(child, timeoutMs);
@@ -398,6 +385,7 @@ async function* createEventStream(
   ledger: ClaudeRunLedger,
   backgroundWaitMs: number,
   backgroundDrainGraceMs: number,
+  onBackgroundWaitExpired: () => void,
   isInterrupted: () => boolean,
   deadlineAt?: number,
   answerIncludesInterimText?: boolean,
@@ -447,6 +435,7 @@ async function* createEventStream(
   };
   try {
     for await (const line of rl) {
+      if (waitExpired) break;
       sawStdout = true;
       const trimmed = line.trim();
       if (!trimmed) continue;
@@ -468,21 +457,35 @@ async function* createEventStream(
       if (verdict?.kind === 'held') {
         held = verdict.result;
         syncDrain();
-        yield* translator.releaseHeld();
-        yield { type: 'status', code: 'background_tasks', content: ledger.tasks.describe() };
         waitTimer ??= setTimeout(() => {
+          if (isInterrupted()) return;
           waitExpired = true;
           log.warn('agent', 'background-wait-expired', { pid: child.pid ?? null, waitMs: backgroundWaitMs });
-          terminateChild(child, 'SIGTERM');
+          onBackgroundWaitExpired();
+          // A late shutdown result must not replace the reason for expiry.
+          input.close();
+          rl.close();
+          child.stdout.resume();
         }, backgroundWaitMs);
+        yield* translator.releaseHeld();
+        yield { type: 'status', code: 'background_tasks', content: ledger.tasks.describe() };
         continue;
       }
       // Nothing more will be sent; Claude exits on EOF while the consumer handles the outcome.
-      if (verdict) input.close();
+      if (verdict) {
+        if (waitTimer) clearTimeout(waitTimer);
+        input.close();
+      }
       // An interrupted turn ends in an error result; the run reports the interruption instead.
       if (verdict && isInterrupted()) break;
       yield* translator.translate(verdict?.result ?? parsed);
       if (verdict) return;
+    }
+    // stdout EOF need not mean process exit. Keep the original deadline
+    // armed while a child with a held result is still running.
+    if (held && !isInterrupted() && !getError()) {
+      input.close();
+      await childExitCode(child);
     }
   } finally {
     input.close();
@@ -504,16 +507,7 @@ async function* createEventStream(
     return;
   }
 
-  // When the child is killed by a signal, exitCode stays null and signalCode
-  // carries the name. Both must be checked or we'll attach an 'exit' listener
-  // for an event that already fired and hang forever.
-  const exitCode = await new Promise<number | null>((resolve) => {
-    if (child.exitCode !== null || child.signalCode !== null) {
-      resolve(child.exitCode);
-    } else {
-      child.once('exit', (code) => resolve(code));
-    }
-  });
+  const exitCode = await childExitCode(child);
 
   const runtimeError = getError();
   if (deadlineAt !== undefined && exitCode === 124) {
@@ -523,7 +517,15 @@ async function* createEventStream(
       const hours = Math.round(backgroundWaitMs / 360_000) / 10;
       yield { type: 'status', code: 'background_tasks_expired', content: `⚠️ 后台任务 ${hours} 小时内未全部完成，已停止等待并结束这些任务。` };
     }
-    yield* translator.finishHeld(held);
+    if (ledger.awaitingResult) {
+      yield {
+        type: 'error',
+        message: ledger.failure('claude exited before completing all submitted inputs'),
+        terminationReason: 'failed',
+      };
+    } else {
+      yield* translator.finishHeld(held);
+    }
   } else if (isInterrupted() || child.signalCode === 'SIGTERM' || child.signalCode === 'SIGINT' || exitCode === 130) {
     yield { type: 'done', terminationReason: 'interrupted' };
   } else if (exitCode !== 0 && exitCode !== null) {
@@ -542,6 +544,22 @@ async function* createEventStream(
     };
   } else {
     yield { type: 'error', message: ledger.failure('claude exited without a final result'), terminationReason: 'failed' };
+  }
+}
+
+function childExitCode(child: ClaudeChild): Promise<number | null> {
+  // A signal leaves exitCode null even though 'exit' has already fired.
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(child.exitCode);
+  return new Promise(resolve => child.once('exit', code => resolve(code)));
+}
+
+async function terminateWithin(child: ClaudeChild, graceMs: number, reason: string, turnInterrupted: boolean): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  log.info('agent', 'stop-sigterm', { pid: child.pid ?? null, graceMs, turnInterrupted });
+  terminateChild(child, 'SIGTERM');
+  if (!await exitWithin(child, graceMs) && child.exitCode === null && child.signalCode === null) {
+    log.warn('agent', 'stop-sigkill', { pid: child.pid ?? null, graceMs, reason });
+    terminateChild(child, 'SIGKILL');
   }
 }
 
