@@ -792,20 +792,20 @@ impl Drop for GcScanGuard<'_> {
     }
 }
 
-impl Drop for ObjectStore {
+struct WriterLock(File);
+
+impl Drop for WriterLock {
     fn drop(&mut self) {
-        // Explicitly release the open-file-description flock before closing so concurrent pre-exec
-        // forked children do not hold the writer lock past `ObjectStore` drop.
-        if let Some(ref f) = self.writer_lock {
-            crate::sys::unlock_file(f);
-        }
+        // A forked child may still hold a duplicate until exec. Unlock even
+        // when initialization failed before an ObjectStore was constructed.
+        crate::sys::unlock_file(&self.0);
     }
 }
 
 pub struct ObjectStore {
     objects_dir: PathBuf,
     readonly: bool,
-    writer_lock: Option<File>,
+    _writer_lock: Option<WriterLock>,
     base_git: Option<BaseGit>,
     base_git_exclude: Option<PathBuf>,
     /// In-memory index for active (unsealed) segment, unindexed WAL tails, and legacy v1 `.gidx`.
@@ -870,7 +870,7 @@ pub(crate) fn sync_dir(dir: &Path) {
     let _ = crate::transaction::sync_dir(dir);
 }
 
-fn acquire_writer_lock(objects_dir: &Path) -> io::Result<File> {
+fn acquire_writer_lock(objects_dir: &Path) -> io::Result<WriterLock> {
     let lock_path = objects_dir.join(".writer.lock");
     let file = OpenOptions::new()
         .create(true)
@@ -886,7 +886,7 @@ fn acquire_writer_lock(objects_dir: &Path) -> io::Result<File> {
             ),
         ));
     }
-    Ok(file)
+    Ok(WriterLock(file))
 }
 
 fn remove_file_ok(path: &Path) -> bool {
@@ -1315,7 +1315,7 @@ impl ObjectStore {
     fn open_locked(
         objects_dir: &Path,
         base_git_dir: Option<&Path>,
-        writer_lock: Option<File>,
+        writer_lock: Option<WriterLock>,
         base_slots: gix::odb::store::init::Slots,
         base_min_slots: usize,
     ) -> io::Result<ObjectStore> {
@@ -1517,7 +1517,7 @@ impl ObjectStore {
         Ok(ObjectStore {
             objects_dir: objects_dir.to_path_buf(),
             readonly,
-            writer_lock,
+            _writer_lock: writer_lock,
             base_git,
             base_git_exclude,
             index: RwLock::new(index),
@@ -4417,6 +4417,29 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_open_unlocks_writer_even_with_inherited_descriptor() {
+        let dir = std::env::temp_dir().join(format!("giv-lock-inherited-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let lock = acquire_writer_lock(&dir).unwrap();
+        let inherited = lock.0.try_clone().unwrap();
+        crate::transaction::fail_dir_sync(&dir, 0, || {
+            assert!(ObjectStore::open_locked(
+                &dir,
+                None,
+                Some(lock),
+                slots_for_min(DEFAULT_MIN_ODB_SLOTS),
+                DEFAULT_MIN_ODB_SLOTS,
+            )
+            .is_err());
+        });
+        let writer = ObjectStore::open(&dir, None).unwrap();
+        drop(inherited);
+        drop(writer);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
