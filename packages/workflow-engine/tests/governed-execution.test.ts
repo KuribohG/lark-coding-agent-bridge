@@ -133,6 +133,18 @@ describe('claims held for a repair turn', () => {
     expect(h.state().workQueue!.claims.filter(c => c.status === 'active')).toEqual([]);
   });
 
+  it('does not strand a retired reservation when cancellation precedes the next tick', async () => {
+    const h = await harness();
+    const { request } = await returnedClaim(h, true);
+    h.finishers.get(request.attemptId)!({ status: 'completed', text: 'returned', quiescence: 'quiescent' });
+    await h.settle('result_ready');
+    await h.call('staff_swarm', { swarm: 'workers', retire: ['A'] });
+    await h.call('cancel_workflow');
+    expect(h.state().status).toBe('cancelled');
+    expect(h.state().workQueue!.items[0]!.status).toBe('cancelled');
+    expect(h.state().workQueue!.claims.filter(c => c.status === 'active')).toEqual([]);
+  });
+
   it('revokes both the reservation and current claim on retirement without accepting a late result', async () => {
     const h = await harness();
     const { request } = await returnedClaim(h, true);

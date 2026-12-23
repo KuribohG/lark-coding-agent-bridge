@@ -629,7 +629,13 @@ export function adoptWorkClaims(state: WorkflowView, task: TaskView, attemptId: 
 }
 
 export function cancelWork(state: WorkflowView, now: number, preserveClaims = false): void {
-  const frozen = new Set(state.workQueue?.claims.filter(c => c.status === 'active' && c.frozen).map(c => c.itemId));
+  const frozen = new Set<string>();
+  for (const claim of state.workQueue?.claims ?? []) {
+    if (claim.status !== 'active' || !claim.frozen) continue;
+    // Cancellation can end scheduling before the tick that reaps a retired member's settled reservation.
+    if (claimSettled(state, claim)) endClaim(state, claim, now, 'cancelled', 'Workflow cancelled', true);
+    else frozen.add(claim.itemId);
+  }
   const unfinished = state.workQueue?.items.filter(item => item.status === 'pending' || !preserveClaims && item.status === 'claimed' && !frozen.has(item.id)) ?? [];
   for (const itemId of frozen) if (!itemById(state, itemId).withdrawn)
     emit(state, { type: 'work_updated', itemId, withdrawn: 'Workflow cancelled', at: now });
