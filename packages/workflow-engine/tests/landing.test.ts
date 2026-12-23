@@ -9,6 +9,7 @@ import { callWorkflow, WorkflowRuntime } from '../src';
 import { LandingRecords } from '../src/dashboard/landing';
 import { landing as landingPanel } from '../src/dashboard/views';
 import type { GivMounts } from '../src/engine/workspace-giv';
+import Database from 'better-sqlite3';
 import { WorkflowKernel } from '../src/engine/kernel';
 import { replaceWorkflowState } from '../src/engine/kernel-store';
 import { submittedCommits } from '../src/engine/work-queue';
@@ -1648,11 +1649,119 @@ describe('a landing queue that outlives its service', () => {
     await writeFile(h.gate, '');
     const gone = { ...kept(b, 'gone', 3000), headCommit: 'f'.repeat(40) }, stranger = { ...kept(b, 'stranger', 4000), workspace: 'no-such-worktree' };
     const outcomes = await Promise.allSettled(next.reboard(h.state, [kept(a, 'a', 1000), kept(b, 'b', 2000), gone, stranger]));
-    expect(outcomes[0]).toMatchObject({ status: 'fulfilled', value: { status: 'landed', commits: 0 } });
+    expect(outcomes[0]).toMatchObject({ status: 'fulfilled', value: { status: 'landed', commits: 1, headCommit: a.submitted().headCommit } });
     expect(outcomes[1]).toMatchObject({ status: 'fulfilled', value: { status: 'landed', commits: 1 } });
     expect(outcomes[2]).toMatchObject({ status: 'rejected', reason: { message: expect.stringContaining('are not in') } });
     expect(outcomes[3]).toMatchObject({ status: 'rejected', reason: { message: expect.stringContaining('not a task worktree of this workflow') } });
     expect((await git(h.repo, 'log', '--format=%s', '--reverse', `${h.base}..${a.submitted().targetRef}`)).split('\n')).toEqual(['a.txt', 'b.txt']);
+  }, 60_000);
+
+  it('replays the original delivery after later branch moves without repeating an intentional empty commit', async () => {
+    const h = await fixture();
+    const { targetRef } = await h.configure([h.logged()]);
+    const a = await h.member('a'), b = await h.member('b'), c = await h.member('c');
+    await a.commit('a.txt', 'a\n');
+    const first = await a.land();
+    const one = kept(a, 'a', 1000);
+    await git(b.ws.path, 'reset', '--hard', targetRef);
+    await git(b.ws.path, 'commit', '--allow-empty', '-m', 'deliberately empty');
+    const empty = await b.land();
+    const two = kept(b, 'b', 2000);
+    await git(c.ws.path, 'reset', '--hard', targetRef);
+    await c.commit('c.txt', 'c\n'); await c.commit('d.txt', 'd\n');
+    const multi = await c.land();
+    const three = kept(c, 'c', 3000);
+    expect([first, empty, multi]).toMatchObject([{ commits: 1 }, { commits: 1 }, { commits: 2 }]);
+    await git(a.ws.path, 'reset', '--hard', targetRef); await a.commit('later', 'later');
+    expect(await a.land()).toMatchObject({ status: 'landed' });
+    const later = await git(h.repo, 'rev-parse', targetRef);
+    await h.manager.close();
+    const next = new WorkflowWorkspaces(join(h.dir, 'workspaces.sqlite'), join(h.dir, 'worktrees'));
+    closes.push(() => next.close());
+    expect(await Promise.all(next.reboard(h.state, [one, two, three]))).toEqual([first, empty, multi]);
+    expect(await git(h.repo, 'rev-parse', targetRef)).toBe(later);
+    expect(await git(h.repo, 'rev-list', '--count', `${h.base}..${targetRef}`)).toBe('5');
+    expect(await h.runs()).toHaveLength(4);
+  }, 60_000);
+
+  it('replays a rebased batch even after the original submitted objects and train ledger are gone', async () => {
+    const h = await fixture();
+    const { targetRef } = await h.configure([h.logged('', true)]);
+    const [a, b, c] = await Promise.all([h.member('a'), h.member('b'), h.member('c')]);
+    await a.commit('a.txt', 'a\n'); await b.commit('b.txt', 'b\n'); await c.commit('c.txt', 'c\n');
+    await git(c.ws.path, 'commit', '--allow-empty', '-m', 'empty on top');
+    // A main submission whose patch the batch already contains really did land zero new commits.
+    const twin = await git(h.repo, 'commit-tree', await git(b.ws.path, 'rev-parse', 'HEAD^{tree}'), '-p', h.base, '-m', 'same fix');
+    const main = { land: () => h.manager.submit(h.ctx, { commit: twin, submitted: () => ({ key: 'main-item', member: 'main agent' }) }) };
+    const reports = await queued(h, a, [b, c, main]);
+    const batch = await git(h.repo, 'rev-parse', targetRef);
+    expect(reports.slice(1)).toMatchObject([{ headCommit: batch, commits: 1 }, { headCommit: batch, commits: 2 }, { headCommit: batch, commits: 0 }]);
+    const inputs: LandResume[] = [kept(b, 'b', 1000), kept(c, 'c', 2000),
+      { workspace: 'main', key: 'main-item', member: 'main agent', targetCommit: h.base, headCommit: twin, commits: 1, since: 3000, signal: signal() }];
+    expect(inputs[1]!.headCommit).not.toBe(batch);
+    await git(a.ws.path, 'reset', '--hard', targetRef); await a.commit('later', 'later');
+    expect(await a.land()).toMatchObject({ status: 'landed' });
+    const later = await git(h.repo, 'rev-parse', targetRef);
+    await vi.waitFor(async () => expect(await git(h.repo, 'for-each-ref', `refs/bridge-workflow/${h.state.workflowId}/work/`)).toBe(''), { timeout: 20_000, interval: 20 });
+    await h.manager.close();
+    const path = join(h.dir, 'workspaces.sqlite');
+    const db = new Database(path);
+    try { db.exec('DELETE FROM landing_trains'); } finally { db.close(); }
+    await git(h.repo, 'reflog', 'expire', '--expire=now', '--all');
+    await git(h.repo, 'gc', '--prune=now');
+    await expect(git(h.repo, 'cat-file', '-e', inputs[1]!.headCommit)).rejects.toThrow();
+    const next = new WorkflowWorkspaces(path, join(h.dir, 'worktrees'));
+    closes.push(() => next.close());
+    expect(await Promise.all(next.reboard(h.state, inputs))).toEqual(reports.slice(1));
+    expect(await git(h.repo, 'rev-parse', targetRef)).toBe(later);
+    expect(await h.runs()).toHaveLength(3);
+    await expect(next.reboard(h.state, [{ ...inputs[1]!, key: 'another-item' }])[0]).rejects.toThrow('are not in');
+  }, 60_000);
+
+  it('confirms the batch marker after a restart between branch CAS and receipt confirmation', async () => {
+    const h = await fixture();
+    const { targetRef } = await h.configure([h.logged()]);
+    const a = await h.member('a');
+    await git(a.ws.path, 'commit', '--allow-empty', '-m', 'once');
+    const path = join(h.dir, 'workspaces.sqlite'), db = new Database(path);
+    const marker = `refs/bridge-workflow/${h.state.workflowId}/landing/`;
+    const head = await git(a.ws.path, 'rev-parse', 'HEAD');
+    try {
+      db.exec(`CREATE TRIGGER interrupt_confirmation BEFORE UPDATE ON landing_receipts
+        WHEN NEW.marker IS NULL BEGIN SELECT RAISE(ABORT, 'interrupted after CAS'); END;`);
+      expect(await a.land()).toMatchObject({ status: 'landed', commits: 1, headCommit: head });
+      expect(await git(h.repo, 'for-each-ref', '--format=%(objectname)', marker)).toBe(head);
+      db.exec('DROP TRIGGER interrupt_confirmation');
+    } finally { db.close(); }
+    const input = kept(a, 'a', 1000);
+    await h.manager.close();
+    const later = await git(h.repo, 'commit-tree', `${head}^{tree}`, '-p', head, '-m', 'later');
+    await git(h.repo, 'update-ref', targetRef, later, head);
+    const next = new WorkflowWorkspaces(path, join(h.dir, 'worktrees'));
+    closes.push(() => next.close());
+    for (let replay = 0; replay < 2; replay++) {
+      expect(await next.reboard(h.state, [input])[0]).toEqual({ status: 'landed', targetRef, headCommit: head, commits: 1 });
+    }
+    expect(await git(h.repo, 'for-each-ref', marker)).toBe('');
+    expect(await git(h.repo, 'rev-parse', targetRef)).toBe(later);
+    expect(await h.runs()).toHaveLength(1);
+  }, 60_000);
+
+  it('does not treat a prepared receipt as delivered when Git rejected the branch transaction', async () => {
+    const h = await fixture({ retryDelaysMs: [] });
+    const { targetRef } = await h.configure([h.logged()]);
+    const a = await h.member('a'); await a.commit('one.txt', '1\n');
+    const lock = join(h.repo, '.git', targetRef + '.lock');
+    await mkdir(join(lock, '..'), { recursive: true }); await writeFile(lock, 'held');
+    try { await expect(a.land()).rejects.toThrow('lock'); }
+    finally { await rm(lock); }
+    expect(await git(h.repo, 'for-each-ref', targetRef, `refs/bridge-workflow/${h.state.workflowId}/landing/`)).toBe('');
+    await h.manager.close();
+    const next = new WorkflowWorkspaces(join(h.dir, 'workspaces.sqlite'), join(h.dir, 'worktrees'));
+    closes.push(() => next.close());
+    expect(await next.reboard(h.state, [kept(a, 'a', 1000)])[0]).toMatchObject({ status: 'landed', commits: 1, headCommit: a.submitted().headCommit });
+    expect(await git(h.repo, 'rev-parse', targetRef)).toBe(a.submitted().headCommit);
+    expect(await h.runs()).toHaveLength(2);
   }, 60_000);
 
   it('takes out of the queue again what nobody answers for any more', async () => {

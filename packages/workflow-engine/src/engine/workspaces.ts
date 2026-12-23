@@ -145,6 +145,9 @@ function precheckBlocked(commands: WorkspaceChecks['commands']): string | undefi
 }
 /** What the ledger and the landing say a submission is from: its worktree, or the main agent. */
 const origin = (candidate: Candidate) => candidate.unchecked ? MAIN_WORKSPACE : candidate.ws.id;
+interface LandingReceipt { repository: string; marker: string | null; targetRef: string; headCommit: string; commits: number }
+const receiptKey = (root: string, workspace: string, key: string | undefined, base: string, head: string, commits: number) =>
+  workflowDigest([root, workspace, key, base, head, commits]);
 /** A Git command that failed. In a train's worktree that is the train's trouble, not that of the submissions it carries. */
 class GitFailure extends Error {}
 /**
@@ -319,6 +322,11 @@ export class WorkflowWorkspaces {
     this.db.exec(`CREATE TABLE IF NOT EXISTS landing_trains (
       id INTEGER PRIMARY KEY AUTOINCREMENT, workflow TEXT NOT NULL, repository TEXT NOT NULL, since INTEGER NOT NULL, data TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS landing_trains_by_repository ON landing_trains(workflow, repository, id);`);
+    // Unlike the bounded dashboard ledger, delivery receipts outlive a restart and the original work refs.
+    this.db.exec(`CREATE TABLE IF NOT EXISTS landing_receipts (
+      workflow TEXT NOT NULL, submission TEXT NOT NULL, repository TEXT NOT NULL, marker TEXT,
+      targetRef TEXT NOT NULL, headCommit TEXT NOT NULL, commits INTEGER NOT NULL, PRIMARY KEY(workflow, submission));
+      CREATE INDEX IF NOT EXISTS landing_receipts_by_marker ON landing_receipts(marker) WHERE marker IS NOT NULL;`);
     // The landing queues as they stand (see `LandingLive`). A queue does not outlive its service, so none stands now.
     this.db.exec(`CREATE TABLE IF NOT EXISTS landing_live (
       workflow TEXT NOT NULL, repository TEXT NOT NULL, at INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(workflow, repository));
@@ -1725,22 +1733,70 @@ export class WorkflowWorkspaces {
     return undefined;
   }
 
+  /** Record each answer before the branch moves. Only Git can confirm a pending batch after a crash. */
+  private saveReceipts(targetRef: string, head: string, delivered: Map<Candidate, number>, marker: string | null): void {
+    const save = this.db.prepare('INSERT OR REPLACE INTO landing_receipts (workflow, submission, repository, marker, targetRef, headCommit, commits) VALUES (?,?,?,?,?,?,?)');
+    this.db.transaction(() => {
+      for (const [candidate, count] of delivered) {
+        const { ws, label, base, head: submitted, commits } = candidate;
+        const submission = receiptKey(ws.rootDigest, origin(candidate), label?.key, base, submitted, commits);
+        save.run(ws.workflowId, submission, ws.repository, marker, targetRef, head, count);
+      }
+    })();
+  }
+
+  private async confirmReceipts(repository: string, marker: string, head: string, signal: AbortSignal): Promise<void> {
+    try { this.db.prepare('UPDATE landing_receipts SET marker=NULL WHERE marker=?').run(marker); }
+    catch (error) {
+      // Git has committed. Leaving the marker in place is safer than sending landed work back for another run.
+      process.emitWarning(`Landing receipt remains under ${marker}: ${String(error)}`);
+      return;
+    }
+    await this.git(repository, ['update-ref', '-d', marker, head], signal, true).catch(() => {});
+  }
+
+  /** Look up the submitted identity, not the current branch tip or the possibly collected pre-rebase commit. */
+  private async deliveries(workflow: string, digest: string, inputs: LandResume[], signal: AbortSignal): Promise<Map<number, LandReport>> {
+    const find = this.db.prepare('SELECT * FROM landing_receipts WHERE workflow=? AND submission=?');
+    const delivered = new Map<number, LandReport>();
+    for (const [at, input] of inputs.entries()) {
+      const submission = receiptKey(digest, input.workspace, input.key, input.targetCommit, input.headCommit, input.commits);
+      const receipt = find.get(workflow, submission) as LandingReceipt | undefined;
+      if (!receipt) continue;
+      const { repository, marker, targetRef, headCommit, commits } = receipt;
+      if (marker) {
+        if (await this.refHead(repository, marker, signal) !== headCommit) continue;
+        await this.confirmReceipts(repository, marker, headCommit, signal);
+      }
+      delivered.set(at, { status: 'landed', targetRef, headCommit, commits });
+    }
+    return delivered;
+  }
+
   /**
    * Takes back the submissions of a workflow that were with the queue when its service stopped (see `LandResume`). The
    * queue is held in memory, so a restart empties it; the commits of each submission are still under the ref they
    * joined it by, and the workflow kept with each claim what the queue needs to carry them again. They join in the
    * order they had, the ones that were at the head of the queue first, without the rebase, the screening and the
    * precheck they went through before: a train stacks them on the branch as it is now and checks them like any other.
-   * One whose commits landed before the stop is answered `landed` with nothing new, since stacking it changes nothing.
-   * Returns a promise for each submission, in the order given, that settles as `land` does. It rejects for one whose
-   * commits are not in the repository any more or whose worktree is not one of this workflow's.
+   * One with a durable delivery receipt is answered with the original result before any work is stacked again.
+   * Returns a promise for each submission, in the order given, that settles as `land` does. Without a receipt it
+   * rejects for one whose commits are not in the repository any more or whose worktree is not one of this workflow's.
    */
   reboard(state: WorkspaceContext['state'], inputs: LandResume[]): Array<Promise<LandReport>> {
     if (this.closed) return inputs.map(() => Promise.reject(new Error('Workspace service is closed')));
     const workflow = state.workflowId, digest = workflowDigest(state.root), { signal } = this.stopping;
     const answers = inputs.map(() => { let settle!: { resolve(report: LandReport): void; reject(error: unknown): void }; return { promise: new Promise<LandReport>((resolve, reject) => { settle = { resolve, reject }; }), settle }; });
     const taking = (async () => {
-      const found = await Promise.all(inputs.map(async input => {
+      const delivered = await this.deliveries(workflow, digest, inputs, signal);
+      // Already delivered work does not depend on any of the other repositories being online.
+      for (const [at, receipt] of delivered) {
+        const { settle } = answers[at]!, stopped = inputs[at]!.signal;
+        if (stopped.aborted) settle.reject(stopped.reason);
+        else settle.resolve(receipt);
+      }
+      const found = await Promise.all(inputs.map(async (input, at) => {
+        if (delivered.has(at)) return undefined;
         try {
           // The main agent's commits are of no worktree: the repository that has them says which train is theirs.
           if (input.workspace === MAIN_WORKSPACE) return (await this.holding(workflow, state.root, input.headCommit, signal))?.ws;
@@ -1790,6 +1846,7 @@ export class WorkflowWorkspaces {
       // All of them board before a train takes its first batch, which it does once this has run.
       for (const at of order) {
         const input = inputs[at]!, ws = found[at], { settle } = answers[at]!;
+        if (delivered.has(at)) continue;
         if (!ws) { settle.reject(new Error(input.workspace === MAIN_WORKSPACE ? `No repository of this workflow has the submitted commits ${input.targetCommit}..${input.headCommit} any more` : `Worktree ${input.workspace} is not a task worktree of this workflow any more`)); continue; }
         const inGit = keptGit.get(ws.repository)!.has(input.headCommit);
         const inGiv = keptGiv.get(ws.repository)!.has(input.headCommit);
@@ -2126,16 +2183,29 @@ export class WorkflowWorkspaces {
     return known;
   }
   /** Moves the landing branch from `expected` to `head`, with a reflog entry that names the queue, and vouches for `head`. */
-  private async advance(ws: WorkspaceBinding, targetRef: string, head: string, expected: string | null, message: string, signal: AbortSignal): Promise<void> {
+  private async advance(ws: WorkspaceBinding, targetRef: string, head: string, expected: string | null, message: string, signal: AbortSignal, marker?: string): Promise<void> {
     const known = this.record<LandingHead>(ws.workflowId, this.headKey(ws.commonDir));
     if (expected) this.putHead(ws, { ...(known?.targetRef === targetRef ? known : { targetRef, head: expected }), next: head });
     try {
-      await this.git(ws.repository, ['update-ref', '-m', message, targetRef, head, expected ?? '0'.repeat(head.length)], signal);
+      const old = expected ?? '0'.repeat(head.length);
+      // A failed CAS creates no receipt. The unique marker proves this batch landed even if the branch
+      // advanced again before SQLite recorded the outcome or the service heard Git's answer.
+      if (marker) await this.git(ws.repository, ['update-ref', '-m', message, '--stdin'], signal, false, undefined, {
+        input: `start\nupdate ${targetRef} ${head} ${old}\ncreate ${marker} ${head}\nprepare\ncommit\n`,
+      });
+      else await this.git(ws.repository, ['update-ref', '-m', message, targetRef, head, old], signal);
     } catch (error) {
-      if (expected && known) this.putHead(ws, known);
-      throw error;
+      if (!marker || await this.refHead(ws.repository, marker, signal) !== head) {
+        if (expected && known) this.putHead(ws, known);
+        throw error;
+      }
     }
-    this.putHead(ws, { targetRef, head });
+    if (!marker) return this.putHead(ws, { targetRef, head });
+    // The queue has already landed the batch. A later endorsement error cannot turn it back. The announced
+    // next head lets vouched() finish the move, and the receipt lets a restarted queue return the same answer.
+    try { this.putHead(ws, { targetRef, head }); }
+    catch (error) { process.emitWarning(`Could not record landing head ${head}: ${String(error)}`); }
+    await this.confirmReceipts(ws.repository, marker, head, signal);
   }
   /** Puts the train's worktree of `ws`'s repository at `commit`, with nothing in it that Git does not ignore. */
   private async park(ws: WorkspaceBinding, path: string, commit: string, signal: AbortSignal): Promise<void> {
@@ -2289,7 +2359,10 @@ export class WorkflowWorkspaces {
       // Everything it brings is below it already, so the stack is the same commit with it and without: the checks say
       // nothing of it, and it takes no place in the search. On the branch itself it has landed.
       else if (stack.length) held.set(candidate, stack.length);
-      else candidate.resolve(told({ status: 'landed', targetRef, headCommit: start, commits: 0 }));
+      else {
+        this.saveReceipts(targetRef, start, new Map([[candidate, 0]]), null);
+        candidate.resolve(told({ status: 'landed', targetRef, headCommit: start, commits: 0 }));
+      }
     }
     this.mirror(key);
     // What stopped the run says why: a withdrawal, or a submission that was put at the head of the queue.
@@ -2446,7 +2519,11 @@ export class WorkflowWorkspaces {
       // Export the winning landed stack ONCE via a single canonical Git Packfile v2 (0 loose objects in source .git!).
       if (trainIsGiv) await this.givTrainCall(() => this.givMounts.exportObjects(this.trainOwner(ws), head, signal));
       const those = stack.slice(0, landed), from = those.slice(0, 16).map(candidate => origin(candidate).slice(0, 8)).join(',');
-      await this.advance(ws, targetRef, head, expected, `bridge-workflow: landed ${landed} submission(s), ${those.reduce((total, candidate) => total + candidate.commits, 0)} commit(s) from ${from}${landed > 16 ? ',…' : ''}`, signal);
+      const marker = `refs/bridge-workflow/${ws.workflowId}/landing/${randomUUID()}`;
+      const delivered = new Map(those.map(candidate => [candidate, candidate.commits]));
+      for (const [candidate, below] of held) if (!candidate.settled && below <= landed) delivered.set(candidate, 0);
+      this.saveReceipts(targetRef, head, delivered, marker);
+      await this.advance(ws, targetRef, head, expected, `bridge-workflow: landed ${landed} submission(s), ${those.reduce((total, candidate) => total + candidate.commits, 0)} commit(s) from ${from}${landed > 16 ? ',…' : ''}`, signal, marker);
       await this.syncGivTargetRef(ws, targetRef, head, signal);
       run.head = head;
     }

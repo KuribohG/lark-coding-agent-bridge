@@ -22,6 +22,8 @@ export interface CommandResult {
  * arrives passes `scan`; either way the command prints as much as it likes.
  */
 export interface CommandOutput {
+  /** Optional input for a command such as git update-ref --stdin. All other commands get an empty stdin. */
+  input?: string;
   /** Names the command when it is refused for printing too much. */
   name?: string;
   /** Holds only the first, last, or both ends of each stream. */
@@ -148,7 +150,7 @@ export function workspaceCommand(command: string, args: string[], cwd: string, s
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
     const child = processes.spawn(command, args, { cwd, env, shell: false, windowsHide: true,
-      detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
+      detached: process.platform !== 'win32', stdio: [output.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
     // What a scanned command writes to stderr is only ever read as the reason it failed.
     const keep = output.keep ?? (output.scan ? 'tail' : undefined), room = output.bytes ?? KEPT_BYTES;
     const stdout = holder(keep, room), stderr = holder(keep, room);
@@ -205,6 +207,13 @@ export function workspaceCommand(command: string, args: string[], cwd: string, s
     const timer = setTimeout(() => stop(new Error('Workspace command timed out')), timeoutMs);
     timer.unref(); signal.addEventListener('abort', abort, { once: true });
     if (signal.aborted) abort();
+    else if (output.input !== undefined) {
+      if (!child.stdin) stop(new Error('Workspace command has no input pipe'));
+      else {
+        child.stdin.on('error', stop);
+        child.stdin.end(output.input);
+      }
+    }
     const collect = (chunk: Buffer, error: boolean) => {
       if (failure) return;
       if (output.scan && !error) {
