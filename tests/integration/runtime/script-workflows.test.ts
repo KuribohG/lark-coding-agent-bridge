@@ -119,6 +119,38 @@ describe('script workflow runtime', () => {
     expect(h.adapters.codex.runs).toHaveLength(2);
   });
 
+  it.each([
+    { length: 151, count: 2 }, { length: 152, count: 2 }, { length: 160, count: 2 },
+    { length: 151, count: 11 }, { length: 8, count: 2 },
+  ])('isolates raceTasks cancellation keys ($length characters, $count tasks) across replay', async ({ length, count }) => {
+    const h = await harness({ codex: Array.from({ length: count }, (_, i) => 'candidate ' + i) });
+    const key = 'w'.repeat(length);
+    const collision = length === 8;
+    await h.call('run_script', { goal: 'Race candidates', maxConcurrent: 1, script: [
+      'const tasks = [];',
+      'const key = ' + JSON.stringify(key) + ';',
+      'for (let i = 0; i < ' + count + '; ++i) tasks.push(await startAgent("candidate " + i, {key:"task-" + i}));',
+      'await joinTask(tasks[0]);',
+      ...(collision ? ['await sleep(0, {key:key + "/cancel/1"});'] : []),
+      'return await raceTasks(tasks, {key});',
+    ].join('\n') });
+    const check = async () => {
+      await h.until(() => expect(['result_ready', 'failed']).toContain(h.state().script!.status));
+      expect(h.state().script!.status, h.state().script!.error).toBe('result_ready');
+      expect(JSON.parse(h.state().artifacts.at(-1)!.text)).toEqual({ index: 0, value: 'candidate 0' });
+      const operations = h.state().controlOperations!;
+      expect(operations).toHaveLength(count - 1);
+      expect(new Set(operations.map(op => op.key)).size).toBe(count - 1);
+      expect(operations.every(op => op.key.startsWith('@wait/') && op.key.length <= 160)).toBe(true);
+      return operations;
+    };
+    const first = await check();
+    const runs = h.adapters.codex.runs.length;
+    await h.call('replay_script');
+    expect(await check()).toEqual(first);
+    expect(h.adapters.codex.runs).toHaveLength(runs);
+  });
+
   it('uses a timed selective receive and preserves unrelated messages through the VM', async () => {
     const h = await harness({ codex: ['ready', 'used evidence'] });
     h.adapters.codex.setEvents(['ready', 'used evidence'].map((text): AgentEvent[] => [

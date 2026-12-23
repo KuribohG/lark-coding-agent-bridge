@@ -118,6 +118,10 @@ describe('durable events and task control', () => {
     const winner = await h.control('wait', spec);
     await h.finish(h.requests[0]!, { status: 'completed', text: 'good' });
     expect(h.result(winner)).toMatchObject({ index: 0, kind: 'task' });
+    await expect(h.control('raceCancel', { key: spec.key, index: 0, taskId: a.taskId })).rejects.toThrow('losing task');
+    await expect(h.control('raceCancel', { key: spec.key, index: 1, taskId: a.taskId })).rejects.toThrow('losing task');
+    await expect(h.control('cancel', { key: `@wait/${winner.waitId}/cancel/1`, taskId: b.taskId })).rejects.toThrow('Invalid control key');
+    expect(h.requests[1]!.signal.aborted).toBe(false);
     const stopped = await h.control('cancel', { key: 'stop-b', taskId: b.taskId });
     expect(h.requests[1]!.signal.aborted).toBe(true); expect(h.result(stopped)).toBeUndefined();
     await h.finish(h.requests[1]!, { status: 'completed', text: 'late and invalid' });

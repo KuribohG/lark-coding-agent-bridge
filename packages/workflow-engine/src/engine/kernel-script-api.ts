@@ -172,18 +172,29 @@ export class ScriptApi {
       const state = requireState(store.state(scopeId, workflowId));
       if (!root || !sameRoot(root, state.root)) throw new Error('Root binding changed');
       if (state.status !== 'active' || state.script?.runId !== runId || state.script.status !== 'running' || ctx.now() >= state.deadlineAt) throw new Error('Script run is inactive');
-      if (!['join', 'cancel', 'wait'].includes(String(kind))) throw new Error('Unknown script control operation');
-      if (kind === 'join' || kind === 'cancel') {
-        const allowed = kind === 'join' ? ['taskId'] : ['key', 'taskId'];
+      if (kind !== 'join' && kind !== 'cancel' && kind !== 'wait' && kind !== 'raceCancel') throw new Error('Unknown script control operation');
+      if (kind !== 'wait') {
+        const allowed = kind === 'join' ? ['taskId'] : kind === 'raceCancel' ? ['key', 'taskId', 'index'] : ['key', 'taskId'];
         if (Object.keys(args).some(key => !allowed.includes(key))) throw new Error('Unsupported task handle option');
         const task = anyTask(state, scriptText(args.taskId, 'taskId', 100));
         if (!task) throw new Error('Task not found in workflow');
         if (!task.scriptManaged || !scriptCall(state, { taskId: task.taskId })) throw new Error('Task handle does not belong to this script run');
         if (kind === 'join') return { kind, taskId: task.taskId, output: task.scriptOutput ?? 'text' };
       }
-      const key = scriptText(args.key, 'control key', 160);
-      if (workspaceKeyUsed(state, key)) throw new Error('Script key already belongs to a workspace operation');
+      let key = scriptText(args.key, 'control key', 160);
       if (key.trim() !== key || key.startsWith('@')) throw new Error('Invalid control key');
+      if (kind === 'raceCancel') {
+        // The durable wait ID survives replay and archive, and @wait/ is reserved across script APIs.
+        const wait = waitByKey(state, key);
+        const index = args.index;
+        const arm = typeof index === 'number' && Number.isInteger(index) ? wait?.any[index] : undefined;
+        if (wait?.result?.kind !== 'task' || !scriptKeyRecorded(state, 'controlCalls', key)
+          || index === wait.result.index || arm?.kind !== 'task' || arm.taskId !== args.taskId) {
+          throw new Error('Expected a losing task of this race');
+        }
+        key = `@wait/${wait.id}/cancel/${index}`;
+      }
+      if (workspaceKeyUsed(state, key)) throw new Error('Script key already belongs to a workspace operation');
       if (scriptKeyRecorded(state, 'controlCalls', key)) throw new Error('Duplicate script control key');
       if ((state.script.controlCalls?.length ?? 0) >= SCRIPT_MAX_KEYED_CALLS) throw new Error('Script control call limit reached');
       if (taskKeyUsed(state, key) || workItemByKey(state, key)

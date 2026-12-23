@@ -81,8 +81,9 @@ const PRELUDE = `(() => {
   };
   globalThis.raceTasks = async (tasks, options = {}) => {
     if (!Array.isArray(tasks) || !tasks.length || tasks.length > 16) throw new TypeError('raceTasks needs 1–16 task handles');
-    const event = await waitFor({key:options.key,any:tasks.map(task=>({kind:'task',taskId:task.taskId}))});
-    await Promise.all(tasks.map((task,index)=>index === event.index ? null : cancelTask(task,{key:options.key+'/cancel/'+index})));
+    const key = options.key;
+    const event = await waitFor({key,any:tasks.map(task=>({kind:'task',taskId:task.taskId}))});
+    await Promise.all(tasks.map((task,index)=>index === event.index ? null : controlCall({kind:'raceCancel',key,index,taskId:task.taskId})));
     return {index:event.index,value:await joinTask(tasks[event.index])};
   };
   globalThis.enqueueWork = (item) => {
