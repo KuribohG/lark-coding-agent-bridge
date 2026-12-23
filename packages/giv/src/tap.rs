@@ -3767,23 +3767,6 @@ pub struct TapBisectReport {
     pub duration_ms: u64,
 }
 
-fn extract_change_id_from_commit(meta: &MetaStore, commit_oid: &Oid, message: &str) -> Option<String> {
-    for line in message.lines().rev() {
-        if let Some(cid) = line.trim().strip_prefix("Giv-Change-Id:") {
-            let trimmed = cid.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-    for ch in meta.list_changes(None) {
-        if ch.landed_oid == Some(*commit_oid) || ch.revisions.iter().any(|r| r.commit_oid == *commit_oid) {
-            return Some(ch.id);
-        }
-    }
-    None
-}
-
 fn first_parent_chain(store: &ObjectStore, good: &Oid, bad: &Oid, max_len: usize) -> io::Result<Vec<Oid>> {
     let mut rev_chain = Vec::new();
     let mut cur = *bad;
@@ -3929,7 +3912,7 @@ fn run_bisect_with_daemon(opts: &TapBisectOptions, daemon: &TapDaemon) -> io::Re
     let culprit_oid = chain[hi];
     let last_good_oid = chain[lo];
     let c_obj = store.read_commit(&culprit_oid)?;
-    let culprit_change_id = extract_change_id_from_commit(&meta, &culprit_oid, &c_obj.message);
+    let culprit_change_id = meta.change_id_for_commit(&culprit_oid, &c_obj.message);
 
     Ok(TapBisectReport {
         target: opts.target_name.clone(),
@@ -4215,7 +4198,7 @@ pub fn run_tap_watch(opts: TapWatchOptions) -> io::Result<Option<TapWatchTick>> 
                     };
                     if cur_bad {
                         if let Ok(c_obj) = store.read_commit(&cand_oid) {
-                            let cid = extract_change_id_from_commit(&meta, &cand_oid, &c_obj.message);
+                            let cid = meta.change_id_for_commit(&cand_oid, &c_obj.message);
                             resolved = Some(TapBisectReport {
                                 target: tname.clone(),
                                 good_commit: good_oid,

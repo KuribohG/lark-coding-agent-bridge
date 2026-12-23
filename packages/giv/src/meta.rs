@@ -17,7 +17,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod change_id;
 mod journal;
+
+pub(crate) use change_id::with_change_id;
 
 // Distinguish an aborted publication from an uncertain one so callers retain any
 // recovery journal needed to reconcile the result after restart.

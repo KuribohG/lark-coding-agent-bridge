@@ -1738,15 +1738,7 @@ pub(crate) fn op_ws_commit(shared: &Shared, req: &Value) -> io::Result<Value> {
         )
     });
 
-    let msg_with_trailer = if raw_msg.contains("Giv-Change-Id:") {
-        if raw_msg.ends_with('\n') {
-            raw_msg
-        } else {
-            format!("{raw_msg}\n")
-        }
-    } else {
-        format!("{}\n\nGiv-Change-Id: {change_id}\n", raw_msg.trim_end())
-    };
+    let msg_with_trailer = crate::meta::with_change_id(&raw_msg, &change_id);
 
     let parents = if amend {
         head_commit.parents.clone()

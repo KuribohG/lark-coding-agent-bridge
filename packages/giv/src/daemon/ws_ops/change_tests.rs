@@ -88,7 +88,9 @@ impl Repo {
         ws.view.write().unwrap().add_upper(path.as_bytes(), false);
         ws.mark_dirty();
         req["name"] = json!(name);
-        req["message"] = json!(path);
+        if req.get("message").is_none() {
+            req["message"] = json!(path);
+        }
         let result = op_ws_commit(&self.0, &req).unwrap();
         self.0.meta.get_change(result["change_id"].as_str().unwrap()).unwrap()
     }
@@ -509,4 +511,143 @@ fn rename_rename_across_directories_removes_only_the_other_destination() {
     );
     assert_eq!(result["tree_oid"], json!(shared.store.commit_tree(&expected).unwrap()));
     assert!(ws.status(&shared.read_ctx(), false).unwrap().is_empty());
+}
+
+#[test]
+fn change_id_preserves_body_quotes_and_tracks_new_and_amended_revisions() {
+    let repo = Repo::new();
+    repo.workspace("author", repo.main());
+    let old = repo.commit("author", "a", "one", json!({}));
+    let body = format!(
+        "Quote an older change\n\nGiv-Change-Id: {}\nThis is quoted history.",
+        old.id
+    );
+    let new = repo.commit("author", "b", "two", json!({"new_change":true,"message":body}));
+    assert_ne!(old.id, new.id);
+    let expected = format!("{body}\n\nGiv-Change-Id: {}\n", new.id);
+    assert_eq!(new.latest().unwrap().message, expected);
+    let amended = op_ws_commit(&repo.0, &json!({"name":"author","amend":true})).unwrap();
+    assert_eq!(amended["change_id"], new.id);
+    let meta = MetaStore::open_readonly(&repo.0.repo_dir).unwrap();
+    let amended = meta.get_change(&new.id).unwrap();
+    assert_eq!(amended.revisions.len(), 2);
+    for rev in &amended.revisions {
+        let message = repo.0.store.read_commit(&rev.commit_oid).unwrap().message;
+        assert_eq!(message, expected);
+        assert_eq!(rev.message, message);
+        assert_eq!(
+            meta.change_id_for_commit(&rev.commit_oid, &message),
+            Some(new.id.clone())
+        );
+    }
+}
+
+#[test]
+fn change_id_replaces_duplicate_and_invalid_trailers_but_keeps_other_fields() {
+    let repo = Repo::new();
+    repo.workspace("author", repo.main());
+    let original = "Subject\n\nBody\n\nReviewed-by: R\n continued\nGiv-Change-Id: chg_1111111111111111\n\
+                    giv-change-id : bad\n\tmore\nGiv-Change-Id:\nSigned-off-by: S\n";
+    let change = repo.commit("author", "a", "one", json!({"message":original}));
+    let expected = format!(
+        "Subject\n\nBody\n\nReviewed-by: R\n continued\nSigned-off-by: S\nGiv-Change-Id: {}\n",
+        change.id
+    );
+    assert_eq!(change.latest().unwrap().message, expected);
+    let amended = op_ws_commit(&repo.0, &json!({"name":"author","amend":true,"message":original})).unwrap();
+    assert_eq!(amended["change_id"], change.id);
+    let revision = repo.0.meta.get_change(&change.id).unwrap();
+    assert_eq!(revision.latest().unwrap().message, expected);
+    let next = repo.commit("author", "b", "two", json!({"message":expected,"new_change":true}));
+    assert_ne!(next.id, change.id);
+    assert_eq!(next.latest().unwrap().message, expected.replace(&change.id, &next.id));
+}
+
+#[test]
+fn change_id_tap_checks_metadata_before_trusting_legacy_messages() {
+    let repo = Repo::new();
+    repo.workspace("author", repo.main());
+    let old = repo.commit("author", "a", "one", json!({}));
+    let new = repo.commit("author", "b", "two", json!({"new_change":true}));
+    let meta = MetaStore::open_readonly(&repo.0.repo_dir).unwrap();
+    let oid = new.latest().unwrap().commit_oid;
+    let wrong = format!("Bug\n\nGiv-Change-Id: {}", old.id);
+    for message in [wrong.as_str(), "Bug\n\nGiv-Change-Id: bad", "Bug without trailer"] {
+        assert_eq!(meta.change_id_for_commit(&oid, message), Some(new.id.clone()));
+    }
+    assert_eq!(meta.change_id_for_commit(&repo.main(), &wrong), None);
+}
+
+#[test]
+fn change_id_tap_accepts_only_one_valid_trailer_without_local_history() {
+    let repo = Repo::new();
+    let classify = |message: &str| repo.0.meta.change_id_for_commit(&repo.main(), message);
+    for message in [
+        "Giv-Change-Id: chg_1111111111111111",
+        "Title\n\nGiv-Change-Id: chg_1111111111111111\n\nQuoted above.",
+        "Title\n\nGiv-Change-Id: chg_1111111111111111\nGiv-Change-Id: chg_2222222222222222",
+        "Title\n\nGiv-Change-Id: chg_1111111111111111\nGiv-Change-Id: bad",
+        "Title\n\nGiv-Change-Id: chg_1111111111111111\n continued",
+        "Title\n\nGiv-Change-Id: chg_000000000000000z",
+        "Title\n\nGiv-Change-Id: chg_1111",
+        "Title\n\nGiv-Change-Id: ",
+    ] {
+        assert_eq!(classify(message), None, "{message:?}");
+    }
+    for message in [
+        "Title\n\nGiv-Change-Id: chg_1234567890abcdef\n",
+        "Title\r\n\r\ngiv-change-id : chg_1234567890abcdef\r\nReviewed-by: Reviewer\r\n",
+    ] {
+        assert_eq!(classify(message).as_deref(), Some("chg_1234567890abcdef"));
+    }
+}
+
+#[test]
+fn change_id_bisect_attributes_a_legacy_commit_to_its_recorded_revision() {
+    let repo = Repo::new();
+    repo.workspace("author", repo.main());
+    let old = repo.commit("author", "a", "one", json!({}));
+    let good = old.latest().unwrap().commit_oid;
+    let mut legacy = repo.commit("author", "b", "two", json!({"new_change":true}));
+    // Simulate a pre-fix writer. The commit and journal both contain the
+    // stale trailer, but the revision belongs to a different Change.
+    legacy.id = "chg_0123456789abcdef".into();
+    let rev = legacy.revisions.last_mut().unwrap();
+    let mut commit = repo.0.store.read_commit(&rev.commit_oid).unwrap();
+    commit.message = format!("Legacy bug\n\nGiv-Change-Id: {}\n", old.id);
+    let bad = repo.0.store.write_commit(&commit).unwrap();
+    repo.0.store.sync_slab().unwrap();
+    rev.commit_oid = bad;
+    rev.message = commit.message;
+    rev.snapshot_id = None;
+    repo.0.meta.upsert_change(crate::meta::ChangeEdit::new(legacy)).unwrap();
+    let report = crate::tap::run_tap_bisect(crate::tap::TapBisectOptions {
+        repo_dir: repo.0.repo_dir.clone(),
+        good_rev: good.to_hex(),
+        bad_rev: bad.to_hex(),
+        target_name: "already-failed".into(),
+        config_path: None,
+        daemon_socket: None,
+        build_dir: None,
+        mode: crate::exec::ExecMode::Materialize,
+        no_cache: true,
+        no_prune: true,
+        threads: 1,
+    })
+    .unwrap();
+    assert_eq!(report.culprit_commit, bad);
+    assert_eq!(report.culprit_change_id.as_deref(), Some("chg_0123456789abcdef"));
+}
+
+#[test]
+fn change_id_prefers_the_actual_revision_to_a_noop_landing_alias() {
+    let repo = Repo::new();
+    repo.workspace("one", repo.main());
+    repo.workspace("two", repo.main());
+    let first = repo.commit("one", "a", "same", json!({}));
+    let second = repo.commit("two", "a", "same", json!({}));
+    let result = op_land(&repo.0, &json!({"changes":[first.id, second.id]})).unwrap();
+    assert_eq!(result["landed"][1]["noop"], true);
+    let alias = format!("Legacy\n\nGiv-Change-Id: {}\n", second.id);
+    assert_eq!(repo.0.meta.change_id_for_commit(&repo.main(), &alias), Some(first.id));
 }
