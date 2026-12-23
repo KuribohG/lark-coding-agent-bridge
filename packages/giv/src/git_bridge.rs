@@ -798,6 +798,18 @@ pub fn export_commit_to_git(
     dst_git_ref: Option<&str>,
     real_git: &Path,
 ) -> io::Result<ExportReport> {
+    export_commit_to_git_inner(store, lfs, target_git, commit_oid, dst_git_ref, real_git, None)
+}
+
+fn export_commit_to_git_inner(
+    store: &ObjectStore,
+    lfs: &LfsStore,
+    target_git: &Path,
+    commit_oid: Oid,
+    dst_git_ref: Option<&str>,
+    real_git: &Path,
+    remote_url: Option<&str>,
+) -> io::Result<ExportReport> {
     let target_repo = open_git_repo(target_git)?;
     let from_oid = dst_git_ref.and_then(|r| resolve_git_ref(target_git, r).ok().map(|(_, oid)| oid));
 
@@ -845,14 +857,18 @@ pub fn export_commit_to_git(
 
     // The pack walk stops at existing objects. A previous objects-only
     // export may have installed an entire unpublished history there. Check
-    // its trees as well, without scanning history already reachable by refs.
+    // its trees as well. Only local destination refs prove prior publication:
+    // a private mirror may cache refs from a previous push or a different remote.
     for tips in packed_tips.chunks(128) {
-        let out = Command::new(real_git)
-            .arg("--git-dir")
+        let mut walk = Command::new(real_git);
+        walk.arg("--git-dir")
             .arg(target_repo.git_dir())
             .args(["rev-list", "--format=%T", "--no-commit-header"])
-            .args(tips.iter().map(Oid::to_hex))
-            .args(["--not", "--all"])
+            .args(tips.iter().map(Oid::to_hex));
+        if remote_url.is_none() {
+            walk.args(["--not", "--all"]);
+        }
+        let out = walk
             .env("GIT_NO_REPLACE_OBJECTS", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null())
@@ -868,7 +884,11 @@ pub fn export_commit_to_git(
         }
     }
 
-    let lfs_copied = lfs.copy_objects_to_git(store, target_repo.common_dir(), trees)?.copied;
+    let export = lfs.copy_objects_to_git(store, target_repo.common_dir(), trees)?;
+    if let Some(url) = remote_url {
+        push_lfs(real_git, target_git, url, &export)?;
+    }
+    let lfs_copied = export.copied;
     let exported_objects = objects.len();
     let mut pack_bytes = 0usize;
     if !objects.is_empty() {
@@ -1221,7 +1241,7 @@ pub(crate) fn push_head(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| io::Error::other("no origin configured"))?;
     let (mirror, _guard) = open_mirror(meta, repo_dir, real_git)?;
-    export_commit_to_git(store, lfs, &mirror, oid, None, real_git)?;
+    export_commit_to_git_inner(store, lfs, &mirror, oid, None, real_git, Some(&url))?;
     push_mirror(&mirror, real_git, &url, &format!("{oid}:{dst}"))?;
     meta.set_last_exported(oid)
 }

@@ -1,6 +1,7 @@
 """Git export publication contracts on disposable GIV mounts and Git repositories."""
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -307,6 +308,26 @@ def remote_payload(root):
     dest.unlink()
     run(root, *sync)
     assert dest.read_bytes() == payload
+
+    # HEAD pushes pin the workspace commit and bypass the named-ref sync path.
+    # A stale mirror ref must not hide payloads deleted from the tip tree.
+    config = root / "repo/config.json"
+    config.write_text(json.dumps(dict(json.loads(config.read_bytes()), git_remote=remote.as_uri())))
+    run(remote, GIT, "update-ref", "-d", "refs/heads/main")
+    dest.unlink()
+    hook.unlink()
+    blocker.rename(root / "saved-lfs")
+    blocker.write_bytes(b"cannot install LFS")
+    with mounted(root):
+        push = (repo.shim, "push", "origin", "HEAD:refs/heads/pinned")
+        failure = run(ws, *push, check=False)
+        assert failure.returncode and b"LFS" in failure.stderr, (failure, git_refs(remote))
+        assert not git_refs(remote)
+        blocker.unlink()
+        run(ws, *push)
+        assert dest.read_bytes() == payload
+        assert run(remote, GIT, "rev-parse", "pinned").stdout.strip() == tip
+        run(remote, GIT, "fsck", "--no-dangling")
 
 
 def objects_only(root):

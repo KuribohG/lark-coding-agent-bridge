@@ -31,6 +31,8 @@ def mixed_export(root, legacy):
         remote = run(root, GIV, "ctl", "--control", root / "ctl", "sync_remote",
                      f"remote_url={target.as_uri()}", "src_ref=refs/heads/topic", check=False)
         assert remote.returncode and b"sync_remote_v2" in remote.stderr, remote
+        pinned = run(ws, repo.shim, "push", "origin", "HEAD:refs/heads/pinned", check=False)
+        assert pinned.returncode and b"git_push_head" in pinned.stderr, pinned
         assert not git_refs(target) and not (root / "repo/git-mirror.git").exists()
         # The legacy wire operation really would publish through the blocked LFS path.
         run(root, legacy, *args, "src_ref=refs/heads/topic", "objects_only=true")

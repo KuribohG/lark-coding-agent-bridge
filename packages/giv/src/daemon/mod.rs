@@ -128,6 +128,7 @@ pub(crate) fn rpc_exchange(stream: &mut (impl io::Read + Write), req: &Value) ->
     let verified_op = match req.get("op").and_then(Value::as_str) {
         Some("export_git" | "export_git_v2") => Some("export_git_v2"),
         Some("sync_remote" | "sync_remote_v2") => Some("sync_remote_v2"),
+        Some("git_push_head") => Some("git_push_head"),
         _ => None,
     };
     let mut s = if let Some(op) = verified_op {

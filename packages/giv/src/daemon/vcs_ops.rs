@@ -1098,7 +1098,7 @@ pub(crate) fn op_git_push_head(shared: &Shared, req: &Value) -> io::Result<Value
         dst,
         &crate::git_shim::find_real_git(),
     )?;
-    Ok(json!({ "oid": oid, "dst_ref": dst }))
+    Ok(json!({ "oid": oid, "dst_ref": dst, "verified_export": true }))
 }
 
 pub(crate) fn op_sync_remote(shared: &Shared, req: &Value) -> io::Result<Value> {
