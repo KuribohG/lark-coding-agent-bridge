@@ -2150,7 +2150,8 @@ pub(super) fn handle_clean(marker: &WorkspaceMarker, rel_prefix: &str, args: &[S
     match call(
         marker,
         json!({
-            "op": "git_clean",
+            "op": "clean_with_excludes",
+            "git_clean": true,
             "name": marker.workspace,
             "force": force > 0,
             "nested_repos": force > 1,

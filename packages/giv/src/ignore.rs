@@ -7,21 +7,101 @@ use crate::store::ObjectStore;
 use crate::workspace::{Found, View};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const MAX_IGNORE_FILE_BYTES: usize = 4 << 20;
 
-/// Reads a regular file safely without following symlinks or blocking on FIFOs/device nodes,
-/// tolerating non-UTF-8 bytes (matching gitignore(5)).
-fn read_regular_file_lossy(path: &Path, max_bytes: usize) -> Option<String> {
-    let f = crate::sys::open_read_nofollow(path).ok()?;
-    let md = f.metadata().ok()?;
-    if !md.file_type().is_file() {
-        return None;
+fn too_large(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("ignore file {} exceeds {MAX_IGNORE_FILE_BYTES} bytes", path.display()),
+    )
+}
+
+// A partial rule set can turn a protected file into a clean candidate. Only
+// optional external files may be absent. A live overlay entry must be readable.
+fn read_ignore_file(path: &Path, overlay: bool) -> io::Result<Option<String>> {
+    let md = match std::fs::symlink_metadata(path) {
+        Err(e) if !overlay && e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        other => other?,
+    };
+    if overlay && md.is_symlink() {
+        return Ok(None); // Git does not follow a worktree .gitignore symlink.
+    }
+    if !md.is_file() {
+        if !overlay && path == Path::new("/dev/null") {
+            return Ok(None);
+        }
+        return Err(io::Error::other(format!(
+            "not a regular ignore file: {}",
+            path.display()
+        )));
+    }
+    let f = crate::sys::open_read_nofollow(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(io::Error::other(format!(
+            "not a regular ignore file: {}",
+            path.display()
+        )));
     }
     let mut buf = Vec::new();
-    f.take(max_bytes as u64).read_to_end(&mut buf).ok()?;
-    Some(String::from_utf8_lossy(&buf).into_owned())
+    f.take(MAX_IGNORE_FILE_BYTES as u64 + 1).read_to_end(&mut buf)?;
+    if buf.len() > MAX_IGNORE_FILE_BYTES {
+        return Err(too_large(path));
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
+fn read_ignore_blob(store: &ObjectStore, oid: &Oid, rel: &str) -> io::Result<String> {
+    if store.object_size(oid)? > MAX_IGNORE_FILE_BYTES as u64 {
+        return Err(too_large(Path::new(rel)));
+    }
+    let blob = store.blob(oid)?;
+    if blob.len() > MAX_IGNORE_FILE_BYTES {
+        return Err(too_large(Path::new(rel)));
+    }
+    Ok(String::from_utf8_lossy(&blob).into_owned())
+}
+
+fn global_excludes(git_dir: Option<&Path>) -> io::Result<Option<PathBuf>> {
+    let cfg = if let Some(dir) = git_dir {
+        gix::config::File::from_git_dir(dir.to_owned()).map_err(io::Error::other)?
+    } else {
+        let mut cfg = gix::config::File::from_globals().map_err(io::Error::other)?;
+        cfg.append(gix::config::File::from_environment_overrides().map_err(io::Error::other)?)
+            .map_err(io::Error::other)?;
+        cfg
+    };
+    let home = std::env::home_dir();
+    if let Some(path) = cfg.path("core.excludesFile") {
+        if path.is_empty() {
+            return Ok(None);
+        }
+        let path = path
+            .interpolate(gix::config::path::interpolate::Context {
+                home_dir: home.as_deref(),
+                ..Default::default()
+            })
+            .map_err(io::Error::other)?;
+        if path.is_absolute() {
+            return Ok(Some(path));
+        }
+        let root = git_dir
+            .map(|d| {
+                if d.ends_with(".git") {
+                    d.parent().unwrap_or(d)
+                } else {
+                    d
+                }
+            })
+            .ok_or_else(|| io::Error::other("relative core.excludesFile requires a backing Git repository"))?;
+        return Ok(Some(root.join(path)));
+    }
+    Ok(std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.map(|p| p.join(".config")))
+        .map(|p| p.join("git/ignore")))
 }
 
 #[derive(Clone, Debug)]
@@ -48,16 +128,27 @@ impl IgnoreRules {
         ig
     }
 
-    /// Loads `.git/info/exclude` plus all committed and overlay `.gitignore` files (root + nested),
-    /// honoring upper-dir overrides and whiteout deletions in O(dirty dirs) + cached tree scan.
-    pub fn load_view(store: &ObjectStore, view: &View, upper_dir: Option<&Path>) -> io::Result<IgnoreRules> {
-        let mut ig = IgnoreRules::default();
-        // Lowest precedence: `$GIT_DIR/info/exclude` (when backed by a base Git repo).
-        if let Some(excl) = store.git_exclude_path() {
-            if let Some(text) = read_regular_file_lossy(excl, MAX_IGNORE_FILE_BYTES) {
+    fn standard(store: &ObjectStore) -> io::Result<Self> {
+        let mut ig = Self::default();
+        let info = store.git_exclude_path();
+        let git_dir = info.and_then(Path::parent).and_then(Path::parent);
+        if let Some(path) = global_excludes(git_dir)? {
+            if let Some(text) = read_ignore_file(&path, false)? {
                 ig.add_rules("", &text);
             }
         }
+        if let Some(excl) = info {
+            if let Some(text) = read_ignore_file(excl, false)? {
+                ig.add_rules("", &text);
+            }
+        }
+        Ok(ig)
+    }
+
+    /// Load standard excludes and all visible .gitignore files, honoring
+    /// upper overrides and whiteouts in O(dirty dirs) + cached tree scan.
+    pub fn load_view(store: &ObjectStore, view: &View, upper_dir: Option<&Path>) -> io::Result<IgnoreRules> {
+        let mut ig = Self::standard(store)?;
 
         // Collect all live `.gitignore` texts keyed by base_dir ("" for root, "a/b" for a/b/.gitignore).
         let mut by_dir: BTreeMap<String, String> = BTreeMap::new();
@@ -78,15 +169,13 @@ impl IgnoreRules {
                 None => continue, // Deleted/whited out (or ancestor dir removed).
                 Some(Found::Upper { dir: false, .. }) => {
                     if let Some(up) = upper_dir {
-                        if let Some(text) = read_regular_file_lossy(&up.join(&rel), MAX_IGNORE_FILE_BYTES) {
+                        if let Some(text) = read_ignore_file(&up.join(&rel), true)? {
                             by_dir.insert(base_dir.clone(), text);
                         }
                     }
                 }
                 Some(Found::Lower(_)) => {
-                    if let Ok(blob) = store.blob(blob_oid) {
-                        by_dir.insert(base_dir.clone(), String::from_utf8_lossy(&blob).into_owned());
-                    }
+                    by_dir.insert(base_dir.clone(), read_ignore_blob(store, blob_oid, &rel)?);
                 }
                 _ => {}
             }
@@ -103,7 +192,7 @@ impl IgnoreRules {
                 } else {
                     format!("{base_dir}/.gitignore")
                 };
-                if let Some(text) = read_regular_file_lossy(&up.join(&rel), MAX_IGNORE_FILE_BYTES) {
+                if let Some(text) = read_ignore_file(&up.join(&rel), true)? {
                     by_dir.insert(base_dir, text);
                 }
             }
@@ -125,12 +214,7 @@ impl IgnoreRules {
     /// Loads `.git/info/exclude` plus all committed `.gitignore` files in `root_tree` (and optional `upper_dir`).
     #[allow(dead_code)]
     pub fn load(store: &ObjectStore, root_tree: &Oid, upper_dir: Option<&Path>) -> io::Result<IgnoreRules> {
-        let mut ig = IgnoreRules::default();
-        if let Some(excl) = store.git_exclude_path() {
-            if let Some(text) = read_regular_file_lossy(excl, MAX_IGNORE_FILE_BYTES) {
-                ig.add_rules("", &text);
-            }
-        }
+        let mut ig = Self::standard(store)?;
         let mut by_dir: BTreeMap<String, String> = BTreeMap::new();
         for (base_dir, blob_oid) in store.gitignore_files(root_tree)?.iter() {
             let rel = if base_dir.is_empty() {
@@ -138,13 +222,16 @@ impl IgnoreRules {
             } else {
                 format!("{base_dir}/.gitignore")
             };
-            if let Some(text) = upper_dir.and_then(|d| read_regular_file_lossy(&d.join(&rel), MAX_IGNORE_FILE_BYTES)) {
-                by_dir.insert(base_dir.clone(), text);
-                continue;
+            if let Some(up) = upper_dir {
+                let path = up.join(&rel);
+                if path.try_exists()? {
+                    if let Some(text) = read_ignore_file(&path, true)? {
+                        by_dir.insert(base_dir.clone(), text);
+                    }
+                    continue;
+                }
             }
-            if let Ok(blob) = store.blob(blob_oid) {
-                by_dir.insert(base_dir.clone(), String::from_utf8_lossy(&blob).into_owned());
-            }
+            by_dir.insert(base_dir.clone(), read_ignore_blob(store, blob_oid, &rel)?);
         }
         let mut ordered: Vec<(String, String)> = by_dir.into_iter().collect();
         ordered.sort_by(|(a, _), (b, _)| {

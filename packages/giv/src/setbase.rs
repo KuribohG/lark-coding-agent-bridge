@@ -1109,123 +1109,114 @@ impl CleanPlan {
         opts: &CleanOpts,
         include_empty_dirs: bool,
     ) -> io::Result<Self> {
-        let ig = crate::ignore::IgnoreRules::load_view(&shared.store, view, Some(&ws.upper_dir))?;
+        let mut ig = crate::ignore::IgnoreRules::load_view(&shared.store, view, Some(&ws.upper_dir))?;
         let mut staged_keys: HashSet<String> = ws.staged.read().unwrap().keys().cloned().collect();
         staged_keys.extend(ws.conflicts.read().unwrap().keys().cloned());
 
         let git_filter = crate::pathspec::Paths::query(&opts.paths, opts.git_paths)?;
-        let mut excluded = crate::ignore::IgnoreRules::default();
+        // -x disables standard excludes, while -e still has highest precedence.
+        // -X selects ignored paths, including those matched by -e.
+        if opts.include_ignored {
+            ig = crate::ignore::IgnoreRules::default();
+        }
         for rule in &opts.excludes {
-            excluded.add_rules(&opts.prefix, rule);
+            ig.add_rules("", rule);
         }
         let matches_filter = |rel: &str| -> bool { git_filter.matches(rel) };
 
-    let mut removed_files: Vec<Vec<u8>> = Vec::new();
-    let mut upper_dirs: Vec<Vec<u8>> = Vec::new();
-    let uppers = view.uppers();
-    // A nested checkout can have either a .git directory or a gitfile.
-    // Protect both, including ignored metadata, unless Git received -ff.
-    let mut protected = HashSet::new();
-    if !opts.nested_repos {
-        for (path, _) in &uppers {
-            let (dir, name) = split(path);
-            if name == b".git" {
-                protected.insert(if dir.is_empty() { path.clone() } else { dir.to_vec() });
-            }
-        }
-    }
-    let in_repo = |mut path: &[u8]| {
-        while !protected.is_empty() && !path.is_empty() {
-            if protected.contains(path) {
-                return true;
-            }
-            path = split(path).0;
-        }
-        false
-    };
-    for (path, is_dir) in uppers {
-        if in_repo(&path) {
-            continue;
-        }
-        if is_dir {
-            upper_dirs.push(path);
-            continue;
-        }
-        if lookup_hit(&shared.store, &view.root, &path)? != Hit::None {
-            continue;
-        }
-        let rel = String::from_utf8_lossy(&path);
-        if staged_keys.contains(rel.as_ref()) || excluded.is_ignored(&rel, false) {
-            continue;
-        }
-        let is_ign = ig.is_ignored(&rel, false);
-        if opts.only_ignored {
-            if !is_ign {
-                continue;
-            }
-        } else if !opts.include_ignored && is_ign {
-            continue;
-        }
-        if !matches_filter(&rel) {
-            continue;
-        }
-        if !opts.dirs {
-            let parent = split(&path).0;
-            if !parent.is_empty()
-                && !matches!(lookup_hit(&shared.store, &view.root, parent)?, Hit::Entry(low) if low.kind.is_dir())
-            {
-                continue;
-            }
-        }
-        removed_files.push(path);
-    }
-
-    // Track originally-empty untracked directories when `-d` is passed.
-    let mut empty_untracked_dirs: Vec<Vec<u8>> = Vec::new();
-    if include_empty_dirs {
-        for dir in &upper_dirs {
-            if lookup_hit(&shared.store, &view.root, dir)? != Hit::None {
-                continue;
-            }
-            if !view.upper_is_empty(dir) {
-                continue;
-            }
-            let rel = String::from_utf8_lossy(dir);
-            if excluded.is_ignored(&rel, true) {
-                continue;
-            }
-            let is_ign = ig.is_ignored(&rel, true);
-            if opts.only_ignored {
-                if !is_ign {
-                    continue;
+        let mut removed_files: Vec<Vec<u8>> = Vec::new();
+        let mut upper_dirs: Vec<Vec<u8>> = Vec::new();
+        let uppers = view.uppers();
+        // A nested checkout can have either a .git directory or a gitfile.
+        // Protect both, including ignored metadata, unless Git received -ff.
+        let mut protected = HashSet::new();
+        if !opts.nested_repos {
+            for (path, _) in &uppers {
+                let (dir, name) = split(path);
+                if name == b".git" {
+                    protected.insert(if dir.is_empty() { path.clone() } else { dir.to_vec() });
                 }
-            } else if !opts.include_ignored && is_ign {
+            }
+        }
+        let in_repo = |mut path: &[u8]| {
+            while !protected.is_empty() && !path.is_empty() {
+                if protected.contains(path) {
+                    return true;
+                }
+                path = split(path).0;
+            }
+            false
+        };
+        for (path, is_dir) in uppers {
+            if in_repo(&path) {
+                continue;
+            }
+            if is_dir {
+                upper_dirs.push(path);
+                continue;
+            }
+            if lookup_hit(&shared.store, &view.root, &path)? != Hit::None {
+                continue;
+            }
+            let rel = String::from_utf8_lossy(&path);
+            if staged_keys.contains(rel.as_ref()) {
+                continue;
+            }
+            if ig.is_ignored(&rel, false) != opts.only_ignored {
                 continue;
             }
             if !matches_filter(&rel) {
                 continue;
             }
-            empty_untracked_dirs.push(dir.clone());
+            if !opts.dirs {
+                let parent = split(&path).0;
+                if !parent.is_empty()
+                    && !matches!(lookup_hit(&shared.store, &view.root, parent)?, Hit::Entry(low) if low.kind.is_dir())
+                {
+                    continue;
+                }
+            }
+            removed_files.push(path);
         }
-    }
 
-    removed_files.sort();
-    empty_untracked_dirs.sort();
+        // Track originally-empty untracked directories when `-d` is passed.
+        let mut empty_untracked_dirs: Vec<Vec<u8>> = Vec::new();
+        if include_empty_dirs {
+            for dir in &upper_dirs {
+                if lookup_hit(&shared.store, &view.root, dir)? != Hit::None {
+                    continue;
+                }
+                if !view.upper_is_empty(dir) {
+                    continue;
+                }
+                let rel = String::from_utf8_lossy(dir);
+                if ig.is_ignored(&rel, true) != opts.only_ignored {
+                    continue;
+                }
+                if !matches_filter(&rel) {
+                    continue;
+                }
+                empty_untracked_dirs.push(dir.clone());
+            }
+        }
 
-    let mut reported: Vec<String> = removed_files
-        .iter()
-        .map(|p| String::from_utf8_lossy(p).into_owned())
-        .collect();
-    for d in &empty_untracked_dirs {
-        reported.push(format!("{}/", String::from_utf8_lossy(d)));
-    }
-    reported.sort();
+        removed_files.sort();
+        empty_untracked_dirs.sort();
+
+        let mut reported: Vec<String> = removed_files
+            .iter()
+            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .collect();
+        for d in &empty_untracked_dirs {
+            reported.push(format!("{}/", String::from_utf8_lossy(d)));
+        }
+        reported.sort();
 
         let dropped = removed_files.iter().map(|p| (p.clone(), false)).collect::<Vec<_>>();
         let candidates = empty_untracked_dirs.iter().map(|p| (p.clone(), 0)).collect();
         let dirs = install::plan_prunes_if(view, &dropped, candidates, |dir| {
             let rel = String::from_utf8_lossy(dir);
-            matches_filter(&rel) && !excluded.is_ignored(&rel, true) && rel != opts.prefix
+            matches_filter(&rel) && (opts.only_ignored || !ig.is_ignored(&rel, true)) && rel != opts.prefix
         });
         Ok(Self {
             files: removed_files,

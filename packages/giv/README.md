@@ -20,7 +20,7 @@ packages/giv/src/
 ├── submodule.rs       # Read-only Git submodule mount-through registry (O(1) off when absent)
 ├── lfs.rs             # Transparent Git LFS clean/smudge & pure-Rust SHA-256 object store
 ├── merge.rs           # O(changed) subtree-sharing rename-aware 3-way merge, conflict markers, indexed blame, describe
-├── ignore.rs          # Root + nested `.gitignore` & `<git>/info/exclude` matcher
+├── ignore.rs          # Standard Git excludes and nested `.gitignore` matcher
 ├── workspace.rs       # Per-workspace overlay (`upper/`, `white.log`, `staged.json`, `conflicts.json`, `sparse.json`, `auto_snaps.json`)
 ├── setbase.rs         # O(changed) base-pointer sync (`reset`/`keep`/`merge`) & writeback-safe inode orphaning
 ├── setbase/install.rs # Shared file preflight, cleanup and durable installation during execution and replay
@@ -145,6 +145,8 @@ The daemon checks `git add` pathspecs, including glob and exclusion rules, befor
 `git restore .` and `git checkout -- .` restore tracked files from the index and leave untracked files alone. `git restore --source=HEAD -- path` updates only the working copy. Add `--staged --worktree` to update both copies. The native `giv restore` command can also discard an explicitly named untracked file. Upgrade the shim and daemon together to use the new Git restore operation.
 
 `git clean` skips nested checkouts with a `.git` directory or gitfile unless given two force flags. Preview the matching paths with `git clean -nd`. If cleanup reports an I/O error, some earlier paths may already have changed. Check `git status`, `git diff` and `git diff --cached` before retrying. A failed cleanup keeps the files it could not remove visible.
+
+Upgrade the CLI, shim and daemon together for clean. The new clients use a separate clean operation so an older daemon cannot delete files with incomplete ignore rules. The daemon reads Git configuration from its own environment and the backing Git repository (if any). It loads `core.excludesFile` or the default XDG Git ignore file, then the backing repository's `info/exclude`, then visible `.gitignore` files. A rule file larger than 4 MiB stops the operation, including preview. Use an absolute configured path for a standalone copied repository. As in Git, `git clean -x` keeps command-line `-e` rules active and `git clean -X` **deletes** ignored files, including matches added by `-e`. Preview with the same options and `-n` first.
 
 Environment overrides for human daemon paths:
 - `GIV_HOME` (default `$XDG_DATA_HOME/giv` or `~/.local/share/giv`): persistent slab repos, upper state, and `registry.json`.

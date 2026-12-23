@@ -4096,6 +4096,22 @@ pub(crate) fn op_ws_clean(shared: &Shared, req: &Value) -> io::Result<Value> {
         Some(value) => serde_json::from_value(value.clone()).map_err(|_| bad("invalid clean paths"))?,
         None => Vec::new(),
     };
+    let excludes: Vec<String> = match req.get("excludes") {
+        Some(value) => serde_json::from_value(value.clone()).map_err(|_| bad("invalid clean excludes"))?,
+        None => Vec::new(),
+    };
+    if include_ignored && only_ignored {
+        return Err(bad("cannot combine -x and -X"));
+    }
+    // A legacy shim treated -e as an unconditional protection, even with
+    // -X, negation or subdirectory anchoring. Do not widen its selection.
+    let prefix = opt_str(req, "prefix").unwrap_or("");
+    if opt_str(req, "op") != Some("clean_with_excludes")
+        && !excludes.is_empty()
+        && (only_ignored || !prefix.is_empty() || excludes.iter().any(|rule| rule.starts_with('!')))
+    {
+        return Err(bad("upgrade the Git shim before combining clean exclusions"));
+    }
     let git_paths = opt_str(req, "op") == Some("git_clean") || flag(req, "git_clean");
     if paths.iter().any(|p| p.is_empty() || p.starts_with('/')) {
         return Err(bad("empty or absolute clean path"));
@@ -4122,8 +4138,8 @@ pub(crate) fn op_ws_clean(shared: &Shared, req: &Value) -> io::Result<Value> {
             paths,
             git_paths,
             nested_repos: git_paths && flag(req, "nested_repos"),
-            excludes: str_list(req, "excludes").unwrap_or_default(),
-            prefix: opt_str(req, "prefix").unwrap_or("").to_owned(),
+            excludes,
+            prefix: prefix.to_owned(),
         },
     )?;
     Ok(json!({

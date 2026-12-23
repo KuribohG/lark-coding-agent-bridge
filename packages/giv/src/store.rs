@@ -610,7 +610,7 @@ fn open_gix_repo(path: &Path, slots: gix::odb::store::init::Slots) -> io::Result
 impl BaseGit {
     fn open(path: &Path, slots: gix::odb::store::init::Slots, min_slots: usize) -> io::Result<(Self, PathBuf)> {
         let repo = open_gix_repo(path, slots)?;
-        let excl = repo.git_dir().join("info/exclude");
+        let excl = repo.common_dir().join("info/exclude");
         let sync = repo.into_sync();
         Ok((
             BaseGit {

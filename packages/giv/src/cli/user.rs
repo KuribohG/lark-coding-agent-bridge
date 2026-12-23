@@ -1051,7 +1051,7 @@ pub(crate) fn cmd_clean(args: &[String]) {
     let resp = rpc_call_ctx(
         &ctx,
         json!({
-            "op": "ws_clean",
+            "op": "clean_with_excludes",
             "name": ws,
             "force": force,
             "dry_run": dry_run,
