@@ -1626,6 +1626,9 @@ pub struct ConflictEntry {
     /// Git modes for base, ours and theirs. Older conflict records lack these.
     #[serde(default)]
     pub modes: [Option<u32>; 3],
+    /// Only the deleted source of a divergent rename links its two destinations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rename_targets: Option<[String; 2]>,
 }
 
 impl ConflictEntry {

@@ -537,6 +537,17 @@ pub(crate) fn publish_move(
                 plan.reset_tracked.insert(path.clone());
             }
         }
+        // A rename's incoming destination is tracked only at stage 3
+        // until resolution. Include it in the replayable cleanup too.
+        for (path, entry) in ws.conflicts.read().unwrap().iter() {
+            if entry.base.is_none()
+                && entry.ours.is_none()
+                && entry.theirs.is_some()
+                && matches!(entry.modes[2], Some(0o100644 | 0o100755 | 0o120000))
+            {
+                plan.reset_tracked.insert(path.clone());
+            }
+        }
     }
     let intent = PendingBase {
         base: to_commit,

@@ -173,10 +173,11 @@ fn materialize_merge_conflict(
     let ours_is_dir = ours_tree
         .and_then(|t| shared.store.lookup_path_shallow(t, pb).ok().flatten())
         .is_some_and(|e| e.kind.is_dir());
-    if ours_is_dir {
+    if ours_is_dir || c.rename_targets.is_some() {
         return Ok((
             None,
             ConflictEntry {
+                rename_targets: c.rename_targets.clone(),
                 modes,
                 path: c.path.clone(),
                 reason: c.reason.clone(),
@@ -206,6 +207,7 @@ fn materialize_merge_conflict(
             entry
         }
         None => ConflictEntry {
+            rename_targets: None,
             modes,
             path: c.path.clone(),
             reason: c.reason.clone(),
@@ -256,6 +258,7 @@ fn resolve_3way_path_to_overlay(
         // Ours deleted, theirs modified -> modify/delete conflict (keep theirs bytes with conflict record).
         (Some((_, b_oid, _)), None, Some((t_kind, t_oid, t_bytes))) => {
             let ce = ConflictEntry {
+                rename_targets: None,
                 modes,
                 path: path.to_string(),
                 reason: "modify/delete (deleted locally, modified remotely)".into(),
@@ -280,6 +283,7 @@ fn resolve_3way_path_to_overlay(
                 None => Some(shared.store.write_blob(&o_bytes)?),
             };
             let ce = ConflictEntry {
+                rename_targets: None,
                 modes,
                 path: path.to_string(),
                 reason: "modify/delete (modified locally, deleted remotely)".into(),
@@ -337,6 +341,7 @@ fn resolve_3way_path_to_overlay(
                     None => Some(shared.store.write_blob(&o_bytes)?),
                 };
                 let ce = ConflictEntry {
+                    rename_targets: None,
                     modes,
                     path: path.to_string(),
                     reason: "symlink conflict".into(),
@@ -366,6 +371,7 @@ fn resolve_3way_path_to_overlay(
                     None => Some(shared.store.write_blob(&o_bytes)?),
                 };
                 Some(ConflictEntry {
+                    rename_targets: None,
                     modes,
                     path: path.to_string(),
                     reason: if b_oid.is_some() {
@@ -2265,6 +2271,22 @@ fn install_merge(
     }
     let mut entries = Vec::with_capacity(merge.conflicts.len());
     for conflict in &merge.conflicts {
+        // A destination occupied on the opposite side has a second
+        // conflict. Do not install one-sided stages over that entry.
+        if let Some([ours, theirs]) = &conflict.rename_targets {
+            for (root, destination) in [(inputs.theirs, ours), (inputs.ours, theirs)] {
+                if shared
+                    .store
+                    .lookup_path_shallow(&root, destination.as_bytes())?
+                    .is_some()
+                    || merge::has_non_dir_ancestor(&shared.store, &root, destination)?
+                {
+                    return Err(bad(format!(
+                        "rename/rename destination {destination:?} overlaps another path"
+                    )));
+                }
+            }
+        }
         let (op, entry) = materialize_merge_conflict(
             shared,
             conflict,
@@ -2742,6 +2764,20 @@ pub(crate) fn op_ws_resolve(shared: &Shared, req: &Value) -> io::Result<Value> {
     let mut plan = OverlayPlan::start(&ws);
     let mut remaining = ws.conflicts.read().unwrap().clone();
     let mut targets = Vec::new();
+    // Choosing either side at the source or a destination selects the
+    // whole rename. Manual and directory selections stay path-limited.
+    let mut linked = HashSet::new();
+    if !all && matches!(side, Some("ours" | "theirs")) {
+        let explicit: HashSet<_> = paths.iter().map(|p| p.trim_matches('/')).collect();
+        for entry in remaining.values() {
+            if let Some(names) = &entry.rename_targets {
+                if explicit.contains(entry.path.as_str()) || names.iter().any(|name| explicit.contains(name.as_str())) {
+                    linked.insert(entry.path.clone());
+                    linked.extend(names.iter().cloned());
+                }
+            }
+        }
+    }
     // A directory and one of its children can both be specified. Resolve
     // each conflict once, without interpreting literal names as pathspecs.
     remaining.retain(|path, entry| {
@@ -2751,9 +2787,13 @@ pub(crate) fn op_ws_resolve(shared: &Shared, req: &Value) -> io::Result<Value> {
                 path == p || path.strip_prefix(p).is_some_and(|rest| rest.starts_with('/'))
             });
         if selected {
+            linked.remove(path);
+        }
+        let resolve = selected || linked.contains(path);
+        if resolve {
             targets.push(entry.clone());
         }
-        !selected
+        !resolve
     });
     if targets.is_empty() {
         return Ok(json!({ "resolved": [], "remaining": ws.list_conflicts() }));
@@ -2766,6 +2806,33 @@ pub(crate) fn op_ws_resolve(shared: &Shared, req: &Value) -> io::Result<Value> {
             let root = ws.view.read().unwrap().root;
             let mut index = stage.then(|| ws.staged.read().unwrap().clone());
             for ce in targets {
+                if ce.rename_targets.is_some() {
+                    // Both sides deleted the source. It is only an index
+                    // conflict, and a new untracked file may now live here.
+                    continue;
+                }
+                if ce.base.is_some()
+                    && ce.ours.is_some()
+                    && ce.theirs.is_some()
+                    && ce.reason.starts_with("rename/rename conflict: ours->")
+                {
+                    return Err(bad(
+                        "legacy rename/rename conflict lacks destination stages; abort and retry the merge",
+                    ));
+                }
+                if linked.contains(&ce.path) && !force {
+                    let live = read_live_ws_bytes(shared, &ws, &root, ce.path.as_bytes())?;
+                    let unchanged = live.is_some_and(|(kind, bytes)| {
+                        Some(kind.git_mode()) == ce.modes[1].or(ce.modes[2])
+                            && Some(Oid::hash_git_object(crate::oid::ObjKind::Blob, &bytes)) == ce.ours.or(ce.theirs)
+                    });
+                    if !unchanged {
+                        return Err(bad(format!(
+                            "rename destination {:?} changed; resolve it explicitly",
+                            ce.path
+                        )));
+                    }
+                }
                 let (oid, mode) = if side == Some("ours") {
                     (ce.ours, ce.modes[1])
                 } else {

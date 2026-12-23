@@ -24,6 +24,8 @@ pub struct MergeConflict {
     pub ours_kind: Option<EntryKind>,
     #[serde(skip)]
     pub theirs_kind: Option<EntryKind>,
+    #[serde(skip)]
+    pub rename_targets: Option<[String; 2]>,
 }
 
 #[derive(Clone, Debug)]
@@ -609,6 +611,8 @@ fn entry_kind_from_mode(mode: u32) -> EntryKind {
         EntryKind::Exec
     } else if mode == 0o120000 {
         EntryKind::Link
+    } else if mode == 0o160000 {
+        EntryKind::Module
     } else {
         EntryKind::File
     }
@@ -862,7 +866,7 @@ fn lookup_dir_rename(dir_map: &HashMap<String, String>, path: &str) -> Option<St
 }
 
 /// Returns true if any strict parent prefix of `path` exists in `tree_oid` as a non-directory.
-fn has_non_dir_ancestor(store: &ObjectStore, tree_oid: &Oid, path: &str) -> io::Result<bool> {
+pub(crate) fn has_non_dir_ancestor(store: &ObjectStore, tree_oid: &Oid, path: &str) -> io::Result<bool> {
     let mut dir = path_dirname(path);
     while !dir.is_empty() {
         if let Some(e) = store.lookup_path_shallow(tree_oid, dir.as_bytes())? {
@@ -1053,6 +1057,7 @@ fn merge_trees_inner(
                             });
                         } else {
                             extra_conflicts.push(MergeConflict {
+                                rename_targets: None,
                                 path: r1.new_path.clone(),
                                 reason: "rename/rename content conflict".into(),
                                 base: Some(r1.old_oid),
@@ -1067,17 +1072,37 @@ fn merge_trees_inner(
                 }
             }
             (Some(r1), Some(r2)) => {
+                let ours = &r1.new_path;
+                let theirs = &r2.new_path;
                 suppress_conflicts.insert(src.to_string());
+                let reason = format!("rename/rename conflict: {src} -> {ours} vs {theirs}");
+                // Stage 1 belongs to the deleted source. Stages 2 and 3
+                // belong only to the respective destinations.
                 extra_conflicts.push(MergeConflict {
                     path: src.to_string(),
-                    reason: format!("rename/rename conflict: ours->{} vs theirs->{}", r1.new_path, r2.new_path),
+                    reason: reason.clone(),
                     base: Some(r1.old_oid),
-                    ours: Some(r1.new_oid),
-                    theirs: Some(r2.new_oid),
+                    ours: None,
+                    theirs: None,
                     base_kind: Some(entry_kind_from_mode(r1.old_mode)),
-                    ours_kind: Some(entry_kind_from_mode(r1.new_mode)),
-                    theirs_kind: Some(entry_kind_from_mode(r2.new_mode)),
+                    ours_kind: None,
+                    theirs_kind: None,
+                    rename_targets: Some([ours.clone(), theirs.clone()]),
                 });
+                for (r, local) in [(r1, true), (r2, false)] {
+                    let kind = entry_kind_from_mode(r.new_mode);
+                    extra_conflicts.push(MergeConflict {
+                        path: r.new_path.clone(),
+                        reason: reason.clone(),
+                        base: None,
+                        ours: local.then_some(r.new_oid),
+                        theirs: (!local).then_some(r.new_oid),
+                        base_kind: None,
+                        ours_kind: local.then_some(kind),
+                        theirs_kind: (!local).then_some(kind),
+                        rename_targets: None,
+                    });
+                }
             }
             // Ours renamed `src -> dst`.
             (Some(r), None) => {
@@ -1086,6 +1111,7 @@ fn merge_trees_inner(
                     if te_dst.status == "A" {
                         suppress_conflicts.insert(dst.to_string());
                         extra_conflicts.push(MergeConflict {
+                            rename_targets: None,
                             path: dst.to_string(),
                             reason: format!("rename/add conflict: ours renamed {src} -> {dst}"),
                             base: None,
@@ -1148,6 +1174,7 @@ fn merge_trees_inner(
                                     });
                                 } else {
                                     extra_conflicts.push(MergeConflict {
+                                        rename_targets: None,
                                         path: dst.to_string(),
                                         reason: format!("rename/modify content conflict ({src} -> {dst})"),
                                         base: Some(r.old_oid),
@@ -1164,6 +1191,7 @@ fn merge_trees_inner(
                     Some(te) if te.status == "D" => {
                         suppress_conflicts.insert(src.to_string());
                         extra_conflicts.push(MergeConflict {
+                            rename_targets: None,
                             path: dst.to_string(),
                             reason: format!("rename/delete conflict: ours renamed {src} -> {dst}, theirs deleted {src}"),
                             base: Some(r.old_oid),
@@ -1184,6 +1212,7 @@ fn merge_trees_inner(
                     if oe_dst.status == "A" {
                         suppress_conflicts.insert(dst.to_string());
                         extra_conflicts.push(MergeConflict {
+                            rename_targets: None,
                             path: dst.to_string(),
                             reason: format!("rename/add conflict: theirs renamed {src} -> {dst}"),
                             base: None,
@@ -1246,6 +1275,7 @@ fn merge_trees_inner(
                                     });
                                 } else {
                                     extra_conflicts.push(MergeConflict {
+                                        rename_targets: None,
                                         path: dst.to_string(),
                                         reason: format!("rename/modify content conflict ({src} -> {dst})"),
                                         base: Some(r.old_oid),
@@ -1262,6 +1292,7 @@ fn merge_trees_inner(
                     Some(oe) if oe.status == "D" => {
                         suppress_conflicts.insert(src.to_string());
                         extra_conflicts.push(MergeConflict {
+                            rename_targets: None,
                             path: dst.to_string(),
                             reason: format!("rename/delete conflict: theirs renamed {src} -> {dst}, ours deleted {src}"),
                             base: Some(r.old_oid),
@@ -1348,6 +1379,7 @@ fn merge_trees_inner(
                             (prev.kind, prev.oid, e_kind, e_oid)
                         };
                         extra_conflicts.push(MergeConflict {
+                            rename_targets: None,
                             path: new_path.clone(),
                             reason: format!(
                                 "directory rename/rename conflict: {} and {} both redirected to {}",
@@ -1362,6 +1394,7 @@ fn merge_trees_inner(
                         });
                     } else {
                         extra_conflicts.push(MergeConflict {
+                            rename_targets: None,
                             path: e.path.clone(),
                             reason: format!(
                                 "directory rename collision: both {} and {} redirect to {}",
@@ -1385,6 +1418,7 @@ fn merge_trees_inner(
                 });
                 if pending_df_clash || has_non_dir_ancestor(store, &tree_oid, &new_path)? {
                     extra_conflicts.push(MergeConflict {
+                        rename_targets: None,
                         path: e.path.clone(),
                         reason: format!(
                             "directory rename/file-directory conflict: {} could not be moved to {}",
@@ -1427,6 +1461,7 @@ fn merge_trees_inner(
                     }
                     Some(existing) if existing.kind.is_dir() => {
                         extra_conflicts.push(MergeConflict {
+                            rename_targets: None,
                             path: e.path.clone(),
                             reason: format!(
                                 "directory rename/file-directory conflict: {} could not be moved to {} (directory exists)",
@@ -1461,6 +1496,7 @@ fn merge_trees_inner(
                             (existing.kind, existing.oid, e_kind, e_oid)
                         };
                         extra_conflicts.push(MergeConflict {
+                            rename_targets: None,
                             path: new_path.clone(),
                             reason: format!(
                                 "directory rename/add conflict: {} redirected to {}",
@@ -1694,6 +1730,7 @@ fn merge_trees_rec(
                         oe.kind
                     } else {
                         conflicts.push(MergeConflict {
+                            rename_targets: None,
                             path: rel,
                             reason: "mode conflict".into(),
                             base: Some(be.oid),
@@ -1743,6 +1780,7 @@ fn merge_trees_rec(
                                 });
                             } else {
                                 conflicts.push(MergeConflict {
+                                    rename_targets: None,
                                     path: rel,
                                     reason: "content conflict".into(),
                                     base: Some(be.oid),
@@ -1780,6 +1818,7 @@ fn merge_trees_rec(
                         }
                         _ => {
                             conflicts.push(MergeConflict {
+                                rename_targets: None,
                                 path: rel,
                                 reason: "symlink conflict".into(),
                                 base: Some(be.oid),
@@ -1838,6 +1877,7 @@ fn merge_trees_rec(
                         result_entries.push(entry);
                     } else {
                         conflicts.push(MergeConflict {
+                            rename_targets: None,
                             path: rel,
                             reason: "add/add conflict".into(),
                             base: None,
@@ -1889,6 +1929,7 @@ fn merge_trees_rec(
                     };
                     if !handled {
                         conflicts.push(MergeConflict {
+                            rename_targets: None,
                             path: rel,
                             reason: "modify/delete or file/directory conflict".into(),
                             base: b_e.map(|e| e.oid),
@@ -3673,18 +3714,108 @@ mod tests {
                     TreePatch::Set {
                         path: b"src/c.txt".to_vec(),
                         kind: EntryKind::File,
-                        oid: b_oid,
-                        size: base_body.len() as u64,
+                        oid: t_oid,
+                        size: theirs_body.len() as u64,
                     },
                 ],
             )
             .unwrap();
         let rr = merge_trees(&store, Some(base_t), Some(ours_t), Some(theirs_ren2)).unwrap();
-        assert!(
-            rr.conflicts.iter().any(|c| c.reason.contains("rename/rename")),
-            "expected rename/rename conflict: {:?}",
+        assert!(rr.conflicts.iter().any(|c| c.reason.contains("rename/rename")));
+        let mut paths: Vec<_> = rr.conflicts.iter().map(|c| c.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(
+            paths,
+            ["src/a.txt", "src/b.txt", "src/c.txt"],
+            "rename/rename must expose the deleted source and both destination stages: {:?}",
             rr.conflicts
         );
+        let conflict = |path: &str| rr.conflicts.iter().find(|c| c.path == path).unwrap();
+        assert_eq!(
+            (
+                conflict("src/a.txt").base,
+                conflict("src/a.txt").ours,
+                conflict("src/a.txt").theirs,
+            ),
+            (Some(b_oid), None, None)
+        );
+        assert_eq!(
+            (
+                conflict("src/b.txt").base,
+                conflict("src/b.txt").ours,
+                conflict("src/b.txt").theirs,
+            ),
+            (None, Some(o_oid), None)
+        );
+        assert_eq!(
+            (
+                conflict("src/c.txt").base,
+                conflict("src/c.txt").ours,
+                conflict("src/c.txt").theirs,
+            ),
+            (None, None, Some(t_oid))
+        );
+        assert_ne!(conflict("src/b.txt").ours, conflict("src/c.txt").theirs);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rename_conflict_preserves_gitlink_kind_and_oids() {
+        let tmp = std::env::temp_dir().join(format!("giv-module-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let store = ObjectStore::open(&tmp, None).unwrap();
+        let empty = store.empty_tree_oid().unwrap();
+        let base_oid = Oid::from_bytes(&[0x11; 20]).unwrap();
+        let base_t = store
+            .patch_tree(
+                empty,
+                &[TreePatch::Set {
+                    path: b"sub".to_vec(),
+                    kind: EntryKind::Module,
+                    oid: base_oid,
+                    size: 0,
+                }],
+            )
+            .unwrap();
+        let ours_t = store
+            .patch_tree(
+                base_t,
+                &[
+                    TreePatch::Delete { path: b"sub".to_vec() },
+                    TreePatch::Set {
+                        path: b"ours-sub".to_vec(),
+                        kind: EntryKind::Module,
+                        oid: base_oid,
+                        size: 0,
+                    },
+                ],
+            )
+            .unwrap();
+        let theirs_t = store
+            .patch_tree(
+                base_t,
+                &[
+                    TreePatch::Delete { path: b"sub".to_vec() },
+                    TreePatch::Set {
+                        path: b"theirs-sub".to_vec(),
+                        kind: EntryKind::Module,
+                        oid: base_oid,
+                        size: 0,
+                    },
+                ],
+            )
+            .unwrap();
+
+        let res = merge_trees(&store, Some(base_t), Some(ours_t), Some(theirs_t)).unwrap();
+        let by_path: HashMap<_, _> = res.conflicts.iter().map(|c| (c.path.as_str(), c)).collect();
+        assert_eq!(by_path.len(), 3, "{:?}", res.conflicts);
+        assert_eq!(by_path["sub"].base_kind, Some(EntryKind::Module));
+        assert_eq!(by_path["ours-sub"].ours_kind, Some(EntryKind::Module));
+        assert_eq!(by_path["theirs-sub"].theirs_kind, Some(EntryKind::Module));
+        assert_eq!(by_path["ours-sub"].ours, Some(base_oid));
+        assert_eq!(by_path["theirs-sub"].theirs, Some(base_oid));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
