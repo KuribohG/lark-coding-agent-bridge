@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { WorkflowStopped, stopReasonOf } from './ports';
 import { workflowDigest } from './digest';
-import { abandonHeldClaims, adoptWorkClaims, cancelWork, expireWorkClaims, freezeWorkClaims, holdWorkClaims, releaseWorkClaims, workContext } from './work-queue';
+import { abandonHeldClaims, adoptWorkClaims, cancelWork, claimSettled, expireWorkClaims, freezeWorkClaims, holdWorkClaims, releaseWorkClaims, workContext } from './work-queue';
 import { goalPrompt, pumpMainWake } from './steering';
 import { memberSwarm } from './swarm';
 import { sessionRenewal } from './swarm-lifecycle';
@@ -88,10 +88,12 @@ export class WorkflowScheduler {
   }
 
   expireClaims(state: WorkflowView): void {
-    if (!this.ctx.host.executionLedger && state.workQueue?.claims.some(c => c.frozen && c.status === 'active')) {
-      const hosted = new Set(this.ctx.hosts.list().filter(row => row.workflowId === state.workflowId).map(row => row.taskId));
+    if (state.workQueue?.claims.some(c => c.frozen && c.status === 'active')) {
+      const hosted = this.ctx.host.executionLedger ? undefined
+        : new Set(this.ctx.hosts.list().filter(row => row.workflowId === state.workflowId).map(row => row.taskId));
       for (const claim of state.workQueue.claims) {
-        if (!claim.frozen || claim.status !== 'active' || hosted.has(claim.taskId) || this.running.has(claim.taskId)) continue;
+        if (!claim.frozen || claim.status !== 'active') continue;
+        if (hosted ? hosted.has(claim.taskId) || this.running.has(claim.taskId) : !claimSettled(state, claim)) continue;
         releaseWorkClaims(state, this.ctx.now(), 'Worker termination confirmed', claim.taskId, claim.attemptId);
       }
     }
@@ -100,7 +102,7 @@ export class WorkflowScheduler {
     if (abandoned.length) this.ctx.hosts.discardTasks(state.workflowId, abandoned.map(claim => claim.taskId));
     if (this.ctx.host.executionLedger || this.ctx.now() >= state.deadlineAt) {
       for (const claim of state.workQueue?.claims ?? []) {
-        if (claim.status !== 'active' || claim.frozen || claim.landing || claim.leaseUntil > this.ctx.now()) continue;
+        if (claim.status !== 'active' || claim.frozen || claim.landing || claim.heldUntil !== undefined || claim.leaseUntil > this.ctx.now()) continue;
         const task = taskById(state, claim.taskId);
         if (task && task.attempts.at(-1)?.attemptId === claim.attemptId && (this.running.has(task.taskId) || task.quiescence === 'unknown')) {
           freezeWorkClaims(state, 'Lease expired; old native execution has not proved quiescence', task.taskId);
@@ -397,7 +399,7 @@ export class WorkflowScheduler {
           emit(state, { type: 'attempt_started', taskId: task.taskId,
             attempt: { attemptId, executionId, logicalCallId, startedAt: ctx.now(), checkpointVersion: agent?.checkpointVersion, sessionGeneration: session.generation } });
           // The member is back after a restart: the claim kept for it is this attempt's from here on.
-          if (!ctx.host.executionLedger) adoptWorkClaims(state, task, attemptId, ctx.now());
+          adoptWorkClaims(state, task, attemptId, ctx.now(), Boolean(ctx.host.executionLedger));
           const controller = new AbortController();
           const { taskId } = task;
           // Register before asynchronous execution can produce an event or a cancellation. The turn itself starts

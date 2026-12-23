@@ -550,10 +550,18 @@ export function recoverSwarmClaims(state: WorkflowView, now: number, hosted: Rea
   return discard;
 }
 
+/** A ledger receipt proves quiescence only for the exact attempt that owned the grant. */
+export function claimSettled(state: WorkflowView, claim: ClaimView): boolean {
+  const task = taskById(state, claim.taskId);
+  return task?.agentId === claim.agentId && Boolean(task?.attempts.some(a => a.attemptId === claim.attemptId && a.completionDigest));
+}
+
 export function freezeWorkClaims(state: WorkflowView, reason: string, taskId?: string): void {
   for (const claim of state.workQueue?.claims ?? []) {
-    if (claim.status === 'active' && !claim.frozen && !claim.landing && (!taskId || claim.taskId === taskId))
-      emit(state, { type: 'claim_frozen', claimId: claim.id, reason });
+    if (claim.status !== 'active' || claim.frozen || claim.landing || taskId && claim.taskId !== taskId) continue;
+    // A settled reservation has no native writer left to reconcile after restart.
+    if (claim.heldUntil !== undefined && claimSettled(state, claim)) continue;
+    emit(state, { type: 'claim_frozen', claimId: claim.id, reason });
   }
 }
 
@@ -565,7 +573,7 @@ export function freezeWorkClaims(state: WorkflowView, reason: string, taskId?: s
  */
 export function holdWorkClaims(state: WorkflowView, until: number, taskId?: string): void {
   for (const claim of state.workQueue?.claims ?? []) {
-    if (claim.status === 'active' && !claim.frozen && !claim.landing && (!taskId || claim.taskId === taskId)) emit(state, { type: 'claim_held', claimId: claim.id, until });
+    if (claim.status === 'active' && !claim.frozen && !claim.landing && claim.heldUntil === undefined && (!taskId || claim.taskId === taskId)) emit(state, { type: 'claim_held', claimId: claim.id, until });
   }
 }
 
@@ -587,11 +595,12 @@ export function abandonHeldClaims(state: WorkflowView, now: number): ClaimView[]
 }
 
 /** A member's attempt takes over the claim that was held for it, with the claim ID and generation it had. */
-export function adoptWorkClaims(state: WorkflowView, task: TaskView, attemptId: string, now: number): void {
+export function adoptWorkClaims(state: WorkflowView, task: TaskView, attemptId: string, now: number, governed = false): void {
   if (!task.agentId) return;
   for (const claim of state.workQueue?.claims ?? []) {
     if (claim.status !== 'active' || claim.frozen || claim.heldUntil === undefined || claim.agentId !== task.agentId) continue;
     const item = itemById(state, claim.itemId);
+    if (governed && (item.landing?.status !== 'returned' || !claimSettled(state, claim))) continue;
     if (item.withdrawn || item.supersededBy) {
       endClaim(state, claim, now, 'cancelled', 'Held work was withdrawn', false);
       continue;
@@ -599,6 +608,8 @@ export function adoptWorkClaims(state: WorkflowView, task: TaskView, attemptId: 
     emit(state, { type: 'claim_adopted', claimId: claim.id, by: { taskId: task.taskId, attemptId } });
     // The lease lapsed while no host ran; a renewal, unlike the adoption, is what a replay reads the lease from.
     emit(state, { type: 'claim_renewed', claimId: claim.id, leaseUntil: Math.min(now + HELD_LEASE_MS, state.deadlineAt) });
+    // Several submissions can come back together. Only one becomes this turn's live grant.
+    break;
   }
 }
 
@@ -955,7 +966,10 @@ function follow(state: WorkflowView, by: { agentId: string; taskId: string; atte
 
 /** The item a task is at work on, and its claim: the one it holds that is not with the landing queue. */
 export function heldWork(state: WorkflowView, task: TaskView): { key: string; claimId: string; generation: number } | undefined {
-  const claim = state.workQueue?.claims.find(claim => claim.status === 'active' && !claim.landing && (task.agentId ? claim.agentId === task.agentId : claim.taskId === task.taskId));
+  const claim = state.workQueue?.claims.find(claim => claim.status === 'active' && !claim.landing && claim.heldUntil === undefined
+    && (task.agentId ? claim.agentId === task.agentId : claim.taskId === task.taskId));
+  if (claim && (claim.taskId !== task.taskId || claim.attemptId !== task.attempts.at(-1)?.attemptId))
+    throw new Error('Member has a claim in another attempt');
   return claim && { key: itemById(state, claim.itemId).key, claimId: claim.id, generation: claim.generation };
 }
 

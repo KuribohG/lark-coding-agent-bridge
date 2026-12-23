@@ -137,8 +137,12 @@ export function changeMember(state: WorkflowView, swarm: SwarmView, name: string
       if (name === swarm.lead) throw new Error('The lead cannot be retired; it ends the swarm with swarm_finish');
       if (member.stopped !== 'retired') {
         record(state, { type: 'swarm_member_stopped', swarmId: swarm.id, member: name, reason: 'retired' });
-        const held = state.workQueue?.claims.find(c => c.taskId === member.taskId && c.status === 'active' && !c.landing);
-        if (held && !held.frozen) record(state, { type: 'claim_frozen', claimId: held.id, reason: 'Worker retired' });
+        const agent = state.agents?.find(entry => entry.key === name);
+        for (const held of state.workQueue?.claims ?? []) {
+          if (held.status !== 'active' || held.landing || held.frozen) continue;
+          if (held.taskId === member.taskId || held.agentId === agent?.agentId)
+            record(state, { type: 'claim_frozen', claimId: held.id, reason: 'Worker retired' });
+        }
       }
       return;
     case 'replace': {

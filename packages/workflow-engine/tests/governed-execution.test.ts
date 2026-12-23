@@ -5,6 +5,8 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { hostToolInstructions, WORKFLOW_GUIDE, WORKFLOW_MESSAGE_INSTRUCTIONS, WORKFLOW_TOOL_INSTRUCTIONS, WORKFLOW_WAKE_INSTRUCTIONS, workflowWorkerInstructions } from '../src/engine/tools/instructions';
 import { durableEvent } from '../src/engine/events';
+import { emit } from '../src/engine/kernel-store';
+import { heldWork, returnSubmission } from '../src/engine/work-queue';
 import { storeOf } from './helpers/store';
 import { WorkflowKernel } from '../src/engine/kernel';
 import { stopReasonOf, WorkflowRuntime, type WorkerRunSpec, type WorkflowRoot } from '../src';
@@ -61,11 +63,13 @@ async function harness(options: { ledger?: boolean; path?: string } = {}) {
   const worker = (request: WorkflowWorkerRequest, method: string, args: Record<string, unknown> = {}) => kernel.call({ kind: 'worker',
     scopeId: root.scopeId, workflowId: state().workflowId, taskId: request.task.taskId, attemptId: request.attemptId }, method,
   { operationId: randomUUID(), ...args });
-  const claimed = async () => {
+  const claimed = async (swarm = false) => {
     await call('run_script', { goal: 'Consume work', plan: 'One member consumes one item.', script: 'return null;' });
     kernel.beginScript(root.scopeId, state().workflowId);
     await kernel.scriptWork(root.scopeId, state().workflowId, state().script!.runId, { kind: 'enqueue', key: 'item', title: 'Item' });
-    await kernel.scriptAgent(root.scopeId, state().workflowId, state().script!.runId, { key: 'member', member: 'A', prompt: 'Consume the queue' });
+    if (swarm) await kernel.scriptWork(root.scopeId, state().workflowId, state().script!.runId,
+      { kind: 'swarm', key: 'workers', task: 'Consume work', members: [{ name: 'A', queue: 'default' }] });
+    else await kernel.scriptAgent(root.scopeId, state().workflowId, state().script!.runId, { key: 'member', member: 'A', prompt: 'Consume the queue' });
     await kernel.tick();
     await vi.waitFor(() => expect(requests).toHaveLength(1));
     const request = requests[0]!;
@@ -78,6 +82,110 @@ async function harness(options: { ledger?: boolean; path?: string } = {}) {
     restart: async () => { await kernel.close(); kernel = await open(); },
     settle: (status: string) => vi.waitFor(() => expect(state().tasks[0]!.status).toBe(status)) };
 }
+
+// Stand in for the train accepting the handoff, then exercise its real conflict path three times.
+async function returnedClaim(h: Awaited<ReturnType<typeof harness>>, swarm = false) {
+  const { request, grant } = await h.claimed(swarm);
+  const store = storeOf(h.kernel);
+  let held = grant;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    if (attempt > 1) held = await h.worker(request, 'claim_work') as Grant;
+    store.transact(() => {
+      const state = store.state(root.scopeId)!;
+      emit(state, { type: 'claim_submitted', claimId: held.claimId,
+        landing: { since: 1_000_000, targetCommit: 'base', headCommit: 'same', commits: 1 } });
+      returnSubmission(state, held, 1_000_000, { status: 'conflict' });
+    });
+  }
+  expect(h.state().workQueue!.items[0]!.landing).toMatchObject({ status: 'returned', attempts: 3 });
+  expect(await h.worker(request, 'claim_work')).toBeNull();
+  const live = store.state(root.scopeId)!;
+  expect(heldWork(live, live.tasks[0]!)).toBeUndefined();
+  return { request, held };
+}
+
+describe('claims held for a repair turn', () => {
+  it.each([true, false])('adopts the same grant once after settlement (ledger %s)', async ledger => {
+    const h = await harness({ ledger });
+    const { request, held } = await returnedClaim(h);
+    h.finishers.get(request.attemptId)!({ status: 'completed', text: 'returned', quiescence: 'quiescent' });
+    await h.settle('result_ready');
+    await h.kernel.scriptAgent(root.scopeId, h.state().workflowId, h.state().script!.runId,
+      { key: 'repair', member: 'A', prompt: 'Repair returned work' });
+    await h.kernel.tick();
+    await vi.waitFor(() => expect(h.requests).toHaveLength(2));
+    const next = h.requests[1]!;
+    const token = { claimId: held.claimId, generation: held.generation };
+    expect(await h.worker(next, 'claim_work')).toMatchObject(token);
+    expect(h.state().workQueue!.claims.filter(c => c.status === 'active')).toMatchObject([{ id: held.claimId, attemptId: next.attemptId }]);
+    await expect(h.worker(request, 'complete_work', { ...token, result: 'late' })).rejects.toThrow('inactive');
+    await expect(h.worker(next, 'complete_work', { ...token, result: 'repaired' })).resolves.toMatchObject({ status: 'completed' });
+  });
+
+  it.each([true, false])('releases a settled reservation after retirement (ledger %s)', async ledger => {
+    const h = await harness({ ledger });
+    const { request } = await returnedClaim(h, true);
+    h.finishers.get(request.attemptId)!({ status: 'completed', text: 'returned', quiescence: 'quiescent' });
+    await h.settle('result_ready');
+    await h.call('staff_swarm', { swarm: 'workers', retire: ['A'] });
+    await h.kernel.tick();
+    expect(h.state().workQueue!.items[0]!.status).toBe('pending');
+    expect(h.state().workQueue!.claims.filter(c => c.status === 'active')).toEqual([]);
+  });
+
+  it('revokes both the reservation and current claim on retirement without accepting a late result', async () => {
+    const h = await harness();
+    const { request } = await returnedClaim(h, true);
+    await h.kernel.scriptWork(root.scopeId, h.state().workflowId, h.state().script!.runId,
+      { kind: 'enqueue', key: 'other', title: 'Other' });
+    const { claimId, generation } = await h.worker(request, 'claim_work') as Grant;
+    await h.call('staff_swarm', { swarm: 'workers', retire: ['A'] });
+    await h.kernel.tick();
+    const active = h.state().workQueue!.claims.filter(c => c.status === 'active');
+    expect(active).toHaveLength(2);
+    expect(active.every(c => c.frozen)).toBe(true);
+    await expect(h.worker(request, 'complete_work', { claimId, generation, result: 'late' })).resolves.toMatchObject({ revoked: true });
+    h.finishers.get(request.attemptId)!({ status: 'completed', text: 'retired', quiescence: 'quiescent' });
+    await h.settle('result_ready');
+    expect(h.state().workQueue!.items.map(i => i.status)).toEqual(['pending', 'pending']);
+    expect(h.state().workQueue!.claims.filter(c => c.status === 'active')).toEqual([]);
+  });
+
+  it('preserves the original repair timeout through a ledger restart', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'claim-restart-'));
+    cleanup.push(() => rm(dir, { recursive: true, force: true }));
+    const h = await harness({ path: join(dir, 'workflow.sqlite') });
+    const { request } = await returnedClaim(h);
+    h.finishers.get(request.attemptId)!({ status: 'completed', text: 'returned', quiescence: 'quiescent' });
+    await h.settle('result_ready');
+    h.advance(29 * 60_000);
+    await h.restart();
+    const claim = h.state().workQueue!.claims.at(-1)!;
+    expect(claim.frozen).not.toBe(true);
+    expect(claim.heldUntil).toBe(1_000_000 + 30 * 60_000);
+    await h.call('resume');
+    await h.kernel.tick();
+    expect(h.state().workQueue!.items[0]!.status).toBe('claimed');
+    h.advance(60_001);
+    await h.kernel.tick();
+    expect(h.state().workQueue!.items[0]!.status).toBe('pending');
+    expect(h.state().workQueue!.claims.filter(c => c.status === 'active')).toEqual([]);
+  });
+
+  it('keeps an uncertain writer fenced even after the repair timeout', async () => {
+    const h = await harness();
+    const { request } = await returnedClaim(h);
+    h.receipts.set(request.executionId, { state: 'unknown' });
+    h.finishers.get(request.attemptId)!({ status: 'unknown', quiescence: 'unknown' });
+    await h.settle('unknown');
+    h.advance(30 * 60_000 + 1);
+    await h.kernel.tick();
+    expect(h.state().workQueue!.claims.at(-1)).toMatchObject({ frozen: true, status: 'active' });
+    h.receipts.set(request.executionId, { state: 'completed', result: { status: 'stopped', quiescence: 'quiescent' } });
+    await h.kernel.reconcileExecutions();
+    expect(h.state().workQueue!.items[0]!.status).toBe('pending');
+  });
+});
 
 describe('workflow kernel with a host execution ledger', () => {
   it.each(['cancel_workflow', 'pause'])('rejects a late success after restarting a committed %s', async method => {
