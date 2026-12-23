@@ -145,11 +145,17 @@ export function startAgyAcpRun(input: AgyAcpRunInput): NativeAgentRun {
     return true;
   }
 
+  let latestSettlement: { promptId: number; stopReason: string } | undefined;
   function onPromptSettled(promptId: number, result: ObjectValue): void {
     protocol.recordPromptUsage(result.usage);
     removeInFlight(promptId);
     const stopReason = text(result.stopReason) || 'end_turn';
     const cancelled = stopping || stopReason === 'cancelled';
+    // Request IDs increase with submission. A late handoff response from
+    // an earlier prompt must not overwrite the steered turn's stop reason.
+    if (!latestSettlement || promptId > latestSettlement.promptId) {
+      latestSettlement = { promptId, stopReason };
+    }
 
     for (const waiter of [...waiters]) {
       if (waiter.prevId === promptId || waiter.steerId === promptId) {
@@ -161,9 +167,9 @@ export function startAgyAcpRun(input: AgyAcpRunInput): NativeAgentRun {
 
     if (inFlight.length > 0) return;
     if (state.ended) return;
-    state.finish(cancelled
+    state.finish(stopping || latestSettlement.stopReason === 'cancelled'
       ? protocol.buildInterruptedEvents('interrupted')
-      : protocol.buildCompletionEvents(stopReason));
+      : protocol.buildCompletionEvents(latestSettlement.stopReason));
   }
 
   function onPromptFailed(promptId: number, error: Error): void {

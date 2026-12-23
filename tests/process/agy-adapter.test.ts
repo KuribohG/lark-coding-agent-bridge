@@ -491,7 +491,7 @@ rl.on('line', line => {
       });
       return;
     }
-    if (mode === 'steer') {
+    if (mode === 'steer' || mode === 'steer-limit' || mode === 'steer-limit-reversed' || mode === 'steer-recovered') {
       if (activePromptId === null) {
         activePromptId = msg.id;
         firstPromptText = (msg.params?.prompt?.[0]?.text || '');
@@ -500,11 +500,13 @@ rl.on('line', line => {
         const prevId = activePromptId;
         activePromptId = msg.id;
         // Real agy acp immediately resolves the prior prompt as end_turn when steered mid-turn.
-        send({
+        const previous = {
           jsonrpc: '2.0',
           id: prevId,
-          result: { stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 5, cachedReadTokens: 20, thoughtTokens: 3 } },
-        });
+          result: { stopReason: mode === 'steer-recovered' ? 'max_tokens' : 'end_turn',
+            usage: { inputTokens: 100, outputTokens: 5, cachedReadTokens: 20, thoughtTokens: 3 } },
+        };
+        if (mode !== 'steer-limit-reversed') send(previous);
         const blocks = msg.params?.prompt || [];
         const steerText = blocks[0]?.text || '';
         const imageCount = blocks.filter(b => b.type === 'image').length;
@@ -513,8 +515,10 @@ rl.on('line', line => {
         send({
           jsonrpc: '2.0',
           id: msg.id,
-          result: { stopReason: 'end_turn', usage: { inputTokens: 50, outputTokens: 15, cachedReadTokens: 10, thoughtTokens: 4 } },
+          result: { stopReason: mode.startsWith('steer-limit') ? 'max_turn_requests' : 'end_turn',
+            usage: { inputTokens: 50, outputTokens: 15, cachedReadTokens: 10, thoughtTokens: 4 } },
         });
+        if (mode === 'steer-limit-reversed') send(previous);
         activePromptId = null;
       }
       return;
@@ -687,6 +691,24 @@ rl.on('close', () => { save(); process.exit(0); });
     const rec = await h.record();
     expect(rec.messages.some(m => m.method === 'authenticate')).toBe(false);
     expect(rec.messages.filter(m => m.method === 'session/prompt')).toHaveLength(2);
+  });
+
+  it.each(['steer-limit', 'steer-limit-reversed', 'steer-recovered'])('settles once with the latest ACP prompt reason: %s', async mode => {
+    const h = await acpFixture(mode);
+    const adapter = new AgyAdapter({ binary: h.binary, transport: 'acp', authMode: 'oauth' });
+    const run = (await adapter.prepareRun({ ...h.options, prompt: 'initial' })).start();
+    const iter = run.events[Symbol.asyncIterator]();
+    await nextEvent(iter, 'tool_use');
+    expect(await run.sendInput!({ text: 'follow-up', messageId: 'msg-1' })).toMatchObject({ status: 'accepted' });
+    const rest = await collect({ [Symbol.asyncIterator]: () => iter });
+    expect(await run.waitForExit(2000)).toBe(true);
+    expect(rest).toContainEqual(expect.objectContaining({ type: 'usage', inputTokens: 150, outputTokens: 20 }));
+    expect(rest).toContainEqual({ type: 'final_text', content: 'initial + follow-up (images=0)' });
+    expect(rest.filter(event => event.type === 'done' || event.type === 'error')).toEqual([
+      mode === 'steer-recovered'
+        ? expect.objectContaining({ type: 'done', terminationReason: 'normal' })
+        : expect.objectContaining({ type: 'error', terminationReason: 'failed', message: expect.stringContaining('max_turn_requests') }),
+    ]);
   });
 
   it('returns unknown when an ACP steer is not acknowledged before steerAckTimeoutMs', async () => {

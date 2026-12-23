@@ -219,10 +219,19 @@ export class AgyAcpProtocol {
     } else {
       finalContent = this.textSegments.join('');
     }
-    events.push(
-      { type: 'final_text', content: finalContent },
-      { type: 'done', sessionId: this.state.sessionId, terminationReason: 'normal' },
-    );
+    const limited = stopReason === 'max_tokens' || stopReason === 'max_turn_requests';
+    if (limited || stopReason === 'refusal') {
+      if (finalContent.trim()) events.push({ type: 'final_text', content: finalContent });
+      const message = limited
+        ? `agy acp response is incomplete (${stopReason})`
+        : 'agy acp model refused the request (refusal)';
+      events.push(...this.buildErrorEvents(message, undefined, 'runtime'));
+    } else {
+      events.push(
+        { type: 'final_text', content: finalContent },
+        { type: 'done', sessionId: this.state.sessionId, terminationReason: 'normal' },
+      );
+    }
     return events;
   }
 

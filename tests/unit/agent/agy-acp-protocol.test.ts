@@ -26,6 +26,37 @@ function harness(opts: { sandbox?: 'read-only' | 'workspace-write' | 'danger-ful
 }
 
 describe('AgyAcpProtocol', () => {
+  it.each(['max_tokens', 'max_turn_requests', 'refusal'])('preserves text and reports %s separately from success', async reason => {
+    const h = harness();
+    h.protocol.emitSessionStarted('sess-limit');
+    h.protocol.handleLine(JSON.stringify({
+      jsonrpc: '2.0', method: 'session/update',
+      params: { sessionId: 'sess-limit', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'partial' } } },
+    }));
+    h.protocol.recordPromptUsage({ inputTokens: 5, outputTokens: 2 });
+    h.state.finish(h.protocol.buildCompletionEvents(reason));
+    const events = await h.drain();
+    expect(events.slice(-3)).toEqual([
+      expect.objectContaining({ type: 'usage', inputTokens: 5, outputTokens: 2 }),
+      { type: 'final_text', content: 'partial' },
+      expect.objectContaining({
+        type: 'error', message: expect.stringContaining(reason), terminationReason: 'failed', failureKind: 'runtime',
+      }),
+    ]);
+    const terminal = events.at(-1);
+    expect(terminal?.type === 'error' && terminal.message.includes('incomplete')).toBe(reason !== 'refusal');
+    expect(events.filter(event => event.type === 'done' || event.type === 'error')).toHaveLength(1);
+  });
+
+  it('keeps cancellation distinct from an empty response at the output limit', () => {
+    expect(harness().protocol.buildCompletionEvents('cancelled')).toEqual([
+      expect.objectContaining({ type: 'done', terminationReason: 'interrupted' }),
+    ]);
+    expect(harness().protocol.buildCompletionEvents('max_tokens')).toEqual([
+      expect.objectContaining({ type: 'error', message: expect.stringContaining('max_tokens') }),
+    ]);
+  });
+
   it('translates thoughts, tools, interim text, usage, and final text cleanly', async () => {
     const h = harness();
     h.protocol.emitSessionStarted('sess-1', 'gemini-4-carbon');
