@@ -1,5 +1,6 @@
 //! `giv` CLI entrypoint, shared argument helpers, and workspace context auto-discovery.
 
+mod daemon_control;
 mod ops;
 mod user;
 

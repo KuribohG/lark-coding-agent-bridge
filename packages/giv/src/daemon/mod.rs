@@ -115,6 +115,10 @@ pub fn rpc_call(control: &Path, req: &Value) -> io::Result<Value> {
         s
     };
 
+    rpc_exchange(&mut stream, req)
+}
+
+pub(crate) fn rpc_exchange(stream: &mut (impl io::Read + Write), req: &Value) -> io::Result<Value> {
     let mut s = req.to_string();
     s.push('\n');
     stream.write_all(s.as_bytes())?;

@@ -3,7 +3,7 @@
 //! `giv restore`, `giv stash`, `giv merge`, `giv cherry-pick`, `giv resolve`, `giv blame`,
 //! `giv describe`, `giv push`, `giv pull`).
 
-use super::{die, discover_ctx, get_opt, has_flag, parse_opt, positional, rpc_call_ctx};
+use super::{daemon_control, die, discover_ctx, get_opt, has_flag, parse_opt, positional, rpc_call_ctx};
 use crate::daemon::rpc_call;
 use crate::git_bridge;
 use crate::git_shim;
@@ -129,13 +129,19 @@ fn make_slug(canon_repo: &Path) -> String {
     }
 }
 
-fn daemon_alive(control: &Path) -> bool {
-    rpc_call(control, &json!({ "op": "stat" })).is_ok()
-}
-
 fn ensure_daemon(entry: &DaemonEntry) -> io::Result<bool> {
-    if daemon_alive(&entry.control) {
-        return Ok(false);
+    match daemon_control::probe_registered(&entry.control, &entry.state_dir) {
+        daemon_control::DaemonProbe::Running(_) => return Ok(false),
+        daemon_control::DaemonProbe::Unknown(error) => {
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot determine whether {} is running: {error}",
+                    entry.control.display()
+                ),
+            ))
+        }
+        daemon_control::DaemonProbe::Stopped => {}
     }
     make_dir(&entry.state_dir, true)?;
     make_dir(&entry.mount, true)?;
@@ -175,8 +181,9 @@ fn ensure_daemon(entry: &DaemonEntry) -> io::Result<bool> {
 
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
-        if daemon_alive(&entry.control) {
-            return Ok(true);
+        match daemon_control::probe(&entry.control, Duration::from_millis(500)) {
+            daemon_control::DaemonProbe::Running(_) => return Ok(true),
+            daemon_control::DaemonProbe::Stopped | daemon_control::DaemonProbe::Unknown(_) => {}
         }
         if let Ok(Some(status)) = child.try_wait() {
             let tail = fs::read_to_string(&log_path)
@@ -415,16 +422,34 @@ pub(crate) fn cmd_daemon_manage(action: &str, args: &[String]) {
         "status" => {
             let mut rows = Vec::new();
             for e in matching {
-                let st = rpc_call(&e.control, &json!({ "op": "stat" })).ok();
-                rows.push(json!({
+                let (running, state, error, workspaces, rss_kb) =
+                    match daemon_control::probe_registered(&e.control, &e.state_dir) {
+                        daemon_control::DaemonProbe::Running(status) => (
+                            true,
+                            "running",
+                            None,
+                            status["workspaces"].as_u64(),
+                            status["rss_kb"].as_u64(),
+                        ),
+                        daemon_control::DaemonProbe::Stopped => (false, "stopped", None, None, None),
+                        daemon_control::DaemonProbe::Unknown(error) => {
+                            (false, "unknown", Some(error.to_string()), None, None)
+                        }
+                    };
+                let mut row = json!({
                     "slug": e.slug,
-                    "running": st.is_some(),
+                    "running": running,
+                    "state": state,
                     "git_repo": e.git_repo,
                     "mount": e.mount,
                     "control": e.control,
-                    "workspaces": st.as_ref().and_then(|v| v["workspaces"].as_u64()),
-                    "rss_kb": st.as_ref().and_then(|v| v["rss_kb"].as_u64()),
-                }));
+                    "workspaces": workspaces,
+                    "rss_kb": rss_kb,
+                });
+                if let Some(error) = error {
+                    row["error"] = json!(error);
+                }
+                rows.push(row);
             }
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&json!({ "daemons": rows })).unwrap());
@@ -432,14 +457,16 @@ pub(crate) fn cmd_daemon_manage(action: &str, args: &[String]) {
                 println!("no registered giv daemons");
             } else {
                 for r in rows {
-                    let state = if r["running"].as_bool() == Some(true) {
-                        format!(
+                    let state = match r["state"].as_str() {
+                        Some("running") => format!(
                             "running (ws={}, rss={} MiB)",
                             r["workspaces"].as_u64().unwrap_or(0),
                             r["rss_kb"].as_u64().unwrap_or(0) / 1024
-                        )
-                    } else {
-                        "stopped".into()
+                        ),
+                        Some("unknown") => {
+                            format!("unknown ({})", r["error"].as_str().unwrap_or("status query failed"))
+                        }
+                        _ => "stopped".into(),
                     };
                     println!(
                         "{:28} {:26} mount={}",
@@ -465,13 +492,24 @@ pub(crate) fn cmd_daemon_manage(action: &str, args: &[String]) {
             }
         }
         "stop" => {
+            if selector.is_some() && matching.is_empty() {
+                die("no matching registered daemon");
+            }
+            let mut failures = Vec::new();
             for e in matching {
-                if daemon_alive(&e.control) {
-                    let _ = rpc_call(&e.control, &json!({ "op": "shutdown" }));
-                    println!("{}: stopped", e.slug);
-                } else {
-                    println!("{}: already stopped", e.slug);
+                match daemon_control::stop(
+                    &e.control,
+                    &e.state_dir,
+                    &e.mount,
+                    daemon_control::StopTimeouts::default(),
+                ) {
+                    Ok(daemon_control::StopOutcome::Stopped) => println!("{}: stopped", e.slug),
+                    Ok(daemon_control::StopOutcome::AlreadyStopped) => println!("{}: already stopped", e.slug),
+                    Err(error) => failures.push(format!("{}: {error}", e.slug)),
                 }
+            }
+            if !failures.is_empty() {
+                die(failures.join("\n"));
             }
         }
         _ => die(format!("unknown daemon subcommand `{action}`")),

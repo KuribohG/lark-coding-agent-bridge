@@ -362,15 +362,22 @@ fn detach_mount(mountpoint: &Path) {
     }
 }
 
-fn is_mounted(mountpoint: &Path) -> bool {
-    let Ok(mounts) = fs::read_to_string("/proc/self/mountinfo") else {
-        return false;
+pub(crate) fn is_mounted(mountpoint: &Path) -> io::Result<bool> {
+    let mounts = match fs::read("/proc/self/mountinfo") {
+        Ok(bytes) => bytes,
+        Err(error) if !cfg!(target_os = "linux") && error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
     };
-    let wanted = mountpoint.to_string_lossy().replace(' ', "\\040");
-    mounts.lines().any(|line| {
+    let wanted = mountpoint
+        .to_string_lossy()
+        .replace('\\', "\\134")
+        .replace(' ', "\\040")
+        .replace('\t', "\\011")
+        .replace('\n', "\\012");
+    Ok(String::from_utf8_lossy(&mounts).lines().any(|line| {
         let (before, after) = line.split_once(" - ").unwrap_or((line, ""));
         before.split(' ').nth(4) == Some(wanted.as_str()) && after.starts_with("fuse")
-    })
+    }))
 }
 
 fn is_served(mountpoint: &Path) -> bool {
@@ -586,7 +593,7 @@ pub fn run_daemon(
     let mountpoint = canonicalize_mountpoint(&mountpoint)?;
     let _ = fs::create_dir(&mountpoint);
 
-    if is_mounted(&mountpoint) {
+    if is_mounted(&mountpoint)? {
         if is_served(&mountpoint) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
