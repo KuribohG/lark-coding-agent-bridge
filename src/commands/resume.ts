@@ -64,8 +64,9 @@ export async function handleResume(args: string, ctx: CommandContext): Promise<v
       ctx.sessionCatalog && identity
         ? ctx.sessionCatalog.activeFor(identity)
         : undefined;
-    const history = identity ? await listCodexResumeHistory(ctx, cwd, limit) : [];
-    if (history.length > 0 && identity) {
+    const history = identity ? await listCodexResumeHistory(ctx, cwd, limit) : undefined;
+    const warning = history ? '' : 'Codex 历史会话查询失败，请稍后重试。';
+    if (history?.length && identity) {
       const entries = history.map((thread) => {
         const nonce = issueResumeCandidate(identity, { threadId: thread.threadId });
         return {
@@ -84,10 +85,11 @@ export async function handleResume(args: string, ctx: CommandContext): Promise<v
       const nonce = issueResumeCandidate(identity, { threadId: entry.threadId });
       await reply(
         ctx,
-        `当前 ${agentShortDisplayName(agentKind)} thread 可恢复。\n使用 \`/resume use ${nonce}\` 恢复（10 分钟内有效）。`,
+        `${warning ? warning + '\n' : ''}当前 ${agentShortDisplayName(agentKind)} thread 可恢复。\n使用 \`/resume use ${nonce}\` 恢复（10 分钟内有效）。`,
       );
       return;
     }
+    if (warning) return reply(ctx, warning);
     const card = resumeCard(cwd, []);
     await ctx.channel.send(ctx.msg.chatId, { card }, commandReplyOptions(ctx));
     return;
@@ -256,10 +258,10 @@ async function listCodexResumeHistory(
   ctx: CommandContext,
   cwd: string,
   limit: number,
-): Promise<CodexThreadHistoryEntry[]> {
+): Promise<CodexThreadHistoryEntry[] | undefined> {
   const profile = profileForAgentKind(ctx.controls.profileConfig, 'codex');
   const binary = profile.codex?.binaryPath;
-  if (!binary) return [];
+  if (!binary) return undefined;
   const state = resolveAgentState(profile, 'codex', { profileDir: commandProfilePaths(ctx).profileDir });
 
   const provider = ctx.codexHistoryProvider ?? listCodexThreadHistory;
@@ -275,7 +277,7 @@ async function listCodexResumeHistory(
     log.warn('session', 'codex-history-failed', {
       message: err instanceof Error ? err.message : String(err),
     });
-    return [];
+    return undefined;
   }
 }
 

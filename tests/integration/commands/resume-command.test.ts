@@ -14,7 +14,7 @@ import { resolveWorkingDirectory } from '../../../src/policy/workspace.js';
 import { SessionCatalog, type SessionCatalogIdentity } from '../../../src/session/catalog.js';
 import { SessionStore } from '../../../src/session/store.js';
 import { WorkspaceStore } from '../../../src/workspace/store.js';
-import type { CodexThreadHistoryEntry } from '../../../src/session/codex-history.js';
+import { CodexHistoryError, type CodexThreadHistoryEntry } from '../../../src/session/codex-history.js';
 import type { SessionSummary } from '../../../src/session/history.js';
 import { createFakeAgent } from '../../helpers/fake-agent.js';
 import { createFakeChannel, type FakeChannel } from '../../helpers/fake-channel.js';
@@ -157,6 +157,23 @@ describe('agent-aware resume commands', () => {
     expect(lastMarkdown(h.channel)).not.toContain('thread-current');
   });
 
+  it.each(['timeout', 'app-server-error'] as const)('distinguishes %s from empty Codex history', async code => {
+    const h = await createHarness('codex', { historyError: new CodexHistoryError(code, 'private detail') });
+    await h.run('/resume');
+    expect(lastContentString(h.channel)).toContain('Codex 历史会话查询失败');
+    expect(lastContentString(h.channel)).not.toContain('没有历史会话');
+    expect(lastContentString(h.channel)).not.toContain('private detail');
+
+    h.catalog.upsertActive({ ...h.identity, threadId: 'thread-current' });
+    await h.run('/resume');
+    const reply = lastMarkdown(h.channel);
+    expect(reply).toContain('Codex 历史会话查询失败');
+    expect(reply).toContain('当前 Codex thread 可恢复');
+    expect(reply).not.toContain('thread-current');
+    await h.run(`/resume use ${resumeNonce(reply)}`);
+    expect(lastMarkdown(h.channel)).toContain('已完成');
+  });
+
   it('does not accept raw Codex thread ids as resume candidates', async () => {
     const h = await createHarness('codex');
     h.catalog.upsertActive({ ...h.identity, threadId: 'thread-current', now: 1000 });
@@ -269,7 +286,7 @@ describe('agent-aware resume commands', () => {
 
 async function createHarness(
   agentKind: AgentKind,
-  options: { bindWorkspace?: boolean; defaultWorkspace?: boolean } = {},
+  options: { bindWorkspace?: boolean; defaultWorkspace?: boolean; historyError?: Error } = {},
 ): Promise<Harness> {
   const tmp = await createTmpProfile(`resume-command-${agentKind}-`);
   const channel = createFakeChannel();
@@ -322,7 +339,10 @@ async function createHarness(
       controls,
       agentKind: controls.profileConfig.agentKind,
       claudeHistoryProvider: async () => claudeHistory,
-      codexHistoryProvider: async () => codexHistory,
+      codexHistoryProvider: async () => {
+        if (options.historyError) throw options.historyError;
+        return codexHistory;
+      },
     });
 
   const dispatchResumeArg = async (arg: string): Promise<void> => {
