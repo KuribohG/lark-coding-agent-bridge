@@ -534,3 +534,42 @@ fn default_branch_rename_survives_peer_refresh_and_checkpoint_with_stale_config(
         }
     }
 }
+
+#[test]
+fn peer_refresh_follows_multiple_equal_length_checkpoints_of_both_logs() {
+    let (repo, writer) = Repo::create();
+    writer.create_ref(OLD, Oid([1; 20]), "a", serde_json::json!({})).unwrap();
+    let peer = MetaStore::open_readonly(&repo.0).unwrap();
+    let mut guard = writer.state.write().unwrap();
+    let state = &mut *guard;
+    let mut op = state.ops.back().unwrap().clone();
+    for value in 2..8 {
+        let oid = Oid([value; 20]);
+        let event = MetaEvent::SetRef {
+            name: OLD.into(),
+            oid,
+            main_rev: None,
+            make_default: false,
+        };
+        let events = format!("{}\n", journal::checkpoint_line(&event, vec![]).unwrap());
+        op.after_oid = Some(oid);
+        let ops = format!("{}\n", serde_json::to_string(&op).unwrap());
+        // A lagging peer can miss several replacements. Once its last file
+        // has been unlinked, the allocator may recycle that inode immediately.
+        for _ in 0..2 {
+            for (cursor, path, bytes) in [
+                (&mut state.events, repo.log("events.jsonl"), events.as_bytes()),
+                (&mut state.ops_log, repo.log("ops.jsonl"), ops.as_bytes()),
+            ] {
+                assert!(cursor.install_checkpoint(&path, bytes).unwrap().is_none());
+            }
+        }
+        for _ in 0..2 {
+            peer.refresh().unwrap();
+            let view = peer.state.read().unwrap();
+            assert_eq!(view.refs[OLD], oid);
+            assert_eq!(view.ops.len(), 1);
+            assert_eq!(view.ops.back().unwrap().after_oid, Some(oid));
+        }
+    }
+}

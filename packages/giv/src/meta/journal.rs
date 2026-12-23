@@ -7,11 +7,21 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::path::Path;
 
-#[derive(Default, Clone, Copy)]
-#[cfg_attr(test, derive(Debug, PartialEq))]
+#[derive(Default)]
+#[cfg_attr(test, derive(Debug))]
 pub(super) struct Cursor {
     offset: u64,
     ino: u64,
+    // Keep the sampled file alive across refreshes. Otherwise a peer missing
+    // two checkpoints may see the same inode and length for a different log.
+    pin: Option<File>,
+}
+
+#[cfg(test)]
+impl PartialEq for Cursor {
+    fn eq(&self, other: &Self) -> bool {
+        (self.offset, self.ino) == (other.offset, other.ino)
+    }
 }
 
 impl Cursor {
@@ -21,16 +31,16 @@ impl Cursor {
         let ino = crate::sys::file_identity(&md).1;
         #[cfg(not(unix))]
         let ino = crate::sys::file_identity_of(file)?.1;
-        Ok(Self { offset: md.len(), ino })
+        Ok(Self { offset: md.len(), ino, pin: None })
     }
 
-    fn replaced_by(&self, current: Self) -> bool {
+    fn replaced_by(&self, current: &Self) -> bool {
         (self.ino != 0 && current.ino != self.ino) || current.offset < self.offset
     }
 
     fn check(&self, path: &Path, file: &File) -> io::Result<Self> {
         let current = Self::of(file)?;
-        if self.replaced_by(current) || self.offset != current.offset {
+        if self.replaced_by(&current) || self.offset != current.offset {
             return Err(io::Error::other(format!(
                 "unexpected journal change at {} (expected {} bytes, found {}), inspect before retrying",
                 path.display(),
@@ -220,7 +230,7 @@ impl Log {
             Self::Events => "events.jsonl",
             Self::Ops => "ops.jsonl",
         });
-        let previous = *self.cursor(st);
+        let previous = self.cursor(st);
         let mut file = match OpenOptions::new().read(true).write(repair).open(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound && previous.ino == 0 && previous.offset == 0 => return Ok(0),
             result => result?,
@@ -231,7 +241,7 @@ impl Log {
         file.lock_shared()?;
         let current = Cursor::of(&file)?;
         file.unlock()?;
-        let replaced = previous.replaced_by(current);
+        let replaced = previous.replaced_by(&current);
         // Validate a replacement checkpoint before discarding the live view.
         let mut replacement = State::default();
         if replaced {
@@ -239,6 +249,9 @@ impl Log {
         }
         let dest = if replaced { &mut replacement } else { &mut *st };
         let cursor = self.cursor(dest);
+        if cursor.pin.is_none() {
+            cursor.pin = Some(file.try_clone()?);
+        }
         cursor.ino = current.ino;
         let start = cursor.offset;
         file.seek(io::SeekFrom::Start(start))?;
