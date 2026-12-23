@@ -394,7 +394,7 @@ describe.skipIf(process.platform === 'win32')('PiAdapter under a run host', () =
   afterEach(() => restoreHosts());
 
   /** A Pi that reports its session, says it is working, and answers only once the test lets it. */
-  async function hostedPi(): Promise<{
+  async function hostedPi(silentReattach = false): Promise<{
     adapter: PiAdapter;
     binary: string;
     record(): Promise<{ stdin: string; commands: Array<Record<string, unknown>>; promptPath: string; systemPrompt: string }>;
@@ -430,8 +430,10 @@ describe.skipIf(process.platform === 'win32')('PiAdapter under a run host', () =
       'function handle(command) {',
       '  commands.push(command);',
       '  if (command.type === "get_state") {',
-      '    out({ id: command.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-hosted", isStreaming: true } });',
+      `    if (${silentReattach} && commands.length > 1) return;`,
+      `    out({ id: command.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-hosted", isStreaming: ${!silentReattach} } });`,
       '  } else if (command.type === "prompt") {',
+      `    if (${silentReattach}) out({ type: "agent_start" });`,
       '    record();',
       '    out({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "working" } });',
       '    watchRelease();',
@@ -532,6 +534,24 @@ describe.skipIf(process.platform === 'win32')('PiAdapter under a run host', () =
     expect(readRunHostInput(key).filter(line => line.includes('"prompt"'))).toHaveLength(1);
     expect(existsSync(record.promptPath)).toBe(false);
   }, 20_000);
+
+  it('uses the journaled agent_start when a reattached Pi never answers get_state', async () => {
+    const pi = await hostedPi(true);
+    const key = newRunHostKey();
+    const options = { runId: 'pi-state', prompt: 'hosted prompt', cwd: dir };
+    const first = (await pi.adapter.prepareRun({ ...options, host: { key } })).start();
+    const initial = collect(first.events);
+    await until(() => existsSync(join(dir, 'record.json')));
+    await first.stop('shutdown');
+    await initial;
+
+    const second = (await pi.adapter.prepareRun({ ...options, host: { key, attach: true } })).start();
+    const replay = collect(second.events);
+    expect(await second.sendInput!({ text: 'after restart', messageId: 'im-1' })).toMatchObject({ status: 'accepted' });
+    await writeFile(join(dir, 'release'), '');
+    await replay;
+    expect(readRunHostInput(key).map(line => JSON.parse(line).type)).toEqual(['get_state', 'prompt', 'get_state', 'steer']);
+  });
 
   it('replays both accepted and rejected Pi receipts when the same IM IDs arrive again', async () => {
     const pi = await hostedPi();
