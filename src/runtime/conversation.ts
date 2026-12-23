@@ -226,7 +226,7 @@ export class ConversationRuntime {
     if (options.modelChoice) this.preferences = new ScopePreferencesStore(join(options.stateDir, 'scope-preferences.json'));
     const executor = new RunExecutor({
       resolveAgent: (scope, agentKind) => this.execution.get(scope, agentKind),
-      resolveModelProvider: (agentKind, model) => this.execution.resolveModelProvider(agentKind, model),
+      resolveModelProvider: (...args) => this.execution.resolveModelProvider(...args),
       activeRuns: this.active,
       pool: new ProcessPool(() => Math.max(1, options.config.preferences.maxConcurrentRuns ?? 4)),
     });

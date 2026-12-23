@@ -51,6 +51,13 @@ export async function modelProviderOptions(
   return new ModelProviderRegistry(root?.modelServices ?? {}).options(agentKind);
 }
 
+// Profile run preferences belong only to the profile's default engine.
+export function profileModelDefaults(state: MutableProfileState, agentKind: AgentKind): ModelSettings {
+  if (agentKind !== state.profileConfig.agentKind) return {};
+  const { model, modelProvider, reasoningEffort } = state.profileConfig.preferences;
+  return { model, provider: modelProvider, reasoningEffort };
+}
+
 export async function resolveRunModelSettings(
   state: MutableProfileState,
   scope: string,
@@ -59,8 +66,5 @@ export async function resolveRunModelSettings(
 ) {
   const [store, environment] = await Promise.all([scopePreferences(state), modelEnvironment(state, agentKind)]);
   const overrides = { ...store.get(agentKind, scope), ...patch };
-  const profilePreferences = agentKind === state.profileConfig.agentKind
-    ? state.profileConfig.preferences
-    : { ...state.profileConfig.preferences, model: undefined, modelProvider: undefined, reasoningEffort: undefined };
-  return resolveModelSettings(profilePreferences, overrides, environment);
+  return resolveModelSettings(profileModelDefaults(state, agentKind), overrides, environment);
 }

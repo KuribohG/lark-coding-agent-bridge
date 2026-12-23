@@ -76,7 +76,7 @@ export async function startLarkChannel(deps: StartChannelDeps): Promise<BridgeCh
   const pool = new ProcessPool(() => getMaxConcurrentRuns(controls.cfg));
   const executor = new RunExecutor({
     resolveAgent,
-    resolveModelProvider: (agentKind, model) => execution.resolveModelProvider(agentKind, model),
+    resolveModelProvider: (...args) => execution.resolveModelProvider(...args),
     pool,
     activeRuns,
   });

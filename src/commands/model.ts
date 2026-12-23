@@ -14,6 +14,7 @@ import {
 import {
   modelEnvironment,
   modelProviderOptions,
+  profileModelDefaults,
   resolveRunModelSettings,
   scopePreferences,
 } from '../runtime/model-settings';
@@ -78,14 +79,6 @@ async function modelInputs(ctx: CommandContext, agentKind: AgentKind, agent: Age
   return { store, environment, providers, overrides: store.get(agentKind, ctx.scope), activeProvider: await agent.modelProviderState?.() };
 }
 
-/** The bot-wide model and effort belong to the bot's default engine only. */
-function profileDefaults(ctx: CommandContext, agentKind: AgentKind) {
-  const preferences = ctx.controls.profileConfig.preferences;
-  return agentKind === ctx.controls.profileConfig.agentKind
-    ? preferences
-    : { ...preferences, model: undefined, modelProvider: undefined, reasoningEffort: undefined };
-}
-
 /**
  * Store the provider separately from the model: a `service/model` selection is
  * split before saving, so later model changes never imply a provider switch.
@@ -118,7 +111,7 @@ async function saveModelPatch(
   const normalized = normalizeProviderPatch(providers, patch);
   if (normalized.provider && normalized.provider !== NATIVE_MODEL_PROVIDER) modelServiceName(normalized.provider);
   const next = resolveModelSettings(
-    profileDefaults(ctx, agentKind),
+    profileModelDefaults(ctx.controls, agentKind),
     { ...overrides, ...normalized },
     environment,
   );
@@ -162,7 +155,7 @@ export async function handleModelCommand(field: 'model' | 'reasoningEffort', arg
     const inputs = await modelInputs(ctx, agentKind, ctx.agent, !args.trim());
     const { overrides, environment, providers, activeProvider } = inputs;
     if (!args.trim()) {
-      const resolved = resolveModelSettings(profileDefaults(ctx, agentKind), overrides, environment);
+      const resolved = resolveModelSettings(profileModelDefaults(ctx.controls, agentKind), overrides, environment);
       await ctx.channel.sendCard(ctx.msg.chatId, modelFormCard({
         agentKind, scope: ctx.scope, scopeLabel: modelScopeLabel(ctx), overrides, resolved, environment, providers, activeProvider,
       }), replyOptions(ctx));
