@@ -237,6 +237,55 @@ def corrupt_clean(root):
         assert obj.read_bytes() == payload
 
 
+def remote_payload(root):
+    repo = Repo(root)
+    remote, mirror = root / "remote.git", root / "repo/git-mirror.git"
+    run(root, GIT, "init", "-q", "--bare", remote)
+    payload = b"historical LFS object for private mirror\0"
+    sha = hashlib.sha256(payload).hexdigest()
+    obj = Path("lfs/objects") / sha[:2] / sha[2:4] / sha
+    with mounted(root):
+        ws = repo.create("w", "topic")
+        (ws / ".gitattributes").write_text("*.bin filter=lfs\n")
+        (ws / "file.bin").write_bytes(payload)
+        repo.git(ws, "add", "-A")
+        repo.git(ws, "commit", "-m", "payload")
+        (ws / "file.bin").unlink()
+        repo.git(ws, "add", "-A")
+        repo.git(ws, "commit", "-m", "delete payload")
+        tip = repo.git(ws, "rev-parse", "HEAD")
+
+    sync = (GIV, "sync-remote", "--repo", root / "repo", "--remote", remote.as_uri(), "--ref", "refs/heads/topic")
+    blocker = remote / "lfs"
+    blocker.write_bytes(b"cannot install LFS")
+    failure = run(root, *sync, check=False)
+    assert failure.returncode and b"LFS" in failure.stderr, failure
+    assert not git_refs(remote) and not git_refs(mirror)
+    assert (mirror / obj).read_bytes() == payload
+    blocker.unlink()
+    dest = remote / obj
+    dest.parent.mkdir(parents=True)
+    dest.write_bytes(b"!" * len(payload))
+    failure = run(root, *sync, check=False)
+    assert failure.returncode and b"LFS" in failure.stderr, failure
+    assert not git_refs(remote) and not git_refs(mirror)
+    dest.unlink()
+    # Receiving a Git ref without the historical payload must fail even on a retry.
+    hook = remote / "hooks/pre-receive"
+    hook.write_text(f'#!/bin/sh\ntest -f "{obj}" && test "$(sha256sum {obj} | cut -d" " -f1)" = "{sha}"\n')
+    hook.chmod(0o755)
+    run(root, *sync)
+    assert (remote / obj).read_bytes() == payload
+    assert run(remote, GIT, "rev-parse", "main").stdout.strip() == tip
+    run(remote, GIT, "fsck", "--no-dangling")
+
+    # Reusing a mirror with the same tip for a new remote branch still needs its whole history.
+    run(remote, GIT, "update-ref", "-d", "refs/heads/main")
+    dest.unlink()
+    run(root, *sync)
+    assert dest.read_bytes() == payload
+
+
 def objects_only(root):
     repo = Repo(root)
     seed = root / "seed"
@@ -292,6 +341,6 @@ def objects_only(root):
 
 
 if __name__ == "__main__":
-    for case in (quoted_attributes, objects_only, lfs_publication, staged_lfs, linked_payload, corrupt_clean):
+    for case in (quoted_attributes, objects_only, lfs_publication, staged_lfs, linked_payload, corrupt_clean, remote_payload):
         with tempfile.TemporaryDirectory() as directory:
             case(Path(directory))

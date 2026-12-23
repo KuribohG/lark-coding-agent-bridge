@@ -33,7 +33,17 @@ pub struct LfsPointer {
     pub size: u64,
 }
 
+#[derive(Default)]
+pub struct LfsExport {
+    pub copied: usize,
+    pub required: Vec<LfsPointer>,
+}
+
 impl LfsPointer {
+    pub fn verify_in(&self, common_dir: &Path) -> io::Result<()> {
+        self.verify(&self.path_in(&common_dir.join("lfs/objects")))
+    }
+
     fn path_in(&self, root: &Path) -> PathBuf {
         root.join(&self.sha256[..2]).join(&self.sha256[2..4]).join(&self.sha256)
     }
@@ -458,7 +468,7 @@ impl LfsStore {
         store: &ObjectStore,
         common_dir: &Path,
         roots: impl IntoIterator<Item = Oid>,
-    ) -> io::Result<usize> {
+    ) -> io::Result<LfsExport> {
         let dst_root = common_dir.join("lfs/objects");
         // The clean filter runs before staging/ignore selection. A locally generated
         // pointer can thus outlive its rule, even in a tree without .gitattributes.
@@ -468,7 +478,7 @@ impl LfsStore {
         }
         let mut seen_dirs = HashSet::new();
         let mut seen_blobs = HashSet::new();
-        let mut copied = 0;
+        let mut export = LfsExport::default();
         for root in roots {
             let rules = self.rules_for_tree(store, &root)?;
             if !rules.is_active() && !has_payloads {
@@ -501,13 +511,14 @@ impl LfsStore {
                             let installed = self.copy_object_to_git(&ptr, &dst_root).map_err(|e| {
                                 io::Error::new(e.kind(), format!("cannot export LFS object sha256:{}: {e}", ptr.sha256))
                             })?;
-                            copied += usize::from(installed);
+                            export.copied += usize::from(installed);
+                            export.required.push(ptr);
                         }
                     }
                 }
             }
         }
-        Ok(copied)
+        Ok(export)
     }
 
     fn copy_object_to_git(&self, ptr: &LfsPointer, dst_root: &Path) -> io::Result<bool> {

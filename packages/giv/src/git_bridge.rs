@@ -11,7 +11,7 @@
 #![cfg_attr(not(unix), allow(dead_code))]
 
 use crate::admission;
-use crate::lfs::LfsStore;
+use crate::lfs::{LfsExport, LfsStore};
 use crate::merge;
 use crate::meta::MetaStore;
 use crate::oid::{ObjKind, Oid};
@@ -455,6 +455,35 @@ pub fn export_to_git(
     dst_git_ref: &str,
     real_git: &Path,
 ) -> io::Result<ExportReport> {
+    export_to_git_inner(
+        store,
+        meta,
+        lfs,
+        ExportTarget::Local(target_git),
+        src_ref,
+        dst_git_ref,
+        real_git,
+    )
+}
+
+enum ExportTarget<'a> {
+    Local(&'a Path),
+    Mirror { dir: &'a Path, url: &'a str, fetched: bool },
+}
+
+fn export_to_git_inner(
+    store: &ObjectStore,
+    meta: &MetaStore,
+    lfs: &LfsStore,
+    target: ExportTarget<'_>,
+    src_ref: &str,
+    dst_git_ref: &str,
+    real_git: &Path,
+) -> io::Result<ExportReport> {
+    let (target_git, remote_url, missing_remote_ref) = match target {
+        ExportTarget::Local(dir) => (dir, None, false),
+        ExportTarget::Mirror { dir, url, fetched } => (dir, Some(url), !fetched),
+    };
     let original_tip = meta
         .get_ref(src_ref)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("giv ref {src_ref} not found")))?;
@@ -462,13 +491,24 @@ pub fn export_to_git(
     let mut giv_tip = original_tip;
     let target_repo = open_git_repo(target_git)?;
 
+    let deliver_lfs = |trees| {
+        let export = lfs.copy_objects_to_git(store, target_repo.common_dir(), trees)?;
+        if let Some(url) = remote_url {
+            push_lfs(real_git, target_git, url, &export)?;
+        }
+        Ok::<_, io::Error>(export.copied)
+    };
+
     // Inspect target Git repo's current ref (propagate I/O errors; only treat NotFound as absent branch).
-    let mut target_tip = match resolve_git_ref(target_git, dst_git_ref) {
+    let cached_tip = match resolve_git_ref(target_git, dst_git_ref) {
         Ok((_, oid)) => Some(oid),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
 
+    // A missing upstream ref makes the full source history newly reachable,
+    // even if an earlier sync left that exact tip in the private mirror.
+    let mut target_tip = if missing_remote_ref { None } else { cached_tip };
     if target_tip == Some(giv_tip) {
         return Ok(ExportReport {
             ref_name: dst_git_ref.to_string(),
@@ -478,7 +518,7 @@ pub fn export_to_git(
             exported_objects: 0,
             pack_bytes: 0,
             rebased_on_remote: false,
-            lfs_copied: lfs.copy_objects_to_git(store, target_repo.common_dir(), [store.commit_tree(&giv_tip)?])?,
+            lfs_copied: deliver_lfs(vec![store.commit_tree(&giv_tip)?])?,
         });
     }
 
@@ -572,7 +612,7 @@ pub fn export_to_git(
         collect_missing_tree(store, &target_repo, parsed.tree, &mut visited, &mut objects)?;
     }
 
-    let lfs_copied = lfs.copy_objects_to_git(store, target_repo.common_dir(), trees)?;
+    let lfs_copied = deliver_lfs(trees)?;
     let exported_objects = objects.len();
     let mut pack_bytes = 0usize;
     if !objects.is_empty() {
@@ -603,6 +643,7 @@ pub fn export_to_git(
 
     // Atomically update target ref (strict CAS against expected old tip, or 40 zeros for brand-new ref).
     let expected_old = target_tip
+        .or(cached_tip)
         .map(|o| o.to_hex())
         .unwrap_or_else(|| "0000000000000000000000000000000000000000".to_string());
     let out = Command::new(real_git)
@@ -731,7 +772,7 @@ pub fn export_commit_to_git(
         }
     }
 
-    let lfs_copied = lfs.copy_objects_to_git(store, target_repo.common_dir(), trees)?;
+    let lfs_copied = lfs.copy_objects_to_git(store, target_repo.common_dir(), trees)?.copied;
     let exported_objects = objects.len();
     let mut pack_bytes = 0usize;
     if !objects.is_empty() {
@@ -811,6 +852,48 @@ pub struct RemoteSyncReport {
     pub fetched: bool,
     pub pushed: bool,
     pub export: ExportReport,
+}
+
+// A bare mirror has no pre-push hook. Upload every required object, even on a retry
+// where none were newly copied, before allowing either mirror or remote publication.
+fn push_lfs(real_git: &Path, mirror: &Path, remote_url: &str, export: &LfsExport) -> io::Result<()> {
+    if export.required.is_empty() {
+        return Ok(());
+    }
+    for batch in export.required.chunks(128) {
+        let out = Command::new(real_git)
+            .arg("--git-dir")
+            .arg(mirror)
+            .arg("-c")
+            .arg(format!("remote.giv-lfs.url={remote_url}"))
+            .args([
+                "-c",
+                "lfs.allowincompletepush=false",
+                "lfs",
+                "push",
+                "--object-id",
+                "giv-lfs",
+            ])
+            .args(batch.iter().map(|ptr| &ptr.sha256))
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .output()?;
+        if !out.status.success() {
+            return Err(io::Error::other(format!(
+                "Git LFS upload failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+    }
+    // Git LFS's local adapter can report success for a pre-existing corrupt object.
+    let url = gix::url::parse(remote_url).map_err(other)?;
+    if url.scheme == gix::url::Scheme::File {
+        let repo = open_git_repo(Path::new(std::str::from_utf8(&url.path).map_err(other)?))?;
+        for ptr in &export.required {
+            ptr.verify_in(repo.common_dir())?;
+        }
+    }
+    Ok(())
 }
 
 /// Full bidirectional sync with a remote Git / GitLab URL (`ssh://...` or `file://...`)
@@ -903,7 +986,19 @@ pub fn sync_remote(
 
     // Export giv -> mirror (auto-imports remote human commits & rebases in-memory if non-FF!).
     let lfs = LfsStore::open(Some(repo_dir), meta.config().base_git_dir.as_deref().map(Path::new));
-    let export = export_to_git(store, meta, &lfs, &mirror, src_ref, remote_ref, real_git)?;
+    let export = export_to_git_inner(
+        store,
+        meta,
+        &lfs,
+        ExportTarget::Mirror {
+            dir: &mirror,
+            url: remote_url,
+            fetched,
+        },
+        src_ref,
+        remote_ref,
+        real_git,
+    )?;
 
     // Push mirror -> remote strictly fast-forward (never --force!).
     let push_spec = format!("{remote_ref}:{remote_ref}");
