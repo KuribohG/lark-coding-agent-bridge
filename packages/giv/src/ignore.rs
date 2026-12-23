@@ -136,15 +136,31 @@ impl IgnoreRules {
         ig
     }
 
+    pub(crate) fn path_case(&self) -> gix::glob::pattern::Case {
+        if self.ignore_case {
+            gix::glob::pattern::Case::Fold
+        } else {
+            gix::glob::pattern::Case::Sensitive
+        }
+    }
+
+    pub(crate) fn configured_case(store: &ObjectStore) -> io::Result<gix::glob::pattern::Case> {
+        let git_dir = store.git_exclude_path().and_then(Path::parent).and_then(Path::parent);
+        Ok(Self::from_config(&ignore_config(git_dir)?)?.path_case())
+    }
+
+    fn from_config(config: &gix::config::File) -> io::Result<Self> {
+        Ok(Self {
+            ignore_case: config.boolean("core.ignoreCase").map_err(io::Error::other)?.unwrap_or(false),
+            ..Self::default()
+        })
+    }
+
     fn standard(store: &ObjectStore) -> io::Result<Self> {
-        let mut ig = Self::default();
         let info = store.git_exclude_path();
         let git_dir = info.and_then(Path::parent).and_then(Path::parent);
         let config = ignore_config(git_dir)?;
-        ig.ignore_case = config
-            .boolean("core.ignoreCase")
-            .map_err(io::Error::other)?
-            .unwrap_or(false);
+        let mut ig = Self::from_config(&config)?;
         if let Some(path) = global_excludes(&config)? {
             // Resolve relative config paths for I/O only. Verbose output
             // uses the spelling from Git's configuration.

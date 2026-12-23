@@ -139,6 +139,7 @@ enum Assignment {
 /// Parsed `filter=lfs` rules from `.gitattributes`.
 #[derive(Clone, Debug, Default)]
 pub struct LfsRules {
+    case: gix::glob::pattern::Case,
     patterns: Vec<(gix::glob::Pattern, Vec<Assignment>)>,
     macros: Vec<Vec<Assignment>>,
 }
@@ -160,6 +161,7 @@ impl LfsRules {
             }
         }
         let mut rules = Self {
+            case: Default::default(),
             patterns: vec![],
             macros: vec![vec![]; ids.len()],
         };
@@ -188,6 +190,11 @@ impl LfsRules {
         rules
     }
 
+    pub fn with_case(mut self, case: gix::glob::pattern::Case) -> Self {
+        self.case = case;
+        self
+    }
+
     pub fn is_active(&self) -> bool {
         self.patterns
             .iter()
@@ -206,7 +213,7 @@ impl LfsRules {
                 rel_path.into(),
                 basename,
                 Some(false),
-                gix::glob::pattern::Case::Sensitive,
+                self.case,
                 gix::glob::wildmatch::Mode::NO_MATCH_SLASH_LITERAL,
             ) {
                 continue;
@@ -407,13 +414,30 @@ impl LfsStore {
 
     /// Loads & caches `.gitattributes` `filter=lfs` rules for `root_tree` (O(1) when absent).
     pub fn rules_for_tree(&self, store: &ObjectStore, root_tree: &Oid) -> io::Result<Arc<LfsRules>> {
+        self.rules_for_tree_with_case(store, root_tree, None)
+    }
+
+    // Clean and status already have the current repository configuration.
+    // Refresh stale cached rules there without rereading config on every stat.
+    pub fn rules_for_tree_with_case(
+        &self,
+        store: &ObjectStore,
+        root_tree: &Oid,
+        case: Option<gix::glob::pattern::Case>,
+    ) -> io::Result<Arc<LfsRules>> {
         if let Some(cached) = self.rules_cache.read().unwrap().get(root_tree) {
-            return Ok(cached.clone());
+            if case.is_none_or(|case| cached.case == case || !cached.is_active()) {
+                return Ok(cached.clone());
+            }
         }
         let rules = match store.lookup_path_shallow(root_tree, b".gitattributes")? {
             Some(entry) if matches!(entry.kind, EntryKind::File | EntryKind::Exec) => {
                 let bytes = store.blob(&entry.oid)?;
-                Arc::new(LfsRules::from_attributes_bytes(&bytes))
+                let case = match case {
+                    Some(case) => case,
+                    None => crate::ignore::IgnoreRules::configured_case(store)?,
+                };
+                Arc::new(LfsRules::from_attributes_bytes(&bytes).with_case(case))
             }
             _ => Arc::new(LfsRules::empty()),
         };

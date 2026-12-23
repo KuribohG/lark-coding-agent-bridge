@@ -2265,7 +2265,12 @@ impl Workspace {
         })
     }
 
-    fn worktree_lfs_rules(&self, ctx: &ReadCtx<'_>, view: &View) -> io::Result<Arc<lfs::LfsRules>> {
+    fn worktree_lfs_rules(
+        &self,
+        ctx: &ReadCtx<'_>,
+        view: &View,
+        case: gix::glob::pattern::Case,
+    ) -> io::Result<Arc<lfs::LfsRules>> {
         let path = b".gitattributes";
         match view.find_shallow(ctx, path)? {
             Some(Found::Upper { dir: false, .. }) => {
@@ -2273,10 +2278,10 @@ impl Workspace {
                 if meta.is_file() {
                     let mut data = Vec::new();
                     crate::sys::open_read_nofollow(&real)?.read_to_end(&mut data)?;
-                    return Ok(Arc::new(lfs::LfsRules::from_attributes_bytes(&data)));
+                    return Ok(Arc::new(lfs::LfsRules::from_attributes_bytes(&data).with_case(case)));
                 }
             }
-            Some(Found::Lower(_)) => return ctx.lfs.rules_for_tree(ctx.store, &view.root),
+            Some(Found::Lower(_)) => return ctx.lfs.rules_for_tree_with_case(ctx.store, &view.root, Some(case)),
             _ => {}
         }
         Ok(Arc::new(lfs::LfsRules::empty()))
@@ -3220,7 +3225,7 @@ impl Workspace {
         }
         let store = ctx.store;
         let ig = IgnoreRules::load_view(store, &view, Some(&self.upper_dir))?;
-        let lfs_rules = self.worktree_lfs_rules(ctx, &view)?;
+        let lfs_rules = self.worktree_lfs_rules(ctx, &view, ig.path_case())?;
         let staged_map = self.staged.read().unwrap();
         let conflict_map = self.conflicts.read().unwrap();
         let mut entries: BTreeMap<String, StatusEntry> = BTreeMap::new();
@@ -3637,7 +3642,7 @@ impl Workspace {
         let view = self.view.read().unwrap();
         let store = ctx.store;
         let ig = IgnoreRules::load_view(store, &view, Some(&self.upper_dir))?;
-        let lfs_rules = self.worktree_lfs_rules(ctx, &view)?;
+        let lfs_rules = self.worktree_lfs_rules(ctx, &view, ig.path_case())?;
         let matches_path = |p: &str| filter.matches(p);
         let mut resolved = BTreeSet::new();
         let ignored = if git_paths {
@@ -4130,9 +4135,9 @@ impl Workspace {
 
         let ig = IgnoreRules::load_view(store, &view, Some(&self.upper_dir))?;
         let lfs_rules = if matches_filter(".gitattributes") {
-            self.worktree_lfs_rules(ctx, &view)?
+            self.worktree_lfs_rules(ctx, &view, ig.path_case())?
         } else {
-            ctx.lfs.rules_for_tree(store, &base_tree)?
+            ctx.lfs.rules_for_tree_with_case(store, &base_tree, Some(ig.path_case()))?
         };
         let mut delta_map: BTreeMap<String, SnapshotDelta> = BTreeMap::new();
         let mut patches: Vec<TreePatch> = Vec::new();

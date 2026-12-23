@@ -127,6 +127,26 @@ class CommandScope(Fixture):
         self.assertEqual(self.state(*refs), before)
 
 
+class AttributeScope(Fixture):
+    def test_lfs_case_folding_only_applies_to_paths(self):
+        import hashlib
+
+        run(self.seed, GIT, "config", "core.ignoreCase", "true")
+        rules = '"Sample File.BIN" filter=lfs -text\n"Other File.BIN" FILTER=lfs\n'
+        (self.seed / ".gitattributes").write_text(rules)
+        self.start()
+        for phase in ("lower", "upper"):
+            if phase == "upper":
+                (self.ws / ".gitattributes").write_text(rules + "# edited\n")
+            data = (phase + " payload").encode()
+            for name in ("sample file.bin", "other file.bin"):
+                (self.ws / name).write_bytes(data)
+            self.git("add", "-A")
+            self.git("commit", "-m", phase)
+            self.assertIn(hashlib.sha256(data).hexdigest().encode(), self.git("show", "HEAD:sample file.bin"))
+            self.assertEqual(self.git("show", "HEAD:other file.bin"), data)
+
+
 class IgnoreScope(Fixture):
     def test_check_ignore_matches_pathspec_against_staged_index(self):
         (self.seed / "tracked.log").touch()
