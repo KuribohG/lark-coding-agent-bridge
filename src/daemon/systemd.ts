@@ -137,6 +137,7 @@ export function restart(profile: string): SystemctlResult {
 }
 
 export interface SystemdServiceStatus {
+  loadState?: string;
   activeState: string;
   mainPid?: number;
   lastExit?: number;
@@ -148,7 +149,7 @@ export function readStatus(profile: string): SystemdServiceStatus {
     'show',
     systemdUnitName(profile),
     '--no-pager',
-    '--property=ActiveState,MainPID,ExecMainStatus',
+    '--property=LoadState,ActiveState,MainPID,ExecMainStatus',
   ]);
   if (!r.ok) return { activeState: '' };
   const values = new Map<string, string>();
@@ -159,6 +160,7 @@ export function readStatus(profile: string): SystemdServiceStatus {
   const mainPid = Number(values.get('MainPID'));
   const lastExit = Number(values.get('ExecMainStatus'));
   return {
+    loadState: values.get('LoadState'),
     activeState: values.get('ActiveState') ?? '',
     ...(Number.isSafeInteger(mainPid) && mainPid > 0 ? { mainPid } : {}),
     ...(Number.isSafeInteger(lastExit) ? { lastExit } : {}),

@@ -90,10 +90,10 @@ function makeLaunchdAdapter(profile: string, runArgs: string[]): ServiceAdapter 
     },
     fileExists: () => launchd.plistExists(profile),
     status: async () => {
-      if (!launchd.plistExists(profile)) {
+      const running = launchd.isLoaded(profile);
+      if (!running && !launchd.plistExists(profile)) {
         return { state: 'missing', source: 'launchd', trigger: 'login' };
       }
-      const running = launchd.isLoaded(profile);
       const text = launchd.describeService(profile);
       const pid = numberValue(text.match(/pid\s*=\s*(\d+)/)?.[1]);
       const lastExit = numberValue(text.match(/last exit code\s*=\s*(-?\d+)/i)?.[1]);
@@ -143,10 +143,11 @@ function makeSystemdAdapter(profile: string, runArgs: string[]): ServiceAdapter 
     },
     fileExists: () => systemd.unitExists(profile),
     status: async () => {
-      if (!systemd.unitExists(profile)) {
+      const status = systemd.readStatus(profile);
+      if (!status.mainPid && status.activeState === 'inactive'
+        && status.loadState === 'not-found' && !systemd.unitExists(profile)) {
         return { state: 'missing', source: 'systemd', trigger: 'login' };
       }
-      const status = systemd.readStatus(profile);
       return {
         state: status.mainPid ? 'running' : systemdServiceState(status.activeState),
         ...(status.mainPid ? { pid: status.mainPid } : {}),

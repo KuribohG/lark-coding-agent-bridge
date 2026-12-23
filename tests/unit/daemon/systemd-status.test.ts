@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { getServiceAdapter } from '../../../src/daemon/service-adapter';
 import { spawnSync } from 'node:child_process';
 import { readStatus, waitUntilInactive } from '../../../src/daemon/systemd.js';
 
 vi.mock('node:child_process', () => ({ spawnSync: vi.fn() }));
+vi.mock('node:fs', async original => ({ ...await original<typeof import('node:fs')>(), existsSync: () => false }));
 const spawn = vi.mocked(spawnSync);
 
 afterEach(() => vi.resetAllMocks());
@@ -37,8 +39,22 @@ describe('systemd structured status', () => {
     expect(spawn).toHaveBeenCalledWith(
       'systemctl',
       ['--user', 'show', 'lark-channel-bridge.bot.work.service', '--no-pager',
-        '--property=ActiveState,MainPID,ExecMainStatus'],
+        '--property=LoadState,ActiveState,MainPID,ExecMainStatus'],
       { encoding: 'utf8' },
     );
   });
+});
+
+it.skipIf(process.platform !== 'linux')('distinguishes a deleted unit with a live process from a missing one', async () => {
+  const adapter = getServiceAdapter('work')!;
+  expect(adapter.fileExists()).toBe(false);
+  for (const [stdout, status, state] of [
+    ['LoadState=loaded\nActiveState=active\nMainPID=123', 0, 'running'],
+    ['LoadState=not-found\nActiveState=inactive\nMainPID=123', 0, 'running'],
+    ['LoadState=not-found\nActiveState=inactive\nMainPID=0', 0, 'missing'],
+    ['LoadState=not-found\nActiveState=inactive\nMainPID=0', 1, 'unknown'],
+  ] as const) {
+    spawn.mockReturnValue({ status, stdout, stderr: '' } as ReturnType<typeof spawnSync>);
+    await expect(adapter.status()).resolves.toMatchObject({ state });
+  }
 });

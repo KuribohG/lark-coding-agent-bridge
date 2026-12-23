@@ -112,11 +112,21 @@ async function resolveServiceTarget(
   // (and this profile inside it) is very much running, and launchd's KeepAlive
   // keeps respawning it after every `kill`. An explicit `--profile` is left
   // alone: the user asked for that per-profile service, not the machine-wide one.
-  if (!opts.profile && !serviceFileExists(profile) && serviceFileExists(SUPERVISOR_SERVICE_ID)) {
+  if (!opts.profile && !await servicePresent(profile) && await servicePresent(SUPERVISOR_SERVICE_ID)) {
     console.log(`ℹ profile「${profile}」没有独立的后台服务,已指向控制面 supervisor 服务(等同 --web-ui)。`);
     return { serviceId: SUPERVISOR_SERVICE_ID, webUi: true };
   }
   return { serviceId: profile, profile, webUi: false };
+}
+
+// Forced unregister can remove the definition while the manager still owns the job.
+async function servicePresent(serviceId: string): Promise<boolean> {
+  const adapter = getServiceAdapter(serviceId);
+  if (!adapter) return false;
+  if (adapter.fileExists()) return true;
+  const { state } = await adapter.status();
+  if (state === 'unknown') throw new Error(`无法确认服务 ${serviceId} 的状态，请指定 --profile 或 --web-ui。`);
+  return state !== 'missing';
 }
 
 /** Whether this platform has a service definition on disk for `serviceId`. */
@@ -526,11 +536,11 @@ export async function runServiceStop(opts: ServiceProfileOptions = {}): Promise<
   const { serviceId, profile, webUi } = await resolveServiceTarget(opts);
   const adapter = requireAdapter('stop', serviceId);
   printServiceTarget(adapter, { webUi, profile });
-  if (!adapter.fileExists()) {
+  const { state } = await adapter.status();
+  if (state === 'missing') {
     console.log(webUi ? 'supervisor 还没在后台运行过,无需停止。' : 'bot 还没在后台运行过,无需停止。');
     return;
   }
-  const { state } = await adapter.status();
   const alreadyStopped = state === 'stopped' || state === 'failed';
   // Snapshot the bot name before shutdown removes its registry entry.
   const entry = !alreadyStopped && !webUi && profile ? await lookupProfileEntry(profile) : undefined;
@@ -610,12 +620,12 @@ export async function runServiceStatus(opts: ServiceStatusOptions = {}): Promise
   if (build.release) console.log(`  release: ${build.release}`);
   const startHint = webUi ? '`start --web-ui`' : '`start`';
   const label = webUi ? '控制面 supervisor' : 'bot';
-  if (!adapter.fileExists()) {
+  const status = await adapter.status();
+  if (status.state === 'missing') {
     console.log(`${label} 当前没在后台运行(从未启动过)`);
     console.log(`  通过 ${startHint} 启动`);
     return;
   }
-  const status = await adapter.status();
   if (status.state !== 'running') {
     console.log(`${label} 当前没在后台运行（状态: ${status.state}）`);
     if (status.lastExit !== undefined) console.log(`  上次退出码: ${status.lastExit}`);
@@ -727,11 +737,11 @@ export async function runServiceUnregister(opts: ServiceProfileOptions = {}): Pr
   const adapter = requireAdapter('unregister', serviceId);
   printServiceTarget(adapter, { webUi, profile: webUi ? undefined : serviceId });
   const label = webUi ? 'supervisor' : 'bot';
-  if (!adapter.fileExists()) {
+  const { state } = await adapter.status();
+  if (state === 'missing') {
     console.log(`${label} 还没在后台运行过,无需清理。`);
     return;
   }
-  const { state } = await adapter.status();
   const alreadyStopped = state === 'stopped' || state === 'failed';
   const failures = await stopAndVerify(adapter, alreadyStopped);
   if (!alreadyStopped && !failures.length) console.log(`✓ 已停止 ${label}`);

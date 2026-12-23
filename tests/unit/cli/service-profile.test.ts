@@ -569,7 +569,10 @@ describe('profile-aware service commands', () => {
     mocks.getServiceAdapter.mockImplementation((serviceId: string) =>
       serviceId === 'supervisor'
         ? supervisor
-        : { ...mocks.adapter, fileExists: vi.fn(() => false) },
+        : {
+          ...mocks.adapter, fileExists: vi.fn(() => false),
+          status: vi.fn(async () => ({ state: 'missing' as const, source: 'systemd' as const, trigger: 'login' as const })),
+        },
     );
     mocks.readRegistry.mockReturnValue([]);
 
@@ -580,6 +583,31 @@ describe('profile-aware service commands', () => {
     expect(supervisor.stopAndDisableAutostart).toHaveBeenCalled();
     expect(lines.join('\n')).toContain('已指向控制面 supervisor 服务');
     expect(lines).toContain('✓ 控制面 supervisor 已停止运行');
+  });
+
+  it('does not redirect an implicit stop when the manager cannot confirm the classic job is gone', async () => {
+    vi.mocked(mocks.adapter.fileExists).mockReturnValue(false);
+    vi.mocked(mocks.adapter.status).mockResolvedValue({ state: 'unknown', source: 'systemd', trigger: 'login' });
+    await expect(runServiceStop()).rejects.toThrow('无法确认服务');
+    expect(mocks.adapter.stopAndDisableAutostart).not.toHaveBeenCalled();
+    expect(mocks.adapter.disableAutostart).not.toHaveBeenCalled();
+  });
+
+  it('still finds the implicit supervisor after its definition was removed', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const stop = vi.fn(() => ({ ok: true, stderr: '' }));
+    mocks.getServiceAdapter.mockImplementation((serviceId: string) => ({
+      ...mocks.adapter,
+      fileExists: () => false,
+      status: async () => ({
+        state: serviceId === 'supervisor' ? 'running' : 'missing',
+        source: 'systemd', trigger: 'login',
+      }),
+      stopAndDisableAutostart: serviceId === 'supervisor' ? stop : mocks.adapter.stopAndDisableAutostart,
+    }));
+    await runServiceStop();
+    expect(stop).toHaveBeenCalledOnce();
+    expect(mocks.adapter.stopAndDisableAutostart).not.toHaveBeenCalled();
   });
 
   it('turns off autostart when stopping a registered-but-not-running service', async () => {
@@ -606,7 +634,10 @@ describe('profile-aware service commands', () => {
       ...mocks.adapter,
       status: vi.fn(async () => ({ state: 'running' as const, source: 'systemd' as const, trigger: 'login' as const })),
     } as ServiceAdapter;
-    const classic = { ...mocks.adapter, fileExists: vi.fn(() => false) } as ServiceAdapter;
+    const classic = {
+      ...mocks.adapter, fileExists: vi.fn(() => false),
+      status: vi.fn(async () => ({ state: 'missing' as const, source: 'systemd' as const, trigger: 'login' as const })),
+    } as ServiceAdapter;
     mocks.getServiceAdapter.mockImplementation((serviceId: string) =>
       serviceId === 'supervisor' ? supervisor : classic,
     );
@@ -631,6 +662,25 @@ describe('profile-aware service commands', () => {
       vi.mocked(mocks.adapter.status).mockResolvedValue({ state: 'running', source: 'launchd', trigger: 'login' });
     });
     afterEach(() => vi.restoreAllMocks());
+
+    it('does not skip a still-active manager job after forced deletion of its definition', async () => {
+      vi.mocked(mocks.adapter.fileExists).mockReturnValue(false);
+      vi.mocked(mocks.adapter.stopAndDisableAutostart).mockReturnValue({ ok: false, stderr: 'stop failed' });
+      vi.mocked(mocks.adapter.waitUntilStopped).mockResolvedValue(false);
+      await expect(run()).rejects.toThrow('exit:1');
+      expect(mocks.adapter.stopAndDisableAutostart).toHaveBeenCalledOnce();
+      expect(mocks.adapter.waitUntilStopped).toHaveBeenCalledOnce();
+      expect(console.log).not.toHaveBeenCalledWith(expect.stringContaining('无需'));
+    });
+
+    it('remains idempotent when both the definition and manager job are absent', async () => {
+      vi.mocked(mocks.adapter.fileExists).mockReturnValue(false);
+      vi.mocked(mocks.adapter.status).mockResolvedValue({ state: 'missing', source: 'systemd', trigger: 'login' });
+      await run();
+      expect(mocks.adapter.stopAndDisableAutostart).not.toHaveBeenCalled();
+      expect(mocks.adapter.disableAutostart).not.toHaveBeenCalled();
+      expect(mocks.adapter.deleteFile).not.toHaveBeenCalled();
+    });
 
     it('waits for asynchronous unload before announcing success or deleting the definition', async () => {
       let finish!: (stopped: boolean) => void;

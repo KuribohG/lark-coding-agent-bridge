@@ -35,6 +35,16 @@ describe.skipIf(process.platform === 'win32')('launchd autostart lifecycle', () 
     forcePlatform(realPlatform);
   });
 
+  it('checks loaded jobs even when the plist was removed', async () => {
+    const adapter = getServiceAdapter('missing-fixture')!;
+    expect(adapter.fileExists()).toBe(false);
+    mocks.spawnSync.mockReturnValueOnce({ status: 0, stdout: '', stderr: '' })
+      .mockReturnValueOnce({ status: 0, stdout: 'pid = 43', stderr: '' })
+      .mockReturnValueOnce({ status: 113, stdout: '', stderr: '' });
+    await expect(adapter.status()).resolves.toMatchObject({ state: 'running', pid: 43 });
+    await expect(adapter.status()).resolves.toMatchObject({ state: 'missing' });
+  });
+
   it('waits until launchctl confirms the service is gone and rejects unrelated errors', async () => {
     const adapter = getServiceAdapter('supervisor')!;
     mocks.spawnSync.mockReturnValueOnce({ status: 0, stdout: 'still loaded', stderr: '' })
