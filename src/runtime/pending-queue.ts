@@ -139,16 +139,54 @@ export class PendingQueue<M extends PendingItem = PendingItem> {
     this.suspend();
   }
 
-  /** Freeze admission before draining even the write already inside rename(). */
-  async retire(): Promise<void> {
+  /** Keep the old writer available until the replacement has read and
+   * persisted both queues. Neither queue dispatches during the handoff. */
+  async retire(replacement?: PendingQueue<M>): Promise<void> {
     this.suspend();
     this.retiring = true;
     try {
       await this.flushPersistence();
+      if (replacement) {
+        try {
+          await replacement.reload();
+        } catch (error) {
+          // One transient read error need not discard a live connection.
+          if (!replacement.writesHeld || (error as NodeJS.ErrnoException).code !== 'EIO') throw error;
+          await replacement.reload();
+        }
+      }
       this.detach();
+    } catch (error) {
+      if (replacement) {
+        // The candidate may already have accepted input, including while
+        // the final write was in flight. Freeze it before taking that input
+        // back. Both batches have passed admission independently.
+        replacement.detach();
+        await replacement.saving;
+        for (const [scope, incoming] of replacement.map) {
+          const entry = this.map.get(scope);
+          if (!entry) {
+            this.map.set(scope, { queuedAt: incoming.queuedAt, messages: [...incoming.messages] });
+            continue;
+          }
+          const known = new Set(entry.messages.map(message => this.inputKey(message)));
+          entry.messages.push(...incoming.messages.filter(message => !known.has(this.inputKey(message))));
+          entry.queuedAt = Math.min(entry.queuedAt, incoming.queuedAt);
+        }
+        this.dirty = true;
+        await this.flushPersistence();
+      }
+      throw error;
     } finally {
       this.retiring = false;
     }
+  }
+
+  /** A supervisor can complete the file handoff before disconnecting the old
+   * channel. Standalone replacements still load it when they take over. */
+  async finishTakeover(): Promise<void> {
+    if (this.writesHeld) await this.reload();
+    else await this.flushPersistence();
   }
 
   holdPersistence(): void {
@@ -196,7 +234,12 @@ export class PendingQueue<M extends PendingItem = PendingItem> {
     return 1;
   }
 
+  canCancel(): boolean {
+    return !this.retiring && !this.detached && !this.writesHeld && !this.loadError;
+  }
+
   cancel(scope: string): M[] {
+    if (this.retiring || this.detached) return [];
     const entry = this.map.get(scope);
     if (!entry) return [];
     if (entry.timer) clearTimeout(entry.timer);
@@ -209,7 +252,7 @@ export class PendingQueue<M extends PendingItem = PendingItem> {
 
   /** A durable journal owns these inputs, including any overlap left by a crash. */
   protected async acknowledgeKeys(scope: string, owned: ReadonlySet<string>): Promise<void> {
-    if (this.detached || this.writesHeld) throw new Error('Pending queue is not writable');
+    if (this.detached || this.retiring || this.writesHeld) throw new Error('Pending queue is not writable');
     const entry = this.map.get(scope);
     if (entry) {
       const remaining = entry.messages.filter(message => !owned.has(this.inputKey(message)));

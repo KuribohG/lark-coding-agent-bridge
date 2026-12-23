@@ -149,3 +149,46 @@ it('splits a merged batch at the character budget without losing the second part
   await vi.waitFor(() => expect(batches).toEqual([['old'], ['new']]));
   await next.flushPersistence();
 });
+
+it.each(['retire', 'read', 'merged'] as const)('returns candidate input to the original owner on failed %s', async step => {
+  queue.suspend();
+  queue.push('s', input('old'));
+  const next = new PendingQueue(0, () => {}, path);
+  next.suspend();
+  next.holdPersistence();
+  next.push('s', input('new'));
+  if (step === 'retire') vi.spyOn(atomic, 'writeFileAtomic').mockRejectedValueOnce(new Error('disk full'));
+  if (step === 'read') {
+    const error = Object.assign(new Error('read error'), { code: 'EIO' });
+    vi.mocked(readFile).mockRejectedValueOnce(error).mockRejectedValueOnce(error);
+  }
+  if (step === 'merged') {
+    const write = atomic.writeFileAtomic;
+    vi.spyOn(atomic, 'writeFileAtomic').mockImplementationOnce(write).mockRejectedValueOnce(new Error('disk full'));
+  }
+  await expect(queue.retire(next)).rejects.toThrow();
+  expect(next.push('s', input('late'))).toBeUndefined();
+  expect(JSON.parse(await readFile(path, 'utf8'))[0].messages).toEqual([input('old'), input('new')]);
+  queue.resume();
+  await vi.waitFor(() => expect(flushed).toEqual(['old', 'new']));
+  await queue.flushPersistence();
+});
+
+it('retries a transient takeover read before making the new writer live', async () => {
+  queue.suspend();
+  queue.push('s', input('old'));
+  const next = new PendingQueue(0, (_, batch) => flushed.push(...batch.map(m => m.messageId)), path);
+  next.suspend();
+  next.holdPersistence();
+  next.push('s', input('new'));
+  vi.mocked(readFile).mockRejectedValueOnce(Object.assign(new Error('read error'), { code: 'EIO' }));
+  await queue.retire(next);
+  expect(queue.push('s', input('stale'))).toBeUndefined();
+  next.push('s', input('late'));
+  await next.finishTakeover();
+  expect(JSON.parse(await readFile(path, 'utf8'))[0].messages).toEqual([input('old'), input('new'), input('late')]);
+  next.resume();
+  await vi.waitFor(() => expect(flushed).toEqual(['old', 'new', 'late']));
+  await next.flushPersistence();
+  next.detach();
+});

@@ -380,7 +380,8 @@ class ManagedProfile {
         restorePending: false,
       });
       try {
-        await this.controls.channel?.detachPendingInput();
+        if (this.bridge.pending && nextBridge.pending) await this.bridge.pending.retire(nextBridge.pending);
+        else await this.controls.channel?.detachPendingInput();
       } catch (err) {
         // The replacement does not own the queue yet. Leave the old writer
         // available to retry a failed final save.

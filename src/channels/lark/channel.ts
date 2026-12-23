@@ -45,6 +45,8 @@ import { createLarkWorkflowHost, type LarkWorkflowHost } from './workflow-host';
 
 export interface BridgeChannel {
   channel: LarkChannel;
+  /** Both paused writers participate in a reversible in-process takeover. */
+  pending?: PendingQueue;
   disconnect(): Promise<void>;
   /** Optional so test doubles and older channel shims need not report it. */
   activity?(): RuntimeActivity;
@@ -179,7 +181,7 @@ export async function startLarkChannel(deps: StartChannelDeps): Promise<BridgeCh
       select: (scope, kind) => execution.setScopeKind(scope, kind),
     },
     cancelPendingInput: async (scope) => {
-      if (!recovered) throw new Error('Pending input recovery is incomplete');
+      if (!recovered || !pending.canCancel()) throw new Error('Pending input recovery is incomplete');
       const preparedCot = preparedCots.get(scope);
       preparedCots.delete(scope);
       void preparedCot?.finish('cancelled');
@@ -191,7 +193,7 @@ export async function startLarkChannel(deps: StartChannelDeps): Promise<BridgeCh
     pausePendingInput: () => pending.suspend(),
     resumePendingInput: () => { if (recovered) pending.resume(); },
     detachPendingInput: () => pending.retire(),
-    reloadPendingInput: async () => { await pending.reload(); await recover(); },
+    reloadPendingInput: async () => { await pending.finishTakeover(); await recover(); },
     onConfigApplied: () => pool.refresh(),
   };
   controls.channel = channelControls;
@@ -308,7 +310,7 @@ export async function startLarkChannel(deps: StartChannelDeps): Promise<BridgeCh
   });
 
   return {
-    channel,
+    channel, pending,
     activity: () => {
       const workflow = workflows.activity();
       return {
