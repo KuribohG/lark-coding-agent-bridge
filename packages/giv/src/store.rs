@@ -865,10 +865,9 @@ struct SegmentManifest {
     retired: Vec<RetiredSegment>,
 }
 
+// Best effort for cache users. Repository publication must use transaction::sync_dir.
 pub(crate) fn sync_dir(dir: &Path) {
-    if let Ok(f) = File::open(dir) {
-        let _ = f.sync_all();
-    }
+    let _ = crate::transaction::sync_dir(dir);
 }
 
 fn acquire_writer_lock(objects_dir: &Path) -> io::Result<File> {
@@ -925,6 +924,13 @@ fn read_legacy_retired(dir: &Path) -> Vec<RetiredSegment> {
 }
 
 fn write_manifest(dir: &Path, manifest: &SegmentManifest) -> io::Result<()> {
+    install_manifest(dir, manifest)?;
+    sync_manifest(dir)
+}
+
+// After replacement the new generation is visible. Its files must survive
+// even if the following directory sync fails.
+fn install_manifest(dir: &Path, manifest: &SegmentManifest) -> io::Result<()> {
     let data = serde_json::to_vec_pretty(manifest).map_err(io::Error::other)?;
     let seq = STORE_TMP_SEQ.fetch_add(1, AtomOrd::Relaxed);
     let tmp = dir.join(format!(".manifest.json.tmp.{}.{seq}", std::process::id()));
@@ -933,9 +939,12 @@ fn write_manifest(dir: &Path, manifest: &SegmentManifest) -> io::Result<()> {
         f.write_all(&data)?;
         f.sync_all()?;
     }
-    crate::sys::atomic_replace(&tmp, &manifest_path(dir))?;
+    crate::sys::atomic_replace(&tmp, &manifest_path(dir))
+}
+
+fn sync_manifest(dir: &Path) -> io::Result<()> {
+    crate::transaction::sync_dir(dir)?;
     let _ = fs::remove_file(legacy_retired_path(dir));
-    sync_dir(dir);
     Ok(())
 }
 
@@ -1035,6 +1044,12 @@ fn record_crc(kind: u8, flags: u8, oid: &Oid, raw_len: u32, stored_len: u32, pay
 }
 
 fn write_idx_file(dir: &Path, seg_id: u32, records: &[(Oid, ObjLoc)]) -> io::Result<Arc<SealedIndex>> {
+    let sealed = install_idx_file(dir, seg_id, records)?;
+    crate::transaction::sync_dir(dir)?;
+    Ok(sealed)
+}
+
+fn install_idx_file(dir: &Path, seg_id: u32, records: &[(Oid, ObjLoc)]) -> io::Result<Arc<SealedIndex>> {
     // Deduplicate (keeping latest offset per OID) and sort lexicographically by 20-byte OID.
     let mut dedup: HashMap<Oid, ObjLoc> = HashMap::with_capacity(records.len());
     let mut max_end = 0u64;
@@ -1083,7 +1098,6 @@ fn write_idx_file(dir: &Path, seg_id: u32, records: &[(Oid, ObjLoc)]) -> io::Res
     }
     let final_path = idx_path(dir, seg_id);
     crate::sys::atomic_replace(&tmp, &final_path)?;
-    sync_dir(dir);
     let sealed = SealedIndex::open(&final_path, seg_id)?;
     Ok(Arc::new(sealed))
 }
@@ -1314,6 +1328,11 @@ impl ObjectStore {
 
         // Load atomic manifest.json if present (fallback to directory scan + legacy retired.json).
         let existing_manifest = read_manifest_result(objects_dir)?;
+        if !readonly && existing_manifest.is_some() {
+            // A previous writer may have installed this generation without
+            // confirming durability. Do not retire its predecessor yet.
+            crate::transaction::sync_dir(objects_dir)?;
+        }
         let mut manifest_gen = existing_manifest.as_ref().map_or(1, |m| m.generation);
         let mut retired = existing_manifest
             .as_ref()
@@ -1421,7 +1440,8 @@ impl ObjectStore {
                 if need_rebuild {
                     let mut rebuilt = HashMap::new();
                     let (_, recs) = recover_segment(&sp, seg_id, &mut rebuilt)?;
-                    if let Ok(sealed) = write_idx_file(objects_dir, seg_id, &recs) {
+                    if let Ok(sealed) = install_idx_file(objects_dir, seg_id, &recs) {
+                        crate::transaction::sync_dir(objects_dir)?;
                         sealed_indices.push(sealed);
                     } else {
                         index.extend(rebuilt);
@@ -1438,7 +1458,8 @@ impl ObjectStore {
                     active_id = seg_id;
                     active_offset = off;
                     active_records = recs;
-                } else if let Ok(sealed) = write_idx_file(objects_dir, seg_id, &recs) {
+                } else if let Ok(sealed) = install_idx_file(objects_dir, seg_id, &recs) {
+                    crate::transaction::sync_dir(objects_dir)?;
                     sealed_indices.push(sealed);
                 } else {
                     index.extend(seg_map);
@@ -1459,8 +1480,8 @@ impl ObjectStore {
                 .read(true)
                 .write(true)
                 .open(&active_path)?;
-            if created_active {
-                sync_dir(objects_dir);
+            if created_active || manifest_dirty {
+                crate::transaction::sync_dir(objects_dir)?;
             }
             active_file.seek(SeekFrom::Start(active_offset))?;
             if !segments.contains_key(&active_id) {
@@ -2019,7 +2040,7 @@ impl ObjectStore {
                 .read(true)
                 .write(true)
                 .open(&next_path)?;
-            sync_dir(&self.objects_dir);
+            crate::transaction::sync_dir(&self.objects_dir)?;
             let next_reader = Arc::new(File::open(&next_path)?);
             let mut live: Vec<u32> = self.segments.read().unwrap().keys().copied().collect();
             if !live.contains(&next_id) {
@@ -2029,7 +2050,7 @@ impl ObjectStore {
             let retired = read_manifest_result(&self.objects_dir)?
                 .map(|m| m.retired)
                 .unwrap_or_default();
-            write_manifest(
+            install_manifest(
                 &self.objects_dir,
                 &SegmentManifest {
                     version: 1,
@@ -2050,6 +2071,7 @@ impl ObjectStore {
             writer.file = next_file;
             writer.offset = 0;
             writer.records.clear();
+            sync_manifest(&self.objects_dir)?;
         }
 
         let rec_start = writer.offset;
@@ -2119,7 +2141,7 @@ impl ObjectStore {
             return Ok(0);
         }
         let _writer = self.writer.lock().unwrap();
-        let mut manifest = match read_manifest_result(&self.objects_dir)? {
+        let manifest = match read_manifest_result(&self.objects_dir)? {
             Some(m) => m,
             None => {
                 let mut live: Vec<u32> = self.segments.read().unwrap().keys().copied().collect();
@@ -2135,6 +2157,12 @@ impl ObjectStore {
         if manifest.retired.is_empty() {
             return Ok(0);
         }
+        crate::transaction::sync_dir(&self.objects_dir)?;
+        self.unlink_retired(manifest)
+    }
+
+    // Caller holds the writer lock and has synced the manifest that retired these files.
+    fn unlink_retired(&self, mut manifest: SegmentManifest) -> io::Result<usize> {
         let now = unix_now();
         let mut remaining = Vec::new();
         let mut unlinked = 0usize;
@@ -2436,6 +2464,7 @@ impl ObjectStore {
             Ok(s) => s,
             Err(e) => {
                 let _ = fs::remove_file(&compact_path);
+                let _ = fs::remove_file(idx_path(&self.objects_dir, compact_id));
                 return Err(e);
             }
         };
@@ -2456,44 +2485,45 @@ impl ObjectStore {
                 return Err(e);
             }
         };
-        sync_dir(&self.objects_dir);
-
-        let compact_reader = Arc::new(File::open(&compact_path)?);
-        let next_active_reader = Arc::new(File::open(&next_active_path)?);
-
-        let mut deferred_segments = 0usize;
+        // Track even zero-grace retirements until the new name is durable.
+        // Recovery can then finish an interrupted immediate sweep.
         let mut retired = existing_retired;
-        if grace_secs > 0 {
-            let retire_after = unix_now().saturating_add(grace_secs as i64);
-            for &old_id in &old_seg_ids {
-                if !retired.iter().any(|r| r.seg_id == old_id) {
-                    retired.push(RetiredSegment {
-                        seg_id: old_id,
-                        retire_after,
-                    });
-                    deferred_segments += 1;
-                }
+        let retire_after = unix_now().saturating_add(grace_secs as i64);
+        let mut deferred_segments = 0;
+        for &old_id in &old_seg_ids {
+            if !retired.iter().any(|r| r.seg_id == old_id) {
+                retired.push(RetiredSegment {
+                    seg_id: old_id,
+                    retire_after,
+                });
+                deferred_segments += usize::from(grace_secs > 0);
             }
         }
-
-        // Publish manifest BEFORE mutating in-memory state so a manifest write failure leaves memory & disk consistent.
         let new_gen = self.manifest_gen.load(AtomOrd::Acquire) + 1;
-        if let Err(e) = write_manifest(
-            &self.objects_dir,
-            &SegmentManifest {
-                version: 1,
-                generation: new_gen,
-                segments: vec![compact_id, next_active_id],
-                retired,
-            },
-        ) {
-            let _ = fs::remove_file(&compact_path);
-            let _ = fs::remove_file(idx_path(&self.objects_dir, compact_id));
-            let _ = fs::remove_file(&next_active_path);
-            return Err(e);
-        }
+        let manifest = SegmentManifest {
+            version: 1,
+            generation: new_gen,
+            segments: vec![compact_id, next_active_id],
+            retired,
+        };
+        let publish = || -> io::Result<_> {
+            crate::transaction::sync_dir(&self.objects_dir)?;
+            let compact_reader = Arc::new(File::open(&compact_path)?);
+            let next_active_reader = Arc::new(File::open(&next_active_path)?);
+            install_manifest(&self.objects_dir, &manifest)?;
+            Ok((compact_reader, next_active_reader))
+        };
+        let (compact_reader, next_active_reader) = match publish() {
+            Ok(readers) => readers,
+            Err(e) => {
+                let _ = fs::remove_file(&compact_path);
+                let _ = fs::remove_file(idx_path(&self.objects_dir, compact_id));
+                let _ = fs::remove_file(&next_active_path);
+                return Err(e);
+            }
+        };
 
-        // Commit in-memory switch atomically now that manifest is durable on disk.
+        // Follow the visible manifest before any fallible post-rename work.
         // Active index starts empty; all compacted objects live in the disk-backed GIV2 SealedIndex!
         {
             let mut segs = self.segments.write().unwrap();
@@ -2511,11 +2541,9 @@ impl ObjectStore {
         writer.offset = 0;
         writer.records.clear();
 
+        sync_manifest(&self.objects_dir)?;
         if grace_secs == 0 {
-            for &old_id in &old_seg_ids {
-                remove_file_ok(&seg_path(&self.objects_dir, old_id));
-                remove_file_ok(&idx_path(&self.objects_dir, old_id));
-            }
+            self.unlink_retired(manifest)?;
         }
 
         Ok(CompactReport {
@@ -3839,6 +3867,119 @@ mod tests {
         // Git sorts "foo-bar" (file) BEFORE "foo" (dir) because '-' (0x2d) < '/' (0x2f).
         assert_eq!(git_tree_cmp(b"foo-bar", false, b"foo", true), Ordering::Less);
         assert_eq!(git_tree_cmp(b"foo", true, b"foo0", false), Ordering::Less);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compaction_directory_sync_errors_preserve_recoverable_generations() {
+        use crate::transaction::fail_dir_sync;
+
+        // Sealed segment/index, next active segment, manifest replacement,
+        // then recording the completed sweep after durable publication.
+        for stage in 0..4 {
+            let dir = std::env::temp_dir().join(format!("giv-compact-sync-{}", crate::meta::unique_suffix()));
+            let writer = ObjectStore::open(&dir, None).unwrap();
+            let keep = writer.write_blob(b"reachable").unwrap();
+            let discard = writer.write_blob(b"unreachable").unwrap();
+            writer.sync_slab().unwrap();
+            let peer = ObjectStore::open_readonly(&dir, None).unwrap();
+            let old = read_manifest(&dir).unwrap();
+            let old_bytes = fs::read(seg_path(&dir, old.segments[0])).unwrap();
+            let check_old = || assert_eq!(fs::read(seg_path(&dir, old.segments[0])).unwrap(), old_bytes);
+            let check_live = |store: &ObjectStore| {
+                assert_eq!(store.read_raw(&keep).unwrap().1, b"reachable");
+                assert_eq!(store.has_in_slab(&discard), stage < 2);
+            };
+            let error = fail_dir_sync(&dir, stage, || writer.compact(Some(&HashSet::from([keep])), 0)).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::EIO));
+            if stage < 3 {
+                check_old();
+            } else {
+                assert!(!seg_path(&dir, old.segments[0]).exists());
+            }
+            let visible = read_manifest(&dir).unwrap();
+            assert_eq!(visible.generation, old.generation + u64::from(stage >= 2));
+            assert_eq!(writer.stats().manifest_generation, visible.generation);
+            for id in &visible.segments {
+                assert!(seg_path(&dir, *id).is_file());
+            }
+            check_live(&writer);
+            peer.refresh().unwrap();
+            check_live(&peer);
+            check_live(&ObjectStore::open_readonly(&dir, None).unwrap());
+
+            // The post-rename error must not let a sweep or another writer
+            // delete the previous generation before the name is durable.
+            if stage == 2 {
+                fail_dir_sync(&dir, 0, || {
+                    assert!(writer.sweep_retired().is_err());
+                    assert!(writer.compact(None, 0).is_err());
+                    check_old();
+                });
+            }
+            drop(writer);
+            if stage == 2 {
+                fail_dir_sync(&dir, 0, || {
+                    assert!(ObjectStore::open(&dir, None).is_err());
+                    check_old();
+                });
+            }
+            let reopened = ObjectStore::open(&dir, None).unwrap();
+            check_live(&reopened);
+            reopened.compact(Some(&HashSet::from([keep])), 0).unwrap();
+            assert!(!seg_path(&dir, old.segments[0]).exists());
+            drop(reopened);
+            let cold = ObjectStore::open_readonly(&dir, None).unwrap();
+            assert_eq!(cold.read_raw(&keep).unwrap().1, b"reachable");
+            assert!(!cold.has_in_slab(&discard));
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotation_directory_sync_errors_do_not_publish_the_pending_object() {
+        for stage in 0..3 {
+            let dir = std::env::temp_dir().join(format!("giv-rotate-sync-{}", crate::meta::unique_suffix()));
+            let writer = ObjectStore::open(&dir, None).unwrap();
+            let old = writer.write_blob(b"original object").unwrap();
+            writer.sync_slab().unwrap();
+            // Force rotation without allocating a full-size segment.
+            writer.writer.lock().unwrap().as_mut().unwrap().offset = SEGMENT_ROTATE_BYTES;
+            let pending = b"next object";
+            let error = crate::transaction::fail_dir_sync(&dir, stage, || writer.write_blob(pending)).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::EIO));
+            assert!(!writer.has_in_slab(&Oid::hash_git_object(ObjKind::Blob, pending)));
+            let visible = read_manifest(&dir).unwrap();
+            assert_eq!(visible.segments.len(), if stage == 2 { 2 } else { 1 });
+            assert_eq!(writer.segment_count(), visible.segments.len());
+            let new = writer.write_blob(pending).unwrap();
+            writer.sync_slab().unwrap();
+            drop(writer);
+            let cold = ObjectStore::open_readonly(&dir, None).unwrap();
+            assert_eq!(cold.read_raw(&old).unwrap().1, b"original object");
+            assert_eq!(cold.read_raw(&new).unwrap().1, pending);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_object_store_directory_sync_errors_abort_open() {
+        for stage in 0..2 {
+            let dir = std::env::temp_dir().join(format!("giv-open-sync-{}", crate::meta::unique_suffix()));
+            crate::transaction::fail_dir_sync(&dir, stage, || {
+                assert!(ObjectStore::open(&dir, None).is_err());
+            });
+            assert_eq!(manifest_path(&dir).exists(), stage == 1);
+            let writer = ObjectStore::open(&dir, None).unwrap();
+            let oid = writer.write_blob(b"after recovery").unwrap();
+            writer.sync_slab().unwrap();
+            drop(writer);
+            let cold = ObjectStore::open_readonly(&dir, None).unwrap();
+            assert_eq!(cold.read_raw(&oid).unwrap().1, b"after recovery");
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
