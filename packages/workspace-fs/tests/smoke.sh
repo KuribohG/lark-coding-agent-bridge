@@ -71,6 +71,70 @@ FIRST=$(git rev-parse HEAD)
 git worktree add -q --detach "$PLAIN" "$FIRST"
 
 start
+# A directory with no files of its own can still hide a new file or link. Warm the directory
+# entries before moving, and check the mounted tree as well as HEAD and the index.
+echo target > a
+ln -s src/f1.txt as-link
+git add a as-link
+git commit -q -m targets
+TARGET=$(git rev-parse HEAD)
+for mode in reset keep; do
+  ctl create name=dirs base="$FIRST" >/dev/null
+  dirs="$MNT/dirs"
+  mkdir -p "$dirs/a" "$dirs/as-link/sub/empty" "$dirs/build/empty"
+  test -d "$dirs/a"
+  test -d "$dirs/as-link/sub/empty"
+  if [ "$mode" = keep ]; then
+    echo local > "$dirs/as-link/sub/local"
+    if ctl set_base name=dirs base="$TARGET" mode=keep head=true > "$SCRATCH/dirs-refused.json"; then
+      fail "keep accepted a conflict below a blocking directory"
+    fi
+    check "keep reports the conflicting file" grep -q '"as-link/sub/local"' "$SCRATCH/dirs-refused.json"
+    check "keep conflict preserves HEAD" test "$(git -C "$dirs" rev-parse HEAD)" = "$FIRST"
+    check "keep conflict preserves index" git -C "$dirs" diff --cached --quiet "$FIRST"
+    check "keep conflict preserves the empty directory" test -d "$dirs/a"
+    check "keep conflict preserves local data" grep -qx local "$dirs/as-link/sub/local"
+    rm "$dirs/as-link/sub/local"
+  fi
+  ctl set_base name=dirs base="$TARGET" mode="$mode" head=true > "$SCRATCH/dirs-$mode.json"
+  check "$mode exposes the target file" grep -qx target "$dirs/a"
+  check "$mode exposes the target link" test "$(readlink "$dirs/as-link")" = src/f1.txt
+  check "$mode preserves unrelated empty directories" test -d "$dirs/build/empty"
+  check "$mode moves HEAD" test "$(git -C "$dirs" rev-parse HEAD)" = "$TARGET"
+  check "$mode installs the target index" git -C "$dirs" diff --cached --quiet "$TARGET"
+  git -C "$dirs" status --porcelain -uall > "$SCRATCH/dirs-$mode.status"
+  check "$mode leaves a clean worktree" test ! -s "$SCRATCH/dirs-$mode.status"
+  ctl remove name=dirs >/dev/null
+done
+
+ctl create name=dirs base="$FIRST" >/dev/null
+rm "$dirs/src/f8.txt"
+mkdir -p "$dirs/src/f8.txt/sub/empty"
+ctl set_base name=dirs base="$FIRST" mode=keep >/dev/null
+check "keep preserves a local directory over an unchanged file" test -d "$dirs/src/f8.txt/sub/empty"
+ctl set_base name=dirs base="$FIRST" mode=reset >/dev/null
+check "reset restores the unchanged file" cmp "$dirs/src/f8.txt" "$REPO/src/f8.txt"
+
+# Inject an rmdir failure below the mount. A required removal must be retried, including on reopen.
+mkdir "$dirs/a"
+: > "$STATE/ws/dirs/upper/a/busy"
+if ctl set_base name=dirs base="$TARGET" mode=reset head=true > "$SCRATCH/dirs-busy.json"; then
+  fail "reset reported success while the blocking directory remained"
+fi
+check "failed pruning leaves the move unfinished" grep -q '"unfinished":true' "$SCRATCH/dirs-busy.json"
+check "failed pruning leaves HEAD in place" test "$(git -C "$dirs" rev-parse HEAD)" = "$FIRST"
+check "failed pruning leaves the index in place" git -C "$dirs" diff --cached --quiet "$FIRST"
+stop
+rm "$STATE/ws/dirs/upper/a/busy"
+start
+check "restart completes the move" test ! -e "$STATE/ws/dirs/pending.json"
+check "restart exposes the target file" grep -qx target "$dirs/a"
+check "restart moves HEAD" test "$(git -C "$dirs" rev-parse HEAD)" = "$TARGET"
+check "restart installs the target index" git -C "$dirs" diff --cached --quiet "$TARGET"
+git -C "$dirs" status --porcelain -uall > "$SCRATCH/dirs-restart.status"
+check "restart leaves a clean worktree" test ! -s "$SCRATCH/dirs-restart.status"
+ctl remove name=dirs >/dev/null
+
 ctl create name=w base="$FIRST" > "$SCRATCH/create.json" || { cat "$SCRATCH/create.json"; exit 1; }
 note "created: $(cat "$SCRATCH/create.json")"
 cd "$MNT/w"

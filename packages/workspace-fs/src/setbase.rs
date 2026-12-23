@@ -79,8 +79,8 @@ const ATTEMPTS: u32 = 4;
 enum Hit {
     None,
     Entry(Low),
-    /// A directory on the way is not one in the commit.
-    Blocked,
+    /// The ancestor that stops the lookup. Keep must distinguish a change of blocker too.
+    Blocked(usize, Low),
 }
 
 fn entry(store: &Store, root: &ObjectId, path: &[u8]) -> io::Result<Hit> {
@@ -101,7 +101,7 @@ fn entry(store: &Store, root: &ObjectId, path: &[u8]) -> io::Result<Hit> {
             return Ok(Hit::Entry(low));
         }
         if low.kind != Kind::Dir {
-            return Ok(Hit::Blocked);
+            return Ok(Hit::Blocked(end, low));
         }
         tree = store.tree(&low.oid)?;
         start = end + 1;
@@ -395,11 +395,19 @@ pub fn set_base(
     };
 
     let (mut dropped, mut kept, mut conflicts) = (Vec::new(), 0, Vec::new());
+    let mut blocking_dirs = HashSet::new();
     for (path, dir) in view.uppers() {
+        let new = entry(store, &new_root, &path)?;
         if dir {
+            // No dropped file leads us to an empty directory or its empty descendants. Seed the
+            // bottom-up removal explicitly, except for a local replacement that keep must preserve.
+            if matches!(new, Hit::Entry(low) | Hit::Blocked(_, low) if !low.kind.is_dir())
+                && (mode == Mode::Reset || new != entry(store, &old_root, &path)?)
+            {
+                blocking_dirs.insert(path);
+            }
             continue;
         }
-        let new = entry(store, &new_root, &path)?;
         let drop = match mode {
             Mode::Reset => tracked.contains(&path) || new != Hit::None,
             Mode::Keep => match new {
@@ -494,6 +502,9 @@ pub fn set_base(
             // each level at once.
             let mut emptied: BTreeMap<usize, HashSet<Vec<u8>>> = BTreeMap::new();
             let depth = |dir: &[u8]| dir.iter().filter(|&&byte| byte == b'/').count() + 1;
+            for dir in &blocking_dirs {
+                emptied.entry(depth(dir)).or_default().insert(dir.clone());
+            }
             for (path, _) in &dropped {
                 view.remove_upper(path);
                 let dir = split(path).0;
@@ -504,7 +515,7 @@ pub fn set_base(
             while let Some((_, level)) = emptied.pop_last() {
                 let level: Vec<Vec<u8>> = level
                     .into_iter()
-                    .filter(|dir| view.has_dir(dir) && view.upper_is_empty(dir))
+                    .filter(|dir| view.has_dir(dir) && (view.upper_is_empty(dir) || blocking_dirs.contains(dir)))
                     .collect();
                 let removed = each(&level, |dir| match fs::remove_dir(ws.real(dir)) {
                     Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
@@ -512,6 +523,9 @@ pub fn set_base(
                 });
                 for (dir, removed) in level.into_iter().zip(removed) {
                     if let Err(error) = removed {
+                        if blocking_dirs.contains(&dir) {
+                            return Err(error);
+                        }
                         log::warn!("{}: {} stays: {error}", ws.name, String::from_utf8_lossy(&dir));
                         continue;
                     }
