@@ -223,6 +223,27 @@ fn direct_export_completes_preloaded_commit_and_tree() {
 }
 
 #[test]
+fn pinned_export_completes_preloaded_tree_before_returning_success() {
+    let tmp = TestDir::new("partial-pinned");
+    let (store, _meta) = MetaStore::init_writer(&tmp.join("giv"), RepoConfig::default()).unwrap();
+    let tree = set_file(&store, store.empty_tree_oid().unwrap(), "a", b"missing leaf\n");
+    let parent = commit(&store, tree, None, 1_000, "source");
+    let tip = commit(&store, store.empty_tree_oid().unwrap(), Some(parent), 1_001, "delete");
+    let pack = build_git_packfile_v2(&[store.read_raw(&parent).unwrap(), store.read_raw(&tree).unwrap()]).unwrap();
+    for dst in [None, Some(MAIN)] {
+        let target = tmp.join(if dst.is_none() { "objects.git" } else { "published.git" });
+        init_bare(&target);
+        install_pack_into_git(&git(), &open_git_repo(&target).unwrap(), &pack).unwrap();
+        let check = || run_git_at(&target, &["fsck", "--full", "--strict", "--no-dangling", &tip.to_hex()]);
+        let report = export_commit_to_git(&store, &LfsStore::open(None, None), &target, tip, dst, &git()).unwrap();
+        let result = check();
+        assert!(result.status.success(), "report={report:?}, fsck={result:?}");
+        assert_eq!(git_ref(&target, MAIN), dst.map(|_| tip.to_hex()));
+        assert_eq!(show_file(&target, &format!("{tip}^:a")), b"missing leaf\n");
+    }
+}
+
+#[test]
 fn direct_export_installs_physical_empty_tree() {
     let tmp = TestDir::new("empty-tree");
     let (store, meta) = MetaStore::init_writer(&tmp.join("giv"), RepoConfig::default()).unwrap();

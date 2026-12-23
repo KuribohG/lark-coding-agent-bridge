@@ -880,7 +880,11 @@ fn export_commit_to_git_inner(
             )));
         }
         for tree in std::str::from_utf8(&out.stdout).map_err(other)?.lines() {
-            trees.push(Oid::from_hex(tree)?);
+            let tree = Oid::from_hex(tree)?;
+            // An unpublished commit may be present without its tree or blobs.
+            // Reuse the same visited set as the initial pack walk.
+            collect_missing_tree(store, &target_repo, tree, &mut visited_objs, &mut objects)?;
+            trees.push(tree);
         }
     }
 
