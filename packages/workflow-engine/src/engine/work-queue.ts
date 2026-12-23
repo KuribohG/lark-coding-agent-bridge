@@ -502,6 +502,21 @@ function endClaim(state: WorkflowView, claim: ClaimView, now: number,
 const HELD_LEASE_MS = 120_000;
 
 /**
+ * A live standalone worker can cross its lease between the expiry pass and the operation's transaction.
+ * Renew only its current grant, at the same instant that the mutation uses to validate ownership.
+ */
+export function renewTurnClaim(state: WorkflowView, task: TaskView, attemptId: string, now: number, token?: Record<string, unknown>): void {
+  if (!task.agentId || task.attempts.at(-1)?.attemptId !== attemptId || !['starting', 'running'].includes(task.status)) return;
+  const claim = state.workQueue?.claims.find(c => c.status === 'active' && !c.landing && c.heldUntil === undefined
+    && c.agentId === task.agentId && c.taskId === task.taskId && c.attemptId === attemptId);
+  if (!claim || claim.frozen || claim.leaseUntil > now || now >= state.deadlineAt) return;
+  if (token && (token.claimId !== claim.id || token.generation !== claim.generation)) return;
+  const item = itemById(state, claim.itemId);
+  if (item.withdrawn || item.supersededBy || item.status !== 'claimed' || item.claimId !== claim.id || item.generation !== claim.generation) return;
+  emit(state, { type: 'claim_renewed', claimId: claim.id, leaseUntil: Math.min(now + HELD_LEASE_MS, state.deadlineAt) });
+}
+
+/**
  * Settles the claims whose lease has run out. A claim whose turn is still running (`held`) is extended: the member
  * is at work, and whether it has hung is the stall watchdog's call, not something a member must disprove by
  * renewing in time. The others expire; the kernel cancels what is left of their turns.

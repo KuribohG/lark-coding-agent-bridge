@@ -3,6 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { storeOf } from './helpers/store';
 import { WorkflowKernel } from '../src/engine/kernel';
 import { replaceWorkflowState } from '../src/engine/kernel-store';
 import { handleWorkflowCommand } from '../src/chat/commands';
@@ -59,6 +60,52 @@ function harness(path = ':memory:') {
 const token = (grant: Grant) => ({ claimId: grant.claimId, generation: grant.generation });
 
 describe('workflow work queue', () => {
+  it.each(['complete', 'checkpoint', 'withdraw', 'replace'])('checks the final lease at the mutation boundary: %s', async action => {
+    const h = harness();
+    await h.start();
+    await h.work('enqueue', { key: 'item', title: 'Item' });
+    await h.create('A');
+    await h.run(1);
+    const request = h.requests[0]!;
+    const grant = (await h.claim(request, { leaseMs: 1000 }))!;
+    expect(grant.leaseUntil).toBe(1_001_000);
+    if (action === 'withdraw') await h.call('update_work', { key: 'item', cancel: true });
+    if (action === 'replace') {
+      await h.send(request, 'release_claim', { ...token(grant), reason: 'another attempt' });
+      expect(await h.claim(request, { leaseMs: 1000 })).toMatchObject({ generation: 2 });
+    }
+    h.advance(999);
+    const store = storeOf(h.kernel);
+    const transact = store.transact.bind(store);
+    // The initial expiry pass commits at leaseUntil - 1. The worker transaction begins at leaseUntil + 1.
+    const spy = vi.spyOn(store, 'transact').mockImplementationOnce((fn, cause) => {
+      const value = transact(fn, cause);
+      h.advance(2);
+      return value;
+    });
+    const args = { ...token(grant), operationId: 'done', result: 'final' };
+    try {
+      if (action === 'replace') {
+        await expect(h.send(request, 'complete_work', args)).rejects.toThrow('stale');
+        expect(h.state().workQueue!.items[0]).toMatchObject({ status: 'claimed', generation: 2 });
+        expect(h.state().workQueue!.claims[1]!.leaseUntil).toBe(grant.leaseUntil);
+      } else if (action === 'withdraw') {
+        await expect(h.send(request, 'complete_work', args)).resolves.toMatchObject({ status: 'cancelled', revoked: true });
+        expect(h.state().workQueue!.items[0]!.result).toBeUndefined();
+      } else {
+        if (action === 'checkpoint') {
+          await expect(h.send(request, 'checkpoint_work', { ...token(grant), expectedProgressVersion: 0, state: 'saved' }))
+            .resolves.toMatchObject({ progressVersion: 1 });
+          expect(h.state().workQueue!.claims[0]!.leaseUntil).toBe(1_001_001 + 120_000);
+        }
+        await expect(h.send(request, 'complete_work', args)).resolves.toMatchObject({ status: 'completed' });
+        await expect(h.send(request, 'complete_work', args)).resolves.toMatchObject({ status: 'completed' });
+        expect(h.state().workQueue!.items[0]).toMatchObject({ status: 'completed', result: 'final', generation: 1 });
+        expect(h.state().workQueue!.claims).toHaveLength(1);
+      }
+    } finally { spy.mockRestore(); }
+  });
+
   it('lets three members consume ten items, keeping the claim of a running member past its lease, reclaiming progress when its turn ends and rejecting late results', async () => {
     const h = harness(); await h.start();
     for (let n = 0; n < 10; n++) await h.work('enqueue', { key: 'item-' + n, title: 'Compute ' + n, input: n });

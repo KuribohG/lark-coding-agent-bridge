@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { archiveSearchTool } from './archive-search';
 import { CONTROL_ARGS } from './control-args';
 import { LANDING_HALTED, pushEvent, requireState } from '../kernel-state';
-import { MAIN_MEMBER, assigned, closeWorkQueue, completeSubmission, enqueueFromMember, enqueueWork, frontSubmission, heldWork, holdClaim, holdSubmission, keptSubmissions, mutateWork, returnSubmission, submitClaim, submittedCommits, trackMainSubmission, trackSubmission, retryWork, searchWork, settleWork, supersededView, updateWork, workItem, workOperation, workStatus, writeOverlaps, WORK_MUTATIONS } from '../work-queue';
+import { MAIN_MEMBER, assigned, closeWorkQueue, completeSubmission, enqueueFromMember, enqueueWork, frontSubmission, heldWork, holdClaim, holdSubmission, keptSubmissions, mutateWork, renewTurnClaim, returnSubmission, submitClaim, submittedCommits, trackMainSubmission, trackSubmission, retryWork, searchWork, settleWork, supersededView, updateWork, workItem, workOperation, workStatus, writeOverlaps, WORK_MUTATIONS } from '../work-queue';
 import { taskAgent } from '../durable-agents';
 import { queueName } from '../work-routing';
 import { boundedInteger, scriptText } from '../script-contract';
@@ -44,9 +44,9 @@ const claimWork: WorkflowTool = {
       // A claim repeats by itself (the member is handed the item it holds), so the call needs no ID of its own.
       const named = args.operationId === undefined ? { ...args, operationId: `claim-${randomUUID()}` } : args;
       const taken = bound((state, task) => {
-        active(ctx, state);
+        const now = claimTime(ctx, state, task, caller.attemptId);
         const held = heldWork(state, task);
-        const response = mutateWork(state, task, caller.attemptId, 'claim_work', named, ctx.now(), {
+        const response = mutateWork(state, task, caller.attemptId, 'claim_work', named, now, {
           worktree: ctx.host.workspaceStanding && (id => ctx.host.workspaceStanding!(state.root, state.workflowId, id)),
           remaining: () => ctx.children.remainingTreeTasks(state),
         }) as { item?: { landing?: WorkLandingReturn } } | null;
@@ -77,8 +77,8 @@ const claimTools: WorkflowTool[] = [claimWork, ...WORK_MUTATIONS.filter(name => 
     verifiesRoot: true,
     prepare: (ctx, state) => ctx.scheduler.expireClaims(state),
     call: (ctx, state, task, caller, args) => {
-      active(ctx, state);
-      return mutateWork(state, task, caller.attemptId, name, args, ctx.now());
+      const now = claimTime(ctx, state, task, caller.attemptId, args);
+      return mutateWork(state, task, caller.attemptId, name, args, now);
     },
   },
 }))];
@@ -94,8 +94,16 @@ function enqueued(state: WorkflowView, response: unknown): unknown {
   return item ? { ...response as object, queue: item.queue ?? 'default', ...(item.gate ? { gate: true } : {}), ...assigned(state, item), ...supersededView(state, item), ...writeOverlaps(state, item) } : response;
 }
 
-function active(ctx: { now(): number }, state: WorkflowView): void {
-  if (state.status !== 'active' || state.script?.status !== 'running' || ctx.now() >= state.deadlineAt) throw new Error('Workflow is inactive');
+function active(ctx: { now(): number }, state: WorkflowView): number {
+  const now = ctx.now();
+  if (state.status !== 'active' || state.script?.status !== 'running' || now >= state.deadlineAt) throw new Error('Workflow is inactive');
+  return now;
+}
+
+function claimTime(ctx: KernelContext, state: WorkflowView, task: TaskView, attemptId: string, token?: ToolArgs): number {
+  const now = active(ctx, state);
+  if (!ctx.host.executionLedger && ctx.scheduler.isRunning(task.taskId)) renewTurnClaim(state, task, attemptId, now, token);
+  return now;
 }
 
 const LAND_LEASE_MS = 120_000;
@@ -157,7 +165,7 @@ const submitWork: WorkflowTool = {
       const joins = last && last.attemptId === caller.attemptId && (!last.settled || last.operationId === operationId || !last.read);
       const submission = joins ? last : (() => {
         const start = bound((state, task) => {
-          active(ctx, state);
+          const now = claimTime(ctx, state, task, caller.attemptId, claim);
           if (state.script?.readOnly || task.readOnly) throw new Error('Work landing is disabled in read-only workflows');
           const prior = workOperation(state, task, caller.attemptId, operationId);
           if (prior) return { prior: prior.response };
@@ -167,7 +175,7 @@ const submitWork: WorkflowTool = {
           // goes back to the branch: they are for the item it holds, and for no item only when it holds none.
           const at = heldWork(state, task);
           claim ??= at && { claimId: at.claimId, generation: at.generation };
-          if (claim) holdClaim(state, task, caller.attemptId, claim, ctx.now(), LAND_LEASE_MS);
+          if (claim) holdClaim(state, task, caller.attemptId, claim, now, LAND_LEASE_MS);
           else if (args.result !== undefined) throw new Error('result belongs to a work item; you hold none, so these commits get an item of their own');
           return { workspace: task.workspaceId, state: ctx.store.workspaceView(state), hints: usesLandingHints(state, task) };
         });
@@ -177,8 +185,8 @@ const submitWork: WorkflowTool = {
         let engine: Record<string, unknown> | undefined;
         const inState = <T>(change: (state: WorkflowView) => T): T => ctx.store.transact(() => change(requireState(ctx.store.state(caller.scopeId, workflowId))), 'landing:' + caller.taskId);
         const hold = () => engine ? inState(current => { active(ctx, current); holdSubmission(current, engine!, ctx.now()); }) : bound((state, task) => {
-          active(ctx, state);
-          if (claim) holdClaim(state, task, caller.attemptId, claim, ctx.now(), LAND_LEASE_MS);
+          const now = claimTime(ctx, state, task, caller.attemptId, claim);
+          if (claim) holdClaim(state, task, caller.attemptId, claim, now, LAND_LEASE_MS);
         });
         // The precheck and the queue may outlast any lease: keep the claim meanwhile, and stop once nobody holds it.
         const controller = new AbortController();
@@ -202,7 +210,7 @@ const submitWork: WorkflowTool = {
           // What a restart hands the commits to the queue again with (see `resumeSubmissions`).
           const kept = { workspace: start.workspace, ...(args.result === undefined ? {} : { result: args.result }) };
           const taken = bound((state, task) => ({ member: taskAgent(state, task)?.key,
-            ...(claim ? submitClaim(state, task, caller.attemptId, { operationId, ...claim }, ctx.now(), landing, info.worktree, kept)
+            ...(claim ? submitClaim(state, task, caller.attemptId, { operationId, ...claim }, claimTime(ctx, state, task, caller.attemptId, claim), landing, info.worktree, kept)
               : trackSubmission(state, task, caller.attemptId, operationId, ctx.now(), landing, info.worktree, kept)) }));
           engine = taken.claim;
           answerWith(taken.response);
@@ -235,7 +243,7 @@ const submitWork: WorkflowTool = {
           // The commits never joined the queue. A worktree with nothing to land completes the item it was submitted for.
           try {
             const reply = rest.status === 'landed' && claim
-              ? { ...rest, item: bound((state, task) => mutateWork(state, task, caller.attemptId, 'complete_work', { operationId, ...claim, result }, ctx.now())) }
+              ? { ...rest, item: bound((state, task) => mutateWork(state, task, caller.attemptId, 'complete_work', { operationId, ...claim, result }, claimTime(ctx, state, task, caller.attemptId, claim))) }
               : rest;
             answerWith(start.hints ? withLandingHint(reply, rest.status) : reply);
           } catch (error) { failWith(error); }
