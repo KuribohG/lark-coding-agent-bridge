@@ -1,6 +1,7 @@
 import type { LarkChannel, NormalizedMessage, ResourceDescriptor } from '@larksuite/channel';
 import { supportsRunInput } from '../../agent/execution';
-import type { MediaCache } from '../../media/cache';
+import type { MediaCache, MediaLease } from '../../media/cache';
+import { runMedia } from './attachments';
 import type { AgentAdapter } from '../../agent/types';
 import type { ChatModeCache } from './chat-mode-cache';
 import { CotPublisher, type CotClient } from './cot';
@@ -96,11 +97,13 @@ async function resolveSteerAttachments(
   media: MediaCache,
   controls: Controls,
   msg: NormalizedMessage,
+  lease: MediaLease | undefined,
 ) {
   if (msg.resources.length === 0) return [];
   const attachments = await media.resolve(
     msg.resources.map((resource) => ({ messageId: msg.messageId, resource })),
     controls.profileConfig.attachments,
+    lease,
   );
   if (attachments.length > 0) log.info('media', 'resolved-followup', { count: attachments.length });
   return attachments;
@@ -314,11 +317,14 @@ export async function intakeMessage(deps: IntakeDeps): Promise<void> {
       return;
     }
   }
-  if (!commandFollowUp && isSteerableSupplement(emsg.resources) && supportsRunInput(activeRuns.get(scope)?.run)) {
+  const active = activeRuns.get(scope);
+  const lease = active && runMedia.get(active);
+  if (!commandFollowUp && isSteerableSupplement(emsg.resources) && supportsRunInput(active?.run)
+    && (emsg.resources.length === 0 || lease)) {
     const result = await deps.followups.deliver({
       scope, messageId: emsg.messageId, activeRuns, record: deps.recordFollowup?.(scope, emsg),
       prepare: async () => {
-        const attachments = await resolveSteerAttachments(media, controls, emsg);
+        const attachments = await resolveSteerAttachments(media, controls, emsg, lease);
         const images = attachments
           .filter((attachment) => attachment.kind === 'image' && attachment.decision === 'accepted')
           .map((attachment) => attachment.absPath);

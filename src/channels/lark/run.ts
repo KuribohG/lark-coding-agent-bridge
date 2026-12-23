@@ -17,7 +17,8 @@ import type { Controls } from '../../commands';
 import { getCotMessages, getMessageReplyMode } from '../../config/schema';
 import { log } from '../../core/logger';
 import { toPolicyAttachment } from '../../media/attachment';
-import type { MediaCache } from '../../media/cache';
+import { MediaLease, type MediaCache } from '../../media/cache';
+import { runMedia } from './attachments';
 import { canUseDm, canUseGroup, type AccessDecision } from '../../policy/access';
 import type { ScopeContext } from '../../policy/run-policy';
 import type { RunExecution } from '../../runtime/run-executor';
@@ -70,6 +71,7 @@ export async function runAgentBatch(
   services: LarkRunServices,
   turn: LarkTurnRequest,
 ): Promise<RunExecution | undefined> {
+  const lease = new MediaLease();
   return runMessageTurn(
     {
       stores: services,
@@ -80,20 +82,21 @@ export async function runAgentBatch(
       profile: services.controls.profile,
       memory: services.memory,
     },
-    larkMessageTurnFrontend(services),
+    larkMessageTurnFrontend(services, lease),
     turn,
-  );
+  ).finally(() => lease.release());
 }
 
 /** The Lark half of a message turn: context import, prompt, notices and cards. */
-function larkMessageTurnFrontend(services: LarkRunServices): MessageTurnFrontend<PendingMessage, LarkTurnRequest> {
+function larkMessageTurnFrontend(services: LarkRunServices, lease: MediaLease): MessageTurnFrontend<PendingMessage, LarkTurnRequest> {
   return {
     order: batch => batch.sort((left, right) => {
       const leftTime = Number.isFinite(left.createTime) ? left.createTime : 0;
       const rightTime = Number.isFinite(right.createTime) ? right.createTime : 0;
       return leftTime - rightTime;
     }),
-    prepare: context => prepareTurn(services, context),
+    prepare: context => prepareTurn(services, context, lease),
+    started: (_context, _prepared, flow) => { runMedia.set(flow.execution.handle, lease); },
     reject: (context, _prepared, reason) => rejectTurn(services, context, reason),
     questions: (context, _prepared, started) => relayUserQuestions(services, context, started),
     present: (context, _prepared, started) => presentTurn(services, context, started),
@@ -104,6 +107,7 @@ function larkMessageTurnFrontend(services: LarkRunServices): MessageTurnFrontend
 async function prepareTurn(
   services: LarkRunServices,
   context: MessageTurnContext<PendingMessage, LarkTurnRequest>,
+  lease: MediaLease,
 ): Promise<PreparedMessageTurn> {
   const { channel, media, controls } = services;
   const { turn, input, wake, capability } = context;
@@ -111,7 +115,7 @@ async function prepareTurn(
   // The workflow this turn may start answers to the message that started it.
   if (!wake) turn.workflowOrigins?.set(turn.scope, firstMsg);
 
-  const attachments = await resolveAttachments(media, controls, input);
+  const attachments = await resolveAttachments(media, controls, input, lease);
   const quoted = await fetchBatchQuotes(channel, input, turn.mode, services.userReads);
   const accessDecision =
     firstMsg.chatType === 'p2p'
@@ -280,11 +284,11 @@ function larkTurnMessages(turn: LarkTurnRequest) {
   return { firstMsg, lastMsg, sendOpts };
 }
 
-async function resolveAttachments(media: MediaCache, controls: Controls, input: PendingMessage[]) {
+async function resolveAttachments(media: MediaCache, controls: Controls, input: PendingMessage[], lease: MediaLease) {
   const resourceItems = input.flatMap((m) =>
     m.resources.map((r) => ({ messageId: m.messageId, resource: r })),
   );
-  const attachments = await media.resolve(resourceItems, controls.profileConfig.attachments);
+  const attachments = await media.resolve(resourceItems, controls.profileConfig.attachments, lease);
   if (attachments.length > 0) {
     log.info('media', 'resolved', { count: attachments.length });
     for (const attachment of attachments) {

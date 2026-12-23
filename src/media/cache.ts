@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdir, readdir, rename, rm, stat } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { LarkChannel, ResourceDescriptor } from '@larksuite/channel';
 import { paths } from '../config/paths';
 import { log } from '../core/logger';
@@ -38,6 +38,46 @@ export interface MediaUserReads {
   ): Promise<{ contentType?: string }>;
 }
 
+// A replacement channel can share a cache with a turn still draining on the old one.
+const readers = new Map<string, number>();
+const removing = new Map<string, Promise<void>>();
+
+export class MediaLease {
+  private readonly paths = new Set<string>();
+  private closed = false;
+
+  hold(path: string): Promise<void> | undefined {
+    if (this.closed || this.paths.has(path)) return;
+    this.paths.add(path);
+    readers.set(path, (readers.get(path) ?? 0) + 1);
+    // Eviction may already have started. Wait before looking up or publishing
+    // a cache hit so the old unlink cannot remove the newly leased file.
+    return removing.get(path);
+  }
+
+  release(): void {
+    this.closed = true;
+    for (const path of this.paths) {
+      const count = readers.get(path)!;
+      if (count === 1) readers.delete(path);
+      else readers.set(path, count - 1);
+    }
+    this.paths.clear();
+  }
+}
+
+async function evict(path: string): Promise<boolean> {
+  if (readers.has(path) || removing.has(path)) return false;
+  const deletion = rm(path, { force: true });
+  removing.set(path, deletion);
+  try {
+    await deletion;
+    return true;
+  } finally {
+    removing.delete(path);
+  }
+}
+
 export class MediaCache {
   private readonly channel: LarkChannel;
   private readonly rootDir: string;
@@ -45,44 +85,50 @@ export class MediaCache {
 
   constructor(channel: LarkChannel, rootDir: string = paths.mediaDir, userReads?: MediaUserReads) {
     this.channel = channel;
-    this.rootDir = rootDir;
+    this.rootDir = resolve(rootDir);
     this.userReads = userReads;
   }
 
   async resolve(
     items: ResourceRequest[],
     options: MediaResolveOptions = {},
+    lease?: MediaLease,
   ): Promise<LocalAttachment[]> {
     if (items.length === 0) return [];
     await mkdir(this.rootDir, { recursive: true });
 
+    // Reserve each file as soon as it is published, including while the next
+    // item downloads. Only accepted files transfer to the turn's lease.
+    const resolving = new MediaLease();
+    const accepted = lease ?? new MediaLease();
     const candidates: AttachmentCandidate[] = [];
     const createdPaths = new Set<string>();
-    for (const item of items) {
-      try {
-        const resolved = await this.resolveOne(item);
-        if (resolved) {
-          candidates.push(resolved.candidate);
-          if (resolved.created) createdPaths.add(resolved.candidate.absPath);
+    try {
+      for (const item of items) {
+        try {
+          const resolved = await this.resolveOne(item, resolving);
+          if (resolved) {
+            candidates.push(resolved.candidate);
+            if (resolved.created) createdPaths.add(resolved.candidate.absPath);
+          }
+        } catch (err) {
+          log.fail('media', err, { fileKey: item.resource.fileKey });
         }
-      } catch (err) {
-        log.fail('media', err, { fileKey: item.resource.fileKey });
       }
+      const normalized = normalizeAttachments(candidates, options);
+      for (const attachment of normalized) {
+        if (attachment.decision === 'accepted') accepted.hold(attachment.absPath);
+      }
+      resolving.release();
+      await removeRejectedResolvedFiles(normalized, createdPaths);
+      if (typeof options.cacheMaxBytes === 'number') {
+        await enforceCacheMaxBytes(this.rootDir, options.cacheMaxBytes);
+      }
+      return normalized;
+    } finally {
+      resolving.release();
+      if (!lease) accepted.release();
     }
-    const normalized = normalizeAttachments(candidates, options);
-    await removeRejectedResolvedFiles(normalized, createdPaths);
-    if (typeof options.cacheMaxBytes === 'number') {
-      await enforceCacheMaxBytes(
-        this.rootDir,
-        options.cacheMaxBytes,
-        new Set(
-          normalized
-            .filter((attachment) => attachment.decision === 'accepted')
-            .map((attachment) => attachment.absPath),
-        ),
-      );
-    }
-    return normalized;
   }
 
   /**
@@ -111,18 +157,28 @@ export class MediaCache {
     return this.channel.downloadResourceToFile(messageId, fileKey, type, destPath);
   }
 
-  private async resolveOne(item: ResourceRequest): Promise<{ candidate: AttachmentCandidate; created: boolean } | null> {
+  private async resolveOne(item: ResourceRequest, resolving: MediaLease): Promise<{ candidate: AttachmentCandidate; created: boolean } | null> {
     const { messageId, resource: r } = item;
     if (r.type === 'sticker') {
       log.info('media', 'skip', { reason: 'sticker', fileKey: r.fileKey });
       return null;
     }
-    const kind: AttachmentKind = r.type;
     const tmpPath = join(
       this.rootDir,
       `.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`,
     );
 
+    await resolving.hold(tmpPath);
+    try {
+      return await this.downloadAndPublish(messageId, r, r.type, tmpPath, resolving);
+    } finally {
+      await rm(tmpPath, { force: true });
+    }
+  }
+
+  private async downloadAndPublish(
+    messageId: string, r: ResourceDescriptor, kind: AttachmentKind, tmpPath: string, resolving: MediaLease,
+  ) {
     // downloadResourceToFile hits im.v1.messageResource.get under the hood —
     // the endpoint required for resources that arrived in user messages. It
     // maps image resources to 'image' and everything else (file/audio/video)
@@ -139,10 +195,10 @@ export class MediaCache {
     const mime = contentType ?? defaultMime(kind);
     const ext = safeExtensionForMime(mime);
     const absPath = join(this.rootDir, `${hash}.${ext}`);
+    await resolving.hold(absPath);
     let created = false;
     try {
       await stat(absPath);
-      await rm(tmpPath, { force: true });
       log.info('media', 'cache-hit', { path: absPath });
     } catch {
       await rename(tmpPath, absPath);
@@ -179,12 +235,11 @@ export async function gcMediaCache(
   }
   const cutoff = Date.now() - maxAgeMs;
   let removed = 0;
-  const files = await listFiles(root);
+  const files = await listFiles(resolve(root));
   for (const p of files) {
     try {
       const st = await stat(p);
-      if (st.isFile() && st.mtimeMs < cutoff) {
-        await rm(p);
+      if (st.isFile() && st.mtimeMs < cutoff && await evict(p)) {
         removed++;
       }
     } catch {
@@ -232,22 +287,21 @@ async function hashFile(path: string): Promise<string> {
 async function enforceCacheMaxBytes(
   root: string,
   maxBytes: number,
-  protectedPaths: ReadonlySet<string>,
 ): Promise<void> {
   if (!Number.isFinite(maxBytes) || maxBytes <= 0) return;
-  const files = await Promise.all(
+  const files = (await Promise.all(
     (await listFiles(root)).map(async (path) => {
-      const fileStat = await stat(path);
+      const fileStat = await stat(path).catch((err: NodeJS.ErrnoException) => {
+        if (err.code !== 'ENOENT') throw err;
+      });
+      if (!fileStat) return;
       return { path, size: fileStat.size, mtimeMs: fileStat.mtimeMs };
     }),
-  );
+  )).filter(file => file !== undefined);
   let total = files.reduce((sum, file) => sum + file.size, 0);
-  for (const file of files
-    .filter((item) => !protectedPaths.has(item.path))
-    .sort((a, b) => a.mtimeMs - b.mtimeMs)) {
+  for (const file of files.sort((a, b) => a.mtimeMs - b.mtimeMs)) {
     if (total <= maxBytes) break;
-    await rm(file.path, { force: true });
-    total -= file.size;
+    if (await evict(file.path)) total -= file.size;
   }
 }
 
@@ -268,6 +322,6 @@ async function removeRejectedResolvedFiles(
   await Promise.all(
     [...rejectedNewPaths]
       .filter((path) => !acceptedPaths.has(path))
-      .map((path) => rm(path, { force: true })),
+      .map(evict),
   );
 }

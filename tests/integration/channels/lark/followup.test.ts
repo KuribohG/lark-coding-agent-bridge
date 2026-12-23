@@ -204,6 +204,35 @@ describe.each(['codex', 'claude'] as const)('in-flight %s IM delivery', agentKin
   });
 });
 
+describe('attachment leases', () => {
+  it('keeps initial and steered images readable until their run finishes, then allows eviction', async () => {
+    const h = await harness();
+    h.controls.profileConfig.attachments.cacheMaxBytes = 10;
+    vi.spyOn(h.channel, 'downloadResourceToFile').mockImplementation(async (_id, key, _type, dest) => {
+      await writeFile(dest, key.repeat(8));
+      return { contentType: 'image/png', bytesWritten: 8 };
+    });
+    const image = (key: string, threadId: string) => h.message('inspect', {
+      threadId, messageId: key, resources: [{ type: 'image', fileKey: key }],
+    });
+    await image('a', 'first');
+    await vi.waitFor(() => expect(h.agent.options).toHaveLength(1), runWait);
+    const first = h.agent.options[0]!.images![0]!;
+    await image('b', 'first');
+    const steer = h.agent.inputs[0]!.images![0]!;
+    await image('c', 'second');
+    await vi.waitFor(() => expect(h.agent.options).toHaveLength(2), runWait);
+    expect(await readFile(first, 'utf8')).toBe('aaaaaaaa');
+    expect(await readFile(steer, 'utf8')).toBe('bbbbbbbb');
+    h.agent.finish(0);
+    await vi.waitFor(() => expect(h.bridge.activity?.().turns).toBe(1), runWait);
+    await image('d', 'second');
+    await expect(readFile(first)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(readFile(steer)).rejects.toMatchObject({ code: 'ENOENT' });
+    h.agent.finish(1);
+  });
+});
+
 describe('workflow command routing', () => {
   it.each(['start', 'script'])('lets only /workflow %s start a workflow, including mixed queued messages', async operation => {
     const h = await harness('codex', true);
@@ -329,7 +358,7 @@ async function harness(agentKind: 'claude' | 'codex' = 'codex', workflows = fals
       keystoreSaltFile: join(tmp.profile, 'keystore-salt') } });
   cleanup.push(async () => { await bridge.disconnect(); });
   const scope = 'oc_chat:topic';
-  return { controls, agent, channel, handlers, scope,
+  return { controls, agent, channel, handlers, scope, bridge,
     message: (content: string, extra: Partial<NormalizedMessage> = {}) => handlers.message!({
       chatId: 'oc_chat', messageId: 'message', threadId: 'topic', chatType: 'group', senderId: 'owner',
       content, rawContentType: 'text', resources: [], mentions: [], mentionedBot: true, mentionAll: false, createTime: Date.now(), ...extra,

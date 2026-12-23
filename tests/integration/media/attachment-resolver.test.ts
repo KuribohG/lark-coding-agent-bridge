@@ -4,7 +4,7 @@ import { basename, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { mkdtemp, writeFile } from 'node:fs/promises';
 import { afterEach, describe, expect, it } from 'vitest';
-import { gcMediaCache, MediaCache } from '../../../src/media/cache.js';
+import { gcMediaCache, MediaCache, MediaLease } from '../../../src/media/cache.js';
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -89,6 +89,53 @@ describe('hash media attachment resolver', () => {
 
     await expect(stat(oldPath)).rejects.toMatchObject({ code: 'ENOENT' });
     await expect(stat(attachment!.absPath)).resolves.toMatchObject({ size: bytes.length });
+  });
+
+  it('keeps identical paths leased across cache instances until the last holder releases', async () => {
+    const root = await tempDir();
+    const first = new MediaLease();
+    const second = new MediaLease();
+    const item = { messageId: 'om', resource: { type: 'image' as const, fileKey: 'img' } };
+    const cache = () => new MediaCache(fakeChannel(Buffer.from('aaaaaaaa')), root);
+    const [file] = await cache().resolve([item], {}, first);
+    await cache().resolve([item], {}, second);
+    await utimes(file!.absPath, 1, 1);
+    first.release();
+    first.release();
+    await gcMediaCache(1000, root);
+    expect(await readFile(file!.absPath, 'utf8')).toBe('aaaaaaaa');
+    second.release();
+    await gcMediaCache(1000, root);
+    await expect(stat(file!.absPath)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('protects a partial download from concurrent capacity and age collection', async () => {
+    const root = await tempDir();
+    let started!: (path: string) => void;
+    const partial = new Promise<string>(resolve => { started = resolve; });
+    let finish!: () => void;
+    const gate = new Promise<void>(resolve => { finish = resolve; });
+    const slow = new MediaCache({
+      async downloadResourceToFile(_id: string, _key: string, _type: string, path: string) {
+        await writeFile(path, 'aaaaaaaa');
+        await utimes(path, 1, 1);
+        started(path);
+        await gate;
+        return { contentType: 'image/png' };
+      },
+    } as never, root);
+    const item = { messageId: 'om', resource: { type: 'image' as const, fileKey: 'img' } };
+    const pending = slow.resolve([item]);
+    const path = await partial;
+    try {
+      await new MediaCache(fakeChannel(Buffer.from('bbbbbbbb')), root).resolve([item], { cacheMaxBytes: 10 });
+      await gcMediaCache(1000, root);
+      expect(await readFile(path, 'utf8')).toBe('aaaaaaaa');
+    } finally {
+      finish();
+      await pending;
+    }
+    expect((await pending)[0]?.decision).toBe('accepted');
   });
 
   it('removes current files that attachment policy rejects', async () => {
