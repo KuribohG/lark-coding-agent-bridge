@@ -807,6 +807,10 @@ fn merge_env_maps(
 }
 
 fn hash_fs_path(path: &Path, out: &mut Vec<u8>) -> io::Result<()> {
+    hash_dependency(path, out, &mut BTreeSet::new())
+}
+
+fn hash_dependency(path: &Path, out: &mut Vec<u8>, active: &mut BTreeSet<PathBuf>) -> io::Result<()> {
     let md = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -824,6 +828,24 @@ fn hash_fs_path(path: &Path, out: &mut Vec<u8>) -> io::Result<()> {
         out.push(0);
         out.extend_from_slice(target.to_string_lossy().as_bytes());
         out.push(b'\n');
+        // A declared link may keep the same spelling while its target appears
+        // or changes. Include the resolved contents, also for links in a directory.
+        let resolved = match fs::canonicalize(path) {
+            Ok(target) => target,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                out.extend_from_slice(b"dangling\0");
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        if !active.insert(resolved.clone()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("cyclic TAP dependency through {}", path.display()),
+            ));
+        }
+        hash_dependency(&resolved, out, active)?;
+        active.remove(&resolved);
         return Ok(());
     }
     if md.is_file() {
@@ -873,7 +895,7 @@ fn hash_fs_path(path: &Path, out: &mut Vec<u8>) -> io::Result<()> {
                 out.extend_from_slice(p.to_string_lossy().as_bytes());
                 out.push(0);
             } else {
-                hash_fs_path(&p, out)?;
+                hash_dependency(&p, out, active)?;
             }
         }
     }
@@ -4279,6 +4301,22 @@ pub fn print_human_report(rep: &TapRunReport) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn nested_dependency_links_track_content_and_reject_cycles() {
+        use std::os::unix::fs::symlink;
+        let root = env::temp_dir().join(format!("giv-tap-links-{}", std::process::id()));
+        let dir = root.join("cases");
+        fs::create_dir_all(&dir).unwrap();
+        symlink("../manifest", dir.join("linked")).unwrap();
+        let before = hash_output_path(&dir).unwrap();
+        fs::write(root.join("manifest"), "B").unwrap();
+        assert_ne!(before, hash_output_path(&dir).unwrap());
+        symlink(".", dir.join("loop")).unwrap();
+        assert_eq!(hash_output_path(&dir).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn toml_parser_handles_defaults_builds_targets_discover_multiline_and_inline_env() {

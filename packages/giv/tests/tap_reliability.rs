@@ -284,6 +284,34 @@ fn directory_discovery_input_gains_a_child() {
     );
 }
 
+#[test]
+fn discovery_tracks_dangling_file_and_directory_symlinks_in_both_caches() {
+    use std::os::unix::fs::symlink;
+    for drop_index in [false, true] {
+        for directory in [false, true] {
+            let f = Fixture::new();
+            let input = f.0.join("external");
+            let link = f.0.join("link");
+            symlink("external", &link).unwrap();
+            if directory {
+                fs::create_dir(&input).unwrap();
+            }
+            check_discovery_change(
+                &f,
+                link.to_str().unwrap(),
+                || {
+                    if directory {
+                        fs::write(input.join("B"), "").unwrap();
+                    } else {
+                        fs::write(&input, "B").unwrap();
+                    }
+                },
+                drop_index,
+            );
+        }
+    }
+}
+
 impl Fixture {
     fn auxiliary_dirs(&self) -> Vec<PathBuf> {
         fs::read_dir(&self.0)
