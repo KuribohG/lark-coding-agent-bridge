@@ -22,7 +22,6 @@ use std::sync::{Arc, Mutex, RwLock};
 
 const MAX_POINTER_BYTES: u64 = 1024;
 const MIN_POINTER_BYTES: u64 = 64;
-const LFS_HEADER: &[u8] = b"version https://git-lfs.github.com/spec/v1\n";
 const OPEN_LFS_CACHE_CAP: usize = 64;
 
 static LFS_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -91,15 +90,19 @@ impl LfsPointer {
     }
 }
 
-/// Parses a canonical Git LFS v1 pointer file.
+/// Accept the current and legacy Git LFS v1 headers, including CRLF pointers.
 pub fn parse_pointer(data: &[u8]) -> Option<LfsPointer> {
-    if (data.len() as u64) > MAX_POINTER_BYTES || !data.starts_with(LFS_HEADER) {
+    if (data.len() as u64) > MAX_POINTER_BYTES {
         return None;
     }
-    let text = std::str::from_utf8(data).ok()?;
+    let mut lines = std::str::from_utf8(data).ok()?.trim().lines();
+    match lines.next()? {
+        "version https://git-lfs.github.com/spec/v1" | "version https://hawser.github.com/spec/v1" => {}
+        _ => return None,
+    }
     let mut sha256: Option<String> = None;
     let mut size: Option<u64> = None;
-    for line in text.lines().skip(1) {
+    for line in lines {
         if let Some(rest) = line.strip_prefix("oid sha256:") {
             let hex = rest.trim();
             if sha256.is_some() || hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {

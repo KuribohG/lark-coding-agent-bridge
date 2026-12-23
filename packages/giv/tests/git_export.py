@@ -53,6 +53,41 @@ def git_refs(target):
     return run(target, GIT, "for-each-ref", "--format=%(refname) %(objectname)").stdout
 
 
+def legacy_pointers(root):
+    payload = b"missing payload"
+    sha = hashlib.sha256(payload).hexdigest()
+    raw = f"version https://git-lfs.github.com/spec/v1\noid sha256:{sha}\nsize {len(payload)}\n"
+    for name, pointer in [("crlf", raw.replace("\n", "\r\n")),
+                          ("hawser", raw.replace("git-lfs.github.com", "hawser.github.com"))]:
+        work = root / name
+        (work / "mount").mkdir(parents=True)
+        seed, repo, target = work / "seed", work / "repo", work / "target.git"
+        run(work, GIT, "init", "-q", "-b", "main", seed)
+        run(work, GIT, "init", "-q", "--bare", "-b", "main", target)
+        (seed / ".gitattributes").write_bytes(b"*.dat filter=lfs -text\n")
+        (seed / "input.dat").write_bytes(pointer.encode())
+        run(seed, GIT, "add", ".")
+        run(seed, GIT, "commit", "-qm", "pointer")
+        tip = run(seed, GIT, "rev-parse", "HEAD").stdout.strip().decode()
+        run(work, GIV, "init", "--from-git", seed, repo)
+        with mounted(work):
+            for args in [("src_ref=refs/heads/main", "objects_only=true"),
+                         (f"commit={tip}", "objects_only=true"), (f"commit={tip}",)]:
+                result = run(work, GIV, "ctl", "--control", work / "ctl", "export_git",
+                             f"git_path={target}", *args, check=False)
+                assert result.returncode and sha.encode() in result.stderr, result
+                assert not git_refs(target)
+        export = (GIV, "export-git", "--repo", repo, "--to-git", target)
+        missing = run(work, *export, check=False)
+        assert missing.returncode and not git_refs(target), missing
+        obj = Path("lfs/objects") / sha[:2] / sha[2:4] / sha
+        (repo / obj).parent.mkdir(parents=True, exist_ok=True)
+        (repo / obj).write_bytes(payload)
+        run(work, *export)
+        assert (target / obj).read_bytes() == payload
+        assert run(target, GIT, "rev-parse", "main").stdout.strip().decode() == tip
+
+
 def lfs_publication(root):
     repo = Repo(root)
     target = root / "target.git"
@@ -388,7 +423,7 @@ def objects_only(root):
 
 
 if __name__ == "__main__":
-    for case in (quoted_attributes, objects_only, lfs_publication, staged_lfs, linked_payload, corrupt_clean, remote_payload):
+    for case in (quoted_attributes, objects_only, legacy_pointers, lfs_publication, staged_lfs, linked_payload, corrupt_clean, remote_payload):
         with tempfile.TemporaryDirectory() as directory:
             case(Path(directory))
             print(f"PASS {case.__name__}")
