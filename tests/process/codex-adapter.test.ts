@@ -179,6 +179,26 @@ describe('CodexAdapter app-server process contract', () => {
     expect((await h.requests()).find(r => r.method === 'thread/start')?.params.model).toBe('deepseek-v4-pro');
   });
 
+  it('keeps the launch provider and completes the stdio request after a rejected provider switch', async () => {
+    process.env.CODEX_PROVIDER_TEST_KEY = 'fixture';
+    const service = { protocol: 'responses' as const, baseUrl: 'https://gateway.example/v1', model: 'startup-model',
+      apiKey: { source: 'env' as const, id: 'CODEX_PROVIDER_TEST_KEY' } };
+    const registry = new ModelProviderRegistry({ first: service, second: { ...service, baseUrl: 'https://other.example/v1' } });
+    const h = await harness('normal', { startupProvider: () => registry.resolveStartup('codex', 'startup-model', 'first') });
+    const requested = await registry.resolveRun('codex', { provider: 'second', model: 'new-model' }, false);
+    const prepared = await h.adapter.prepareRun({
+      runId: 'pinned', cwd: h.dir, prompt: 'hello', model: 'new-model', modelProvider: requested,
+    });
+    expect(prepared.provider).toEqual({ id: 'first', requestedId: 'second' });
+    const events = await collect(prepared.start());
+    expect(events).toContainEqual(expect.objectContaining({ type: 'status', code: 'provider-restart-required' }));
+    expect(events).toContainEqual({ type: 'final_text', content: 'hello user' });
+    expect(events.at(-1)).toMatchObject({ type: 'done', terminationReason: 'normal' });
+    expect((await h.requests()).find(r => r.method === 'thread/start')?.params)
+      .toMatchObject({ modelProvider: 'first', model: 'startup-model' });
+    expect((await h.record()).argv.join(' ')).not.toContain('https://other.example');
+  });
+
   it.each(['inherited', 'isolated', 'explicit'] as const)('preserves %s Codex home selection and profile environment', async home => {
     const h = await harness('normal', {
       env: { ...buildLarkChannelEnv({ profile: 'codex-test', rootDir: '/bridge-root', configPath: '/bridge-root/config.toml',
