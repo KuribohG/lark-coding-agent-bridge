@@ -133,6 +133,24 @@ fn resolve_commondir(git_dir: &Path) -> PathBuf {
     git_dir.to_path_buf()
 }
 
+#[derive(PartialEq, Eq, Hash)]
+struct StoreKey {
+    git_dir: PathBuf,
+    // A repository can be replaced in place while its old commit trees are still cached.
+    objects_id: (u64, u64),
+}
+
+impl StoreKey {
+    fn locate(path: &Path) -> Option<Self> {
+        let git_dir = fs::canonicalize(path).ok()?;
+        let objects = fs::metadata(resolve_commondir(&git_dir).join("objects")).ok()?;
+        Some(Self {
+            git_dir,
+            objects_id: crate::sys::file_identity(&objects),
+        })
+    }
+}
+
 struct SubStoreEntry {
     git_dir: PathBuf,
     store: Arc<ObjectStore>,
@@ -142,8 +160,8 @@ struct SubStoreEntry {
 struct RegistryState {
     /// Indexed by `store_id - 1` (`store_id == 0` is always the main repository store).
     stores: Vec<SubStoreEntry>,
-    /// Keyed by `(parent_store_id, rel_module_path)` -> `Some(store_id)` or negative cache `None`.
-    by_path: HashMap<(u16, Vec<u8>), Option<u16>>,
+    /// Share only successfully opened stores. The same path can resolve differently in each parent tree.
+    by_git_dir: HashMap<StoreKey, u16>,
     /// Maps `(store_id, commit_oid)` -> `root_tree_oid`.
     commit_trees: HashMap<(u16, Oid), Oid>,
     /// Cached `.gitmodules` map per `(store_id, root_tree)` -> `rel_path -> submodule_name`.
@@ -290,7 +308,12 @@ impl SubmoduleRegistry {
         Ok(None)
     }
 
-    fn locate_submodule_git_dir(&self, parent_store_id: u16, rel_path: &[u8], name_hint: Option<&str>) -> Option<PathBuf> {
+    fn locate_submodule_git_dir(
+        &self,
+        parent_store_id: u16,
+        rel_path: &[u8],
+        name_hint: Option<&str>,
+    ) -> Option<StoreKey> {
         let rel_str = String::from_utf8_lossy(rel_path);
         let mut candidates: Vec<PathBuf> = Vec::new();
 
@@ -322,10 +345,46 @@ impl SubmoduleRegistry {
 
         for cand in candidates {
             if cand.join("HEAD").is_file() || cand.join("objects").is_dir() {
-                return Some(fs::canonicalize(&cand).unwrap_or(cand));
+                return StoreKey::locate(&cand);
             }
         }
         None
+    }
+
+    fn open_store(&self, key: StoreKey, rel_path: &[u8]) -> Option<u16> {
+        if let Some(&id) = self.state.read().unwrap().by_git_dir.get(&key) {
+            return Some(id);
+        }
+
+        // Open outside the registry lock. Another workspace may have opened the same store meanwhile.
+        let store = match ObjectStore::open_git_readonly(&key.git_dir) {
+            Ok(store) => Arc::new(store),
+            Err(e) => {
+                log::warn!(
+                    "submodule `{}` at {} could not be opened: {e}",
+                    String::from_utf8_lossy(rel_path),
+                    key.git_dir.display()
+                );
+                return None;
+            }
+        };
+        if StoreKey::locate(&key.git_dir)? != key {
+            return None;
+        }
+        let mut st = self.state.write().unwrap();
+        if let Some(&id) = st.by_git_dir.get(&key) {
+            return Some(id);
+        }
+        if st.stores.len() >= (u16::MAX as usize - 1) {
+            return None;
+        }
+        let id = (st.stores.len() + 1) as u16;
+        st.stores.push(SubStoreEntry {
+            git_dir: key.git_dir.clone(),
+            store,
+        });
+        st.by_git_dir.insert(key, id);
+        Some(id)
     }
 
     /// Resolves a `160000` gitlink entry `(parent_store_id, rel_path, commit_oid)` to `(sub_store_id, sub_root_tree)`.
@@ -338,59 +397,20 @@ impl SubmoduleRegistry {
         rel_path: &[u8],
         commit_oid: Oid,
     ) -> io::Result<Option<(u16, Oid)>> {
-        let key = (parent_store_id, rel_path.to_vec());
-        let sub_id_opt = {
-            let st = self.state.read().unwrap();
-            st.by_path.get(&key).copied()
+        // The parent tree selects the module name. Even for that same tree, initialization or a
+        // changed .git file can redirect the path, so resolve it before consulting any store cache.
+        let parent = self.store(parent_store_id);
+        let gm = self.gitmodules_map(
+            parent.as_deref().unwrap_or(main_store),
+            parent_store_id,
+            parent_root_tree,
+        )?;
+        let name = gm.get(rel_path).map(String::as_str);
+        let Some(key) = self.locate_submodule_git_dir(parent_store_id, rel_path, name) else {
+            return Ok(None);
         };
-
-        let sub_id = match sub_id_opt {
-            Some(Some(id)) => id,
-            Some(None) => return Ok(None),
-            None => {
-                let parent_store_arc = if parent_store_id == 0 {
-                    None
-                } else {
-                    self.store(parent_store_id)
-                };
-                let parent_store: &ObjectStore = parent_store_arc.as_deref().unwrap_or(main_store);
-                let gm = self.gitmodules_map(parent_store, parent_store_id, parent_root_tree)?;
-                let name_hint = gm.get(rel_path).map(String::as_str);
-
-                let loaded = self
-                    .locate_submodule_git_dir(parent_store_id, rel_path, name_hint)
-                    .and_then(|git_dir| match ObjectStore::open_git_readonly(&git_dir) {
-                        Ok(s) => Some((git_dir, Arc::new(s))),
-                        Err(e) => {
-                            log::warn!(
-                                "submodule `{}` at {} could not be opened: {e}",
-                                String::from_utf8_lossy(rel_path),
-                                git_dir.display()
-                            );
-                            None
-                        }
-                    });
-
-                let mut st = self.state.write().unwrap();
-                if let Some(existing) = st.by_path.get(&key).copied() {
-                    match existing {
-                        Some(id) => id,
-                        None => return Ok(None),
-                    }
-                } else if let Some((git_dir, store)) = loaded {
-                    if st.stores.len() >= (u16::MAX as usize - 1) {
-                        st.by_path.insert(key, None);
-                        return Ok(None);
-                    }
-                    let id = (st.stores.len() + 1) as u16;
-                    st.stores.push(SubStoreEntry { git_dir, store });
-                    st.by_path.insert(key, Some(id));
-                    id
-                } else {
-                    st.by_path.insert(key, None);
-                    return Ok(None);
-                }
-            }
+        let Some(sub_id) = self.open_store(key, rel_path) else {
+            return Ok(None);
         };
 
         if let Some(&tree_oid) = self.state.read().unwrap().commit_trees.get(&(sub_id, commit_oid)) {
@@ -423,6 +443,160 @@ impl SubmoduleRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lfs::LfsStore;
+    use crate::store::{Tree, TreeEntry};
+    use crate::workspace::{Found, ReadCtx, View};
+    use gix::objs::{Kind, Write};
+
+    fn with_repo(test: &str, run: impl FnOnce(&Path, &ObjectStore)) {
+        let dir = std::env::temp_dir().join(format!("giv-submodule-{test}-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        gix::init(&dir).unwrap();
+        let main = ObjectStore::open(&dir.join("slab"), None).unwrap();
+        run(&dir, &main);
+        drop(main);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn init_module(path: &Path, contents: &[u8]) -> Oid {
+        fs::create_dir_all(path).unwrap();
+        let repo = gix::init_bare(path).unwrap();
+        let blob = repo.write_blob(contents).unwrap();
+        let mut raw = b"100644 file\0".to_vec();
+        raw.extend_from_slice(blob.as_bytes());
+        let tree = repo.objects.write_buf(Kind::Tree, &raw).unwrap();
+        let who = "Test <test@example.com> 1234567890 +0000";
+        let commit = format!("tree {tree}\nauthor {who}\ncommitter {who}\n\nfixture\n");
+        let id = repo.objects.write_buf(Kind::Commit, commit.as_bytes()).unwrap();
+        Oid::from_bytes(id.as_bytes()).unwrap()
+    }
+
+    fn parent_tree(main: &ObjectStore, name: &str, commit: Oid) -> Oid {
+        let config = format!("[submodule \"{name}\"]\n\tpath = lib\n");
+        main.write_tree(Tree::from_entries(vec![
+            TreeEntry {
+                name: b".gitmodules".to_vec().into_boxed_slice(),
+                kind: EntryKind::File,
+                oid: main.write_blob(config.as_bytes()).unwrap(),
+                size: config.len() as u64,
+            },
+            TreeEntry {
+                name: b"lib".to_vec().into_boxed_slice(),
+                kind: EntryKind::Module,
+                oid: commit,
+                size: 0,
+            },
+        ]))
+        .unwrap()
+    }
+
+    fn read_module(main: &ObjectStore, registry: &SubmoduleRegistry, root: Oid, expected: &[u8]) -> u16 {
+        let ctx = ReadCtx {
+            store: main,
+            submodules: registry,
+            lfs: &LfsStore::open(None, None),
+        };
+        let view = View::new(Oid::ZERO, root, 0);
+        let Some(Found::Lower(file)) = view.find(&ctx, b"lib/file").unwrap() else {
+            panic!("missing lib/file under {root}");
+        };
+        assert_eq!(ctx.blob(file.store_id, &file.oid).unwrap().as_slice(), expected);
+        file.store_id
+    }
+
+    #[test]
+    fn same_path_follows_each_parent_tree_across_switches_and_reopen() {
+        with_repo("switch", |dir, main| {
+            let modules = dir.join(".git/modules");
+            let a = parent_tree(main, "first", init_module(&modules.join("first"), b"A"));
+            let b = parent_tree(main, "second", init_module(&modules.join("second"), b"B"));
+            for (first, second) in [((a, b"A"), (b, b"B")), ((b, b"B"), (a, b"A"))] {
+                let registry = SubmoduleRegistry::open(None, Some(dir));
+                let id = read_module(main, &registry, first.0, first.1);
+                assert_ne!(read_module(main, &registry, second.0, second.1), id);
+                assert_eq!(read_module(main, &registry, first.0, first.1), id);
+                assert_eq!(registry.loaded_count(), 2);
+            }
+        });
+    }
+
+    fn check_late_init(incomplete: bool) {
+        with_repo(if incomplete { "incomplete" } else { "late" }, |dir, main| {
+            let staged = dir.join("staged");
+            let commit = init_module(&staged, b"late");
+            let root = parent_tree(main, "late", commit);
+            let registry = SubmoduleRegistry::open(None, Some(dir));
+            let target = dir.join(".git/modules/late");
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            if incomplete {
+                fs::create_dir_all(target.join("objects")).unwrap();
+                fs::write(target.join("HEAD"), "invalid").unwrap();
+                assert!(ObjectStore::open_git_readonly(&target).is_err());
+            }
+            assert_eq!(
+                registry.resolve_module_tree(main, &root, 0, b"lib", commit).unwrap(),
+                None
+            );
+            if incomplete {
+                fs::remove_dir_all(&target).unwrap();
+            }
+            fs::rename(staged, target).unwrap();
+            read_module(main, &registry, root, b"late");
+            assert_eq!(registry.loaded_count(), 1);
+        });
+    }
+
+    #[test]
+    fn missing_module_can_be_initialized_later() {
+        check_late_init(false);
+    }
+
+    #[test]
+    fn failed_open_can_be_retried() {
+        check_late_init(true);
+    }
+
+    #[test]
+    fn replacing_the_repository_at_the_same_path_invalidates_cached_commits() {
+        with_repo("replace", |dir, main| {
+            let path = dir.join(".git/modules/first");
+            let commit = init_module(&path, b"before");
+            let root = parent_tree(main, "first", commit);
+            let registry = SubmoduleRegistry::open(None, Some(dir));
+            let id = read_module(main, &registry, root, b"before");
+            fs::rename(&path, dir.join("old")).unwrap();
+            let after = parent_tree(main, "first", init_module(&path, b"after"));
+            assert_eq!(
+                registry.resolve_module_tree(main, &root, 0, b"lib", commit).unwrap(),
+                None
+            );
+            assert_ne!(read_module(main, &registry, after, b"after"), id);
+        });
+    }
+
+    #[test]
+    fn same_parent_and_commit_follow_current_gitdir() {
+        with_repo("gitdir", |dir, main| {
+            let commit = init_module(&dir.join("one"), b"shared");
+            assert_eq!(init_module(&dir.join("two"), b"shared"), commit);
+            let root = parent_tree(main, "module", commit);
+            let registry = SubmoduleRegistry::open(None, Some(dir));
+            fs::create_dir(dir.join("lib")).unwrap();
+            let pointer = dir.join("lib/.git");
+            fs::write(&pointer, "gitdir: ../one\n").unwrap();
+            let id = read_module(main, &registry, root, b"shared");
+            fs::write(&pointer, "gitdir: ../two\n").unwrap();
+            assert_ne!(read_module(main, &registry, root, b"shared"), id);
+            fs::remove_file(&pointer).unwrap();
+            assert_eq!(
+                registry.resolve_module_tree(main, &root, 0, b"lib", commit).unwrap(),
+                None
+            );
+            fs::write(&pointer, "gitdir: ../one\n").unwrap();
+            assert_eq!(read_module(main, &registry, root, b"shared"), id);
+            assert_eq!(registry.loaded_count(), 2);
+        });
+    }
 
     #[test]
     fn parses_standard_gitmodules() {
