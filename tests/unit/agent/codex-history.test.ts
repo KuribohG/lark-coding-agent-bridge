@@ -76,6 +76,7 @@ describe('Codex thread history provider', () => {
     expect(record.env.CODEX_HOME).toBe('/outer/codex-home');
     expect(record.requests).toMatchObject([
       { method: 'initialize' },
+      { method: 'initialized' },
       {
         method: 'thread/list',
         params: {
@@ -129,6 +130,16 @@ describe('Codex thread history provider', () => {
     } satisfies Partial<CodexHistoryError>);
   });
 
+  it('reports initialize rejection without sending a list request', async () => {
+    const fake = await createFakeCodex({ failInit: true });
+    cleanup.push(fake.dir);
+    await expect(listCodexThreadHistory({
+      binary: fake.path, cwd: '/repo', limit: 1, profileStateDir: fake.dir,
+    })).rejects.toMatchObject({ code: 'app-server-error', message: 'initialize rejected' });
+    const { requests } = JSON.parse(await readFile(fake.recordPath, 'utf8'));
+    expect(requests).toEqual([expect.objectContaining({ method: 'initialize' })]);
+  });
+
   it('summarizes bridge-prefixed Codex previews using the real user input section', async () => {
     const fake = await createFakeCodex({
       firstPreview: `# lark-channel-bridge 运行约定\n\n## user_message\n\n${buildAgentPrompt({
@@ -154,7 +165,7 @@ describe('Codex thread history provider', () => {
   });
 });
 
-async function createFakeCodex(options: { failList?: boolean; firstPreview?: string } = {}): Promise<FakeCodex> {
+async function createFakeCodex(options: { failInit?: boolean; failList?: boolean; firstPreview?: string } = {}): Promise<FakeCodex> {
   const dir = await mkdtemp(join(tmpdir(), 'codex-history-test-'));
   const scriptPath = process.platform === 'win32' ? join(dir, 'codex-app-server.mjs') : join(dir, 'codex');
   const path = process.platform === 'win32' ? join(dir, 'codex.cmd') : scriptPath;
@@ -167,6 +178,8 @@ import { writeFileSync } from 'node:fs';
 const requests = [];
 const recordPath = ${JSON.stringify(recordPath)};
 const failList = ${JSON.stringify(options.failList === true)};
+let acknowledged = false;
+let initialized = false;
 let stdinEnded = false;
 let persisted = false;
 
@@ -195,16 +208,34 @@ rl.on('line', (line) => {
   const req = JSON.parse(line);
   requests.push({ method: req.method, params: req.params });
   if (req.method === 'initialize') {
-    process.stdout.write(JSON.stringify({
-      id: req.id,
-      result: {
-        userAgent: 'fake-codex',
-        codexHome: process.env.CODEX_HOME ?? '',
-        platformFamily: 'unix',
-        platformOs: 'macos'
+    setTimeout(() => {
+      if (${JSON.stringify(options.failInit === true)}) {
+        persist();
+        process.stdout.write(JSON.stringify({
+          id: req.id, error: { code: -32000, message: 'initialize rejected' }
+        }) + '\\n');
+        return;
       }
-    }) + '\\n');
+      acknowledged = true;
+      process.stdout.write(JSON.stringify({
+        id: req.id,
+        result: {
+          userAgent: 'fake-codex',
+          codexHome: process.env.CODEX_HOME ?? '',
+          platformFamily: 'unix',
+          platformOs: 'macos'
+        }
+      }) + '\\n');
+    }, 25);
+  } else if (req.method === 'initialized') {
+    initialized = acknowledged && req.id === undefined;
   } else if (req.method === 'thread/list') {
+    if (!initialized) {
+      process.stdout.write(JSON.stringify({
+        id: req.id, error: { code: -32000, message: 'not initialized' }
+      }) + '\\n');
+      return;
+    }
     setTimeout(() => {
       if (stdinEnded) {
         persist();

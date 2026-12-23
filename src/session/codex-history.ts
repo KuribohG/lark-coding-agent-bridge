@@ -111,7 +111,19 @@ export async function listCodexThreadHistory(
       stderrChunks.push(chunk);
     });
 
+    const send = (...messages: object[]): void => {
+      try {
+        child.stdin.write(messages.map(msg => JSON.stringify(msg) + '\n').join(''), 'utf8', err => {
+          if (err) fail(err);
+        });
+      } catch (err) {
+        fail(err);
+      }
+    };
+
+    let initialized = false;
     rl.on('line', (line) => {
+      if (settled) return;
       const trimmed = line.trim();
       if (!trimmed) return;
       let msg: unknown;
@@ -121,16 +133,22 @@ export async function listCodexThreadHistory(
         return;
       }
       const response = recordValue(msg);
-      if (!response || response.id !== 2) return;
+      if (!response || response.id !== (initialized ? 2 : 1)) return;
       if (response.error) {
         const err = recordValue(response.error);
-        reject(
-          new CodexHistoryError(
-            'app-server-error',
-            typeof err?.message === 'string' ? err.message : 'codex app-server rejected history query',
-          ),
-        );
-        cleanup({ kill: true });
+        fail(new CodexHistoryError(
+          'app-server-error',
+          typeof err?.message === 'string' ? err.message : 'codex app-server rejected history query',
+        ));
+        return;
+      }
+      if (!initialized) {
+        if (!recordValue(response.result)) {
+          fail(new CodexHistoryError('malformed-response', 'codex app-server returned malformed initialize response'));
+          return;
+        }
+        initialized = true;
+        send({ method: 'initialized' }, listRequest(options));
         return;
       }
       const parsed = parseThreadListResponse(response.result);
@@ -155,17 +173,7 @@ export async function listCodexThreadHistory(
       cleanup({ kill: true });
     });
 
-    try {
-      child.stdin.write(
-        `${JSON.stringify(initializeRequest())}\n${JSON.stringify(listRequest(options))}\n`,
-        'utf8',
-        (err?: Error | null) => {
-          if (err) fail(err);
-        },
-      );
-    } catch (err) {
-      fail(err);
-    }
+    send(initializeRequest());
   });
 
   await waitForChildExit(child, 250);
