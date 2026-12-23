@@ -147,6 +147,7 @@ interface IntakeDeps {
 }
 
 export async function intakeMessage(deps: IntakeDeps): Promise<void> {
+  const presentationVersion = deps.userQuestions?.presentationVersion;
   const {
     channel,
     media,
@@ -303,7 +304,7 @@ export async function intakeMessage(deps: IntakeDeps): Promise<void> {
   const wasBusy = pending.isBlocked(scope) || Boolean(activeRuns.get(scope));
   if (!commandFollowUp && emsg.resources.length === 0 && deps.userQuestions) {
     const status = await deps.userQuestions.answerWithText({
-      scope, senderId: emsg.senderId, text: emsg.content,
+      scope, senderId: emsg.senderId, text: emsg.content, presentationVersion,
       resolveIdentity: () => commandSessionCatalogIdentity({ msg: emsg, scope, mode: chatMode, workspaces, controls,
         access: accessDecision, agentKind: scopeAgentKind }),
     });

@@ -211,6 +211,46 @@ describe('blocking and multi-question requests', () => {
     { question: '处理范围？', header: '范围', options: [{ label: '全部', description: '所有消息' }, { label: '仅本次' }] },
     { question: '要跑哪些检查？', options: [{ label: 'lint' }, { label: 'test' }], multiSelect: true },
   ];
+  it.each(['card', 'text'] as const)('only consumes topic replies received after the %s prompt is visible', async mode => {
+    const h = await harness({ mode: 'blocking' });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const create = h.channel.createCard.bind(h.channel);
+    vi.spyOn(h.channel, 'createCard').mockImplementationOnce(async card => {
+      await gate;
+      if (mode === 'text') throw new Error('CardKit unavailable');
+      return create(card);
+    });
+    const publishing = h.publish();
+    const reply = { scope: h.identity.scopeId, senderId: 'ou_user', text: '补充限制', resolveIdentity: async () => h.identity };
+    const presentationVersion = h.manager.presentationVersion;
+    expect(await h.manager.answerWithText(reply)).toBeUndefined();
+    expect(h.answerUserInput).not.toHaveBeenCalled();
+    release();
+    await publishing;
+    // Scope lookup for a message already received may finish after presentation.
+    expect(await h.manager.answerWithText({ ...reply, presentationVersion })).toBeUndefined();
+    expect(await h.manager.answerWithText({ ...reply, text: '仅本次' })).toContain('已提交：仅本次');
+    expectOneAnswer(h.answerUserInput, 'question-item', { answers: [['仅本次']] });
+  });
+
+  it('settles a card that arrives after the blocking timeout', async () => {
+    const h = await harness({ mode: 'blocking', blockingTimeoutMs: 60_000 });
+    vi.useFakeTimers();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const create = h.channel.createCard.bind(h.channel);
+    vi.spyOn(h.channel, 'createCard').mockImplementationOnce(async card => { await gate; return create(card); });
+    const publishing = h.publish();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expectOneAnswer(h.answerUserInput, 'question-item', { declined: expect.any(String) });
+    release();
+    await publishing;
+    expect(JSON.stringify(h.channel.rawClient.requests)).toContain('任务已按默认假设继续');
+    await h.click(h.values()[0]!);
+    expect(h.answerUserInput).toHaveBeenCalledOnce();
+  });
+
   it('answers a blocking question through the run instead of steering text', async () => {
     const h = await harness({ mode: 'blocking' }); await h.publish();
     await h.click(h.values()[1]!);

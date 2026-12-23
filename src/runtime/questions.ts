@@ -31,6 +31,8 @@ export interface QuestionRequest<O = unknown> extends QuestionContext<O> {
   readonly sessionId?: string;
   readonly generation: number;
   readonly expiresAt: number;
+  /** Set after either the card or the plain-text fallback is visible. */
+  presentedVersion?: number;
   /** Channel handle of the presented question, used to match answers to it. */
   ref?: string;
   /** Set once the request is settled; the presenter shows it in place of the inputs. */
@@ -108,6 +110,11 @@ const MAX_ANSWER_CHARS = 16_000;
  * stopped waiting) become follow-up input or a queued message.
  */
 export class QuestionBroker<O = unknown> {
+  private presentations = 0;
+
+  /** Capture at intake, before asynchronous scope and authorization checks. */
+  get presentationVersion(): number { return this.presentations; }
+
   private readonly requests = new Map<string, QuestionRequest<O>>();
   private readonly timers = new Map<string, NodeJS.Timeout>();
   private closing = false;
@@ -128,12 +135,16 @@ export class QuestionBroker<O = unknown> {
       questions: event.questions, ...(event.threadId ? { threadId: event.threadId } : {}),
       ...(event.sessionId ? { sessionId: event.sessionId } : {}),
       generation: this.deps.activeRuns.generation(context.identity.scopeId), expiresAt: Date.now() + TTL_MS };
-    // Registered before presenting so a text reply can answer even when only plain text was shown.
+    // Register for explicit answers and timeout handling before the channel finishes sending.
     this.requests.set(request.id, request);
     if (request.mode === 'blocking') this.armTimeout(request);
     try {
       request.ref = await this.deps.presenter.present(request);
-      if (this.closing && request.ref) this.deps.presenter.forget(request.ref);
+      if (this.requests.get(request.id) !== request) {
+        if (request.ref) this.deps.presenter.forget(request.ref);
+        return;
+      }
+      request.presentedVersion = ++this.presentations;
       log.info('question', 'sent', { scope: request.identity.scopeId, runId: request.runId, mode: request.mode,
         questions: request.questions.length, messageId: request.ref });
     } catch (err) {
@@ -176,6 +187,8 @@ export class QuestionBroker<O = unknown> {
       this.drop(request);
       return;
     }
+    // A timeout or explicit answer may have settled while the card was being created.
+    if (request.status) await this.deps.presenter.settle(request);
   }
 
   private async declineNative(
@@ -244,12 +257,15 @@ export class QuestionBroker<O = unknown> {
     scope: string;
     actorId: string;
     text: string;
+    presentationVersion?: number;
     resolveIdentity(): Promise<SessionCatalogIdentity | undefined>;
   }): Promise<string | undefined> {
     this.prune();
     const active = this.deps.activeRuns.get(input.scope);
     if (!active || !input.text.trim()) return undefined;
+    const version = input.presentationVersion ?? this.presentationVersion;
     const waiting = [...this.requests.values()].filter(request => !request.status && request.mode === 'blocking' &&
+      request.presentedVersion !== undefined && request.presentedVersion <= version &&
       request.identity.scopeId === input.scope && request.runId === active.run.runId);
     const request = waiting.length === 1 ? waiting[0]! : undefined;
     if (!request || request.questions.length !== 1 || request.actorId !== input.actorId) return undefined;
@@ -319,7 +335,7 @@ export class QuestionBroker<O = unknown> {
   private async settle(request: QuestionRequest<O>, status: string): Promise<QuestionAnswerResult<O>> {
     request.status = status;
     this.clearTimeout(request.id);
-    await this.deps.presenter.settle(request);
+    if (request.presentedVersion !== undefined) await this.deps.presenter.settle(request);
     return { kind: 'settled', request };
   }
 

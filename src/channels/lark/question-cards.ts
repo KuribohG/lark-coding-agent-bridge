@@ -72,8 +72,10 @@ export class UserQuestions {
       messageId: message.messageId, origin: { message, replyTo, mentionUser } });
   }
 
+  get presentationVersion(): number { return this.broker.presentationVersion; }
+
   /** A topic reply that answers the only waiting blocking question; undefined leaves it as normal input. */
-  answerWithText(input: { scope: string; senderId: string; text: string;
+  answerWithText(input: { scope: string; senderId: string; text: string; presentationVersion?: number;
     resolveIdentity(): Promise<SessionCatalogIdentity | undefined> }): Promise<string | undefined> {
     const { senderId, ...rest } = input;
     return this.broker.answerWithText({ ...rest, actorId: senderId });
