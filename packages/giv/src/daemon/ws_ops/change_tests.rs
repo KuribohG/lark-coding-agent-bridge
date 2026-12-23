@@ -1,7 +1,7 @@
 use super::*;
 use crate::daemon::{vcs_ops::op_land, SCRATCH_ROOT};
 use crate::lfs::LfsStore;
-use crate::meta::{unique_suffix, Change, MetaStore};
+use crate::meta::{unique_suffix, Change, ChangeStatus, MetaStore};
 use crate::path_index::PathIndex;
 use crate::submodule::SubmoduleRegistry;
 

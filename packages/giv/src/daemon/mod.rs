@@ -2,10 +2,10 @@
 //! thin workspaces (FUSE3 on Unix; WinFsp/ProjFS planned for Phase 2 on Windows), in-process
 //! 3-way merge, Git bridge, and sub-millisecond JSON-line RPC.
 
-#[cfg(all(test, unix))]
-mod lifecycle_fixture;
 #[cfg(unix)]
 mod deadline;
+#[cfg(all(test, unix))]
+mod lifecycle_fixture;
 #[cfg(unix)]
 pub(crate) use deadline::rpc_call_until;
 #[cfg(unix)]
