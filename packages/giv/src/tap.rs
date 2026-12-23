@@ -289,7 +289,7 @@ pub struct ResolvedTarget {
 
 /// Target names are cache and trace identities, not presentation labels. Reject collisions before any result can be
 /// stored under one name, for every discovery mechanism and every build tool.
-fn ensure_unique_target_names(targets: &[ResolvedTarget]) -> io::Result<()> {
+fn ensure_unique_target_names<'a>(targets: impl IntoIterator<Item = &'a ResolvedTarget>) -> io::Result<()> {
     let mut seen = BTreeSet::new();
     let mut duplicate = BTreeSet::new();
     for target in targets {
@@ -2263,8 +2263,16 @@ fn run_tap_with_daemon(opts: &TapRunOptions, daemon: &TapDaemon) -> io::Result<T
         let mut chars = inner.chars();
         while let Some(c) = chars.next() {
             if c == '\\' {
-                out.push(chars.next()?);
-            } else if matches!(c, '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|') {
+                // Character classes and encoded characters (e.g. \w and \x73) are not escaped literals.
+                let escaped = chars.next()?;
+                if escaped.is_ascii_alphanumeric() {
+                    return None;
+                }
+                out.push(escaped);
+            } else if matches!(
+                c,
+                '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '^' | '$'
+            ) {
                 return None;
             } else {
                 out.push(c);
@@ -2627,35 +2635,23 @@ fn run_tap_with_daemon(opts: &TapRunOptions, daemon: &TapDaemon) -> io::Result<T
         .map(|t| resolve_static_target(t, &cfg.defaults))
         .collect();
 
+    let mut blocked_discoveries = Vec::new();
     for disc in &cfg.discover {
         if !stage_matches(disc.stage.as_deref()) || !discover_could_match_filter(disc) {
             continue;
         }
         if let Some(ref b) = disc.build {
-            if let Some(Err(msg)) = build_outcomes.get(b) {
-                all_targets.push(ResolvedTarget {
-                    name: format!("{}:<discover>", disc.name),
-                    cmd: Vec::new(),
-                    cwd: disc.cwd.clone(),
-                    inputs: Vec::new(),
-                    extra_fingerprints: Vec::new(),
-                    watch_env: Vec::new(),
-                    env: BTreeMap::new(),
-                    link_deps: Vec::new(),
-                    build: Some(b.clone()),
-                    hermetic: false,
-                    serial: false,
-                    retries: 0,
-                    timeout_secs: cfg.defaults.timeout_secs,
-                    writable: true,
-                    trace_reads: false,
-                    stage: disc.stage.clone().unwrap_or_else(|| "all".into()),
-                    sandbox: SandboxMode::Off,
-                    sandbox_net: SandboxNet::Deny,
-                    sandbox_ro: Vec::new(),
-                    sandbox_rw: Vec::new(),
-                });
-                let _ = msg;
+            if matches!(build_outcomes.get(b), Some(Err(_))) {
+                // A blocked discovery cannot tell us its target names or shard assignments.
+                // Report its prerequisite failure separately from the targets we can filter.
+                blocked_discoveries.push(resolve_static_target(
+                    &TapTargetSpec {
+                        name: format!("{}:<discover>", disc.name),
+                        build: Some(b.clone()),
+                        ..Default::default()
+                    },
+                    &cfg.defaults,
+                ));
                 continue;
             }
         }
@@ -2685,7 +2681,7 @@ fn run_tap_with_daemon(opts: &TapRunOptions, daemon: &TapDaemon) -> io::Result<T
         )?;
         all_targets.extend(discovered);
     }
-    ensure_unique_target_names(&all_targets)?;
+    ensure_unique_target_names(all_targets.iter().chain(&blocked_discoveries))?;
 
     // Apply stage, filter, and shard filters.
     all_targets.retain(|t| {
@@ -2711,6 +2707,8 @@ fn run_tap_with_daemon(opts: &TapRunOptions, daemon: &TapDaemon) -> io::Result<T
                 .collect();
         }
     }
+
+    all_targets.extend(blocked_discoveries);
 
     if opts.list_only {
         let targets: Vec<TargetRunResult> = all_targets
@@ -2831,7 +2829,7 @@ fn run_tap_with_daemon(opts: &TapRunOptions, daemon: &TapDaemon) -> io::Result<T
     let passed = total - failed;
 
     Ok(TapRunReport {
-        ok: failed == 0,
+        ok: failed == 0 && build_outcomes.values().all(Result::is_ok),
         repo: repo_dir,
         config_source,
         commit_oid,

@@ -202,7 +202,16 @@ const daemonEnv = (): NodeJS.ProcessEnv => ({ ...Object.fromEntries(['PATH', 'HO
 
 const INTERNAL_TAP_WS_PREFIXES = ['tap-build-', 'exec-', 'tapaux-'];
 
-function formatTapCommand(argv: string[], report: WorkspaceTapReport): WorkspaceChecks['commands'][number] {
+function tapResult(argv: string[], report: WorkspaceTapReport, exitCode: number): {
+  report: WorkspaceTapReport; command: WorkspaceChecks['commands'][number];
+} {
+  // Older giv versions could filter away a blocked discovery and report a successful empty selection.
+  const failedBuilds = (report.builds ?? []).filter(build =>
+    build.status === 'fail' || (typeof build.exit_code === 'number' && build.exit_code !== 0));
+  const failedTargets = report.targets.filter(
+    target => target.status === 'fail' || target.status === 'build_failed' || target.status === 'nondeterministic',
+  );
+  if (exitCode || report.failed > 0 || failedBuilds.length || failedTargets.length) report.ok = false;
   const header = `giv tap: ${report.ok ? 'PASS' : 'FAIL'} ${report.total} target(s) (${report.passed} passed, ${report.cached} cached, ${report.flaky} flaky, ${report.failed} failed) in ${report.duration_ms} ms [${report.config_source}]`;
   const lines = [header];
   for (const target of report.targets) {
@@ -214,21 +223,21 @@ function formatTapCommand(argv: string[], report: WorkspaceTapReport): Workspace
       : `FAIL(${target.exit_code})`;
     lines.push(`  [${tag}] ${target.name} (${target.duration_ms} ms)`);
   }
-  const failedTargets = report.targets.filter(
-    target => target.status === 'fail' || target.status === 'build_failed' || target.status === 'nondeterministic',
-  );
-  const errChunks: string[] = [];
+  const errChunks = failedBuilds.map(build => `Build ${build.name} failed (exit ${build.exit_code ?? 'unknown'})`);
   for (const target of failedTargets) {
     const driftSummary = target.trace_drift ? `trace_drift: ${JSON.stringify(target.trace_drift)}` : '';
     const detail = (target.stderr_tail || target.stdout_tail || driftSummary).trim();
     errChunks.push(`--- ${target.name} (${target.status}, exit ${target.exit_code}) ---${detail ? `\n${detail}` : ''}`);
   }
-  const code = report.ok ? 0 : (failedTargets.find(target => target.exit_code !== 0)?.exit_code ?? 1);
+  const code = report.ok ? 0 : (failedTargets.find(target => target.exit_code !== 0)?.exit_code || exitCode || 1);
   return {
-    argv,
-    code,
-    stdout: lines.join('\n').slice(-16000),
-    stderr: errChunks.join('\n\n').slice(-16000),
+    report,
+    command: {
+      argv,
+      code,
+      stdout: lines.join('\n').slice(-16000),
+      stderr: errChunks.join('\n\n').slice(-16000),
+    },
   };
 }
 
@@ -718,7 +727,7 @@ export class GivMounts {
           if (typeof parsed.ok === 'boolean' && Array.isArray(parsed.targets)) report = parsed;
         } catch { /* fall through to raw command output */ }
       }
-      if (report) return { report, command: formatTapCommand(displayArgv, report) };
+      if (report) return tapResult(displayArgv, report, res.code);
       return {
         command: {
           argv: displayArgv,
