@@ -42,8 +42,7 @@ export class PiRunTranslator {
   private terminal = false;
   private lastError: string | undefined;
   private finalText: string | undefined;
-  // A retry may start without ever completing. Only a successful answer
-  // supersedes a length stop, including one with no visible text.
+  // An empty retry cannot replace a truncated answer with old tool progress.
   private truncatedText: string | undefined;
   private textBlocksWithDelta = new Set<number>();
   private pendingText: string[] = [];
@@ -225,8 +224,11 @@ export class PiRunTranslator {
     }
     const completed = stopReason === 'stop' && !this.startedTools.size && !callsTools;
     this.finalText = completed ? textContent(message.content) || undefined : undefined;
-    if (completed) this.truncatedText = undefined;
-    if (stopReason === 'length') this.truncatedText = textContent(message.content);
+    if (this.finalText?.trim()) this.truncatedText = undefined;
+    if (stopReason === 'length') {
+      const partial = textContent(message.content);
+      if (partial.trim() || this.truncatedText === undefined) this.truncatedText = partial;
+    }
     if (stopReason === 'error') {
       // Pi can retry a failed assistant message before settling the agent.
       this.lastError = stringValue(message.errorMessage) ?? this.lastError ?? 'pi model request failed';

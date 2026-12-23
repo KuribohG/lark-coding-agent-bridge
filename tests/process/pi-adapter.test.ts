@@ -22,7 +22,7 @@ afterEach(async () => {
 });
 
 describe('PiAdapter process contract', () => {
-  it('rejects a truncated background answer even when tool progress supplied nonempty text', async () => {
+  it.each(['none', 'stop', 'length'])('rejects a truncated background answer after tool progress (empty retry: %s)', async retry => {
     const harness = await createFakePi([
       { type: 'message_end', message: { role: 'assistant', stopReason: 'toolUse',
         content: [{ type: 'text', text: 'checking' }, { type: 'toolCall', id: 't', name: 'read' }] } },
@@ -30,6 +30,11 @@ describe('PiAdapter process contract', () => {
       { type: 'tool_execution_end', toolCallId: 't', result: 'ok' },
       { type: 'message_start', message: { role: 'assistant' } },
       { type: 'message_end', message: { role: 'assistant', stopReason: 'length', content: 'partial' } },
+      ...(retry === 'none' ? [] : [
+        { type: 'auto_retry_start', attempt: 1, maxAttempts: 3, delayMs: 0 },
+        { type: 'message_start', message: { role: 'assistant' } },
+        { type: 'message_end', message: { role: 'assistant', stopReason: retry, content: [] } },
+      ]),
       { type: 'agent_settled', aborted: false },
     ]);
     dirs.push(harness.dir);
