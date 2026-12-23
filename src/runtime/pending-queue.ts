@@ -52,6 +52,7 @@ export class PendingQueue<M extends PendingItem = PendingItem> {
   private dirty = false;
   private persistTimer?: NodeJS.Timeout;
   private loadedFromDisk = false;
+  private loadError: unknown;
   private persistenceError: unknown;
   private detached = false;
   private writesHeld = false;
@@ -78,8 +79,9 @@ export class PendingQueue<M extends PendingItem = PendingItem> {
         if (!entry) continue;
         const existing = this.map.get(entry.scope);
         if (existing) {
-          const known = new Set(existing.messages.map((message) => message.messageId));
-          existing.messages.push(...entry.messages.filter((message) => !known.has(message.messageId)));
+          // Input received while the file was unavailable follows the saved batch.
+          const known = new Set(entry.messages.map((message) => message.messageId));
+          existing.messages = [...entry.messages, ...existing.messages.filter(message => !known.has(message.messageId))];
           existing.queuedAt = Math.min(existing.queuedAt, entry.queuedAt);
         } else {
           this.map.set(entry.scope, {
@@ -95,13 +97,17 @@ export class PendingQueue<M extends PendingItem = PendingItem> {
       });
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+        this.loadError = err;
+        this.suspend();
         log.fail('queue', err, { step: 'load' });
+        throw err;
       }
     }
+    this.loadError = undefined;
   }
 
   resume(): void {
-    if (!this.loadedFromDisk) return;
+    if (!this.loadedFromDisk || this.loadError || this.writesHeld || this.detached) return;
     this.loadedFromDisk = false;
     for (const [scope, entry] of this.map) {
       if (!this.blocked.has(scope) && entry.messages.length > 0) {
@@ -239,6 +245,7 @@ export class PendingQueue<M extends PendingItem = PendingItem> {
 
   async flushPersistence(): Promise<void> {
     if (this.detached) return;
+    if (this.loadError) throw this.loadError;
     if (this.persistTimer) { clearTimeout(this.persistTimer); this.persistTimer = undefined; }
     this.writeNow();
     await this.saving;
@@ -277,18 +284,18 @@ export class PendingQueue<M extends PendingItem = PendingItem> {
     if (this.detached || this.writesHeld) return;
     if (!this.path) return;
     this.dirty = true;
-    if (this.persistTimer) return;
+    if (this.loadError || this.persistTimer) return;
     this.persistTimer = setTimeout(() => { this.persistTimer = undefined; this.writeNow(); }, PERSIST_DELAY_MS);
     this.persistTimer.unref();
   }
 
   private writeNow(): void {
-    if (this.detached || this.writesHeld) return;
+    if (this.detached || this.writesHeld || this.loadError) return;
     const path = this.path;
     if (!path) return;
     this.saving = this.saving
       .then(async () => {
-        while (this.dirty) {
+        while (this.dirty && !this.loadError && !this.detached && !this.writesHeld) {
           this.dirty = false;
           const payload: PersistedPendingEntry<M>[] = [...this.map.entries()]
             .filter(([, entry]) => entry.messages.length > 0)
@@ -302,6 +309,7 @@ export class PendingQueue<M extends PendingItem = PendingItem> {
         }
       })
       .catch((err: unknown) => {
+        this.dirty = true;
         this.persistenceError = err;
         log.fail('queue', err, { step: 'persist' });
       });
