@@ -151,7 +151,10 @@ impl IgnoreRules {
 
     fn from_config(config: &gix::config::File) -> io::Result<Self> {
         Ok(Self {
-            ignore_case: config.boolean("core.ignoreCase").map_err(io::Error::other)?.unwrap_or(false),
+            ignore_case: config
+                .boolean("core.ignoreCase")
+                .map_err(io::Error::other)?
+                .unwrap_or(false),
             ..Self::default()
         })
     }

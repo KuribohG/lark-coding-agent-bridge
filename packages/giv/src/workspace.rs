@@ -4137,7 +4137,8 @@ impl Workspace {
         let lfs_rules = if matches_filter(".gitattributes") {
             self.worktree_lfs_rules(ctx, &view, ig.path_case())?
         } else {
-            ctx.lfs.rules_for_tree_with_case(store, &base_tree, Some(ig.path_case()))?
+            ctx.lfs
+                .rules_for_tree_with_case(store, &base_tree, Some(ig.path_case()))?
         };
         let mut delta_map: BTreeMap<String, SnapshotDelta> = BTreeMap::new();
         let mut patches: Vec<TreePatch> = Vec::new();

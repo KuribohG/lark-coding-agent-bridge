@@ -2120,12 +2120,15 @@ impl MetaStore {
             )?);
             out.push('\n');
         }
-        let mut late_error = st.events.install_checkpoint(&events_path, out.as_bytes()).inspect_err(|e| {
-            if crate::transaction::uncertain(e) {
-                st.view_unavailable = true;
-                st.publication_uncertain = true;
-            }
-        })?;
+        let mut late_error = st
+            .events
+            .install_checkpoint(&events_path, out.as_bytes())
+            .inspect_err(|e| {
+                if crate::transaction::uncertain(e) {
+                    st.view_unavailable = true;
+                    st.publication_uncertain = true;
+                }
+            })?;
         let pruned_snapshots = prune.len();
         for id in prune {
             st.snapshots.remove(&id);
