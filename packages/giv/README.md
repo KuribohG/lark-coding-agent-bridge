@@ -262,6 +262,8 @@ If a metadata checkpoint reports uncertain durability, readers can already see t
 
 New multi-event writes to `meta/events.jsonl` include a position and a count on each line. Recovery and read-only refresh wait for the entire batch before applying a branch rename or a combined snapshot, change and ref update. Older unmarked events remain readable as individual records. Upgrade readers and writers together to get batch recovery. Previously interrupted unmarked batches cannot be reconstructed automatically.
 
+Readers briefly take a shared file lock to sample each journal length. Writers hold an exclusive lock through append, sync and any rollback. Upgrade both sides and use a filesystem with coherent cross-host file locks to prevent a peer from caching a failed append after an equal-length retry.
+
 After the first revision of a Change, commits, amends and stack syncs append only the new revision. Replay checks the previous commit and revision number before applying the batch. Existing full Change records remain readable. Older binaries cannot read `append_revision` events, so upgrade readers, writers and offline tools together before resuming writes.
 
 Upgrading leaves existing journal bytes in place. For a large legacy journal, allow time for a full replay. After taking a matched backup and stopping the writer, run `giv compact --repo "$REPO" --compact-meta` to write a checkpoint with one full record per retained Change. Restart and verify revision histories and branch tips before resuming work.

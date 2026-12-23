@@ -1,5 +1,5 @@
 //! The offset always points just past a complete operation or event batch.
-//! A read-only peer may observe any prefix of the writer's append.
+//! Readers sample the published length outside the writer's append/rollback window.
 
 use super::{apply_event, unique_suffix, MetaEvent, OpRecord, Receipt, State};
 use serde::{Deserialize, Serialize};
@@ -44,6 +44,7 @@ impl Cursor {
     fn append(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         let mut file = OpenOptions::new()
             .create(self.ino == 0 && self.offset == 0)
+            .read(true)
             .append(true)
             .open(path)?;
         let current = self.check(path, &file)?;
@@ -123,6 +124,9 @@ fn append_with_rollback(
     offset: u64,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
+    // Keep the exclusive lock until the append handle closes. A complete
+    // record is still provisional until sync succeeds or rollback finishes.
+    file.lock()?;
     if let Err(error) = write(file) {
         if let Err(rollback) = file.set_len(offset).and_then(|_| file.sync_data()) {
             return Err(io::Error::other(super::UncertainPublication(format!(
@@ -221,7 +225,12 @@ impl Log {
             Err(e) if e.kind() == io::ErrorKind::NotFound && previous.ino == 0 && previous.offset == 0 => return Ok(0),
             result => result?,
         };
+        // Length and inode alone cannot detect an append rolled back and
+        // rewritten at the same offset. Only take a length from a stable
+        // prefix. Later appends cannot alter it, so replay need not block them.
+        file.lock_shared()?;
         let current = Cursor::of(&file)?;
+        file.unlock()?;
         let replaced = previous.replaced_by(current);
         // Validate a replacement checkpoint before discarding the live view.
         let mut replacement = State::default();
@@ -347,4 +356,75 @@ fn failed_append_restores_original_bytes_before_retry() {
     append_with_rollback(&mut file, 4, |f| f.write_all(b"retry\n")).unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"old\nretry\n");
     fs::remove_file(path).unwrap();
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn peer_never_tails_an_append_rolled_back_before_equal_or_longer_retry() {
+    use super::MetaStore;
+    use crate::oid::Oid;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    for (name, accepted) in [
+        ("events.jsonl", "refs/heads/b"),
+        ("events.jsonl", "refs/heads/longer"),
+        ("ops.jsonl", "refs/heads/b"),
+        ("ops.jsonl", "refs/heads/longer"),
+    ] {
+        let repo = std::env::temp_dir().join(format!("giv-peer-rollback-{}", unique_suffix()));
+        let dir = repo.join("meta");
+        let rejected = "refs/heads/a";
+        let write = |meta: &MetaStore, name: &str| {
+            meta.create_ref(name, Oid([1; 20]), "me", serde_json::Value::Null)
+                .unwrap();
+        };
+        // Generate a complete, parseable line for the failed transaction.
+        write(&MetaStore::init(&repo, Default::default()).unwrap(), rejected);
+        let path = dir.join(name);
+        let bytes = fs::read(&path).unwrap();
+        for log in ["events.jsonl", "ops.jsonl"] {
+            fs::write(dir.join(log), b"").unwrap();
+        }
+        let primary = MetaStore::open(&repo).unwrap();
+        let peer = MetaStore::open_readonly(&repo).unwrap();
+        std::thread::scope(|scope| {
+            let (start, started) = mpsc::channel();
+            let (send, received) = mpsc::channel();
+            let mut writer = OpenOptions::new().append(true).open(&path).unwrap();
+            let mut early = None;
+            let error = append_with_rollback(&mut writer, 0, |file| {
+                file.write_all(&bytes)?;
+                let reader = &peer;
+                scope.spawn(move || {
+                    start.send(()).unwrap();
+                    send.send(reader.refresh()).unwrap();
+                });
+                started.recv().unwrap();
+                // Let the peer try to consume the complete but unsynced line.
+                early = received.recv_timeout(Duration::from_millis(100)).ok();
+                assert!(matches!(
+                    File::open(&path)?.try_lock_shared(),
+                    Err(std::fs::TryLockError::WouldBlock)
+                ));
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            })
+            .unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::EIO));
+            drop(writer);
+            early.unwrap_or_else(|| received.recv().unwrap()).unwrap();
+        });
+        write(&primary, accepted);
+        assert_eq!(
+            fs::metadata(&path).unwrap().len() as usize,
+            bytes.len() + accepted.len() - rejected.len()
+        );
+        for _ in 0..3 {
+            peer.refresh().unwrap();
+            assert_eq!(peer.list_refs(), primary.list_refs());
+            assert_eq!(peer.op_log(2).len(), 1);
+            assert_eq!(peer.op_log(2)[0].ref_name.as_deref(), Some(accepted));
+        }
+        fs::remove_dir_all(repo).unwrap();
+    }
 }
