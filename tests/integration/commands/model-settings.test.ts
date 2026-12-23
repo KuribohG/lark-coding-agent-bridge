@@ -316,6 +316,17 @@ describe('model and effort scope settings', () => {
     expect(store.get('codex', h.ctx.scope)).toEqual({ model: 'private/next', reasoningEffort: 'max' });
   });
 
+  it('keeps the native card control distinct from automatic provider selection', async () => {
+    const h = await harness();
+    const submit = (provider: string) => runCommandHandler('model', 'submit', {
+      ...h.ctx, fromCardAction: true, formValue: { provider_pick: provider, model_pick: '__provider_default__' },
+    });
+    await submit('native');
+    expect(await resolveRunModelSettings(h.controls, h.ctx.scope)).toMatchObject({ provider: 'native', providerSource: 'scope' });
+    await submit('__auto__');
+    expect(await resolveRunModelSettings(h.controls, h.ctx.scope)).toMatchObject({ providerSource: 'cli' });
+  });
+
   it('switches Provider and model together from the Feishu card', async () => {
     const h = await harness();
     const root = decodeFixture(await readFile(h.controls.configPath, 'utf8'));

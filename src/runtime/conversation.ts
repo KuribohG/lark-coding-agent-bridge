@@ -8,7 +8,7 @@ import { readModelEnvironment } from '../agent/model-environment';
 import { availableEfforts, parseEffort, resolveModelSettings, type ModelEnvironment, type ModelSettings,
   type ResolvedModelSettings } from '../agent/model-settings';
 import { validateModelId, type ModelOption } from '../agent/models';
-import { modelServiceName } from '../model-service/config';
+import { modelProviderSetting } from '../model-service/config';
 import { NATIVE_MODEL_PROVIDER, type ModelProviderOption, type ModelProviderRegistry } from '../model-provider/provider';
 import { ScopePreferencesStore } from '../session/scope-preferences';
 import { checkRuntimeAgentAvailability } from './agent-runtime';
@@ -682,7 +682,7 @@ export class ConversationRuntime {
       else if (!model) change.provider = undefined;
     }
     if (patch.provider !== undefined) {
-      const provider = patch.provider === null || patch.provider === 'default' ? undefined : modelServiceName(patch.provider);
+      const provider = patch.provider === null || patch.provider === 'default' ? undefined : modelProviderSetting(patch.provider);
       if (provider && provider !== NATIVE_MODEL_PROVIDER && !providers.some(option => option.id === provider)) {
         throw new Error(`模型服务「${provider}」不存在，或不支持 ${kind}。`);
       }

@@ -24,7 +24,7 @@ import {
   NATIVE_MODEL_PROVIDER,
   type ModelProviderOption,
 } from '../model-provider/provider';
-import { modelServiceName } from '../model-service/config';
+import { modelProviderSetting } from '../model-service/config';
 
 export function modelScopeLabel(ctx: CommandContext): string {
   return ctx.chatMode === 'topic' ? '当前话题' : ctx.chatMode === 'p2p' ? '当前私聊' : '当前群聊';
@@ -109,7 +109,7 @@ async function saveModelPatch(
 ): Promise<ResolvedModelSettings> {
   const { store, environment, providers, overrides, activeProvider } = inputs;
   const normalized = normalizeProviderPatch(providers, patch);
-  if (normalized.provider && normalized.provider !== NATIVE_MODEL_PROVIDER) modelServiceName(normalized.provider);
+  if (normalized.provider) modelProviderSetting(normalized.provider);
   const next = resolveModelSettings(
     profileModelDefaults(ctx.controls, agentKind),
     { ...overrides, ...normalized },
@@ -172,7 +172,7 @@ export async function handleModelCommand(field: 'model' | 'reasoningEffort', arg
           ? String(picked)
           : String(form.model ?? '').trim() || undefined;
       const providerPick = String(form.provider_pick ?? AUTO_MODEL_PROVIDER);
-      patch.provider = providerPick === AUTO_MODEL_PROVIDER ? undefined : modelServiceName(providerPick);
+      patch.provider = providerPick === AUTO_MODEL_PROVIDER ? undefined : modelProviderSetting(providerPick);
       patch.model = model && model !== 'default' ? validateModelId(model) : undefined;
       patch.reasoningEffort = parseEffort(form.reasoning_effort, agentKind);
     } else if (field === 'model') {

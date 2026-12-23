@@ -43,8 +43,8 @@ describe('provider model discovery', () => {
     expect(fetcher).toHaveBeenCalledWith('https://native-catalog.example/v1beta/models', expect.objectContaining({
       headers: { 'x-goog-api-key': 'private-key' },
     }));
-    expect(await new ModelProviderRegistry({ native: config }).modelOptions('agy')).toEqual([
-      { value: 'native/gemini-future', label: 'native · gemini-future' },
+    expect(await new ModelProviderRegistry({ gemini: config }).modelOptions('agy')).toEqual([
+      { value: 'gemini/gemini-future', label: 'gemini · gemini-future' },
     ]);
   });
 });

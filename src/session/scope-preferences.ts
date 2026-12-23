@@ -4,7 +4,7 @@ import type { AgentKind } from '../config/profile-schema';
 import { writeFileAtomic } from '../platform/atomic-write';
 import { parseEffort, type ModelSettings } from '../agent/model-settings';
 import { validateModelId } from '../agent/models';
-import { modelServiceName } from '../model-service/config';
+import { modelProviderSetting } from '../model-service/config';
 
 /** Chat preferences outlive /new and never imply that a transcript exists. */
 export class ScopePreferencesStore {
@@ -21,7 +21,7 @@ export class ScopePreferencesStore {
         const entry = value as ModelSettings;
         this.data.set(key, {
           ...(entry.model ? { model: validateModelId(entry.model) } : {}),
-          ...(entry.provider ? { provider: modelServiceName(entry.provider) } : {}),
+          ...(entry.provider && entry.provider !== 'default' ? { provider: modelProviderSetting(entry.provider) } : {}),
           reasoningEffort: parseEffort(entry.reasoningEffort, agent),
         });
       }

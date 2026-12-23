@@ -5,6 +5,8 @@ import { validateModelId } from '../agent/models';
 import type { AgentKind } from '../config/profile-schema';
 import {
   modelServiceEndpoint,
+  modelServiceName,
+  NATIVE_MODEL_PROVIDER,
   type ModelProtocol,
   type ModelServiceConfig,
   type NormalizeModelServiceOptions,
@@ -22,8 +24,7 @@ export interface ModelProviderOption {
 }
 
 export const AUTO_MODEL_PROVIDER = '__auto__';
-/** Explicit setting that keeps the Agent CLI on its own account and configuration. */
-export const NATIVE_MODEL_PROVIDER = 'native';
+export { NATIVE_MODEL_PROVIDER };
 
 /**
  * One run's model settings. The provider is chosen independently of the model
@@ -128,7 +129,7 @@ export class ModelProviderRegistry {
     readonly services: Record<string, ModelServiceConfig> = {},
     options?: NormalizeModelServiceOptions,
   ) {
-    const custom = Object.entries(services).map(([id, config]) => new ConfiguredModelProvider(id, config, options));
+    const custom = Object.entries(services).map(([id, config]) => new ConfiguredModelProvider(modelServiceName(id), config, options));
     this.providers = custom
       .sort((left, right) => right.id.length - left.id.length);
   }

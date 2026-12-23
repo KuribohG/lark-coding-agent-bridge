@@ -14,7 +14,7 @@ import { normalizeExecSandbox } from '../platform/exec-sandbox';
 import { isTable } from './table';
 import { larkDisplay } from './lark-display';
 import { modelGateTable, normalizeModelGate } from '../model-gate/config';
-import { modelServiceName } from '../model-service/config';
+import { modelProviderSetting } from '../model-service/config';
 import { parseWorkflowTable, workflowTable } from '../workflows/machine';
 import { validateLarkNetwork } from './lark-network';
 import { SLACK_DISPLAY_DEFAULTS, WEB_DISPLAY_DEFAULTS } from './channel-display';
@@ -83,7 +83,7 @@ function checkRun(value: unknown, path: string, agent?: AgentKind): void {
   const run = keys(value, Object.keys(RUN_KEYS), path);
   for (const [key, v] of Object.entries(run)) {
     if (key === 'provider') {
-      modelServiceName(v);
+      modelProviderSetting(v);
     } else if (key === 'model' || key === 'effort') {
       if (!selection(v)) throw new Error(`${path}.${key}: expected a value or { source = "native" }`);
       if (key === 'effort' && typeof v === 'string') parseEffort(v, agent ?? 'codex');

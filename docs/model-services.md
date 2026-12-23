@@ -28,6 +28,10 @@ triageModel = ""
 
 示例只展示相关字段；保留实际的 profile、授权、目标话题和启用配置。`baseUrl` 是 HTTPS API 根地址，请求时添加 `/responses`，不要填写完整 `/responses` 路径。地址不能包含用户名、密码、查询参数或片段。默认模型必填，服务名称为 1–64 位字母、数字、下划线或横线，并以字母或数字开头。
 
+服务名区分大小写。`native` 和 `default` 是保留值，分别表示使用 CLI 自己的账号和在聊天中继承上层设置。它们不能作为服务名。
+
+**旧配置迁移**　升级前检查 `config.toml`。如果已有 `[model_services.native]` 或 `[model_services.default]`，请先备份配置，将服务及其子表重命名为未占用的名称，例如 `[model_services.native-gateway]`。同步更新指向该服务的 `run.provider`、`launch.provider`、`服务名/模型`、网关限额及助手的 `triageService`，在原来需要此服务的聊天中用 `/model` 重新选择。保留本意是使用原生账号的 `provider = "native"` 和表示继承的聊天设置。Bridge 无法推断旧选择的意图，加载到冲突服务名时会提示重命名，原文件保持不变。
+
 同一服务可同时供直接 API 和 Agent 使用。Agent 的 Provider 与模型名是两个独立设置：
 Provider 来自 `run.provider`（或聊天里的 `/model` 卡片），模型名原样传给网关。
 

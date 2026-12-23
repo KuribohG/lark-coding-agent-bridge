@@ -23,10 +23,21 @@ export interface ModelServiceConfig {
   allowHttp?: boolean;
 }
 
+/** Explicit provider selection that keeps the CLI on its own account. */
+export const NATIVE_MODEL_PROVIDER = 'native';
+
 export function modelServiceName(value: unknown): string {
+  if (value === NATIVE_MODEL_PROVIDER || value === 'default') {
+    throw new Error(`模型服务名称「${value}」是保留值，请重命名 [model_services.${value}] 并更新服务引用，详见 docs/model-services.md`);
+  }
   if (typeof value !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(value) ||
       ['constructor', 'prototype', '__proto__'].includes(value)) throw new Error('模型服务名称须为 1–64 位字母、数字、下划线或横线，且以字母或数字开头');
   return value;
+}
+
+/** A run may opt out of a service even though that control value cannot name one. */
+export function modelProviderSetting(value: unknown): string {
+  return value === NATIVE_MODEL_PROVIDER ? value : modelServiceName(value);
 }
 
 function record(value: unknown): Record<string, unknown> {
