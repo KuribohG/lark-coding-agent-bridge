@@ -1221,29 +1221,44 @@ macro_rules! enter {
 pub struct Mount(pub Arc<Shared>);
 
 impl Mount {
-    fn lookup_in(&self, parent: u64, name: &[u8]) -> Res<FileAttr> {
+    /// Only return Ok(None) for misses that the kernel may cache.
+    fn lookup_in(&self, parent: u64, name: &[u8]) -> Res<Option<FileAttr>> {
         if name.len() > 255 {
             return Err(Errno::ENAMETOOLONG);
         }
         let shared = &self.0;
         if parent == 1 {
             let ws = shared.named(name)?;
-            return Ok(shared.directory(ws.root_id(), FILE_TIME, if ws.readonly { 0o555 } else { 0o755 }));
+            return Ok(Some(shared.directory(
+                ws.root_id(),
+                FILE_TIME,
+                if ws.readonly { 0o555 } else { 0o755 },
+            )));
         }
         let ws = shared.workspace(parent)?;
         let _gate = ws.gate.read().unwrap();
         let dir = shared.path(&ws, parent)?;
         let path = join(&dir, name);
-        let (found, gen) = shared.find_shallow(&ws, &path)?;
+        let ((found, crossed_module), gen) = {
+            let view = ws.view.read().unwrap();
+            (
+                view.lookup_shallow(&shared.read_ctx(), &path)?,
+                view.visible_generation(),
+            )
+        };
         let Some(found) = found else {
             ws.record_missing_path(&path);
-            return Err(Errno::ENOENT);
+            // Snapshots and initialized submodules can appear without a workspace invalidation.
+            if crossed_module || crate::workspace::is_virtual_path(&dir) || name == crate::workspace::VIRTUAL_DIR {
+                return Err(Errno::ENOENT);
+            }
+            return Ok(None);
         };
         if !found.is_dir() && !matches!(found, Found::GivMarker | Found::GivVirtual { .. }) {
             ws.record_read_file(&path);
         }
         let id = ws.nodes.lock().unwrap().enter(&path);
-        shared.attr(&ws, &path, id, &found, gen).inspect_err(|_| {
+        shared.attr(&ws, &path, id, &found, gen).map(Some).inspect_err(|_| {
             ws.nodes.lock().unwrap().forget(id, 1);
         })
     }
@@ -2084,7 +2099,7 @@ impl Filesystem for Mount {
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         self.0.count(Count::Lookup);
         match self.lookup_in(parent.0, name.as_bytes()) {
-            Ok(attr) => {
+            Ok(Some(attr)) => {
                 let (gen, is_dyn_virt) = self
                     .0
                     .workspace(attr.ino.0)
@@ -2105,20 +2120,7 @@ impl Filesystem for Mount {
                 };
                 reply.entry(&ttl, &attr, Generation(gen));
             }
-            Err(e) if e == Errno::ENOENT && parent.0 != 1 => {
-                // Never cache negative dentries inside `.giv/` (snapshots appear dynamically).
-                let under_virt = self
-                    .0
-                    .workspace(parent.0)
-                    .ok()
-                    .and_then(|ws| ws.nodes.lock().unwrap().at(parent.0))
-                    .is_some_and(|(p, _)| crate::workspace::is_virtual_path(&p));
-                if under_virt || name.as_bytes() == crate::workspace::VIRTUAL_DIR {
-                    reply.error(Errno::ENOENT);
-                } else {
-                    reply.entry(&KEEP, &self.0.directory(0, 0, 0), Generation(0));
-                }
-            }
+            Ok(None) => reply.entry(&KEEP, &self.0.directory(0, 0, 0), Generation(0)),
             Err(e) => reply.error(e),
         }
     }

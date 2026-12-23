@@ -520,14 +520,28 @@ impl View {
     }
 
     pub fn find(&self, ctx: &ReadCtx<'_>, path: &[u8]) -> io::Result<Option<Found>> {
-        self.find_inner(ctx, path, true)
+        self.find_inner(ctx, path, true, &mut false)
     }
 
     pub fn find_shallow(&self, ctx: &ReadCtx<'_>, path: &[u8]) -> io::Result<Option<Found>> {
-        self.find_inner(ctx, path, false)
+        self.find_inner(ctx, path, false, &mut false)
     }
 
-    fn find_inner(&self, ctx: &ReadCtx<'_>, path: &[u8], with_sizes: bool) -> io::Result<Option<Found>> {
+    /// A miss below a gitlink can change without any update to this view, e.g. after a local submodule init.
+    #[cfg(unix)]
+    pub fn lookup_shallow(&self, ctx: &ReadCtx<'_>, path: &[u8]) -> io::Result<(Option<Found>, bool)> {
+        let mut crossed_module = false;
+        let found = self.find_inner(ctx, path, false, &mut crossed_module)?;
+        Ok((found, crossed_module))
+    }
+
+    fn find_inner(
+        &self,
+        ctx: &ReadCtx<'_>,
+        path: &[u8],
+        with_sizes: bool,
+        crossed_module: &mut bool,
+    ) -> io::Result<Option<Found>> {
         if path.is_empty() {
             return Ok(Some(Found::Upper {
                 dir: true,
@@ -576,6 +590,7 @@ impl View {
                 ..
             }) = under
             {
+                *crossed_module = true;
                 let mod_rel = &path[sub_prefix_len..end];
                 if let Some((sub_id, sub_tree)) = ctx.submodules.resolve_module_tree(
                     ctx.store,

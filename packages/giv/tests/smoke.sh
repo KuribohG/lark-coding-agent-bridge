@@ -981,6 +981,10 @@ assert_eq "$(cat "$P2_WS/docs/latest.md")" "parent readme" "tracked symlink dere
 ln -s ../README.md "$P2_WS/docs/v2.md"
 
 # 2) Submodule read-only mount-through + local build outputs surviving ws_sync reset
+P2_MODULE="$TMP/p2-repo/.git/modules/third_party/mylib"
+mv "$P2_MODULE" "$TMP/p2-pending-module"
+[[ ! -e "$P2_WS/third_party/mylib/lib.h" ]] || fail "uninitialized submodule still exposes its tracked file"
+mv "$TMP/p2-pending-module" "$P2_MODULE"
 assert_eq "$(cat "$P2_WS/third_party/mylib/lib.h")" "#define SUB_VER 42" "submodule file readable via FUSE mount-through"
 mkdir -p "$P2_WS/third_party/mylib/target"
 printf 'cargo artifact\n' > "$P2_WS/third_party/mylib/target/out.o"
