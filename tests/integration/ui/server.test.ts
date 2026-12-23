@@ -4,6 +4,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { normalizeInbox } from '../../../src/inbox/config';
+import { removeService } from '../../../src/cli/commands/model-service';
+import * as profileStore from '../../../src/config/profile-store';
+import { InboxManager } from '../../../src/monitoring/sources/lark/manager';
+import { loadMonitorRoot } from '../../../src/monitoring/store';
 import { createDefaultProfileConfig } from '../../../src/config/profile-schema';
 import {
   createRootConfig,
@@ -113,6 +117,46 @@ afterEach(async () => {
 });
 
 describe('ui server (supervisor-backed)', () => {
+  it.each(['CLI removal', 'console removal', 'assistant selection'])('rejects %s when the other writer wins the model service lock', async entry => {
+    const root = (await loadRootConfig(configPath))!;
+    root.modelServices = { screen: { protocol: 'responses', baseUrl: 'https://model.test/v1', model: 'screen',
+      apiKey: { source: 'env', id: 'TEST_UI_MODEL_KEY' } } };
+    root.inbox = normalizeInbox({ enabled: false, executorProfile: 'claude' });
+    await saveWithMonitors(root, configPath);
+    const manager = new InboxManager(configPath, () => undefined, rootDir);
+    const select = () => manager.configure({ ...root.inbox, triageService: 'screen' });
+    const remove = () => removeService('screen', { config: configPath });
+    const lock = profileStore.withConfigFileLock;
+    // Let the competing writer commit after any unlocked preflight, before taking the real lock.
+    const barrier = vi.spyOn(profileStore, 'withConfigFileLock').mockImplementationOnce(async (path, fn) => {
+      if (entry === 'assistant selection') await remove();
+      else await select();
+      return lock(path, fn);
+    });
+    try {
+      if (entry === 'assistant selection') {
+        await expect(select()).rejects.toThrow('找不到所选筛选模型服务');
+        const saved = (await loadMonitorRoot(configPath))!;
+        expect(saved.inbox?.triageService).toBeUndefined();
+        expect(saved.modelServices?.screen).toBeUndefined();
+        return;
+      }
+      if (entry === 'CLI removal') {
+        await expect(remove()).rejects.toThrow('仍引用');
+      } else {
+        const response = await post('/api/model-services/remove', handle.token, { name: 'screen' });
+        expect(response.status).toBe(400);
+        expect(await response.text()).toContain('仍引用');
+      }
+      const saved = (await loadMonitorRoot(configPath))!;
+      expect(saved.inbox).toMatchObject({ enabled: false, triageService: 'screen' });
+      expect(saved.modelServices?.screen).toEqual(root.modelServices.screen);
+    } finally {
+      barrier.mockRestore();
+      await manager.close();
+    }
+  });
+
   it('manages independent model services behind console auth, without exposing resolved credentials', async () => {
     vi.stubEnv('TEST_UI_MODEL_KEY', 'private-ui-model-key');
     const config = { protocol: 'responses', baseUrl: 'https://model.test/v1', model: 'screen', apiKey: { source: 'env', id: 'TEST_UI_MODEL_KEY' } };

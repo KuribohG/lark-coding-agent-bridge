@@ -118,11 +118,10 @@ const checkModelServiceRoute = modelServiceRoute(async ({ req, res }, configPath
 
 const removeModelServiceRoute = modelServiceRoute(async (ctx, configPath) => {
   const { name } = await readModelServiceBody(ctx.req);
-  await ctx.deps.supervisor.validatePluginAction?.({
+  await removeModelService(configPath, name, () => ctx.deps.supervisor.validatePluginAction?.({
     type: 'model-service.remove',
     resource: name,
-  });
-  await removeModelService(configPath, name);
+  }));
   await sendModelServices(ctx, configPath);
 });
 

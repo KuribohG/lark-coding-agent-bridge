@@ -17,9 +17,13 @@ export async function configureModelService(configPath: string, name: string, in
   });
 }
 
-export async function removeModelService(configPath: string, name: string): Promise<void> {
+/** Plugin references can live in a separate document. Check them under the same lock used to select a service. */
+export async function removeModelService(
+  configPath: string, name: string, validateRemoval?: () => Promise<void> | void,
+): Promise<void> {
   modelServiceName(name);
   await withConfigFileLock(configPath, async () => {
+    await validateRemoval?.();
     const root = await loadRootConfig(configPath);
     if (!root) throw new Error('找不到 Bridge 配置');
     if (root.modelServices) delete root.modelServices[name];

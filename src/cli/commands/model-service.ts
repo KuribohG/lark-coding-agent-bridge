@@ -18,14 +18,13 @@ export async function configureService(name: string, file: string, opts: Options
 }
 export async function removeService(name: string, opts: Options): Promise<void> {
   const configPath = path(opts);
-  await validateBuiltinPluginAction({
+  await removeModelService(configPath, name, () => validateBuiltinPluginAction({
     configPath,
     controlsFor: () => undefined,
   }, {
     type: 'model-service.remove',
     resource: name,
-  });
-  await removeModelService(configPath, name);
+  }));
   console.log('模型服务引用已删除；凭据文件未删除。');
 }
 export async function checkService(name: string, opts: Options): Promise<void> {
