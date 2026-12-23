@@ -3,10 +3,12 @@ import type { CardActionEvent, NormalizedMessage } from '@larksuite/channel';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { AgentAdapter, AgentEvent, AgentRunOptions } from '../../../../src/agent/types';
+import type { AgentAdapter, AgentEvent, AgentInput, AgentInputReceipt, AgentRunOptions } from '../../../../src/agent/types';
 import type { Controls } from '../../../../src/commands';
 import { createDefaultProfileConfig, type RootConfig } from '../../../../src/config/profile-schema';
 import { runtimeProfileConfig } from '../../../../src/config/profile-store';
+import * as atomic from '../../../../src/platform/atomic-write';
+import { SessionCatalog } from '../../../../src/session/catalog';
 import { SessionStore } from '../../../../src/session/store';
 import { WorkspaceStore } from '../../../../src/workspace/store';
 import { MAX_RESUME_ATTEMPTS } from '../../../../src/runtime/interrupted-turns';
@@ -207,6 +209,266 @@ describe('turns cut off by a bridge shutdown', () => {
   });
 });
 
+describe('recovery of follow-ups', () => {
+  it('records a supplement during card creation and the subsequent text answer as distinct inputs', async () => {
+    const h = await harness();
+    h.agent.question = 'blocking';
+    const bridge = await h.start();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const create = bridge.channel.createCard.bind(bridge.channel);
+    const presenting = vi.spyOn(bridge.channel, 'createCard').mockImplementationOnce(async card => {
+      await gate;
+      return create(card);
+    });
+    try {
+      await bridge.message('first');
+      await vi.waitFor(() => expect(presenting).toHaveBeenCalledOnce());
+      await bridge.message('补充限制', 'om_supplement');
+      expect(h.agent.answerUserInput).not.toHaveBeenCalled();
+      expect(h.agent.sendInput).toHaveBeenCalledOnce();
+      expect(h.agent.sendInput.mock.calls[0]![0].messageId).toBe('om_supplement');
+    } finally { release(); }
+    await vi.waitFor(() => expect(JSON.stringify(bridge.channel.sent)).toContain('question.answer'));
+    await bridge.message('只做本次', 'om_answer');
+    expect(h.agent.answerUserInput).toHaveBeenCalledOnce();
+    expect(h.agent.sendInput).toHaveBeenCalledOnce();
+    await bridge.stop();
+    expect(await h.journal()).toMatchObject([{ messages: [{ content: 'first' },
+      { messageId: 'om_supplement', content: '补充限制' },
+      { messageId: 'om_answer', content: expect.stringContaining('回答：只做本次') }] }]);
+  });
+
+  it.each(['supplement', 'answer'] as const)('drains a late accepted %s before handing off the journal', async kind => {
+    const h = await harness();
+    if (kind === 'answer') h.agent.question = 'async';
+    const bridge = await h.start();
+    await bridge.message('first');
+    await vi.waitFor(() => expect(h.agent.options).toHaveLength(1));
+    if (kind === 'answer') await vi.waitFor(() => expect(JSON.stringify(bridge.channel.sent)).toContain('question.answer'));
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    h.agent.sendInput.mockImplementationOnce(async ({ messageId }) => {
+      await gate;
+      return { status: 'accepted', messageId, scope: 'active-session' };
+    });
+    const delivery = kind === 'answer' ? bridge.answer() : bridge.message('supplement');
+    await vi.waitFor(() => expect(h.agent.sendInput).toHaveBeenCalledOnce());
+    const id = h.agent.sendInput.mock.calls[0]![0].messageId;
+    let closed = false;
+    const shutdown = bridge.stop().then(() => { closed = true; });
+    try {
+      await vi.waitFor(() => expect(h.agent.stops).toBeGreaterThan(0));
+      expect(closed).toBe(false);
+    } finally {
+      release();
+      await Promise.all([delivery, shutdown]);
+    }
+    const text = kind === 'answer' ? '回答：只做本次' : 'supplement';
+    expect(await h.journal()).toMatchObject([{ messages: [{ content: 'first' }, { content: expect.stringContaining(text) }],
+      followups: [{ id, status: 'accepted' }] }]);
+    h.agent.question = undefined;
+    await h.start();
+    await vi.waitFor(() => expect(h.agent.options).toHaveLength(2));
+    expect(h.agent.options[1]!.prompt.split(text)).toHaveLength(2);
+    expect(h.agent.sendInput).toHaveBeenCalledOnce();
+  });
+
+  it('does not resurrect a user-stopped turn when a supplement was accepted during stop', async () => {
+    const h = await harness();
+    const bridge = await h.start();
+    await bridge.message('first');
+    await vi.waitFor(() => expect(h.agent.options).toHaveLength(1));
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    h.agent.sendInput.mockImplementationOnce(async ({ messageId }) => {
+      await gate;
+      return { status: 'accepted', messageId, scope: 'active-session' };
+    });
+    const delivery = bridge.message('supplement');
+    await vi.waitFor(() => expect(h.agent.sendInput).toHaveBeenCalledOnce());
+    try {
+      await bridge.message('/stop');
+      await vi.waitFor(async () => expect(await h.journal()).toEqual([]));
+    } finally {
+      release();
+      await delivery;
+    }
+    expect(JSON.stringify(bridge.channel.sent)).toContain('已送入当前任务');
+    await bridge.stop();
+    expect(await h.journal()).toEqual([]);
+    await h.start();
+    expect(h.agent.options).toHaveLength(1);
+  });
+
+  it('reattaches without resending an answer and preserves it for later host loss', async () => {
+    const h = await harness();
+    h.agent.hosted = true;
+    h.agent.question = 'async';
+    const first = await h.start();
+    await first.message('first');
+    await vi.waitFor(() => expect(JSON.stringify(first.channel.sent)).toContain('question.answer'));
+    await first.answer();
+    await vi.waitFor(() => expect(JSON.stringify(first.channel.rawClient.requests)).toContain('已送入当前任务'));
+    const key = h.agent.options[0]!.host!.key;
+    await first.stop();
+    // A reattached host replays the original question event before any new question.
+    const second = await h.start();
+    await vi.waitFor(() => expect(h.agent.options).toHaveLength(2));
+    expect(h.agent.options[1]!.host).toEqual({ key, attach: true });
+    await vi.waitFor(() => expect(JSON.stringify(second.channel.sent)).toContain('新的问题'));
+    expect(JSON.stringify(second.channel.sent)).not.toContain('处理范围？');
+    expect(JSON.stringify(second.channel.sent)).not.toContain('自动续跑');
+    expect(h.agent.sendInput).toHaveBeenCalledOnce();
+    await second.stop();
+    hosts.live.delete(key);
+    h.agent.question = undefined;
+    await h.start();
+    await vi.waitFor(() => expect(h.agent.options).toHaveLength(3));
+    expect(h.agent.options[2]!.prompt.split('回答：只做本次')).toHaveLength(2);
+    expect(h.agent.sendInput).toHaveBeenCalledOnce();
+  });
+
+  it('does not acknowledge an accepted supplement before the replay record has been written', async () => {
+    const h = await harness();
+    const bridge = await h.start();
+    await bridge.message('first');
+    await vi.waitFor(() => expect(h.agent.options).toHaveLength(1));
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const write = atomic.writeFileAtomic;
+    let waiting = false;
+    vi.spyOn(atomic, 'writeFileAtomic').mockImplementation(async (path, data, options) => {
+      if (path.endsWith('interrupted-turns.json') && JSON.parse(String(data)).turns[0]?.messages.length === 2) {
+        waiting = true;
+        await gate;
+      }
+      await write(path, data, options);
+    });
+    const delivery = bridge.message('second');
+    try {
+      await vi.waitFor(() => expect(waiting).toBe(true));
+      expect(JSON.stringify(bridge.channel.sent)).not.toContain('已送入当前任务');
+    } finally {
+      release();
+      await delivery;
+    }
+    expect(JSON.stringify(bridge.channel.sent)).toContain('已送入当前任务');
+    expect(await h.journal()).toMatchObject([{ messages: [{ content: 'first' }, { content: 'second' }] }]);
+    await bridge.stop();
+    await h.start();
+    await vi.waitFor(() => expect(h.agent.options).toHaveLength(2));
+    expect(h.agent.options[1]!.prompt).toContain('second');
+  });
+
+  it.each(['pending', 'accepted'] as const)('reports a failed %s write and keeps subsequent follow-ups usable', async phase => {
+    const h = await harness();
+    const bridge = await h.start();
+    await bridge.message('first');
+    await vi.waitFor(() => expect(h.agent.options).toHaveLength(1));
+    const write = atomic.writeFileAtomic;
+    const failure = vi.spyOn(atomic, 'writeFileAtomic').mockImplementation(async (path, data, options) => {
+      if (path.endsWith('interrupted-turns.json') && JSON.parse(String(data)).turns[0]?.followups?.[0]?.status === phase) {
+        throw new Error('disk full');
+      }
+      await write(path, data, options);
+    });
+    await bridge.message('second');
+    failure.mockRestore();
+    expect(h.agent.sendInput).toHaveBeenCalledTimes(phase === 'accepted' ? 1 : 0);
+    expect(JSON.stringify(bridge.channel.sent)).toContain(phase === 'accepted' ? '重启后可能丢失' : '尚未发送');
+    expect(JSON.stringify(bridge.channel.sent)).not.toContain('已送入当前任务');
+    await bridge.message('second');
+    expect(h.agent.sendInput).toHaveBeenCalledOnce();
+    expect(JSON.stringify(bridge.channel.sent)).toContain('已送入当前任务');
+    expect(await h.journal()).toMatchObject([{ messages: [{ content: 'first' }, { content: 'second' }] }]);
+  });
+
+  it.each(['async', 'blocking'] as const)('replays an accepted %s question answer with the real card anchor when the host is gone', async mode => {
+    const h = await harness();
+    h.agent.question = mode;
+    const bridge = await h.start();
+    await bridge.message('first');
+    await vi.waitFor(() => expect(JSON.stringify(bridge.channel.sent)).toContain('question.answer'));
+    await bridge.answer();
+    await vi.waitFor(() => expect(JSON.stringify(bridge.channel.rawClient.requests)).toContain('已送入当前任务'));
+    expect(h.agent.sendInput).toHaveBeenCalledTimes(mode === 'async' ? 1 : 0);
+    expect(h.agent.answerUserInput).toHaveBeenCalledTimes(mode === 'blocking' ? 1 : 0);
+    await bridge.stop();
+    expect(await h.journal()).toMatchObject([{ messages: [{ content: 'first' },
+      { messageId: 'om_fake_1', content: expect.stringContaining('回答：只做本次') }] }]);
+    h.agent.question = undefined;
+    await h.start();
+    await vi.waitFor(() => expect(h.agent.options).toHaveLength(2));
+    expect(h.agent.options[1]!.prompt).toContain('回答：只做本次');
+  });
+
+  it('excludes uncertain input from the next topic import after normal completion', async () => {
+    const h = await harness();
+    const bridge = await h.start();
+    await bridge.message('first', 'om_first');
+    await vi.waitFor(() => expect(h.agent.options).toHaveLength(1));
+    h.agent.sendInput.mockRejectedValueOnce(new Error('lost receipt'));
+    await bridge.message('uncertain', 'om_uncertain');
+    h.agent.finish(0);
+    await vi.waitFor(async () => expect(await h.journal()).toEqual([]));
+    h.history.push({ id: 'om_uncertain', text: 'uncertain' }, { id: 'om_other', text: 'other context' });
+    await bridge.message('third', 'om_third');
+    await vi.waitFor(() => expect(h.agent.options).toHaveLength(2));
+    expect(h.agent.options[1]!.prompt).toContain('other context');
+    expect(h.agent.options[1]!.prompt).not.toContain('uncertain');
+  });
+
+  it('keeps a blocking question answerable after a failed staging write', async () => {
+    const h = await harness();
+    h.agent.question = 'blocking';
+    const bridge = await h.start();
+    await bridge.message('first');
+    await vi.waitFor(() => expect(JSON.stringify(bridge.channel.sent)).toContain('question.answer'));
+    const write = atomic.writeFileAtomic;
+    const failure = vi.spyOn(atomic, 'writeFileAtomic').mockImplementation(async (path, data, options) => {
+      if (path.endsWith('interrupted-turns.json')) throw new Error('disk full');
+      await write(path, data, options);
+    });
+    await bridge.message('失败的回答', 'om_failed');
+    failure.mockRestore();
+    expect(JSON.stringify(bridge.channel.sent)).toContain('回答尚未发送');
+    expect(h.agent.answerUserInput).not.toHaveBeenCalled();
+    expect(h.agent.sendInput).not.toHaveBeenCalled();
+    await bridge.message('重试的回答', 'om_reply');
+    expect(h.agent.answerUserInput).toHaveBeenCalledOnce();
+    expect(await h.journal()).toMatchObject([{ messages: [{ content: 'first' },
+      { messageId: 'om_reply', content: expect.stringContaining('重试的回答') }] }]);
+  });
+
+  it('keeps an unresolved or unknown receipt out of replay and does not resend the same input id', async () => {
+    const h = await harness();
+    const bridge = await h.start();
+    await bridge.message('first');
+    await vi.waitFor(() => expect(h.agent.options).toHaveLength(1));
+    let snapshot: unknown[] = [];
+    h.agent.sendInput.mockImplementationOnce(async ({ messageId }) => {
+      snapshot = await h.journal();
+      return { status: 'unknown', messageId, message: 'lost' };
+    });
+    await bridge.message('uncertain');
+    expect(snapshot).toMatchObject([{ followups: [{ id: 'm-uncertain', status: 'pending' }] }]);
+    expect(await h.journal()).toMatchObject([{ messages: [{ content: 'first' }],
+      followups: [{ id: 'm-uncertain', status: 'unknown' }] }]);
+    await bridge.message('third');
+    await bridge.stop();
+    h.history.push({ id: 'm-uncertain', text: 'uncertain' }, { id: 'om_other', text: 'other context' });
+    const next = await h.start();
+    await vi.waitFor(() => expect(h.agent.options).toHaveLength(2));
+    expect(h.agent.options[1]!.prompt).toContain('third');
+    expect(h.agent.options[1]!.prompt).toContain('other context');
+    expect(h.agent.options[1]!.prompt).not.toContain('uncertain');
+    await next.message('uncertain');
+    expect(h.agent.sendInput).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(next.channel.sent)).toContain('无法确定');
+  });
+});
+
 describe('a connection the keepalive recovers', () => {
   it('gets a new socket under the running turn, which is neither stopped nor replayed', async () => {
     const h = await harness();
@@ -232,7 +494,11 @@ describe('a connection the keepalive recovers', () => {
 class GateAgent implements AgentAdapter {
   readonly id = 'codex';
   readonly displayName = 'Test Codex';
-  readonly capabilities = STREAMED_EXECUTION;
+  readonly capabilities = { ...STREAMED_EXECUTION, input: 'active-session' as const };
+  question?: 'async' | 'blocking';
+  readonly sendInput = vi.fn(async ({ messageId }: AgentInput): Promise<AgentInputReceipt> =>
+    ({ status: 'accepted', messageId, scope: 'active-session' }));
+  readonly answerUserInput = vi.fn(async () => 'accepted' as const);
   readonly options: AgentRunOptions[] = [];
   /** Runs started under a host keep going when the bridge stops, like a real hosted agent. */
   hosted = false;
@@ -248,10 +514,16 @@ class GateAgent implements AgentAdapter {
     let finish!: () => void;
     const done = new Promise<void>((resolve) => { finish = resolve; });
     this.finishes.push(finish);
-    return { runId: opts.runId, capabilities: this.capabilities, ...(this.hosted && opts.host ? { detachOnShutdown: true } : {}),
+    const question = this.question;
+    return { runId: opts.runId, capabilities: this.capabilities, sendInput: this.sendInput,
+      answerUserInput: this.answerUserInput, ...(this.hosted && opts.host ? { detachOnShutdown: true } : {}),
       events: { async *[Symbol.asyncIterator](): AsyncGenerator<AgentEvent> {
         yield { type: 'system', threadId: 'native-thread' };
         yield { type: 'text', delta: 'Working' };
+        if (question) yield { type: 'user_input', id: 'q', mode: question, threadId: 'native-thread',
+          questions: [{ question: '处理范围？', options: [{ label: '只做本次' }, { label: '全部' }] }] };
+        if (question && opts.host?.attach) yield { type: 'user_input', id: 'q2', mode: question, threadId: 'native-thread',
+          questions: [{ question: '新的问题', options: [] }] };
         await done;
         yield { type: 'final_text', content: 'Finished' };
         yield { type: 'done', terminationReason: 'normal' };
@@ -284,8 +556,9 @@ async function harness() {
     keystoreSaltFile: join(stateDir, 'keystore-salt') };
   const sessions = new SessionStore(join(stateDir, 'sessions.json'));
   const workspaces = new WorkspaceStore(join(stateDir, 'workspaces.json'));
+  const sessionCatalog = new SessionCatalog(join(stateDir, 'session-catalog.json'));
   const agent = new GateAgent();
-  cleanup.push(async () => { await sessions.flush(); await workspaces.flush(); await tmp.cleanup(); });
+  cleanup.push(async () => { await sessions.flush(); await sessionCatalog.flush(); await workspaces.flush(); await tmp.cleanup(); });
   const scope = 'oc_chat:topic';
   const input = (content: string, messageId = `m-${content}`) => ({
     chatId: 'oc_chat', messageId, threadId: 'topic', chatType: 'group', senderId: 'owner',
@@ -293,7 +566,7 @@ async function harness() {
   }) as NormalizedMessage;
 
   const h = {
-    agent, scope, stateDir, input, freshControls, controls: freshControls(),
+    agent, scope, stateDir, input, freshControls, controls: freshControls(), history: [] as { id: string; text: string }[],
     journal: async () => {
       try {
         return (JSON.parse(await readFile(join(stateDir, 'interrupted-turns.json'), 'utf8')) as { turns: unknown[] }).turns;
@@ -309,17 +582,33 @@ async function harness() {
         async getChatMode() { return 'group'; }, getConnectionStatus() { return { state: 'connected' }; },
       });
       Object.assign(channel.rawClient, { application: { v6: { application: { get: async () => ({ data: { app: { owner: { owner_id: 'owner' } } } }) } } } });
-      channel.rawThreadIds.set('card', 'topic');
+      Object.assign(channel.rawClient.im.v1.message, {
+        list: async () => ({ data: { has_more: false, items: h.history.map(({ id, text }) => ({
+          message_id: id, msg_type: 'text', body: { content: JSON.stringify({ text }) },
+          sender: { id: 'owner', sender_type: 'user' },
+        })) } }),
+      });
+      channel.rawThreadIds.set('om_fake_1', 'topic');
       sdk.channel = channel;
       const controls = h.controls;
       const bridge = await startChannel({ cfg: controls.cfg, execution: new FixedExecutionController(agent, controls.profileConfig),
-        sessions, workspaces, controls, appPaths, ...options });
+        sessions, sessionCatalog, workspaces, controls, appPaths, ...options });
       let stopped = false;
       const stop = async () => { if (!stopped) { stopped = true; await bridge.disconnect(); } };
       cleanup.push(stop);
       return {
         channel, stop,
-        message: (content: string) => handlers.message!(input(content, `m-${content}`)),
+        answer: () => {
+          let choice: Record<string, unknown> | undefined;
+          JSON.stringify(channel.sent, (_key, value) => {
+            if (value?.cmd === 'question.answer' && value.choice === 0) choice = value;
+            return value;
+          });
+          if (!choice) throw new Error('question button not found');
+          return handlers.cardAction!({ chatId: 'oc_chat', messageId: 'om_fake_1', operator: { openId: 'owner' },
+            action: { value: choice } } as CardActionEvent);
+        },
+        message: (content: string, messageId?: string) => handlers.message!(input(content, messageId)),
       };
     },
   };

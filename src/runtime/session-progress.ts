@@ -57,14 +57,15 @@ export async function trackRunSession(input: SessionProgressInput): Promise<void
   if (!entry || entry[capability.sessionIdField] !== nativeId) return;
   const delivered = [...execution.handle.inputMessageIds];
   if (source.kind === 'internal' && delivered.length === 0) return;
+  const seen = [...delivered, ...(execution.handle.unconfirmedInputIds ?? [])];
   sessionCatalog.markCompleted({
     ...identity,
     sourceMessageId: source.kind === 'message' ? source.messageId : delivered.at(-1),
     ...(source.kind === 'message' ? { lastSummary: source.summary } : {}),
     ...(source.kind === 'message' && source.history ? {
       topicContextThrough: source.history.completeThrough,
-      topicContextSeenMessageIds: [...source.history.seenMessageIds, ...delivered],
-    } : source.kind === 'internal' ? { topicContextSeenMessageIds: delivered } : {}),
+      topicContextSeenMessageIds: [...source.history.seenMessageIds, ...seen],
+    } : source.kind === 'internal' ? { topicContextSeenMessageIds: seen } : {}),
     ...(contextUsage ? { contextUsage } : {}),
   });
 }

@@ -4,7 +4,7 @@ import type { MediaCache } from '../../media/cache';
 import type { AgentAdapter } from '../../agent/types';
 import type { ChatModeCache } from './chat-mode-cache';
 import { CotPublisher, type CotClient } from './cot';
-import type { FollowupRouter } from '../../runtime/followup';
+import { FollowupPersistenceError, type FollowupRecorder, type FollowupRouter } from '../../runtime/followup';
 import { MAX_PENDING_CHARS_PER_SCOPE, type PendingQueue } from './pending-queue';
 import { fetchQuotedContext } from './quote';
 import { createLarkCommandChannel } from './command-channel';
@@ -124,7 +124,7 @@ async function sendForwardFetchFailedHint(
 interface IntakeDeps {
   followups: FollowupRouter;
   /** A follow-up accepted into the active run becomes part of its input. */
-  recordFollowup?(scope: string, message: NormalizedMessage): Promise<void>;
+  recordFollowup?(scope: string, message: NormalizedMessage): FollowupRecorder | undefined;
   userQuestions?: UserQuestions;
   channel: LarkChannel;
   media: MediaCache;
@@ -304,7 +304,7 @@ export async function intakeMessage(deps: IntakeDeps): Promise<void> {
   const wasBusy = pending.isBlocked(scope) || Boolean(activeRuns.get(scope));
   if (!commandFollowUp && emsg.resources.length === 0 && deps.userQuestions) {
     const status = await deps.userQuestions.answerWithText({
-      scope, senderId: emsg.senderId, text: emsg.content, presentationVersion,
+      scope, senderId: emsg.senderId, text: emsg.content, presentationVersion, messageId: emsg.messageId,
       resolveIdentity: () => commandSessionCatalogIdentity({ msg: emsg, scope, mode: chatMode, workspaces, controls,
         access: accessDecision, agentKind: scopeAgentKind }),
     });
@@ -316,7 +316,7 @@ export async function intakeMessage(deps: IntakeDeps): Promise<void> {
   }
   if (!commandFollowUp && isSteerableSupplement(emsg.resources) && supportsRunInput(activeRuns.get(scope)?.run)) {
     const result = await deps.followups.deliver({
-      scope, messageId: emsg.messageId, activeRuns,
+      scope, messageId: emsg.messageId, activeRuns, record: deps.recordFollowup?.(scope, emsg),
       prepare: async () => {
         const attachments = await resolveSteerAttachments(media, controls, emsg);
         const images = attachments
@@ -335,19 +335,13 @@ export async function intakeMessage(deps: IntakeDeps): Promise<void> {
           ...(images.length > 0 ? { images } : {}),
         };
       },
+    }).catch(error => {
+      if (error instanceof FollowupPersistenceError) return error;
+      throw error;
     });
-    if (result === 'accepted') {
-      try {
-        await deps.recordFollowup?.(scope, emsg);
-      } catch (err) {
-        log.fail('followup', err, { scope });
-        await channel.send(emsg.chatId, { markdown: '补充消息的恢复记录写入失败，重启后可能遗漏。请核对当前任务的进度，避免重复发送。' },
-          { replyTo: emsg.messageId, ...(chatMode === 'topic' ? { replyInThread: true } : {}) });
-        return;
-      }
-    }
     if (result !== 'queued') {
-      const markdown = result === 'accepted' ? '已送入当前任务，等待模型处理。'
+      const markdown = result instanceof FollowupPersistenceError ? result.message
+        : result === 'accepted' ? '已送入当前任务，等待模型处理。'
         : result === 'cancelled' ? '当前任务已收到停止请求，这条补充不会另起任务执行。'
         : '未收到当前任务的接收确认，暂时无法确定这条补充是否送达。为避免重复执行，没有自动重发。';
       await channel.send(emsg.chatId, { markdown }, { replyTo: emsg.messageId,

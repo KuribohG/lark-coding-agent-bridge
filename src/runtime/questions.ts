@@ -3,7 +3,7 @@ import type { AgentEvent, AgentQuestion } from '../agent/types';
 import { log } from '../core/logger';
 import { sessionCatalogKey, type SessionCatalog, type SessionCatalogIdentity } from '../session/catalog';
 import type { ActiveRuns } from './active-runs';
-import type { FollowupRouter } from './followup';
+import { FollowupPersistenceError, type FollowupRecorder, type FollowupResult, type FollowupRouter } from './followup';
 
 export type QuestionEvent = Extract<AgentEvent, { type: 'user_input' }>;
 
@@ -16,6 +16,8 @@ export interface QuestionContext<O = unknown> {
   actorId: string;
   /** The channel message that started the run; anchors an answer when the question got no carrier of its own. */
   messageId: string;
+  /** Stable across a hosted run's replay of the same asynchronous question. */
+  answerInputId?: string;
   origin: O;
   allowQueue: boolean;
   isCancelled(): boolean;
@@ -52,6 +54,8 @@ export interface QuestionPresenter<O = unknown> {
  * `anchorId` is the channel message the answer came from.
  */
 export interface QuestionAnswerDelivery<O = unknown> {
+  /** Bind a native or steered answer to the same recovery record as ordinary follow-ups. */
+  record?(request: QuestionRequest<O>, content: string, anchorId: string, inputId: string): FollowupRecorder | undefined;
   /** The prompt that carries the answer into the run as follow-up input. */
   prompt(request: QuestionRequest<O>, content: string, anchorId: string): Promise<string>;
   /**
@@ -64,6 +68,8 @@ export interface QuestionAnswerDelivery<O = unknown> {
 export interface QuestionAnswerInput<O = unknown> {
   requestId: string;
   ref?: string;
+  /** The actual user message for a text answer, distinct from the question card. */
+  messageId?: string;
   scope: string;
   conversationId: string;
   actorId: string;
@@ -82,6 +88,7 @@ export type QuestionAnswerRejection =
   | 'scope-mismatch'
   | 'settled'
   | 'incomplete-answer'
+  | 'persistence'
   | 'verification';
 
 export type QuestionAnswerResult<O = unknown> =
@@ -95,6 +102,7 @@ const REJECTION_NOTICE: Record<Exclude<QuestionAnswerRejection, 'settled'>, stri
   'operator-mismatch': '这个提问不是发给你的；请让提问对象回答，或在原话题直接回复。',
   'scope-mismatch': '无法确认这张卡片所在的话题，请在原话题直接回复答案。',
   'incomplete-answer': '请先回答每个问题：点击有效选项，或填写自己的答案。',
+  persistence: '恢复记录未能保存，回答尚未发送，请在原话题重试。',
   verification: '按钮校验未通过，请在原话题直接回复答案。',
 };
 
@@ -245,8 +253,16 @@ export class QuestionBroker<O = unknown> {
     request.status = '正在提交你的回答。';
     this.clearTimeout(request.id);
     log.info('question', 'delivery-started', { scope: input.scope, runId: request.runId, mode: request.mode });
-    const status = await this.deliver(request, input.identity, answers);
-    return this.settle(request, status);
+    try {
+      const status = await this.deliver(request, input.identity, answers, input.messageId);
+      return this.settle(request, status);
+    } catch (error) {
+      if (!(error instanceof FollowupPersistenceError)) throw error;
+      if (error.accepted) return this.settle(request, error.message);
+      request.status = undefined;
+      if (!this.closing && request.mode === 'blocking') this.armTimeout(request);
+      return this.reject('persistence', request);
+    }
   }
 
   /**
@@ -258,6 +274,7 @@ export class QuestionBroker<O = unknown> {
     actorId: string;
     text: string;
     presentationVersion?: number;
+    messageId?: string;
     resolveIdentity(): Promise<SessionCatalogIdentity | undefined>;
   }): Promise<string | undefined> {
     this.prune();
@@ -270,8 +287,8 @@ export class QuestionBroker<O = unknown> {
     const request = waiting.length === 1 ? waiting[0]! : undefined;
     if (!request || request.questions.length !== 1 || request.actorId !== input.actorId) return undefined;
     const result = await this.answer({ requestId: request.id, scope: input.scope, conversationId: request.conversationId,
-      actorId: input.actorId, identity: await input.resolveIdentity(), answers: [[input.text]], verify: () => true });
-    return result.kind === 'settled' ? result.request.status : undefined;
+      actorId: input.actorId, messageId: input.messageId, identity: await input.resolveIdentity(), answers: [[input.text]], verify: () => true });
+    return result.kind === 'settled' ? result.request.status : result.reason === 'persistence' ? result.notice : undefined;
   }
 
   close(): void {
@@ -279,30 +296,46 @@ export class QuestionBroker<O = unknown> {
     for (const request of [...this.requests.values()]) this.drop(request);
   }
 
-  private async deliver(request: QuestionRequest<O>, identity: SessionCatalogIdentity, answers: string[][]): Promise<string> {
+  private async deliver(request: QuestionRequest<O>, identity: SessionCatalogIdentity, answers: string[][], messageId?: string): Promise<string> {
     const summary = answers.map(answer => answer.join('、')).join('；');
     const scope = identity.scopeId;
+    const content = ['对之前提问的回答：', ...request.questions.flatMap((q, i) => [`问题：${q.question}`, `回答：${answers[i]!.join('、')}`])].join('\n');
+    const anchorId = messageId ?? request.ref ?? request.messageId;
+    const inputId = messageId ?? request.answerInputId ?? `${anchorId}:${request.id}`;
+    const record = this.deps.delivery.record?.(request, content, anchorId, inputId);
     if (request.mode === 'blocking') {
       const handle = this.deps.activeRuns.get(scope);
       if (handle && handle.run.runId === request.runId && handle.run.answerUserInput && !handle.interrupted) {
-        try {
-          if (await handle.run.answerUserInput(request.nativeId, { answers }) === 'accepted') {
-            log.info('question', 'answered', { scope, runId: request.runId, delivery: 'native' });
-            return `已提交：${summary}\n已送入当前任务。`;
+        const send = async (): Promise<FollowupResult> => {
+          if (handle.interrupted || request.isCancelled() || this.deps.activeRuns.generation(scope) !== request.generation) return 'cancelled';
+          if (this.deps.activeRuns.get(scope) !== handle) return 'queued';
+          try {
+            if (await handle.run.answerUserInput!(request.nativeId, { answers }) !== 'accepted') return 'queued';
+            if (messageId) this.deps.activeRuns.recordInput(handle, messageId);
+            return 'accepted';
+          } catch (err) {
+            if (messageId) this.deps.activeRuns.recordUnconfirmedInput(handle, messageId);
+            log.warn('question', 'native-answer-failed', { scope, err: String(err) });
+            return 'unknown';
           }
-        } catch (err) {
-          log.warn('question', 'native-answer-failed', { scope, err: String(err) });
-          return '未收到接收确认，无法确定答案是否送达；没有自动重发。';
+        };
+        const result = await (record ? record(send) : send());
+        if (result === 'accepted') {
+          log.info('question', 'answered', { scope, runId: request.runId, delivery: 'native' });
+          return `已提交：${summary}\n已送入当前任务。`;
+        }
+        if (result === 'unknown') return '未收到接收确认，无法确定答案是否送达；没有自动重发。';
+        if (result === 'cancelled' || this.deps.activeRuns.generation(scope) !== request.generation) {
+          return '当前任务已停止，答案未另起任务执行。';
         }
       }
+      // A different run could have started during the native answer or its journal write.
+      const current = this.deps.activeRuns.get(scope);
+      if (current && current !== handle) return '当前话题已有新的任务，请直接回复并说明这条答案对应的问题。';
       // The run stopped waiting for this request; continue as ordinary input.
     }
-    const content = ['对之前提问的回答：', ...request.questions.flatMap((q, i) => [`问题：${q.question}`, `回答：${answers[i]!.join('、')}`])].join('\n');
-    // The answer came from the question's own message; fall back to the asker's when only text was shown.
-    const anchorId = request.ref ?? request.messageId;
-    const inputId = `${anchorId}:${request.id}`;
     const result = await this.deps.followups.deliver({
-      scope, messageId: inputId, activeRuns: this.deps.activeRuns,
+      scope, messageId: inputId, activeRuns: this.deps.activeRuns, record,
       prepare: () => this.deps.delivery.prompt(request, content, anchorId),
     });
     log.info('question', 'answered', { scope, runId: request.runId, delivery: result });
@@ -335,7 +368,7 @@ export class QuestionBroker<O = unknown> {
   private async settle(request: QuestionRequest<O>, status: string): Promise<QuestionAnswerResult<O>> {
     request.status = status;
     this.clearTimeout(request.id);
-    if (request.presentedVersion !== undefined) await this.deps.presenter.settle(request);
+    if (request.presentedVersion !== undefined && this.requests.get(request.id) === request) await this.deps.presenter.settle(request);
     return { kind: 'settled', request };
   }
 

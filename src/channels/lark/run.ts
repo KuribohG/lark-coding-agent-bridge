@@ -21,6 +21,7 @@ import type { MediaCache } from '../../media/cache';
 import { canUseDm, canUseGroup, type AccessDecision } from '../../policy/access';
 import type { ScopeContext } from '../../policy/run-policy';
 import type { RunExecution } from '../../runtime/run-executor';
+import type { InterruptedTurn } from '../../runtime/interrupted-turns';
 import { resolveRunFlowContext } from '../../runtime/run-flow';
 import type { RunState } from '../../runtime/run-state';
 import type { ScopeRunMemory } from '../../runtime/scope-run-memory';
@@ -57,6 +58,8 @@ export interface LarkRunServices extends TurnStores {
 /** One turn: the batch to answer and how it was started. */
 export interface LarkTurnRequest extends MessageTurn<PendingMessage> {
   mode: ChatMode;
+  /** Receipts recovered with this turn, including possibly delivered input. */
+  followups?: InterruptedTurn['followups'];
   preparedCot?: CotPublisher;
   /** Where a non-wake turn records who the workflows it starts answer to. */
   workflowOrigins?: Map<string, NormalizedMessage>;
@@ -124,6 +127,7 @@ async function prepareTurn(
     ? await fetchUnseenTopicContext(services, {
       scope: turn.scope, scopeContext, threadId: firstMsg.threadId, batch: turn.batch, firstMsg,
       attachments, accessDecision, capability, quoted,
+      unconfirmedInputIds: turn.followups?.flatMap(input => input.status !== 'accepted' && input.message ? [input.message.messageId] : []),
     })
     : EMPTY_TOPIC_CONTEXT;
 
@@ -204,9 +208,13 @@ async function relayUserQuestions(
   const { firstMsg, lastMsg } = larkTurnMessages(context.turn);
   for await (const event of execution.subscribe()) {
     if (event.type !== 'user_input') continue;
+    // An attached host replays its event stream. A new card would give an answered item a fresh input id.
+    const { host, followups } = context.turn;
+    const answerInputId = event.mode === 'async' && host ? `question:${host.key}:${event.id}` : undefined;
+    if (host?.attach && answerInputId && followups?.some(input => input.id === answerInputId && input.status === 'accepted')) continue;
     try {
       await services.userQuestions.publish(event, {
-        runId: execution.runId,
+        runId: execution.runId, answerInputId,
         identity: { scopeId: scope, agentId: context.capability.agentId, cwdRealpath: started.cwdRealpath, policyFingerprint: started.policy.policyFingerprint },
         message: firstMsg, replyTo: lastMsg.messageId,
         mentionUser: firstMsg.chatType !== 'p2p' && senderTypeOf(firstMsg) === 'user',
@@ -366,6 +374,7 @@ async function fetchUnseenTopicContext(services: LarkRunServices, input: {
   accessDecision: AccessDecision;
   capability: AgentCapability;
   quoted: BatchQuotes;
+  unconfirmedInputIds?: string[];
 }): Promise<TopicContext> {
   const { channel, controls, sessions, sessionCatalog, workspaces } = services;
   const { scope, threadId, firstMsg, capability } = input;
@@ -399,6 +408,7 @@ async function fetchUnseenTopicContext(services: LarkRunServices, input: {
     seenMessageIds = entry?.topicContextSeenMessageIds ?? [];
   }
 
+  if (input.unconfirmedInputIds?.length) seenMessageIds = [...seenMessageIds, ...input.unconfirmedInputIds];
   const exclude = new Set([...input.quoted.batchIds, ...input.quoted.fetchedIds, ...seenMessageIds]);
   const fetched = await fetchTopicContext(channel, threadId, {
     maxMessages: TOPIC_CONTEXT_MAX_MESSAGES,

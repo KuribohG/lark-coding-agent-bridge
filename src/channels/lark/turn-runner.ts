@@ -14,6 +14,7 @@ import type { AgentKind } from '../../config/profile-schema';
 import { log, withTrace } from '../../core/logger';
 import type { AgentEntry } from '../../runtime/agent-entry';
 import { abortStopReason } from '../../runtime/errors';
+import type { FollowupRecorder } from '../../runtime/followup';
 import type { RunExecution } from '../../runtime/run-executor';
 import type { CotPublisher } from './cot';
 import {
@@ -34,6 +35,7 @@ export interface TurnDispatchOptions {
   preparedCot?: CotPublisher;
   resumeAttempt?: number;
   host?: RunHostBinding;
+  followups?: InterruptedTurn['followups'];
 }
 
 export interface LarkTurnRunnerDeps {
@@ -53,6 +55,7 @@ interface ConversationTurnOptions {
   startedAt?: number;
   attempts?: number;
   attachHost?: string;
+  followups?: InterruptedTurn['followups'];
 }
 
 /**
@@ -64,12 +67,23 @@ export class LarkTurnRunner {
   // Created when this channel takes over persisted state, so a
   // connect-before-disconnect restart never has two writers.
   private journal: InterruptedTurns | undefined;
+  private readonly deliveries = new Set<Promise<unknown>>();
 
   constructor(private readonly deps: LarkTurnRunnerDeps) {}
 
-  /** Adds input that arrived during a journaled turn, so a replay includes it. */
-  async recordFollowup(scope: string, message: NormalizedMessage): Promise<void> {
-    await this.journal?.append(scope, message);
+  /** Track native receipts separately from turn completion, which can happen first during shutdown. */
+  recordFollowup(scope: string, message: NormalizedMessage, id?: string): FollowupRecorder | undefined {
+    const record = this.journal?.recordFollowup(scope, message, id);
+    if (!record) return undefined;
+    return async send => {
+      const delivery = record(send);
+      this.deliveries.add(delivery);
+      try { return await delivery; } finally { this.deliveries.delete(delivery); }
+    };
+  }
+
+  async settleFollowups(): Promise<void> {
+    await Promise.allSettled([...this.deliveries]);
   }
 
   runPending(scope: string, batch: PendingMessage[], retain: () => void, preparedCot?: CotPublisher): void {
@@ -96,6 +110,7 @@ export class LarkTurnRunner {
       const journal = entry.kind === 'direct' ? this.journal : undefined;
       const host = this.hostFor(journal, options.attachHost);
       const record: InterruptedTurn = { scope, messages: batch,
+        ...(options.followups?.length ? { followups: options.followups } : {}),
         ...(host ? { hostKey: host.key } : {}),
         attempts: options.resumeAttempt ?? options.attempts ?? 0, startedAt: options.startedAt ?? Date.now() };
       let execution: RunExecution | undefined;
@@ -113,6 +128,7 @@ export class LarkTurnRunner {
         }
         options.onRecorded?.();
         execution = await this.deps.dispatch(scope, batch, { signal, entry, preparedCot: options.preparedCot,
+          ...(options.followups?.length ? { followups: options.followups } : {}),
           ...(options.resumeAttempt ? { resumeAttempt: options.resumeAttempt } : {}),
           ...(host ? { host } : {}) });
       } catch (err) {
@@ -240,8 +256,8 @@ export class LarkTurnRunner {
     }
     const claimed = this.deps.turns.claim(turn.scope);
     void claimed.run(signal => this.runConversationTurn(turn.scope, messages, signal, reattach
-      ? { attachHost: reattach, attempts: resume.attempt, startedAt: resume.startedAt }
-      : { resumeAttempt: resume.attempt, startedAt: resume.startedAt,
+      ? { attachHost: reattach, attempts: resume.attempt, startedAt: resume.startedAt, followups: turn.followups }
+      : { resumeAttempt: resume.attempt, startedAt: resume.startedAt, followups: turn.followups,
         onRecorded: () => { void notify(`bridge 重启前这条消息的任务被中断，正在自动续跑（第 ${resume.attempt} 次）。发送 /stop 可取消。`); } }))
       .catch(err => log.fail('flush', err));
   }

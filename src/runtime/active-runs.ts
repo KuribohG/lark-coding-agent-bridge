@@ -22,6 +22,8 @@ export interface RunHandle {
   progress?: RunProgressTracker;
   /** Message IDs already delivered to this native run (initial batch or steer). */
   inputMessageIds: Set<string>;
+  /** Possibly delivered input must also be excluded from later automatic history imports. */
+  unconfirmedInputIds?: Set<string>;
 }
 
 export function markRunStopped(handle: RunHandle, reason: RunStopReason): RunStopReason {
@@ -86,6 +88,10 @@ export class ActiveRuns {
 
   recordInput(handle: RunHandle, messageId: string): void {
     handle.inputMessageIds.add(messageId);
+  }
+
+  recordUnconfirmedInput(handle: RunHandle, messageId: string): void {
+    (handle.unconfirmedInputIds ??= new Set()).add(messageId);
   }
 
   pauseNewRuns(reason: string): () => void {

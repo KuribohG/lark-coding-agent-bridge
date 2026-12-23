@@ -143,7 +143,8 @@ export async function startLarkChannel(deps: StartChannelDeps): Promise<BridgeCh
   if (deps.restorePending === false) pending.holdPersistence();
   else await pending.load();
 
-  const userQuestions = new UserQuestions({ channel, auth: callbackAuth, activeRuns, followups,
+  const recordFollowup: LarkTurnRunner['recordFollowup'] = (scope, message, id) => runner.recordFollowup(scope, message, id);
+  const userQuestions = new UserQuestions({ channel, auth: callbackAuth, activeRuns, followups, recordFollowup,
     pending, catalog: sessionCatalog });
 
   const runServices: LarkRunServices = { ...conversation, media, cotClient, callbackAuth, userQuestions,
@@ -199,7 +200,7 @@ export async function startLarkChannel(deps: StartChannelDeps): Promise<BridgeCh
       await withTrace({ chatId: msg.chatId, msgId: msg.messageId }, () =>
         intakeMessage({
           followups,
-          recordFollowup: (scope, message) => runner.recordFollowup(scope, message),
+          recordFollowup,
           userQuestions,
           ...conversation,
           media,
@@ -332,7 +333,8 @@ export async function startLarkChannel(deps: StartChannelDeps): Promise<BridgeCh
       }
       preparedCots.clear();
       userQuestions.close();
-      const turnsSettled = settleWithin(turns.settled(), TURN_SETTLE_TIMEOUT_MS).then(() => runner.closeJournal());
+      const turnsSettled = settleWithin(Promise.all([turns.settled(), runner.settleFollowups()]),
+        TURN_SETTLE_TIMEOUT_MS).then(() => runner.closeJournal());
       const flushes: Array<[string, Promise<unknown> | undefined]> = [
         ['pending', pending.flushPersistence()],
         ['sessions', sessions.flush()],
@@ -368,7 +370,7 @@ export async function startLarkChannel(deps: StartChannelDeps): Promise<BridgeCh
 /** Shutdown waits this long for stopped turns to record whether they must be replayed. */
 const TURN_SETTLE_TIMEOUT_MS = 10_000;
 
-function settleWithin(work: Promise<void>, timeoutMs: number): Promise<void> {
+function settleWithin(work: Promise<unknown>, timeoutMs: number): Promise<unknown> {
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); });
   return Promise.race([work, timeout]).finally(() => clearTimeout(timer));

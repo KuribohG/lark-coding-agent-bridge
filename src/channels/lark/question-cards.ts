@@ -6,7 +6,7 @@ import { forgetManagedCard, sendManagedCard, updateManagedCard } from '../../car
 import { log } from '../../core/logger';
 import type { SessionCatalog, SessionCatalogIdentity } from '../../session/catalog';
 import type { ActiveRuns } from '../../runtime/active-runs';
-import type { FollowupRouter } from '../../runtime/followup';
+import type { FollowupRecorder, FollowupRouter } from '../../runtime/followup';
 import {
   QuestionBroker,
   type QuestionContext,
@@ -41,6 +41,7 @@ export class UserQuestions {
     auth?: CallbackAuth;
     activeRuns: ActiveRuns;
     followups: FollowupRouter;
+    recordFollowup?(scope: string, message: NormalizedMessage, inputId: string): FollowupRecorder | undefined;
     pending: PendingQueue;
     catalog?: SessionCatalog;
     blockingTimeoutMs?: number;
@@ -53,6 +54,8 @@ export class UserQuestions {
     this.broker = new QuestionBroker({ presenter, activeRuns: deps.activeRuns, followups: deps.followups,
       catalog: deps.catalog, blockingTimeoutMs: deps.blockingTimeoutMs,
       delivery: {
+        record: (request, content, anchorId, inputId) => deps.recordFollowup?.(request.identity.scopeId,
+          bridgeInput({ ...request.origin.message, messageId: anchorId }, content), inputId),
         prompt: async ({ origin: { message } }, content, _anchorId) => buildAgentPrompt({
           context: { chatType: message.chatType, senderType: 'user', source: 'card' },
           instructions: ['这是用户对先前提问的回答。请结合当前任务和已完成进度处理。'], userInput: content,
@@ -75,7 +78,7 @@ export class UserQuestions {
   get presentationVersion(): number { return this.broker.presentationVersion; }
 
   /** A topic reply that answers the only waiting blocking question; undefined leaves it as normal input. */
-  answerWithText(input: { scope: string; senderId: string; text: string; presentationVersion?: number;
+  answerWithText(input: { scope: string; senderId: string; text: string; presentationVersion?: number; messageId?: string;
     resolveIdentity(): Promise<SessionCatalogIdentity | undefined> }): Promise<string | undefined> {
     const { senderId, ...rest } = input;
     return this.broker.answerWithText({ ...rest, actorId: senderId });
