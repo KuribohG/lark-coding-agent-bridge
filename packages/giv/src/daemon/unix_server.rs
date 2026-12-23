@@ -1315,8 +1315,11 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
             op,
             "ws_create" | "ws_clone" | "ws_remove" | "ws_sync" | "snap_mount" | "snap_materialize"
         );
-    let publication =
-        (publishes && !matches!(op, "compact" | "ref_rename" | "ref_del")).then(|| shared.publication.read().unwrap());
+    let publication = (publishes && !matches!(op, "compact" | "ref_rename" | "ref_del")).then(|| {
+        #[cfg(test)]
+        publication_tests::before_publish(shared);
+        shared.publication.read().unwrap()
+    });
     let deletion = (op == "ref_del").then(|| shared.publication.write().unwrap());
     if publication.as_ref().is_some_and(|guard| guard.rename_pending)
         || deletion.as_ref().is_some_and(|guard| guard.rename_pending)

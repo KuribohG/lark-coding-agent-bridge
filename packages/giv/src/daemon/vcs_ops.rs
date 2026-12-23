@@ -1058,12 +1058,15 @@ pub(super) fn compact_online(
                 .compact_meta(opts.prune_age, opts.keep_snaps, &roots.snapshots)
         })
         .transpose()?;
-    let roots = if gc { shared.meta.gc_roots(roots) } else { roots };
-    drop(publication);
     let rep = if let Some(gc_guard) = guard {
-        let reachable = roots.reachable(&shared.store)?;
+        // Ref and workspace RPCs can adopt existing objects without a store
+        // transaction. Keep publication exclusive through the index switch.
+        let reachable = shared.meta.gc_roots(roots).reachable(&shared.store)?;
+        #[cfg(test)]
+        super::unix_server::publication_tests::before_gc_switch();
         shared.store.compact_guarded(reachable, gc_guard, grace_secs)?
     } else {
+        drop(publication);
         shared.store.compact(None, grace_secs)?
     };
     Ok((rep, meta_rep))

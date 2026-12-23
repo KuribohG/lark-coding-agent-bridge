@@ -14,8 +14,8 @@ pub(crate) struct Roots {
 }
 
 impl Roots {
-    // Walk outside the publication gate. The object store separately pins
-    // writes and deduplication hits for the duration of an online scan.
+    // Online GC holds the publication gate from root capture through the
+    // index switch, including this walk. Offline GC owns the repository.
     pub fn reachable(self, store: &ObjectStore) -> io::Result<HashSet<Oid>> {
         let mut keep = HashSet::new();
         let mut obj_q = self.commits;
