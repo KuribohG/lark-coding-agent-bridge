@@ -148,3 +148,136 @@ fn a_failed_build_cannot_be_reported_as_success_on_an_empty_shard() {
     assert_eq!(run["builds"][0]["status"], "fail");
     assert_eq!(run["total"], 0);
 }
+
+// Stand in for the external daemon's workspace RPCs. Commands, reports, traces and
+// both on-disk discovery caches still go through the actual CLI.
+impl Fixture {
+    fn with_daemon(&self, cmd: &mut Command, mut reply: impl FnMut(&Value) -> Value + Send) -> Output {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        // Keep the socket address short even when TMPDIR exceeds sockaddr_un.sun_path.
+        #[cfg(target_os = "linux")]
+        let dir = fs::File::open(&self.0).unwrap();
+        #[cfg(target_os = "linux")]
+        let path = PathBuf::from(format!("/proc/self/fd/{}/ctl", std::os::fd::AsRawFd::as_raw_fd(&dir)));
+        #[cfg(not(target_os = "linux"))]
+        let path = self.0.join("ctl");
+        let listener = UnixListener::bind(&path).unwrap();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                for stream in listener.incoming() {
+                    let mut stream = stream.unwrap();
+                    let mut request = String::new();
+                    if BufReader::new(&stream).read_line(&mut request).unwrap() == 0 {
+                        break;
+                    }
+                    let response = reply(&serde_json::from_str(&request).unwrap());
+                    writeln!(stream, "{response}").unwrap();
+                }
+            });
+            let output = cmd.args(["--daemon-socket", "ctl"]).output();
+            drop(UnixStream::connect(&path).unwrap());
+            output.unwrap()
+        });
+        fs::remove_file(&path).unwrap();
+        result
+    }
+
+    fn workspace_rpc(&self, req: &Value) -> Value {
+        let root = self.0.join("mount");
+        let path = root.join(req["name"].as_str().unwrap_or_default());
+        match req["op"].as_str().unwrap() {
+            "stat" => json!({"ok": true, "mount":root}),
+            "ws_create" => {
+                fs::create_dir_all(&path).unwrap();
+                json!({"ok":true, "path":path})
+            }
+            "ws_sync" => json!({"ok":path.exists()}),
+            "ws_remove" => {
+                fs::remove_dir_all(&path).unwrap();
+                json!({"ok":true})
+            }
+            op => panic!("unexpected RPC {op}"),
+        }
+    }
+}
+
+fn check_discovery_change(f: &Fixture, raw: &str, change: impl FnOnce(), drop_index: bool) {
+    let runs = f.0.join("runs");
+    let config = json!({
+        "build":[{"name":"compile", "inputs":["."], "cmd":["true"]}],
+        "discover":[{
+            "name":"suite", "build":"compile", "extra_fingerprints":[raw], "trace_reads":false,
+            "cmd":["sh","-c", r#"
+                echo run >> "$2"
+                if test -e "$1/B" || { test -f "$1" && grep -q B "$1"; }; then
+                    echo '[{"name":"A","cmd":["true"]},{"name":"B","cmd":["true"]}]'
+                else
+                    echo '[{"name":"A","cmd":["true"]}]'
+                fi"#, "discover", raw, runs],
+        }],
+    });
+    let run = |variable: &str| {
+        let mut cmd = f.tap(&config);
+        cmd.env("TAP_INPUT", f.0.join(variable));
+        report(f.with_daemon(&mut cmd, |req| f.workspace_rpc(req)), 0)
+    };
+    let first = run("old");
+    assert_eq!(first["total"], 1);
+    assert!(first["builds"][0]["build_digest"].is_string());
+    assert!(f.0.join("repo/meta/tap-discover").exists());
+    if drop_index {
+        fs::remove_file(f.0.join("repo/meta/tap-index.json")).unwrap();
+    }
+    change();
+    let second = run("new");
+    assert_eq!(first["builds"][0]["build_digest"], second["builds"][0]["build_digest"]);
+    assert_eq!(second["targets"][1]["name"], "suite:B", "{second}");
+    let third = run("new");
+    assert_eq!(third["targets"][1]["name"], "suite:B");
+    assert_eq!(fs::read_to_string(runs).unwrap(), "run\nrun\n");
+}
+
+#[test]
+fn missing_discovery_input_becomes_a_file() {
+    let f = Fixture::new();
+    let path = f.0.join("manifest");
+    check_discovery_change(&f, path.to_str().unwrap(), || fs::write(&path, "B").unwrap(), false);
+}
+
+#[test]
+fn discovery_input_in_build_dir_changes_content() {
+    let f = Fixture::new();
+    let build = f.0.join("repo/tap-build");
+    fs::create_dir_all(&build).unwrap();
+    fs::write(build.join("manifest"), "A").unwrap();
+    check_discovery_change(
+        &f,
+        "$GIV_TAP_BUILD_DIR/manifest",
+        || fs::write(build.join("manifest"), "B").unwrap(),
+        false,
+    );
+}
+
+#[test]
+fn discovery_input_is_reexpanded_on_each_lookup() {
+    let f = Fixture::new();
+    fs::write(f.0.join("old"), "A").unwrap();
+    fs::write(f.0.join("new"), "B").unwrap();
+    // Force lookup through meta/tap-discover rather than the aggregated index.
+    check_discovery_change(&f, "${HOST_ENV:TAP_INPUT}", || {}, true);
+}
+
+#[test]
+fn directory_discovery_input_gains_a_child() {
+    let f = Fixture::new();
+    let dir = f.0.join("repo/cases");
+    fs::create_dir(&dir).unwrap();
+    check_discovery_change(
+        &f,
+        "${GIV_REPO}/cases",
+        || fs::create_dir(dir.join("B")).unwrap(),
+        false,
+    );
+}

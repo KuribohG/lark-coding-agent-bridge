@@ -926,8 +926,8 @@ fn hash_fs_path(path: &Path, out: &mut Vec<u8>) -> io::Result<()> {
         return Ok(());
     }
     if md.is_dir() {
-        let mut entries: Vec<PathBuf> = Vec::new();
-        fn walk(dir: &Path, acc: &mut Vec<PathBuf>) -> io::Result<()> {
+        let mut entries = vec![(path.to_path_buf(), true)];
+        fn walk(dir: &Path, acc: &mut Vec<(PathBuf, bool)>) -> io::Result<()> {
             for ent in fs::read_dir(dir)? {
                 let ent = ent?;
                 let name = ent.file_name();
@@ -935,30 +935,42 @@ fn hash_fs_path(path: &Path, out: &mut Vec<u8>) -> io::Result<()> {
                     continue;
                 }
                 let p = ent.path();
-                if ent.file_type()?.is_dir() {
+                let is_dir = ent.file_type()?.is_dir();
+                if is_dir {
                     walk(&p, acc)?;
-                } else {
-                    acc.push(p);
                 }
+                acc.push((p, is_dir));
             }
             Ok(())
         }
         walk(path, &mut entries)?;
         entries.sort();
-        for p in entries {
-            hash_fs_path(&p, out)?;
+        for (p, is_dir) in entries {
+            if is_dir {
+                // Even an empty subdirectory can enable a test.
+                out.extend_from_slice(b"D\0");
+                out.extend_from_slice(p.to_string_lossy().as_bytes());
+                out.push(0);
+            } else {
+                hash_fs_path(&p, out)?;
+            }
         }
     }
     Ok(())
 }
 
-fn hash_single_external_file(path: &Path) -> io::Result<Option<String>> {
-    if !path.is_file() {
-        return Ok(None);
+fn hash_extra_path(raw: &str, build_dir: &Path, repo_dir: &Path, out: &mut Vec<u8>) -> io::Result<()> {
+    let path = expand_vars(
+        raw,
+        &[
+            ("GIV_TAP_BUILD_DIR", &build_dir.to_string_lossy()),
+            ("GIV_REPO", &repo_dir.to_string_lossy()),
+        ],
+    );
+    if !path.is_empty() {
+        hash_fs_path(Path::new(&path), out)?;
     }
-    let mut buf = Vec::with_capacity(256);
-    hash_fs_path(path, &mut buf)?;
-    Ok(Some(Oid::hash_git_object(ObjKind::Blob, &buf).to_hex()))
+    Ok(())
 }
 
 fn hash_output_path(path: &Path) -> io::Result<Option<String>> {
@@ -1178,12 +1190,6 @@ fn compute_extra_fingerprint(
     sandbox_mode: SandboxMode,
     sandbox_net: SandboxNet,
 ) -> io::Result<String> {
-    let vars = [
-        ("GIV_TAP_BUILD_DIR", build_dir.to_string_lossy()),
-        ("GIV_REPO", repo_dir.to_string_lossy()),
-    ];
-    let var_refs: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (*k, v.as_ref())).collect();
-
     let mut buf = Vec::with_capacity(512);
     buf.extend_from_slice(b"giv-tap-extra-fp-v1\n");
     if !global_fp.is_empty() {
@@ -1234,10 +1240,7 @@ fn compute_extra_fingerprint(
     fps.sort();
     fps.dedup();
     for raw_p in &fps {
-        let exp = expand_vars(raw_p, &var_refs);
-        if !exp.is_empty() {
-            hash_fs_path(Path::new(&exp), &mut buf)?;
-        }
+        hash_extra_path(raw_p, build_dir, repo_dir, &mut buf)?;
     }
     if sandbox_mode != SandboxMode::Off {
         buf.extend_from_slice(b"SB\0");
@@ -1584,7 +1587,7 @@ fn discover_targets_for_spec(
 
     let disc_fp = {
         let mut buf = Vec::with_capacity(512);
-        buf.extend_from_slice(b"giv-tap-discover-fp-v1\n");
+        buf.extend_from_slice(b"giv-tap-discover-fp-v2\n");
         if let Ok(j) = serde_json::to_vec(disc) {
             buf.extend_from_slice(&j);
         }
@@ -1608,25 +1611,20 @@ fn discover_targets_for_spec(
         Oid::hash_git_object(ObjKind::Blob, &buf).to_hex()
     };
 
+    // Keep expressions as keys so a HOST_ENV change is visible even if the old path still exists.
+    // Version 1 entries may lack entire dependencies, so they cannot be revalidated.
+    let hash_external = |raw: &Path| -> io::Result<Option<String>> {
+        let mut buf = Vec::new();
+        hash_extra_path(&raw.to_string_lossy(), build_dir, repo_dir, &mut buf)?;
+        Ok(Some(Oid::hash_git_object(ObjKind::Blob, &buf).to_hex()))
+    };
     if can_cache_discover {
-        if let Ok(Some(hit)) = tap_index.lookup_discover(
-            store,
-            tree_oid,
-            &disc.name,
-            &disc_fp,
-            hash_single_external_file,
-        ) {
+        if let Ok(Some(hit)) = tap_index.lookup_discover(store, tree_oid, &disc.name, &disc_fp, hash_external) {
             if let Ok(cached_targets) = serde_json::from_value::<Vec<ResolvedTarget>>(hit.targets_json) {
                 return Ok(cached_targets);
             }
         }
-        if let Ok(Some(hit)) = meta.lookup_discover_cache(
-            store,
-            tree_oid,
-            &disc.name,
-            Some(&disc_fp),
-            hash_single_external_file,
-        ) {
+        if let Ok(Some(hit)) = meta.lookup_discover_cache(store, tree_oid, &disc.name, Some(&disc_fp), hash_external) {
             if let Ok(cached_targets) = serde_json::from_value::<Vec<ResolvedTarget>>(hit.targets_json.clone()) {
                 index_updates.lock().unwrap().discovers.push(IndexedDiscoverEntry {
                     entry: hit,
@@ -1811,7 +1809,7 @@ fn discover_targets_for_spec(
                 // Automatically fingerprint the compiled test executable (`command[0]`) when it is an external binary path!
                 let mut extra_fp = Vec::new();
                 if let Some(exe) = cmd_raw.first() {
-                    if exe.starts_with('/') && !exe.starts_with("$GIV_WS_ROOT") && Path::new(exe).is_file() {
+                    if Path::new(exe).is_absolute() {
                         extra_fp.push(exe.clone());
                     }
                 }
@@ -2008,10 +2006,12 @@ fn discover_targets_for_spec(
                 let mut external_digests = BTreeMap::new();
                 for t in &out {
                     for fp in &t.extra_fingerprints {
-                        if fp.starts_with('/') && !external_digests.contains_key(fp) {
-                            if let Ok(Some(h)) = hash_single_external_file(Path::new(fp)) {
-                                external_digests.insert(fp.clone(), h);
-                            }
+                        if !external_digests.contains_key(fp) {
+                            let Ok(Some(h)) = hash_external(Path::new(fp)) else {
+                                // An incomplete dependency set must never authorize a cache hit.
+                                return Ok(out);
+                            };
+                            external_digests.insert(fp.clone(), h);
                         }
                     }
                 }
