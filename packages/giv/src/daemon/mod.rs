@@ -16,6 +16,8 @@ pub mod vcs_ops;
 pub mod ws_ops;
 #[cfg(unix)]
 mod unix_server;
+#[cfg(all(test, unix))]
+mod ws_ops_remove_tests;
 
 #[cfg(unix)]
 pub(crate) use unix_server::*;

@@ -527,6 +527,13 @@ fn prepare_scratch_with(state: &Path, sync: &mut dyn FnMut(&Path, bool) -> io::R
             sync(&marker, false)?;
             sync(&scratch, true)?;
             sync(state, true)?;
+            // A crashed removal may have moved a persistent workspace
+            // here without syncing its old parent. Confirm both names
+            // before reclaiming the retired directory and its contents.
+            let workspaces = state.join("ws");
+            if workspaces.try_exists()? {
+                sync(&workspaces, true)?;
+            }
             for item in fs::read_dir(&scratch)? {
                 let item = item?;
                 if item.file_type()?.is_dir() {
@@ -1765,11 +1772,12 @@ mod scratch_tests {
 
     #[test]
     fn existing_scratch_must_sync_before_cleanup_or_service() {
-        for target in ["marker", "scratch", "state"] {
+        for target in ["marker", "scratch", "state", "ws"] {
             let state = StateDir::new(target);
             let scratch = state.path().join(SCRATCH_ROOT);
             let marker = scratch.join(SCRATCH_MARKER);
             prepare_scratch(state.path()).unwrap();
+            fs::create_dir(state.path().join("ws")).unwrap();
             let stale = scratch.join(".removed-stale");
             fs::create_dir(&stale).unwrap();
             fs::write(stale.join("payload"), b"stale").unwrap();
@@ -1778,6 +1786,7 @@ mod scratch_tests {
                     "marker" => path == marker,
                     "scratch" => path == scratch,
                     "state" => path == state.path(),
+                    "ws" => path == state.path().join("ws"),
                     _ => unreachable!(),
                 };
                 if selected {

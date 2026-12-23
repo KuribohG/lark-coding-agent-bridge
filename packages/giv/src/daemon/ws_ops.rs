@@ -1004,6 +1004,20 @@ pub(crate) fn op_ws_clone(shared: &Arc<Shared>, req: &Value) -> io::Result<Value
 }
 
 pub(crate) fn op_ws_remove(shared: &Arc<Shared>, req: &Value) -> io::Result<Value> {
+    remove_with_io(
+        shared,
+        req,
+        |from, to| fs::rename(from, to),
+        crate::transaction::sync_dir,
+    )
+}
+
+pub(super) fn remove_with_io(
+    shared: &Arc<Shared>,
+    req: &Value,
+    mut rename: impl FnMut(&std::path::Path, &std::path::Path) -> io::Result<()>,
+    mut sync: impl FnMut(&std::path::Path) -> io::Result<()>,
+) -> io::Result<Value> {
     let name = req_str(req, "name")?;
     let abandon_changes = flag(req, "abandon_changes");
     let ws = find_ws(shared, name)?;
@@ -1015,15 +1029,55 @@ pub(crate) fn op_ws_remove(shared: &Arc<Shared>, req: &Value) -> io::Result<Valu
         .join(super::SCRATCH_ROOT)
         .join(format!(".removed-{}", ws.slot));
     let has_directory = ws.persist || !ws.readonly;
+    let mut sync_move = |from: &std::path::Path, to: &std::path::Path| -> io::Result<()> {
+        if ws.persist {
+            sync(to)?;
+            sync(to.parent().unwrap())?;
+            sync(from.parent().unwrap())?;
+        }
+        Ok(())
+    };
     {
         let mut tbl = shared.table.write().unwrap();
         if tbl.by_name.get(name) != Some(&ws.slot) {
             return Err(io::Error::new(io::ErrorKind::NotFound, format!("no workspace `{name}`")));
         }
-        // Retire the directory as one operation. If it fails, the original
-        // workspace is still registered and protected from garbage collection.
+        // Keep the original registration and GC roots until retirement is durable.
         if has_directory {
-            fs::rename(&ws.dir, &retired)?;
+            use std::os::unix::fs::MetadataExt;
+            let original = ws.dir.symlink_metadata()?;
+            let same = |m: &fs::Metadata| (m.dev(), m.ino()) == (original.dev(), original.ino());
+            let moved = match rename(&ws.dir, &retired) {
+                Ok(()) => sync_move(&ws.dir, &retired),
+                Err(error) => {
+                    // EIO need not mean the rename was never applied. Only
+                    // restore a positively identified directory into a free name.
+                    match ws.dir.symlink_metadata() {
+                        Ok(meta) if same(&meta) => return Err(error),
+                        Err(e)
+                            if e.kind() == io::ErrorKind::NotFound
+                                && retired.symlink_metadata().as_ref().is_ok_and(same) =>
+                        {
+                            Err(error)
+                        }
+                        _ => {
+                            ws.recovery_required.store(true, Ordering::Release);
+                            return Err(io::Error::other(format!(
+                                "uncertain removal of `{name}`: {error}; restart givd to recover"
+                            )));
+                        }
+                    }
+                }
+            };
+            if let Err(error) = moved {
+                if let Err(rollback) = rename(&retired, &ws.dir).and_then(|_| sync_move(&retired, &ws.dir)) {
+                    ws.recovery_required.store(true, Ordering::Release);
+                    return Err(io::Error::other(format!(
+                        "could not remove `{name}`: {error}; rollback uncertain: {rollback}; restart givd to recover"
+                    )));
+                }
+                return Err(error);
+            }
         }
         ws.gone.store(true, Ordering::Relaxed);
         tbl.by_name.remove(name);
