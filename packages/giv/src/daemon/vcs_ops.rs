@@ -690,7 +690,9 @@ pub(crate) fn op_land(shared: &Shared, req: &Value) -> io::Result<Value> {
     }
 
     // When `stack=true`, expand each requested ChangeId to include its open ancestor CL chain
-    // in strict bottom-up topological order (parent before child).
+    // in strict bottom-up topological order (parent before child). Use these same versions
+    // for publication so a concurrent reparent cannot bypass the dependency check.
+    let mut stack_changes = std::collections::HashMap::new();
     let items: Vec<String> = if expand_stack {
         let mut ordered = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -699,17 +701,26 @@ pub(crate) fn op_land(shared: &Shared, req: &Value) -> io::Result<Value> {
             let mut cur = Some(spec.clone());
             let mut visited = std::collections::HashSet::new();
             while let Some(id) = cur {
-                if !visited.insert(id.clone()) {
+                if seen.contains(&id) {
                     break;
+                }
+                if !visited.insert(id.clone()) {
+                    return Err(bad(format!("cycle in change stack at `{id}`")));
                 }
                 if let Some(ch) = shared.meta.get_change(&id) {
                     if ch.status == ChangeStatus::Open {
                         chain.push(id.clone());
                         cur = ch.parent_change_id.clone();
+                        stack_changes.insert(id, ch);
+                    } else if !chain.is_empty() && ch.status == ChangeStatus::Abandoned {
+                        return Err(bad(format!("abandoned parent change `{id}`")));
                     } else {
                         break;
                     }
                 } else {
+                    if !chain.is_empty() {
+                        return Err(bad(format!("missing parent change `{id}`")));
+                    }
                     chain.push(id);
                     break;
                 }
@@ -731,14 +742,20 @@ pub(crate) fn op_land(shared: &Shared, req: &Value) -> io::Result<Value> {
         .get_ref(&target_ref)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("target ref `{target_ref}` not found")))?;
     let mut cur_tip = orig_tip;
-    let mut cur_tree = shared.store.commit_tree(&cur_tip)?;
+    let orig_tree = shared.store.commit_tree(&cur_tip)?;
+    let mut cur_tree = orig_tree;
 
     let mut landed_entries = Vec::new();
     let mut skipped_conflicts = Vec::new();
     let mut updated_changes = Vec::new();
+    let mut to_index = Vec::new();
 
     for spec in &items {
-        let ch_opt = shared.meta.get_change(spec);
+        let ch_opt = if expand_stack {
+            stack_changes.remove(spec)
+        } else {
+            shared.meta.get_change(spec)
+        };
         let (src_commit_oid, src_tree, src_base_tree) = if let Some(ch) = &ch_opt {
             let latest = ch
                 .latest()
@@ -775,6 +792,9 @@ pub(crate) fn op_land(shared: &Shared, req: &Value) -> io::Result<Value> {
                 "commit_oid": src_commit_oid,
                 "conflicts": merged.conflicts,
             }));
+            if expand_stack {
+                break;
+            }
             continue;
         }
         if merged.tree_oid == cur_tree {
@@ -814,7 +834,7 @@ pub(crate) fn op_land(shared: &Shared, req: &Value) -> io::Result<Value> {
         cur_tip = new_commit_oid;
         cur_tree = merged.tree_oid;
         if !dry_run {
-            let _ = shared.path_index.index_commit(&shared.store, &new_commit_oid);
+            to_index.push(new_commit_oid);
         }
 
         if let Some(ch) = ch_opt.filter(|_| !dry_run) {
@@ -853,19 +873,29 @@ pub(crate) fn op_land(shared: &Shared, req: &Value) -> io::Result<Value> {
 
     shared.store.sync_slab()?;
 
-    let main_rev = if dry_run {
+    let main_rev = if expand_stack && !skipped_conflicts.is_empty() {
+        // Neither a real landing nor a preview may report a partial stack.
+        cur_tip = orig_tip;
+        cur_tree = orig_tree;
+        landed_entries.clear();
+        shared.meta.main_rev()
+    } else if dry_run {
         if cur_tip != orig_tip {
             pin_ephemeral_root(&_tx, shared, cur_tip, true);
         }
         shared.meta.main_rev()
     } else {
-        shared.meta.land(
+        let rev = shared.meta.land(
             &target_ref,
             orig_tip,
             cur_tip,
             updated_changes,
             json!({ "landed": landed_entries.len(), "conflicts": skipped_conflicts.len() }),
-        )?
+        )?;
+        for oid in to_index {
+            let _ = shared.path_index.index_commit(&shared.store, &oid);
+        }
+        rev
     };
 
     Ok(json!({

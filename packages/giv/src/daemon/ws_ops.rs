@@ -24,6 +24,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
+#[cfg(test)]
+mod change_tests;
+
 fn kind_from_mode(mode: Option<u32>) -> EntryKind {
     match mode.unwrap_or(0o100644) {
         0o100755 => EntryKind::Exec,
