@@ -155,7 +155,7 @@ pub(crate) fn cmd_import_git(args: &[String]) {
     let rep = git_bridge::import_from_git(&store, &meta, &from_git, src_ref, dst_ref, copy, skip_adm)
         .unwrap_or_else(|e| die(e));
     if has_flag(args, "--tags") {
-        let _ = git_bridge::import_tags_from_git(&meta, &from_git);
+        git_bridge::import_requested_tags(&store, &meta, &from_git, copy, dst_ref).unwrap_or_else(|e| die(e));
     }
     println!("{}", serde_json::to_string_pretty(&rep).unwrap());
 }

@@ -220,21 +220,48 @@ fn check_gix_tree(
 /// Imports `refs/tags/*` (peeling annotated tags to commit OIDs) from a Git repository into `MetaStore`.
 /// Used on onboarding (`giv init --from-git`) so `giv describe` / `git describe --tags` work immediately.
 pub fn import_tags_from_git(meta: &MetaStore, git_path: &Path) -> io::Result<usize> {
+    import_tags(meta, git_path, None)
+}
+
+/// The primary ref is already committed. Report tag failure explicitly so a
+/// caller can retry the import, including when the primary ref already exists.
+pub fn import_requested_tags(
+    store: &ObjectStore,
+    meta: &MetaStore,
+    git_path: &Path,
+    copy_objects: bool,
+    dst_ref: &str,
+) -> io::Result<usize> {
+    import_tags(meta, git_path, Some((store, copy_objects)))
+        .map_err(|e| io::Error::new(e.kind(), format!("imported {dst_ref}, but tag import failed: {e}")))
+}
+
+fn import_tags(meta: &MetaStore, git_path: &Path, requested: Option<(&ObjectStore, bool)>) -> io::Result<usize> {
     let repo = open_git_repo(git_path)?;
     let refs = repo.references().map_err(other)?;
     let iter = refs.prefixed("refs/tags/").map_err(other)?;
-    let mut batch: Vec<(String, Oid)> = Vec::new();
+    let mut batch = Vec::new();
     for r in iter {
-        let Ok(mut reference) = r else { continue };
-        let name = reference.name().as_bstr().to_string();
-        if meta.get_ref(&name).is_some() {
-            continue;
+        let read_tag = || -> io::Result<Option<(String, Oid)>> {
+            let mut reference = r.map_err(other)?;
+            let name = reference.name().as_bstr().to_string();
+            if meta.get_ref(&name).is_some() {
+                return Ok(None);
+            }
+            let id = reference.peel_to_id().map_err(other)?;
+            let obj = repo.find_object(id.detach()).map_err(other)?;
+            // Tags pointing at blobs or trees are valid but cannot name a GIV revision.
+            Ok((obj.kind == gix::object::Kind::Commit).then(|| (name, Oid::from(obj.id))))
+        };
+        match read_tag() {
+            Ok(Some(tag)) => batch.push(tag),
+            Err(e) if requested.is_some() => return Err(e),
+            _ => {} // Implicit onboarding keeps its best-effort tag discovery.
         }
-        let Ok(id) = reference.peel_to_id() else { continue };
-        let Ok(obj) = repo.find_object(id.detach()) else { continue };
-        let Ok(commit) = obj.peel_to_commit() else { continue };
-        let cid = Oid::from(commit.id);
-        batch.push((name, cid));
+    }
+    if let Some((store, copy_objects)) = requested {
+        // A tag may point outside the primary ref's history.
+        ingest_gix_commits(&repo, store, batch.iter().map(|(_, oid)| *oid), copy_objects)?;
     }
     meta.set_refs_batch(&batch)
 }

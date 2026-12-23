@@ -952,7 +952,7 @@ pub(crate) fn op_import_git(shared: &Shared, req: &Value) -> io::Result<Value> {
     let skip_adm = flag(req, "skip_admission");
     let rep = git_bridge::import_from_git(&shared.store, &shared.meta, &git_path, src_ref, &dst_ref, copy, skip_adm)?;
     let imported_tags = if flag(req, "import_tags") {
-        git_bridge::import_tags_from_git(&shared.meta, &git_path).unwrap_or(0)
+        git_bridge::import_requested_tags(&shared.store, &shared.meta, &git_path, copy, &dst_ref)?
     } else {
         0
     };

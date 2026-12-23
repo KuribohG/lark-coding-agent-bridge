@@ -425,3 +425,75 @@ fn import_can_still_link_an_immutable_git_base_without_copying() {
     assert_eq!(store.read_commit(&f.remote).unwrap().parents, vec![f.base]);
     assert!(!store.has_in_slab(&f.remote));
 }
+
+#[test]
+fn tag_batch_failure_reports_published_branch_and_allows_retry() {
+    let f = Divergence::new();
+    let side = commit(&f.store, f.local_tree, Some(f.base), 1_001, "only on tagged branch");
+    export_commit_to_git(&f.store, &f.target, side, Some("refs/tags/side"), &git()).unwrap();
+    git_ok(
+        &f.target,
+        &[
+            "-c",
+            "user.name=Graph",
+            "-c",
+            "user.email=test@example.invalid",
+            "tag",
+            "-a",
+            "annotated",
+            "-m",
+            "release",
+            MAIN,
+        ],
+    );
+    git_ok(&f.target, &["tag", "tree", &f.remote_tree.to_hex()]);
+    let repo = f.tmp.join("local");
+    let (store, meta) = MetaStore::init_writer(&repo, RepoConfig::default()).unwrap();
+    let primary = || import_from_git(&store, &meta, &f.target, MAIN, MAIN, true, false).unwrap();
+    let tags = || import_requested_tags(&store, &meta, &f.target, true, MAIN);
+    primary();
+    let events = repo.join("meta/events.jsonl");
+    let saved = repo.join("meta/saved");
+    fs::rename(&events, &saved).unwrap();
+    fs::create_dir(&events).unwrap();
+    let error = tags().unwrap_err().to_string();
+    assert!(
+        error.contains("imported refs/heads/main, but tag import failed"),
+        "{error}"
+    );
+    assert_eq!(meta.get_ref(MAIN), Some(f.remote));
+    assert_eq!(meta.get_ref("refs/tags/side"), None);
+    assert_eq!(meta.get_ref("refs/tags/annotated"), None);
+    fs::remove_dir(&events).unwrap();
+    fs::rename(&saved, &events).unwrap();
+    primary();
+    assert_eq!(tags().unwrap(), 2);
+    assert_eq!(tags().unwrap(), 0);
+    let reopened = MetaStore::open_readonly(&repo).unwrap();
+    assert_eq!(reopened.get_ref("refs/tags/side"), Some(side));
+    assert_eq!(reopened.get_ref("refs/tags/annotated"), Some(f.remote));
+    assert_eq!(reopened.get_ref("refs/tags/tree"), None);
+    assert_eq!(store.commit_tree(&side).unwrap(), f.local_tree);
+    assert_eq!(
+        store
+            .read_raw(&store.lookup_path_shallow(&f.local_tree, b"b").unwrap().unwrap().oid)
+            .unwrap()
+            .1,
+        b"local\n"
+    );
+}
+
+#[test]
+fn tag_lookup_error_is_not_a_successful_partial_batch() {
+    let f = Divergence::new();
+    git_ok(&f.target, &["tag", "valid", MAIN]);
+    let broken = f.target.join("refs/tags/broken");
+    fs::write(&broken, format!("{}\n", "7".repeat(40))).unwrap();
+    let request = || import_requested_tags(&f.store, &f.meta, &f.target, true, MAIN);
+    let error = request().unwrap_err().to_string();
+    assert!(error.contains("tag import failed"), "{error}");
+    assert!(f.meta.get_ref("refs/tags/valid").is_none());
+    fs::remove_file(broken).unwrap();
+    assert_eq!(request().unwrap(), 1);
+    assert_eq!(f.meta.get_ref("refs/tags/valid"), Some(f.remote));
+}

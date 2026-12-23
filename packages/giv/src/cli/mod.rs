@@ -63,7 +63,7 @@ usage:
   repository & daemon plumbing:
     giv init [--from-git <git-repo> [--ref <ref>] [--copy] [--skip-admission]] <giv-repo>
     giv check-git <git-repo> [--ref <ref>]
-    giv import-git --repo <giv-repo> --from-git <git-repo> [--ref <ref>] [--as <giv-ref>] [--copy]
+    giv import-git --repo <giv-repo> --from-git <git-repo> [--ref <ref>] [--as <giv-ref>] [--copy] [--tags]
     giv export-git --repo <giv-repo> --to-git <git-repo> [--ref <giv-ref>] [--as <git-ref>]
     giv sync-remote --repo <giv-repo> --remote <url> [--ref <giv-ref>] [--remote-ref <git-ref>]
     giv materialize --repo <giv-repo> (--snapshot <sid> | --rev <rev>) [--threads <n>] <dest>
