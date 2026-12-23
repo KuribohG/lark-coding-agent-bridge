@@ -21,6 +21,22 @@ afterEach(async () => {
 });
 
 describe('PiAdapter process contract', () => {
+  it.each([true, false])('fails after partial output at the length limit (agent_settled = %s)', async settled => {
+    const harness = await createFakePi([
+      { type: 'message_end', message: { role: 'assistant', stopReason: 'length', content: 'partial' } },
+      ...(settled ? [{ type: 'agent_settled', aborted: false }] : []),
+    ], settled ? {} : { exitCode: 0 });
+    dirs.push(harness.dir);
+    const run = (await new PiAdapter({ binary: harness.binary }).prepareRun({
+      runId: 'pi-length', prompt: 'go', cwd: harness.dir,
+    })).start();
+    expect((await collect(run.events)).filter(event => event.type !== 'system')).toEqual([
+      { type: 'text', delta: 'partial' }, { type: 'final_text', content: 'partial' },
+      expect.objectContaining({ type: 'error', terminationReason: 'failed', message: expect.stringContaining('length') }),
+    ]);
+    expect(await run.waitForExit(1000)).toBe(true);
+  });
+
   it('runs RPC mode, steers the active turn, and keeps prompt/system text out of argv', async () => {
     const harness = await createFakePi([
       { type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'OK' } },

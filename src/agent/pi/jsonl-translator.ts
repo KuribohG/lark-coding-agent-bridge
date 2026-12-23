@@ -42,6 +42,9 @@ export class PiRunTranslator {
   private terminal = false;
   private lastError: string | undefined;
   private finalText: string | undefined;
+  // A retry may start without ever completing. Only a successful answer
+  // supersedes a length stop, including one with no visible text.
+  private truncatedText: string | undefined;
   private textBlocksWithDelta = new Set<number>();
   private pendingText: string[] = [];
   private pendingTextBytes = 0;
@@ -216,13 +219,14 @@ export class PiRunTranslator {
     }
     const stopReason = stringValue(message.stopReason);
     const callsTools = Array.isArray(message.content) && message.content.some(block => recordValue(block)?.type === 'toolCall');
-    if (this.answerIncludesInterimText && callsTools) {
+    if (this.answerIncludesInterimText && callsTools && stopReason !== 'length') {
       const interim = textContent(message.content);
       if (interim.trim()) this.interimText.push(interim);
     }
-    this.finalText = stopReason === 'stop' && !this.startedTools.size
-      && !(Array.isArray(message.content) && message.content.some(block => recordValue(block)?.type === 'toolCall'))
-      ? textContent(message.content) || undefined : undefined;
+    const completed = stopReason === 'stop' && !this.startedTools.size && !callsTools;
+    this.finalText = completed ? textContent(message.content) || undefined : undefined;
+    if (completed) this.truncatedText = undefined;
+    if (stopReason === 'length') this.truncatedText = textContent(message.content);
     if (stopReason === 'error') {
       // Pi can retry a failed assistant message before settling the agent.
       this.lastError = stringValue(message.errorMessage) ?? this.lastError ?? 'pi model request failed';
@@ -283,12 +287,15 @@ export class PiRunTranslator {
   private complete(): AgentEvent[] {
     // The last message is the answer when it did not call tools; earlier text
     // joins it only for backends without a commentary channel.
-    const answer = this.finalText && !this.startedTools.size
-      ? [...this.interimText, this.finalText].join('\n\n')
+    const text = this.truncatedText ?? (this.startedTools.size ? undefined : this.finalText);
+    const answer = text
+      ? [...this.interimText, text].join('\n\n')
       : this.interimText.join('\n\n');
     return [
       ...(answer.trim() ? [{ type: 'final_text' as const, content: answer }] : []),
-      this.done('normal'),
+      this.truncatedText !== undefined
+        ? this.error('pi output is incomplete: model reached its output limit (length)')
+        : this.done('normal'),
     ];
   }
 

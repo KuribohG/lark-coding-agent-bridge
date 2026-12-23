@@ -35,6 +35,21 @@ afterEach(async () => {
 });
 
 describe('PiSdkAdapter process contract', () => {
+  it.each([true, false])('fails on truncated SDK output (agent_settled = %s)', async settled => {
+    const harness = await createAdapter({
+      FAKE_HOST_EVENTS: JSON.stringify([
+        { type: 'message_end', message: { role: 'assistant', stopReason: 'length', content: 'partial' } },
+        ...(settled ? [{ type: 'agent_settled', aborted: false }] : []),
+      ]),
+    });
+    const run = (await harness.adapter.prepareRun({ runId: 'sdk-length', prompt: 'go', cwd: harness.dir })).start();
+    expect((await collect(run.events)).filter(event => event.type !== 'system')).toEqual([
+      { type: 'text', delta: 'partial' }, { type: 'final_text', content: 'partial' },
+      expect.objectContaining({ type: 'error', terminationReason: 'failed', message: expect.stringContaining('length') }),
+    ]);
+    expect(await run.waitForExit(1000)).toBe(true);
+  });
+
   it('runs a prompt through the host and maps SDK events', async () => {
     const harness = await createAdapter({
       FAKE_HOST_EVENTS: JSON.stringify([

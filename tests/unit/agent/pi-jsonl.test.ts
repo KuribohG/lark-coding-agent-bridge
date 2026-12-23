@@ -250,6 +250,57 @@ describe('PiRunTranslator', () => {
     expect(events).not.toContainEqual(expect.objectContaining({ type: 'final_text' }));
   });
 
+  it.each(['settled', 'exit'])('preserves truncated text after tool progress at %s and fails once', terminal => {
+    const translator = new PiRunTranslator(true);
+    translator.translate({ type: 'message_end', message: { role: 'assistant', stopReason: 'toolUse',
+      content: [{ type: 'text', text: 'progress' }, { type: 'toolCall', id: 't', name: 'read' }] } });
+    translator.translate({ type: 'tool_execution_start', toolCallId: 't', toolName: 'read' });
+    translator.translate({ type: 'tool_execution_end', toolCallId: 't', result: 'ok' });
+    translator.translate({ type: 'message_start', message: { role: 'assistant' } });
+    expect(translator.translate({ type: 'message_end', message: {
+      role: 'assistant', stopReason: 'length', content: [{ type: 'text', text: 'partial' }],
+    } })).toEqual([{ type: 'text', delta: 'partial' }]);
+    const exit = { exitCode: 0, stderr: '', interrupted: false, timedOut: false };
+    const events = terminal === 'settled' ? translator.translate({ type: 'agent_settled' }) : translator.finish(exit);
+    expect(events).toEqual([
+      { type: 'final_text', content: 'progress\n\npartial' },
+      expect.objectContaining({ type: 'error', terminationReason: 'failed', message: expect.stringContaining('length') }),
+    ]);
+    expect(translator.finish(exit)).toEqual([]);
+  });
+
+  it('does not clear a length stop just because a retry started, or duplicate a truncated tool message', () => {
+    const translator = new PiRunTranslator(true);
+    translator.translate({ type: 'message_end', message: { role: 'assistant', stopReason: 'length',
+      content: [{ type: 'text', text: 'partial' }, { type: 'toolCall', id: 't', name: 'read' }] } });
+    translator.translate({ type: 'auto_retry_start', attempt: 1, maxAttempts: 3, delayMs: 0 });
+    translator.translate({ type: 'message_start', message: { role: 'assistant' } });
+    expect(translator.translate({ type: 'agent_settled' })).toEqual([
+      { type: 'final_text', content: 'partial' },
+      expect.objectContaining({ type: 'error', terminationReason: 'failed', message: expect.stringContaining('length') }),
+    ]);
+  });
+
+  it('allows native recovery after length without publishing the failed attempt', () => {
+    const translator = new PiRunTranslator(true);
+    translator.translate({ type: 'message_end', message: { role: 'assistant', stopReason: 'length', content: 'partial' } });
+    translator.translate({ type: 'auto_retry_start', attempt: 1, maxAttempts: 3, delayMs: 0 });
+    translator.translate({ type: 'message_start', message: { role: 'assistant' } });
+    translator.translate({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop', content: 'recovered' } });
+    translator.translate({ type: 'auto_retry_end', success: true });
+    expect(translator.translate({ type: 'agent_settled' })).toEqual([
+      { type: 'final_text', content: 'recovered' }, { type: 'done', terminationReason: 'normal' },
+    ]);
+  });
+
+  it('fails even when a length stop has no text', () => {
+    const translator = new PiRunTranslator();
+    translator.translate({ type: 'message_end', message: { role: 'assistant', stopReason: 'length', content: [] } });
+    expect(translator.translate({ type: 'agent_settled' })).toEqual([
+      expect.objectContaining({ type: 'error', terminationReason: 'failed', message: expect.stringContaining('length') }),
+    ]);
+  });
+
   it('takes the RPC session from its state answer, once', () => {
     const translator = new PiRunTranslator(false, {}, '/repo');
     const answer = {
