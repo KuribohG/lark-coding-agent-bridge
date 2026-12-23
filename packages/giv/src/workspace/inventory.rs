@@ -344,6 +344,8 @@ impl Workspace {
         }
         let exchange = flags == libc::RENAME_EXCHANGE;
         let mut inventory = self.inventory.lock().unwrap();
+        let inode = |path| longpath::lstat(&self.upper_dir, self.upper_fd().raw(), path).map(|st| st.st_ino);
+        let source = inode(from)?;
         let movement = Move {
             from: from.to_vec(),
             to: to.to_vec(),
@@ -351,11 +353,7 @@ impl Workspace {
             whites: if hide.contains(&true) {
                 Some(MoveWhites {
                     hide,
-                    exchange_source: if exchange {
-                        Some(longpath::lstat(&self.upper_dir, self.upper_fd().raw(), from)?.st_ino)
-                    } else {
-                        None
-                    },
+                    exchange_source: exchange.then_some(source),
                 })
             } else {
                 None
@@ -363,7 +361,25 @@ impl Workspace {
         };
         // The intent covers both the log append and the backing syscall.
         self.inventory_result(inventory.append(&self.dir, Record::Moving { movement }))?;
-        let result = whites.append().and_then(|()| rename());
+        let result = match whites.append() {
+            Ok(()) => {
+                let result = rename();
+                // An I/O error may arrive after the backing filesystem moved the
+                // name. Only roll back if the original inode is still in place.
+                // Otherwise retain the intent for restart, including partial
+                // fallback exchanges where neither name holds the source yet.
+                if result.is_err() && !inode(from).is_ok_and(|ino| ino == source) {
+                    self.recovery_required.store(true, Ordering::Release);
+                    if inode(to).is_ok_and(|ino| ino == source) {
+                        drop(inventory);
+                        on_moved(whites);
+                    }
+                    return result;
+                }
+                result
+            }
+            Err(error) => Err(error),
+        };
         let recorded = (|| {
             if self.recovery_required.load(Ordering::Acquire) {
                 return Ok(());

@@ -59,12 +59,14 @@ static int barrier(const char *kind, int dirfd, const char *path) {
 int rename(const char *src, const char *dst) {
     if (barrier("rename", AT_FDCWD, dst) || barrier("rename-source", AT_FDCWD, src)) return -1;
     int (*real)(const char *, const char *) = dlsym(RTLD_NEXT, "rename");
-    return real(src, dst);
+    int rc = real(src, dst);
+    return rc == 0 ? barrier("renamed", AT_FDCWD, dst) : rc;
 }
 int renameat(int srcfd, const char *src, int dstfd, const char *dst) {
     if (barrier("rename", dstfd, dst) || barrier("rename-source", srcfd, src)) return -1;
     int (*real)(int, const char *, int, const char *) = dlsym(RTLD_NEXT, "renameat");
-    return real(srcfd, src, dstfd, dst);
+    int rc = real(srcfd, src, dstfd, dst);
+    return rc == 0 ? barrier("renamed", dstfd, dst) : rc;
 }
 int renameat2(int srcfd, const char *src, int dstfd, const char *dst, unsigned flags) {
     if ((flags & 2) && getenv("GIV_BARRIER_NO_EXCHANGE")) {
@@ -79,7 +81,8 @@ int renameat2(int srcfd, const char *src, int dstfd, const char *dst, unsigned f
     }
     if (barrier("rename", dstfd, dst) || barrier("rename-source", srcfd, src)) return -1;
     int (*real)(int, const char *, int, const char *, unsigned) = dlsym(RTLD_NEXT, "renameat2");
-    return real(srcfd, src, dstfd, dst, flags);
+    int rc = real(srcfd, src, dstfd, dst, flags);
+    return rc == 0 ? barrier("renamed", dstfd, dst) : rc;
 }
 int unlink(const char *path) {
     if (barrier("unlink", AT_FDCWD, path)) return -1;
