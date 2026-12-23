@@ -1625,9 +1625,8 @@ impl ObjectStore {
                         *segs = new_segs;
                         *self.index.write().unwrap() = new_index;
                         *self.sealed_indices.write().unwrap() = new_sealed;
-                        self.idx_cache.write().unwrap().clear();
                         *scanned = new_scanned;
-                        self.manifest_gen.store(m.generation, AtomOrd::Release);
+                        self.switch_index_generation(m.generation);
                     }
                     return Ok(count);
                 }
@@ -1747,6 +1746,24 @@ impl ObjectStore {
         base.with_dedup_repo(|repo| repo.try_find_header(gix::ObjectId::from(*oid)).ok().flatten().is_some())
     }
 
+    // Serialize generation changes with the check and insertion. A reader
+    // may finish using an old segment but must not repopulate the new index
+    // cache with a location GC has retired.
+    fn switch_index_generation(&self, generation: u64) {
+        let mut cache = self.idx_cache.write().unwrap();
+        cache.clear();
+        self.manifest_gen.store(generation, AtomOrd::Release);
+    }
+
+    fn cache_sealed_location(&self, generation: u64, oid: Oid, loc: ObjLoc) {
+        #[cfg(test)]
+        publication_tests::before_cache_insert();
+        let mut cache = self.idx_cache.write().unwrap();
+        if self.manifest_gen.load(AtomOrd::Acquire) == generation {
+            cache.insert(oid, loc);
+        }
+    }
+
     /// Resolves `oid` across active in-memory index, hot 2-gen cache, and disk-backed `.gidx` v2 fanout indices.
     fn lookup_slab_loc(&self, oid: &Oid) -> Option<ObjLoc> {
         if let Some(loc) = self.index.read().unwrap().get(oid).copied() {
@@ -1759,9 +1776,7 @@ impl ObjectStore {
         let sealed_snapshot: Vec<Arc<SealedIndex>> = self.sealed_indices.read().unwrap().clone();
         for sealed in &sealed_snapshot {
             if let Ok(Some(loc)) = sealed.lookup(oid) {
-                if self.manifest_gen.load(AtomOrd::Acquire) == gen {
-                    self.idx_cache.write().unwrap().insert(*oid, loc);
-                }
+                self.cache_sealed_location(gen, *oid, loc);
                 return Some(loc);
             }
         }
@@ -1796,9 +1811,7 @@ impl ObjectStore {
         };
         drop(segs);
         if let Some((loc, ref _f)) = found {
-            if self.manifest_gen.load(AtomOrd::Acquire) == gen {
-                self.idx_cache.write().unwrap().insert(*oid, loc);
-            }
+            self.cache_sealed_location(gen, *oid, loc);
         }
         found
     }
@@ -2488,11 +2501,10 @@ impl ObjectStore {
             segs.insert(next_active_id, next_active_reader);
             self.index.write().unwrap().clear();
             *self.sealed_indices.write().unwrap() = vec![compact_sealed];
-            self.idx_cache.write().unwrap().clear();
             for &old_id in &old_seg_ids {
                 segs.remove(&old_id);
             }
-            self.manifest_gen.store(new_gen, AtomOrd::Release);
+            self.switch_index_generation(new_gen);
         }
         writer.seg_id = next_active_id;
         writer.file = next_active_file;
@@ -3639,6 +3651,9 @@ fn compress_delta_payload(combined: &[u8]) -> io::Result<(u8, Vec<u8>)> {
     }
     Ok((FLAG_DELTA, combined.to_vec()))
 }
+
+#[cfg(test)]
+mod publication_tests;
 
 #[cfg(test)]
 mod tests {
