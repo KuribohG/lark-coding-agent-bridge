@@ -173,7 +173,9 @@ impl Fixture {
                         break;
                     }
                     let response = reply(&serde_json::from_str(&request).unwrap());
-                    writeln!(stream, "{response}").unwrap();
+                    if !response.is_null() {
+                        writeln!(stream, "{response}").unwrap();
+                    }
                 }
             });
             let output = cmd.args(["--daemon-socket", "ctl"]).output();
@@ -280,4 +282,123 @@ fn directory_discovery_input_gains_a_child() {
         || fs::create_dir(dir.join("B")).unwrap(),
         false,
     );
+}
+
+impl Fixture {
+    fn auxiliary_dirs(&self) -> Vec<PathBuf> {
+        fs::read_dir(&self.0)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("giv-tap-aux-"))
+            .collect()
+    }
+
+    fn assert_aux_clean(&self) {
+        let root = self.0.join("mount");
+        if root.exists() {
+            for entry in fs::read_dir(root).unwrap() {
+                let name = entry.unwrap().file_name();
+                assert!(!name.to_string_lossy().starts_with("tapaux-"), "leaked {name:?}");
+            }
+        }
+        assert_eq!(self.auxiliary_dirs(), Vec::<PathBuf>::new());
+    }
+}
+
+#[test]
+fn auxiliary_spawn_failure_cleans_daemon_and_materialized_workspaces() {
+    let f = Fixture::new();
+    let config = json!({"defaults":{"fingerprint_cmd":[f.0.join("does-not-exist")]}});
+    for _ in 0..3 {
+        let run = f.with_daemon(&mut f.tap(&config), |req| f.workspace_rpc(req));
+        assert!(!run.status.success());
+        assert!(String::from_utf8_lossy(&run.stderr).contains("os error 2"));
+        f.assert_aux_clean();
+        let local = f.tap(&config).output().unwrap();
+        assert!(!local.status.success());
+        f.assert_aux_clean();
+    }
+}
+
+#[test]
+fn auxiliary_create_with_missing_path_or_lost_reply_does_not_leak() {
+    let f = Fixture::new();
+    let config = json!({"defaults":{"fingerprint_cmd":["true"]}});
+    for response in [json!({"ok":true}), Value::Null] {
+        for _ in 0..2 {
+            let mut created = false;
+            let run = f.with_daemon(&mut f.tap(&config), |req| {
+                let answer = f.workspace_rpc(req);
+                if req["op"] == "ws_create" {
+                    created = true;
+                    return response.clone();
+                }
+                answer
+            });
+            assert!(created && !run.status.success());
+            f.assert_aux_clean();
+        }
+    }
+}
+
+#[test]
+fn auxiliary_sandbox_failure_disables_tracing_but_keeps_incremental_build_workspace() {
+    let f = Fixture::new();
+    let config = json!({
+        "build":[{"name":"compile","cmd":["true"],"sandbox":"env"}],
+        "target":[{"name":"unit","build":"compile","cmd":["true"]}],
+    });
+    for _ in 0..3 {
+        let mut trace = Vec::new();
+        let run = f.with_daemon(&mut f.tap(&config), |req| {
+            if req["op"] == "ws_trace" {
+                let enabled = req["enable"].as_bool().unwrap();
+                trace.push(enabled);
+                if enabled {
+                    // Force sandbox::apply to fail while preparing its private TMPDIR.
+                    fs::write(f.auxiliary_dirs()[0].join("sandbox-tmp"), "").unwrap();
+                }
+                return json!({"ok":true});
+            }
+            f.workspace_rpc(req)
+        });
+        assert!(!run.status.success());
+        assert_eq!(trace, [true, false]);
+        f.assert_aux_clean();
+        let mut workspaces = fs::read_dir(f.0.join("mount")).unwrap();
+        assert!(workspaces
+            .next()
+            .unwrap()
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("tap-build-"));
+        assert!(workspaces.next().is_none());
+    }
+}
+
+#[test]
+fn auxiliary_rejected_create_does_not_remove_an_unowned_workspace() {
+    let f = Fixture::new();
+    let config = json!({"defaults":{"fingerprint_cmd":["true"]}});
+    let run = f.with_daemon(&mut f.tap(&config), |req| {
+        assert_eq!(req["op"], "ws_create");
+        json!({"ok":false, "error":"name already taken"})
+    });
+    assert!(!run.status.success());
+    assert!(String::from_utf8_lossy(&run.stderr).contains("name already taken"));
+    f.assert_aux_clean();
+}
+
+#[test]
+fn auxiliary_empty_command_is_rejected_before_allocating_scratch() {
+    let f = Fixture::new();
+    let config = json!({
+        "build":[{"name":"compile","cmd":[]}],
+        "target":[{"name":"unit","build":"compile","cmd":["true"]}],
+    });
+    let run = f.with_daemon(&mut f.tap(&config), |_| panic!("unexpected workspace RPC"));
+    assert!(!run.status.success());
+    assert!(String::from_utf8_lossy(&run.stderr).contains("empty TAP auxiliary command"));
+    f.assert_aux_clean();
 }

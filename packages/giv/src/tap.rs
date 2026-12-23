@@ -1295,6 +1295,27 @@ struct TempRunResult {
     ws_was_new: bool,
 }
 
+struct AuxiliaryWorkspace<'a> {
+    tmp: &'a Path,
+    scratch: Option<(&'a Path, String)>,
+    stable_trace: Option<(&'a Path, &'a str)>,
+}
+
+impl Drop for AuxiliaryWorkspace<'_> {
+    fn drop(&mut self) {
+        if let Some((sock, name)) = self.stable_trace {
+            let _ = rpc_call(
+                sock,
+                &json!({ "op": "ws_trace", "name": name, "reset": false, "enable": false }),
+            );
+        }
+        if let Some((sock, name)) = &self.scratch {
+            let _ = rpc_call(sock, &json!({ "op": "ws_remove", "name": name }));
+        }
+        let _ = fs::remove_dir_all(self.tmp);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_in_temp_workspace(
     repo_dir: &Path,
@@ -1313,13 +1334,24 @@ fn run_in_temp_workspace(
     timeout_secs: u64,
     threads: usize,
 ) -> io::Result<TempRunResult> {
+    if cmd.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty TAP auxiliary command",
+        ));
+    }
     // Use an ephemeral workspace (or persistent incremental build workspace via `ws_sync` so
     // Ninja/CMake/Cargo see exact changed-file mtime bumps!) on the shared TapDaemon.
     let ws_tmp = env::temp_dir().join(exec::make_unique_token("giv-tap-aux"));
     fs::create_dir_all(&ws_tmp)?;
+    let mut cleanup = AuxiliaryWorkspace {
+        tmp: &ws_tmp,
+        scratch: None,
+        stable_trace: None,
+    };
     let trace_ws_name: Option<String>;
     let mut ws_was_new = true;
-    let (ws_root, cleanup_ws) = if let Some(sock) = daemon_sock {
+    let ws_root = if let Some(sock) = daemon_sock {
         if let Some(stable) = stable_ws_name {
             trace_ws_name = if capture_trace { Some(stable.to_string()) } else { None };
             let mut sync_req = json!({
@@ -1340,7 +1372,7 @@ fn run_in_temp_workspace(
                     .as_str()
                     .map(PathBuf::from)
                     .ok_or_else(|| io::Error::other("stat returned no mount"))?;
-                (mnt.join(stable), None)
+                mnt.join(stable)
             } else {
                 ws_was_new = true;
                 let mut req = json!({
@@ -1360,7 +1392,7 @@ fn run_in_temp_workspace(
                     .as_str()
                     .map(PathBuf::from)
                     .ok_or_else(|| io::Error::other("ws_create returned no path"))?;
-                (ws_path, None)
+                ws_path
             }
         } else {
             let ws_name = exec::make_unique_token("tapaux");
@@ -1377,12 +1409,16 @@ fn run_in_temp_workspace(
             } else {
                 req["base"] = Value::String(commit_oid.to_hex());
             }
-            let resp = rpc_call(sock, &req)?;
-            let ws_path = resp["path"]
+            let response = rpc_call(sock, &req);
+            // A dropped or malformed reply may follow a successful create. Reclaim only our
+            // unique scratch name, never a stable build workspace or an explicitly refused create.
+            if !matches!(&response, Err(e) if e.kind() == io::ErrorKind::Other) {
+                cleanup.scratch = Some((sock, ws_name));
+            }
+            response?["path"]
                 .as_str()
                 .map(PathBuf::from)
-                .ok_or_else(|| io::Error::other("ws_create returned no path"))?;
-            (ws_path, Some((sock.to_path_buf(), ws_name)))
+                .ok_or_else(|| io::Error::other("ws_create returned no path"))?
         }
     } else {
         trace_ws_name = None;
@@ -1406,11 +1442,12 @@ fn run_in_temp_workspace(
         let src_dir = ws_tmp.join("src");
         crate::workspace::materialize_tree_with_ctx(&read_ctx, &tree_oid, &src_dir, threads)?;
         let _ = mode;
-        (src_dir, None)
+        src_dir
     };
 
     let link_bin_dirs = apply_link_deps(&ws_root, link_deps);
     if let (Some(sock), Some(ref tws)) = (daemon_sock, &trace_ws_name) {
+        cleanup.stable_trace = stable_ws_name.map(|name| (sock, name));
         let _ = rpc_call(sock, &json!({ "op": "ws_trace", "name": tws, "reset": true, "enable": true }));
     }
 
@@ -1509,7 +1546,7 @@ fn run_in_temp_workspace(
     };
 
     let captured_trace = if let (Some(sock), Some(ref tws)) = (daemon_sock, &trace_ws_name) {
-        let tr = rpc_call(sock, &json!({ "op": "ws_trace", "name": tws, "reset": false }))
+        rpc_call(sock, &json!({ "op": "ws_trace", "name": tws, "reset": false }))
             .ok()
             .map(|v| ReadTrace {
                 read_files: v["read_files"]
@@ -1525,19 +1562,10 @@ fn run_in_temp_workspace(
                     .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
                     .unwrap_or_default(),
                 truncated: v["truncated"].as_bool().unwrap_or(false),
-            });
-        if stable_ws_name.is_some() {
-            let _ = rpc_call(sock, &json!({ "op": "ws_trace", "name": tws, "reset": false, "enable": false }));
-        }
-        tr
+            })
     } else {
         None
     };
-
-    if let Some((sock, ws_name)) = cleanup_ws {
-        let _ = rpc_call(&sock, &json!({ "op": "ws_remove", "name": ws_name }));
-    }
-    let _ = fs::remove_dir_all(&ws_tmp);
     Ok(TempRunResult {
         exit_code,
         stdout,
