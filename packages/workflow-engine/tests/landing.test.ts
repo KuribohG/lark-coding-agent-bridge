@@ -2,11 +2,13 @@ import { createHash, randomUUID } from 'node:crypto';
 import { access, mkdtemp, mkdir, readdir, realpath, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join, sep } from 'node:path';
+import { writeFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readFile } from 'node:fs/promises';
 import { callWorkflow, WorkflowRuntime } from '../src';
 import { LandingRecords } from '../src/dashboard/landing';
 import { landing as landingPanel } from '../src/dashboard/views';
+import type { GivMounts } from '../src/engine/workspace-giv';
 import { WorkflowKernel } from '../src/engine/kernel';
 import { replaceWorkflowState } from '../src/engine/kernel-store';
 import { submittedCommits } from '../src/engine/work-queue';
@@ -1807,6 +1809,55 @@ describe('handing commits to the landing queue', () => {
     expect(await git(a.ws.path, 'rev-parse', 'HEAD')).toBe(kept);
   }, 60_000);
 
+  it('does not send ref_del to giv after a failed handoff and failed restore', async () => {
+    const h = await fixture();
+    await h.configure();
+    const a = await h.member('a'), head = 'b'.repeat(40);
+    const ws = { ...await h.manager.binding(h.state.root, h.state.workflowId, a.ws.id, signal()), isolation: 'giv' as const };
+    vi.spyOn(h.manager, 'binding').mockResolvedValue(ws);
+    const giv = (h.manager as unknown as { givMounts: GivMounts }).givMounts;
+    let at = head;
+    vi.spyOn(giv, 'status').mockImplementation(async () => ({ base: at, root: h.base, entries: [] }));
+    vi.spyOn(giv, 'isAncestor').mockImplementation(async (_, older) => older === h.base);
+    vi.spyOn(giv, 'revListCount').mockResolvedValue(1);
+    const keep = vi.spyOn(giv, 'setRef').mockResolvedValue();
+    const drop = vi.spyOn(giv, 'deleteRef').mockResolvedValue();
+    const move = vi.spyOn(giv, 'move').mockImplementation(async (_, target) => {
+      if (target === head) throw new Error('restore failed');
+      at = target;
+    });
+    await expect(h.manager.land(h.ctx, { workspace: ws.id, taskId: 'a', submitted: () => { throw new Error('claim expired'); } }))
+      .rejects.toThrow('claim expired');
+    expect(at).toBe(h.base);
+    expect(move).toHaveBeenCalledTimes(2);
+    expect(keep).toHaveBeenCalledWith(ws, `refs/giv/work/${h.state.workflowId}/${head}`, head, expect.any(AbortSignal));
+    expect(drop).not.toHaveBeenCalled();
+  }, 30_000);
+
+  it('retains the Git work ref through GC when both claim handoff and worktree recovery fail', async () => {
+    const h = await fixture();
+    await h.configure();
+    const a = await h.member('a'); await a.commit('unique.txt', 'unlanded\n');
+    const head = await git(a.ws.path, 'rev-parse', 'HEAD');
+    const ref = `refs/bridge-workflow/${h.state.workflowId}/work/${head}`;
+    const lock = join(await git(a.ws.path, 'rev-parse', '--absolute-git-dir'), 'index.lock');
+    try {
+      await expect(h.manager.land(h.ctx, { workspace: a.ws.id, taskId: 'a', submitted: info => {
+        expect(info.worktree).toBe('reset');
+        writeFileSync(lock, 'held');
+        throw new Error('claim expired');
+      } })).rejects.toThrow('claim expired');
+    } finally { await rm(lock, { force: true }); }
+    expect(await git(a.ws.path, 'rev-parse', 'HEAD')).toBe(h.base);
+    expect(await git(h.repo, 'for-each-ref', '--format=%(objectname)', ref)).toBe(head);
+    await git(h.repo, 'reflog', 'expire', '--expire=now', '--all');
+    await git(h.repo, 'gc', '--prune=now');
+    expect(await h.manager.position(h.ctx, { workspace: a.ws.id, taskId: 'a', commits: `${h.base}..${head}` }))
+      .toEqual({ worktree: 'commits', headCommit: head });
+    expect(await readFile(join(a.ws.path, 'unique.txt'), 'utf8')).toBe('unlanded\n');
+    expect(await a.land()).toMatchObject({ status: 'landed', headCommit: head, commits: 1 });
+  }, 60_000);
+
   it('gives the commits back to the worktree, and not to the queue, when nobody answers for them as they join it', async () => {
     const h = await fixture();
     await h.configure([h.logged()]);
@@ -1816,6 +1867,7 @@ describe('handing commits to the landing queue', () => {
     await expect(h.manager.land(h.ctx, { workspace: a.ws.id, taskId: 'a', submitted: () => { throw new Error('This claim is stale'); } })).rejects.toThrow('This claim is stale');
     expect(await git(a.ws.path, 'rev-parse', 'HEAD')).toBe(mine);
     expect(await git(a.ws.path, 'status', '--porcelain')).toBe('');
+    expect(await git(h.repo, 'for-each-ref', `refs/bridge-workflow/${h.state.workflowId}/work/`)).toBe('');
     // No train ran for them.
     expect(await h.runs()).toHaveLength(0);
     // The worktree submits again as if nothing had been.

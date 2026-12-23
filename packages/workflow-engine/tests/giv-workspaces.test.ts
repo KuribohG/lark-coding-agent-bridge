@@ -535,6 +535,34 @@ describe.skipIf(!mounts)('giv workspaces', () => {
     expect(await h.op('cleanup', 'clean-rev', { workspace: rev.id })).toMatchObject({ removed: true });
   }, 60_000);
 
+  it('retains the giv work ref through GC when both claim handoff and worktree recovery fail', async () => {
+    const h = await fixture();
+    await h.configure();
+    const a = await h.member('a');
+    const head = await a.commit('unique.txt', 'unlanded\n');
+    const ref = `refs/giv/work/${h.state.workflowId}/${head}`;
+    const move = vi.spyOn(GivMounts.prototype, 'move');
+    try {
+      await expect(h.manager.land(h.ctx, { workspace: a.ws.id, taskId: 'a', submitted: info => {
+        expect(info.worktree).toBe('reset');
+        move.mockRejectedValueOnce(new Error('restore failed'));
+        throw new Error('claim expired');
+      } })).rejects.toThrow('claim expired');
+    } finally { move.mockRestore(); }
+    expect((await h.manager.clean(a.ws, signal())).headCommit).toBe(h.base);
+    const mountsClient = new GivMounts(join(h.dir, 'worktrees'), { spawn: () => { throw new Error('expected the existing daemon'); }, killTree: () => {} });
+    try { expect((await mountsClient.listRefs(a.ws, signal()))[ref]).toBe(head); }
+    finally { mountsClient.close(); }
+    const place = JSON.parse(await readFile(`${dirname(a.ws.path)}.json`, 'utf8')) as { control: string };
+    expect((await run(binary, ['ctl', '--control', place.control, 'compact', 'gc=true', 'grace_secs=0'])).code).toBe(0);
+    expect(await h.manager.position(h.ctx, { workspace: a.ws.id, taskId: 'a', commits: `${h.base}..${head}` }))
+      .toEqual({ worktree: 'commits', headCommit: head });
+    expect(await readFile(join(a.ws.path, 'unique.txt'), 'utf8')).toBe('unlanded\n');
+    expect(await a.land()).toMatchObject({ status: 'landed', headCommit: head, commits: 1 });
+    a.idle();
+    expect(await h.op('cleanup', 'clean-a', { workspace: a.ws.id })).toMatchObject({ removed: true });
+  }, 60_000);
+
   it('pins grafted check_failed commits across givd GC+restart and propagates abort errors in GivMounts', async () => {
     const h = await fixture();
     const check = 'const fs=require("fs");if(fs.existsSync("bad.txt"))process.exit(4)';

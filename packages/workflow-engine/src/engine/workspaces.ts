@@ -1578,11 +1578,15 @@ export class WorkflowWorkspaces {
     catch (error) {
       // Nobody answers for the commits (the claim they were submitted for ended meanwhile, say). The queue does not
       // take them, and the worktree gets them back for whoever works there next.
-      const back = !moved || await this.reset(ws, head, quiet).then(() => true, () => false);
-      if (givTrain) await this.givMounts.deleteRef(ws, this.givWorkRef(ws, head), quiet).catch(() => {});
-      else await this.git(ws.repository, ['update-ref', '-d', this.workRef(ws, head)], quiet, true).catch(() => {});
-      if (back) throw error;
-      throw new Error(`${error instanceof Error ? error.message : String(error)}. The commits are ${targetCommit}..${head}, and the worktree was moved back to ${targetCommit}: git cherry-pick brings them back`);
+      const restored = !moved || await this.reset(ws, head, quiet).then(() => true, () => false);
+      // Even the first reset can fail after moving HEAD. Keep the only GC root until the checkout confirms
+      // it holds the submitted commit, including when the submission was rebased in the object database.
+      const back = restored && await this.clean(ws, quiet).then(found => found.headCommit === head, () => false);
+      const ref = givTrain ? this.givWorkRef(ws, head) : this.workRef(ws, head);
+      if (!back) throw new Error(`${error instanceof Error ? error.message : String(error)}. Could not confirm worktree recovery. The commits ${targetCommit}..${head} are kept under ${ref}`);
+      if (givTrain) await this.givMounts.deleteRef(ws, ref, quiet).catch(() => {});
+      else await this.git(ws.repository, ['update-ref', '-d', ref, head], quiet, true).catch(() => {});
+      throw error;
     }
     const boarded = this.board({ ws, base: targetCommit, head: head, commits, ctx, ...(givTrain ? { inGiv: true } : {}), ...(input.noticed ? { noticed: input.noticed } : {}), ...(label ? { label } : {}) });
     // Whoever submitted may be gone when the queue answers.
