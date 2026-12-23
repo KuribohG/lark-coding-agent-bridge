@@ -141,16 +141,12 @@ impl LfsRules {
     pub fn from_attributes_bytes(data: &[u8]) -> Self {
         let mut patterns = Vec::new();
         for (_, pattern, attrs) in crate::admission::attribute_lines(data) {
-            let filter = attrs.split(u8::is_ascii_whitespace).rev().find(|tok| {
-                tok.eq_ignore_ascii_case(b"-filter")
-                    || tok.eq_ignore_ascii_case(b"!filter")
-                    || tok.eq_ignore_ascii_case(b"filter")
-                    || tok
-                        .get(..7)
-                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"filter="))
-            });
+            let filter = attrs
+                .split(u8::is_ascii_whitespace)
+                .rev()
+                .find(|tok| matches!(*tok, b"-filter" | b"!filter" | b"filter") || tok.starts_with(b"filter="));
             if let Some(filter) = filter {
-                patterns.push((pattern, filter.eq_ignore_ascii_case(b"filter=lfs")));
+                patterns.push((pattern, filter == b"filter=lfs"));
             }
         }
         Self { patterns }
@@ -584,6 +580,18 @@ mod tests {
         assert!(rules.matches(b"data/again.dat"));
         assert!(!rules.matches(b"data/no way.dat"));
         assert!(!rules.matches(b"data/sub/new.dat"));
+    }
+
+    #[test]
+    fn attribute_names_and_filter_drivers_are_case_sensitive() {
+        let custom = br#""a b" FILTER=lfs"#;
+        assert!(!crate::admission::has_lfs_attribute(custom));
+        assert!(!LfsRules::from_attributes_bytes(custom).matches(b"a b"));
+        let driver = br#""a b" filter=LFS"#;
+        assert!(!crate::admission::has_lfs_attribute(driver));
+        assert!(!crate::admission::check_attributes_bytes(".gitattributes", driver).is_empty());
+        assert!(!LfsRules::from_attributes_bytes(driver).matches(b"a b"));
+        assert!(LfsRules::from_attributes_bytes(br#""a b" filter=lfs -FILTER"#).matches(b"a b"));
     }
 
     #[test]

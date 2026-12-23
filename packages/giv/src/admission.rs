@@ -55,7 +55,7 @@ pub fn check_attributes_bytes(rel_path: &str, data: &[u8]) -> Vec<Violation> {
     for (line, _, attrs) in attribute_lines(data) {
         for tok in String::from_utf8_lossy(attrs).split_ascii_whitespace() {
             let lower = tok.to_ascii_lowercase();
-            let bad = (lower.starts_with("filter=") && lower != "filter=lfs")
+            let bad = (tok.starts_with("filter=") && tok != "filter=lfs")
                 || lower == "ident"
                 || lower == "eol=crlf"
                 || lower.starts_with("working-tree-encoding=");
@@ -72,11 +72,7 @@ pub fn check_attributes_bytes(rel_path: &str, data: &[u8]) -> Vec<Violation> {
 
 /// Returns true if `.gitattributes` bytes declare any `filter=lfs` pattern.
 pub fn has_lfs_attribute(data: &[u8]) -> bool {
-    attribute_lines(data).any(|(_, _, attrs)| {
-        attrs
-            .split(u8::is_ascii_whitespace)
-            .any(|tok| tok.eq_ignore_ascii_case(b"filter=lfs"))
-    })
+    attribute_lines(data).any(|(_, _, attrs)| attrs.split(u8::is_ascii_whitespace).any(|tok| tok == b"filter=lfs"))
 }
 
 /// Verifies an entire tree stored in `ObjectStore` against giv admission rules.
