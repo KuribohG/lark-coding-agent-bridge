@@ -2155,6 +2155,15 @@ fn resolve_target_tree(
 }
 
 fn run_tap_with_daemon(opts: &TapRunOptions, daemon: &TapDaemon) -> io::Result<TapRunReport> {
+    let signals = exec::install_exec_signal_handlers()?;
+    let result = run_tap_workers(opts, daemon);
+    drop(signals);
+    // A cancelled run must not become a failed test for bisect or auto-revert.
+    exec::check_cancelled()?;
+    result
+}
+
+fn run_tap_workers(opts: &TapRunOptions, daemon: &TapDaemon) -> io::Result<TapRunReport> {
     let started = Instant::now();
     let repo_dir = fs::canonicalize(&opts.repo_dir).unwrap_or_else(|_| opts.repo_dir.clone());
     let (meta, store, commit_oid, tree_oid, snapshot_id) =

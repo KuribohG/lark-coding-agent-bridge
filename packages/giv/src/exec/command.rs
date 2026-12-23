@@ -26,6 +26,25 @@ pub(crate) fn run(
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
+    #[cfg(target_os = "linux")]
+    if grouped {
+        // If even the supervisor is force-killed, do not leave the direct
+        // command running. Check for death between fork and prctl as well.
+        use std::os::unix::process::CommandExt;
+        let parent = std::process::id() as i32;
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::getppid() != parent {
+                    return Err(io::Error::from_raw_os_error(libc::EINTR));
+                }
+                Ok(())
+            });
+        }
+    }
+    super::check_cancelled()?;
     let mut child = cmd.spawn()?;
     drop(sandbox);
     let _job = crate::sys::ChildJob::attach(&child);
@@ -42,6 +61,7 @@ pub(crate) fn run(
             return child.wait().map(Some);
         }
         loop {
+            super::check_cancelled()?;
             if let Some(status) = child.try_wait()? {
                 return Ok(Some(status));
             }

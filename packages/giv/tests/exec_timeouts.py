@@ -116,6 +116,53 @@ class ExecTimeouts(unittest.TestCase):
                              "--build-dir", self.root / "build", expected=expected)
         return json.loads(result.stdout)
 
+    def test_tap_external_cancellation_stops_all_command_groups(self):
+        for phase in ("build", "discover", "target"):
+            with self.subTest(phase=phase):
+                scripts = []
+                ready = []
+                for index in range(2 if phase == "target" else 1):
+                    path = self.root / f"pid-{phase}-{index}"
+                    ready.append(path)
+                    scripts.append({"name": f"test{index}", "cmd": [
+                        "sh", "-c", 'sleep 8 & echo "$$ $!" > "$1"; wait', "fixture", str(path)]})
+                config = {phase: scripts, "defaults": {"jobs": 2, "timeout_secs": 10}}
+                if phase == "build":
+                    config["target"] = [{"name": "test", "cmd": ["true"], "build": "test0"}]
+                path = self.root / "cancel.json"
+                path.write_text(json.dumps(config))
+                with subprocess.Popen([GIV, "tap", "run", *self.common, "--json", "--no-cache",
+                                       "--config", path], start_new_session=True, env=self.env,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                    try:
+                        deadline = time.monotonic() + 5
+                        while not all(p.exists() and p.stat().st_size for p in ready):
+                            self.assertIsNone(proc.poll())
+                            self.assertLess(time.monotonic(), deadline)
+                            time.sleep(0.01)
+                        os.killpg(proc.pid, signal.SIGTERM)
+                        proc.communicate(timeout=3)
+                        self.assertNotEqual(proc.returncode, 0)
+                        for p in ready:
+                            for pid in map(int, p.read_text().split()):
+                                stat = Path(f"/proc/{pid}/stat")
+                                if stat.exists():
+                                    self.assertIn(stat.read_text().split()[2], ("Z", "X"))
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.wait()
+                        for p in ready:
+                            if p.exists():
+                                for pid in map(int, p.read_text().split()):
+                                    try:
+                                        owned, _ = os.waitpid(pid, os.WNOHANG)
+                                        if not owned:
+                                            os.kill(pid, signal.SIGKILL)
+                                            os.waitpid(pid, 0)
+                                    except ChildProcessError:
+                                        pass
+
     def test_tap_target_timeout(self):
         report = self.tap(self.shell("wait"), expected=1)
         self.assertEqual(report["targets"][0]["exit_code"], 124)

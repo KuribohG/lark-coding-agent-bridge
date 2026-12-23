@@ -48,17 +48,48 @@ extern "C" fn exec_signal_handler(sig: libc::c_int) {
     }
 }
 
-fn install_exec_signal_handlers() {
+// TAP workers run in parallel, so they poll a shared cancellation flag. Only
+// standalone exec uses the single PID slot for direct signal forwarding.
+pub(crate) fn check_cancelled() -> io::Result<()> {
+    if EXEC_GOT_SIGNAL.load(Ordering::Relaxed) != 0 {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "execution cancelled"));
+    }
+    Ok(())
+}
+
+pub(crate) struct SignalGuard {
+    #[cfg(unix)]
+    previous: Vec<(libc::c_int, libc::sigaction)>,
+}
+
+impl Drop for SignalGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        for (sig, action) in &self.previous {
+            unsafe { libc::sigaction(*sig, action, std::ptr::null_mut()) };
+        }
+    }
+}
+
+pub(crate) fn install_exec_signal_handlers() -> io::Result<SignalGuard> {
     EXEC_GOT_SIGNAL.store(0, Ordering::Relaxed);
     #[cfg(unix)]
     unsafe {
+        let mut guard = SignalGuard { previous: Vec::new() };
         let mut sa: libc::sigaction = std::mem::zeroed();
         sa.sa_sigaction = exec_signal_handler as *const () as usize;
-        sa.sa_flags = 0;
         libc::sigemptyset(&mut sa.sa_mask);
-        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
-        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+        for sig in [libc::SIGTERM, libc::SIGINT] {
+            let mut previous = std::mem::zeroed();
+            if libc::sigaction(sig, &sa, &mut previous) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            guard.previous.push((sig, previous));
+        }
+        Ok(guard)
     }
+    #[cfg(not(unix))]
+    Ok(SignalGuard {})
 }
 
 fn exit_code_of(status: std::process::ExitStatus) -> i32 {
@@ -278,9 +309,7 @@ pub fn run_exec_result(opts: ExecOptions) -> io::Result<ExecResult> {
         ));
     }
 
-    if !opts.capture_output {
-        install_exec_signal_handlers();
-    }
+    let _signals = (!opts.capture_output).then(install_exec_signal_handlers).transpose()?;
 
     let repo_dir = fs::canonicalize(&opts.repo_dir).unwrap_or_else(|_| opts.repo_dir.clone());
     let meta = MetaStore::open_readonly(&repo_dir)?;
