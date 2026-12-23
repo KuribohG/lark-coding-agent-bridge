@@ -145,17 +145,33 @@ export function startAgyAcpRun(input: AgyAcpRunInput): NativeAgentRun {
     return true;
   }
 
-  let latestSettlement: { promptId: number; stopReason: string } | undefined;
+  type Settlement = { promptId: number; stopReason: string } | { promptId: number; error: Error };
+  let latestSettlement: Settlement | undefined;
+  function settlePrompt(outcome: Settlement): void {
+    removeInFlight(outcome.promptId);
+    // IDs increase with submission. A late response or RPC error from a
+    // previous prompt must not overwrite the steered turn's outcome.
+    if (!latestSettlement || outcome.promptId > latestSettlement.promptId) latestSettlement = outcome;
+    if (inFlight.length > 0 || state.ended) return;
+    if (stopping) {
+      state.finish(protocol.buildInterruptedEvents('interrupted'));
+    } else if ('error' in latestSettlement) {
+      const { error } = latestSettlement;
+      state.finish(protocol.buildErrorEvents(
+        errorMessage(error),
+        error instanceof AgyAcpRpcError ? error.code : undefined,
+      ));
+    } else {
+      state.finish(latestSettlement.stopReason === 'cancelled'
+        ? protocol.buildInterruptedEvents('interrupted')
+        : protocol.buildCompletionEvents(latestSettlement.stopReason));
+    }
+  }
+
   function onPromptSettled(promptId: number, result: ObjectValue): void {
     protocol.recordPromptUsage(result.usage);
-    removeInFlight(promptId);
     const stopReason = text(result.stopReason) || 'end_turn';
     const cancelled = stopping || stopReason === 'cancelled';
-    // Request IDs increase with submission. A late handoff response from
-    // an earlier prompt must not overwrite the steered turn's stop reason.
-    if (!latestSettlement || promptId > latestSettlement.promptId) {
-      latestSettlement = { promptId, stopReason };
-    }
 
     for (const waiter of [...waiters]) {
       if (waiter.prevId === promptId || waiter.steerId === promptId) {
@@ -165,15 +181,10 @@ export function startAgyAcpRun(input: AgyAcpRunInput): NativeAgentRun {
       }
     }
 
-    if (inFlight.length > 0) return;
-    if (state.ended) return;
-    state.finish(stopping || latestSettlement.stopReason === 'cancelled'
-      ? protocol.buildInterruptedEvents('interrupted')
-      : protocol.buildCompletionEvents(latestSettlement.stopReason));
+    settlePrompt({ promptId, stopReason });
   }
 
   function onPromptFailed(promptId: number, error: Error): void {
-    removeInFlight(promptId);
     for (const waiter of [...waiters]) {
       if (waiter.steerId === promptId) {
         const inactive = isAcpSteerInactive(error);
@@ -182,13 +193,7 @@ export function startAgyAcpRun(input: AgyAcpRunInput): NativeAgentRun {
           : { status: 'unknown', messageId: waiter.messageId, message: errorMessage(error) });
       }
     }
-    if (inFlight.length > 0 || state.ended) return;
-    state.finish(stopping
-      ? protocol.buildInterruptedEvents('interrupted')
-      : protocol.buildErrorEvents(
-        errorMessage(error),
-        error instanceof AgyAcpRpcError ? error.code : undefined,
-      ));
+    settlePrompt({ promptId, error });
   }
 
   const protocol = new AgyAcpProtocol(state, rpc, {

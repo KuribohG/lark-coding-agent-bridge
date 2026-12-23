@@ -497,7 +497,8 @@ rl.on('line', line => {
       });
       return;
     }
-    if (mode === 'steer' || mode === 'steer-limit' || mode === 'steer-limit-reversed' || mode === 'steer-recovered') {
+    if (mode === 'steer' || mode === 'steer-limit' || mode === 'steer-limit-reversed' || mode === 'steer-recovered' ||
+        mode === 'steer-error-first' || mode === 'steer-error-last') {
       if (activePromptId === null) {
         activePromptId = msg.id;
         firstPromptText = (msg.params?.prompt?.[0]?.text || '');
@@ -505,6 +506,19 @@ rl.on('line', line => {
       } else {
         const prevId = activePromptId;
         activePromptId = msg.id;
+        if (mode === 'steer-error-first' || mode === 'steer-error-last') {
+          update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'partial' } });
+          const error = { code: -32603, message: 'prompt failed' };
+          if (mode === 'steer-error-first') {
+            send({ jsonrpc: '2.0', id: msg.id, error });
+            send({ jsonrpc: '2.0', id: prevId, result: { stopReason: 'end_turn' } });
+          } else {
+            send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'max_tokens' } });
+            send({ jsonrpc: '2.0', id: prevId, error });
+          }
+          activePromptId = null;
+          return;
+        }
         // Real agy acp immediately resolves the prior prompt as end_turn when steered mid-turn.
         const previous = {
           jsonrpc: '2.0',
@@ -725,6 +739,24 @@ rl.on('close', () => { save(); process.exit(0); });
         ? expect.objectContaining({ type: 'done', terminationReason: 'normal' })
         : expect.objectContaining({ type: 'error', terminationReason: 'failed', message: expect.stringContaining('max_turn_requests') }),
     ]);
+  });
+
+  it.each([
+    ['steer-error-first', 'unknown', 'prompt failed'],
+    ['steer-error-last', 'accepted', 'max_tokens'],
+  ])('keeps the latest ACP outcome across out-of-order RPC errors: %s', async (mode, status, reason) => {
+    const h = await acpFixture(mode);
+    const adapter = new AgyAdapter({ binary: h.binary, transport: 'acp', authMode: 'oauth' });
+    const run = (await adapter.prepareRun(h.options)).start();
+    const iter = run.events[Symbol.asyncIterator]();
+    await nextEvent(iter, 'tool_use');
+    expect(await run.sendInput!({ text: 'follow-up', messageId: 'msg-1' })).toMatchObject({ status });
+    const rest = await collect({ [Symbol.asyncIterator]: () => iter });
+    expect(await run.waitForExit(2000)).toBe(true);
+    expect(rest.filter(event => event.type === 'done' || event.type === 'error')).toEqual([
+      expect.objectContaining({ type: 'error', terminationReason: 'failed', message: expect.stringContaining(reason) }),
+    ]);
+    if (reason === 'max_tokens') expect(rest).toContainEqual({ type: 'final_text', content: 'partial' });
   });
 
   it('returns unknown when an ACP steer is not acknowledged before steerAckTimeoutMs', async () => {
