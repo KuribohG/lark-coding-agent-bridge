@@ -79,18 +79,7 @@ export class PendingQueue<M extends PendingItem = PendingItem> {
       for (const value of raw) {
         const entry = this.normalizePersistedEntry(value);
         if (!entry) continue;
-        const existing = this.map.get(entry.scope);
-        if (existing) {
-          // Input received while the file was unavailable follows the saved batch.
-          const known = new Set(entry.messages.map(message => this.inputKey(message)));
-          existing.messages = [...entry.messages, ...existing.messages.filter(message => !known.has(this.inputKey(message)))];
-          existing.queuedAt = Math.min(existing.queuedAt, entry.queuedAt);
-        } else {
-          this.map.set(entry.scope, {
-            messages: entry.messages,
-            queuedAt: entry.queuedAt,
-          });
-        }
+        this.prepend(entry.scope, entry);
       }
       this.loadedFromDisk = true;
       log.info('queue', 'loaded', {
@@ -106,6 +95,18 @@ export class PendingQueue<M extends PendingItem = PendingItem> {
       }
     }
     this.loadError = undefined;
+  }
+
+  /** Input received while the previous writer was draining follows the saved batch. */
+  private prepend(scope: string, entry: PendingEntry<M>): void {
+    const existing = this.map.get(scope);
+    if (!existing) {
+      this.map.set(scope, { messages: [...entry.messages], queuedAt: entry.queuedAt });
+      return;
+    }
+    const known = new Set(entry.messages.map(message => this.inputKey(message)));
+    existing.messages = [...entry.messages, ...existing.messages.filter(message => !known.has(this.inputKey(message)))];
+    existing.queuedAt = Math.min(existing.queuedAt, entry.queuedAt);
   }
 
   resume(): void {
@@ -147,6 +148,9 @@ export class PendingQueue<M extends PendingItem = PendingItem> {
     try {
       await this.flushPersistence();
       if (replacement) {
+        if (!this.path) {
+          for (const [scope, entry] of this.map) replacement.prepend(scope, entry);
+        }
         try {
           await replacement.reload();
         } catch (error) {

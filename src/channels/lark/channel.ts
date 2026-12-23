@@ -45,12 +45,15 @@ import { createLarkWorkflowHost, type LarkWorkflowHost } from './workflow-host';
 
 export interface BridgeChannel {
   channel: LarkChannel;
-  /** Both paused writers participate in a reversible in-process takeover. */
-  pending?: PendingQueue;
   disconnect(): Promise<void>;
   /** Optional so test doubles and older channel shims need not report it. */
   activity?(): RuntimeActivity;
 }
+
+// A reconnect shares the profile's session store, but has fresh Controls.
+// Pair the paused queues here so a caller using only ChannelControls also
+// gives accepted input back to the old writer if retirement fails.
+const replacements = new WeakMap<SessionStore, { profile: string; stateDir?: string; queue: PendingQueue }>();
 
 export interface StartChannelDeps {
   cfg: AppConfig;
@@ -172,6 +175,9 @@ export async function startLarkChannel(deps: StartChannelDeps): Promise<BridgeCh
     await runner.resumeInterrupted(() => workflows.start());
     recovered = true;
   };
+  const forgetReplacement = () => {
+    if (replacements.get(sessions)?.queue === pending) replacements.delete(sessions);
+  };
   const channelControls: ChannelControls = {
     workflow: () => workflows.control(),
     btw,
@@ -192,8 +198,16 @@ export async function startLarkChannel(deps: StartChannelDeps): Promise<BridgeCh
     flushPendingInput: () => pending.flushPersistence(),
     pausePendingInput: () => pending.suspend(),
     resumePendingInput: () => { if (recovered) pending.resume(); },
-    detachPendingInput: () => pending.retire(),
-    reloadPendingInput: async () => { await pending.finishTakeover(); await recover(); },
+    detachPendingInput: () => {
+      const next = replacements.get(sessions);
+      return pending.retire(next && next.queue !== pending && next.profile === controls.profile && next.stateDir === stateDir
+        ? next.queue : undefined);
+    },
+    reloadPendingInput: async () => {
+      await pending.finishTakeover();
+      forgetReplacement();
+      await recover();
+    },
     onConfigApplied: () => pool.refresh(),
   };
   controls.channel = channelControls;
@@ -309,8 +323,9 @@ export async function startLarkChannel(deps: StartChannelDeps): Promise<BridgeCh
     },
   });
 
+  if (deps.restorePending === false) replacements.set(sessions, { profile: controls.profile, stateDir, queue: pending });
   return {
-    channel, pending,
+    channel,
     activity: () => {
       const workflow = workflows.activity();
       return {
@@ -324,6 +339,7 @@ export async function startLarkChannel(deps: StartChannelDeps): Promise<BridgeCh
       };
     },
     disconnect: async () => {
+      forgetReplacement();
       activeRuns.pauseNewRuns('bridge-disconnect');
       if (controls.channel === channelControls) controls.channel = closingChannelControls(channelControls);
       const workflowsClosed = workflows.close();

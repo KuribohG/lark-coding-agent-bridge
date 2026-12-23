@@ -150,6 +150,22 @@ it('splits a merged batch at the character budget without losing the second part
   await next.flushPersistence();
 });
 
+it('hands off a channel without a state directory through the same paused queues', async () => {
+  const previous = new PendingQueue(0, () => {});
+  const next = new PendingQueue(0, (_, batch) => flushed.push(...batch.map(m => m.messageId)));
+  previous.suspend();
+  next.suspend();
+  next.holdPersistence();
+  previous.push('s', input('old'));
+  next.push('s', input('old'));
+  next.push('s', input('new'));
+  await previous.retire(next);
+  await next.finishTakeover();
+  next.resume();
+  await vi.waitFor(() => expect(flushed).toEqual(['old', 'new']));
+  next.detach();
+});
+
 it.each(['retire', 'read', 'merged'] as const)('returns candidate input to the original owner on failed %s', async step => {
   queue.suspend();
   queue.push('s', input('old'));

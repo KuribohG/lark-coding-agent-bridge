@@ -166,6 +166,37 @@ describe('turns cut off by a bridge shutdown', () => {
     expect(h.agent.options).toHaveLength(2);
   });
 
+  it('returns replacement input when retiring through the channel controls fails', async () => {
+    const h = await harness();
+    const old = await h.start();
+    const controls = h.controls.channel!;
+    controls.pausePendingInput();
+    h.controls = h.freshControls();
+    const next = await h.start({ restorePending: false });
+    await next.message('replacement input');
+    await old.message('previous input');
+    const path = join(h.stateDir, 'pending-queue.json');
+    const write = atomic.writeFileAtomic;
+    let injected = false;
+    vi.spyOn(atomic, 'writeFileAtomic').mockImplementation(async (file, data, options) => {
+      if (!injected && file === path) {
+        injected = true;
+        throw Object.assign(new Error('retirement failed'), { code: 'EIO' });
+      }
+      return write(file, data, options);
+    });
+    await expect(controls.detachPendingInput()).rejects.toThrow('retirement failed');
+    await next.stop();
+    expect(JSON.parse(await readFile(path, 'utf8'))[0].messages.map((m: NormalizedMessage) => m.content))
+      .toEqual(['previous input', 'replacement input']);
+    controls.resumePendingInput();
+    await vi.waitFor(() => expect(h.agent.options).toHaveLength(1), { timeout: 5000 });
+    expect(h.agent.options[0]?.prompt).toContain('previous input');
+    expect(h.agent.options[0]?.prompt).toContain('replacement input');
+    h.agent.finish(0);
+    await vi.waitFor(async () => expect(await h.journal()).toEqual([]));
+  });
+
   it('does not reintroduce input the previous writer retired while the replacement connected', async () => {
     const h = await harness();
     const path = join(h.stateDir, 'pending-queue.json');
