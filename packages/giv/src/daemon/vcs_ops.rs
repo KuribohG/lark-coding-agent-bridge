@@ -154,7 +154,9 @@ pub(crate) fn op_change_close(shared: &Shared, req: &Value) -> io::Result<Value>
     let mut update = edit_change(shared, cid)?;
     update.change.status = status;
     if let Some(oid_s) = opt_str(req, "landed_oid") {
-        update.change.landed_oid = Some(Oid::from_hex(oid_s)?);
+        let oid = Oid::from_hex(oid_s)?;
+        shared.store.object_header(&oid)?;
+        update.change.landed_oid = Some(oid);
     }
     let ch = shared.meta.upsert_change(update)?;
     Ok(json!({ "change": ch, "closed": 1 }))
@@ -389,6 +391,9 @@ pub(crate) fn op_stack_sync(shared: &Shared, req: &Value) -> io::Result<Value> {
                     let _commit = workspace.as_ref().map(|ws| ws.commit_lock.lock().unwrap());
                     let _tx = shared.store.begin_write_tx();
                     let old_base_tree = shared.store.commit_tree(&latest.base_commit)?;
+                    // A landed parent without a landed_oid falls back to its
+                    // last draft, which is no longer a GC root.
+                    shared.store.object_header(&new_base)?;
                     let new_base_tree = shared.store.commit_tree(&new_base)?;
                     let merge_opts = merge::MergeOptions::for_commit_replay(
                         merge::commit_timestamp(&shared.store, &new_base),
@@ -738,6 +743,9 @@ pub(crate) fn op_land(shared: &Shared, req: &Value) -> io::Result<Value> {
             let latest = ch
                 .latest()
                 .ok_or_else(|| bad(format!("change {} has no revisions", ch.id)))?;
+            // Landing can fast-forward directly to a closed draft. Cached
+            // decoded objects can outlive that draft in the slab index.
+            shared.store.object_header(&latest.commit_oid)?;
             let base_t = shared.store.commit_tree(&latest.base_commit)?;
             (latest.commit_oid, latest.tree_oid, base_t)
         } else {

@@ -353,3 +353,107 @@ fn adoption_before_capture_survives_gc_and_restart() {
         verify_adoption(&fixture.open(), op, graft, &published);
     }
 }
+
+#[test]
+fn undo_cannot_republish_a_collected_tip() {
+    let fixture = Fixture::new();
+    let graft = detached_graft(&fixture);
+    let shared = fixture.open();
+    adopt(&shared, "ref_create", graft).unwrap();
+    let main = shared.meta.main_oid().unwrap();
+    adopt(&shared, "ref_set", main).unwrap();
+    handle_op(&shared, "undo", &json!({}), false).unwrap();
+    assert_eq!(shared.meta.get_ref("refs/heads/recovered"), Some(graft));
+    let moved = adopt(&shared, "ref_set", main).unwrap();
+    handle_op(&shared, "compact", &json!({"gc":true}), false).unwrap();
+    assert!(!shared.store.has_object(&graft).unwrap());
+    let undo = handle_op(&shared, "undo", &json!({"op_id":moved["op_id"]}), false);
+    assert_eq!(undo.unwrap_err().kind(), io::ErrorKind::NotFound);
+    assert_eq!(shared.meta.get_ref("refs/heads/recovered"), Some(main));
+}
+
+fn collected_draft(shared: &Arc<Shared>) -> (String, Oid) {
+    seed(&shared.store, &shared.meta);
+    handle_op(shared, "ws_create", &json!({"name":"draft"}), false).unwrap();
+    let ws = find_ws(shared, "draft").unwrap();
+    fs::write(ws.upper_dir.join("draft.txt"), b"orphaned payload").unwrap();
+    ws.view.write().unwrap().add_upper(b"draft.txt", false);
+    ws.mark_dirty();
+    let request = json!({"name":"draft","message":"abandoned","all":true});
+    let draft = handle_op(shared, "ws_commit", &request, false).unwrap();
+    let oid = Oid::from_hex(draft["commit_oid"].as_str().unwrap()).unwrap();
+    let commit = shared.store.read_commit(&oid).unwrap();
+    assert!(shared.store.lookup_path(&commit.tree, b"draft.txt").unwrap().is_some());
+    let remove = json!({"name":"draft","abandon_changes":true});
+    handle_op(shared, "ws_remove", &remove, false).unwrap();
+    let change = draft["change_id"].as_str().unwrap();
+    assert_eq!(resolve_rev_spec(shared, None, change).unwrap(), oid);
+    handle_op(shared, "compact", &json!({"gc":true,"keep_snapshots":0}), false).unwrap();
+    assert!(!shared.store.has_object(&oid).unwrap());
+    assert_eq!(shared.meta.resolve_named(change), Some(oid));
+    (change.to_owned(), oid)
+}
+
+#[test]
+fn abandoned_change_cannot_republish_a_collected_draft() {
+    let fixture = Fixture::new();
+    let shared = fixture.open();
+    let (change, _) = collected_draft(&shared);
+    let create = json!({"name":"w","base":change});
+    let set = json!({"name":"refs/heads/recovered","rev":change});
+    let ws = handle_op(&shared, "ws_create", &create, false);
+    let branch = handle_op(&shared, "ref_set", &set, false);
+    assert_eq!(ws.unwrap_err().kind(), io::ErrorKind::NotFound);
+    assert_eq!(branch.unwrap_err().kind(), io::ErrorKind::NotFound);
+    assert!(find_ws(&shared, "w").is_err());
+    assert!(shared.meta.get_ref("refs/heads/recovered").is_none());
+}
+
+#[test]
+fn change_close_cannot_publish_an_expired_landed_oid() {
+    let fixture = Fixture::new();
+    let shared = fixture.open();
+    let (change, oid) = collected_draft(&shared);
+    let close = json!({"change":change,"status":"landed","landed_oid":oid});
+    let result = handle_op(&shared, "change_close", &close, false);
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+    assert!(shared.meta.get_change(&change).unwrap().landed_oid.is_none());
+    let main = shared.meta.main_oid().unwrap();
+    let close = json!({"change":change,"status":"landed","landed_oid":main});
+    handle_op(&shared, "change_close", &close, false).unwrap();
+    assert_eq!(shared.meta.resolve_named(&change), Some(main));
+}
+
+#[test]
+fn land_cannot_fast_forward_to_a_cached_collected_revision() {
+    let fixture = Fixture::new();
+    let shared = fixture.open();
+    let (change, _) = collected_draft(&shared);
+    let main = shared.meta.main_oid();
+    let result = handle_op(&shared, "land", &json!({"changes":[change]}), false);
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+    assert_eq!(shared.meta.main_oid(), main);
+}
+
+#[test]
+fn stack_sync_cannot_adopt_a_collected_parent_from_change_history() {
+    let fixture = Fixture::new();
+    let shared = fixture.open();
+    let (parent, _) = collected_draft(&shared);
+    handle_op(
+        &shared,
+        "change_close",
+        &json!({"change":parent,"status":"landed"}),
+        false,
+    )
+    .unwrap();
+    handle_op(&shared, "ws_create", &json!({"name":"child"}), false).unwrap();
+    let request = json!({"name":"child","message":"child","allow_empty":true});
+    let child = handle_op(&shared, "ws_commit", &request, false).unwrap();
+    let change = child["change_id"].as_str().unwrap();
+    let request = json!({"change":change,"parent":parent});
+    handle_op(&shared, "change_reparent", &request, false).unwrap();
+    let result = handle_op(&shared, "stack_sync", &json!({"change":change}), false);
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+    assert_eq!(shared.meta.get_change(change).unwrap().revisions.len(), 1);
+}

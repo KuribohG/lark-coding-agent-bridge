@@ -1798,7 +1798,7 @@ impl MetaStore {
         st.ops.iter().rev().take(limit).cloned().collect()
     }
 
-    pub fn undo_op(&self, op_id: Option<u64>, actor: &str) -> io::Result<OpRecord> {
+    pub fn undo_op(&self, store: &ObjectStore, op_id: Option<u64>, actor: &str) -> io::Result<OpRecord> {
         if self.readonly {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "meta store is read-only"));
         }
@@ -1822,6 +1822,9 @@ impl MetaStore {
         let before = target
             .before_oid
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "operation had no previous oid"))?;
+        // Operation history is not a GC root. Recheck under the caller's
+        // publication gate before installing a historical tip.
+        store.object_header(&before)?;
         // For implicit "undo latest", use CAS on `target.after_oid` so concurrent ref updates aren't overwritten.
         let expected = if op_id.is_none() { target.after_oid } else { None };
         self.set_ref_cas(

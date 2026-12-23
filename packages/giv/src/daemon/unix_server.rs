@@ -1209,6 +1209,9 @@ pub(crate) fn resolve_rev_spec(shared: &Shared, ws_name: Option<&str>, spec: &st
     }
 
     if let Some(oid) = shared.meta.resolve_named(spec) {
+        // A closed change may still name a collected draft. Even a cached
+        // commit or tree cannot make that OID safe to publish again.
+        shared.store.object_header(&oid)?;
         return Ok(oid);
     }
     if let Some(snap) = shared.meta.get_snapshot(spec) {
@@ -1403,7 +1406,7 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
         "undo" => {
             let op_id = req.get("op_id").and_then(Value::as_u64);
             let actor = opt_str(req, "actor").unwrap_or("cli");
-            let undone = shared.meta.undo_op(op_id, actor)?;
+            let undone = shared.meta.undo_op(&shared.store, op_id, actor)?;
             Ok(json!({ "undone": undone, "main": shared.meta.main_oid() }))
         }
 
