@@ -1733,6 +1733,7 @@ pub(crate) fn op_check_ignore(shared: &Shared, req: &Value) -> io::Result<Value>
     let conflicts = ws.conflicts.read().unwrap().keys().cloned().collect::<BTreeSet<_>>();
     let staged = ws.staged.read().unwrap();
     let mut matched = Vec::new();
+    let mut index_paths = None;
     for (index, value) in paths.iter().enumerate() {
         let p = value.as_str().ok_or_else(|| bad("invalid check-ignore path"))?;
         let clean = p.trim_end_matches('/');
@@ -1750,8 +1751,35 @@ pub(crate) fn op_check_ignore(shared: &Shared, req: &Value) -> io::Result<Value>
                 return Err(bad(format!("path '{p}' is beyond a symbolic link")));
             }
         }
-        if !no_index && (conflicts.contains(clean) || ignore_index_contains(&shared.store, &view.root, &staged, p)?) {
-            continue;
+        if !no_index {
+            if flag(req, "git_paths") && p.contains(['*', '?', '[', '\\']) {
+                // Git applies ordinary pathspecs to the index, then checks
+                // ignore patterns against the original, unexpanded argument.
+                if index_paths.is_none() {
+                    let mut files = Vec::new();
+                    shared.store.list_files_shallow(&view.root, b"", &mut files)?;
+                    let mut names = conflicts.clone();
+                    for (name, _) in files {
+                        let name = String::from_utf8_lossy(&name);
+                        if !staged.contains_key(name.as_ref()) {
+                            names.insert(name.into_owned());
+                        }
+                    }
+                    for (name, entry) in staged.iter() {
+                        if !matches!(entry, crate::workspace::StagedEntry::Delete) {
+                            names.insert(name.clone());
+                        }
+                    }
+                    index_paths = Some(names);
+                }
+                let spec = [p.to_owned()];
+                let filter = crate::pathspec::Paths::new(&spec)?;
+                if index_paths.as_ref().unwrap().iter().any(|name| filter.matches(name)) {
+                    continue;
+                }
+            } else if conflicts.contains(clean) || ignore_index_contains(&shared.store, &view.root, &staged, p)? {
+                continue;
+            }
         }
         let is_dir = p.ends_with('/') || view.find_shallow(&ctx, clean.as_bytes())?.is_some_and(|f| f.is_dir());
         if let Some(rule) = ig.matched_rule(clean, is_dir).filter(|r| verbose || !r.negated) {

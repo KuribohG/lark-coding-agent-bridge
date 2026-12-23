@@ -128,6 +128,26 @@ class CommandScope(Fixture):
 
 
 class IgnoreScope(Fixture):
+    def test_check_ignore_matches_pathspec_against_staged_index(self):
+        (self.seed / "tracked.log").touch()
+        run(self.seed, GIT, "add", "tracked.log")
+        (self.seed / ".gitignore").write_text("# comment\n*.log\n")
+        self.start()
+        for phase in ("tracked", "deleted", "added"):
+            for repo, exe in [(self.seed, GIT), (self.ws, self.shim)]:
+                if phase == "deleted":
+                    run(repo, exe, "rm", "--cached", "tracked.log")
+                if phase == "added":
+                    (repo / "added.log").touch()
+                    run(repo, exe, "add", "-f", "added.log")
+            for name in ("*.log", "?racked.log", "[ta]*.log", "tracked.log", "added.log", "missing.log"):
+                for flags in ((), ("--no-index",)):
+                    with self.subTest(phase=phase, name=name, flags=flags):
+                        args = ("check-ignore", "-v", *flags, "--", name)
+                        expected = run(self.seed, GIT, *args, check=False)
+                        actual = run(self.ws, self.shim, *args, check=False)
+                        self.assertEqual((actual.returncode, actual.stdout), (expected.returncode, expected.stdout))
+
     def test_global_default(self):
         excludes = self.root / "xdg/git/ignore"
         excludes.parent.mkdir(parents=True)
