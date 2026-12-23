@@ -1331,13 +1331,20 @@ pub(super) fn handle_merge(marker: &WorkspaceMarker, args: &[String]) -> i32 {
         match a {
             "--no-commit" => no_commit = true,
             "--ff-only" => ff_only = true,
+            "--" => {
+                revs.extend_from_slice(&args[i + 1..]);
+                break;
+            }
+            "--abort" | "--continue" if action != "start" => return invalid_option(a),
             "--abort" => action = "abort",
             "--continue" => action = "continue",
             "-m" => {
-                if let Some(m) = args.get(i + 1) {
-                    message = Some(m.clone());
-                    i += 1;
-                }
+                let Some(m) = args.get(i + 1) else {
+                    eprintln!("fatal: -m requires a merge message");
+                    return 128;
+                };
+                message = Some(m.clone());
+                i += 1;
             }
             "--no-ff" | "--ff" | "--no-edit" => {}
             "-q" | "--quiet" => {}
@@ -1345,6 +1352,10 @@ pub(super) fn handle_merge(marker: &WorkspaceMarker, args: &[String]) -> i32 {
             v => revs.push(v.to_string()),
         }
         i += 1;
+    }
+    if revs.len() > 1 || (action != "start" && !revs.is_empty()) {
+        eprintln!("fatal: giv supports one merge target and no targets with --abort or --continue");
+        return 128;
     }
     let author = detect_git_author();
     if action != "start" {
@@ -1365,7 +1376,7 @@ pub(super) fn handle_merge(marker: &WorkspaceMarker, args: &[String]) -> i32 {
             }
         };
     }
-    let Some(rev) = revs.first() else {
+    let Some(rev) = revs.first().filter(|rev| !rev.is_empty()) else {
         eprintln!("fatal: merge requires a branch or commit");
         return 128;
     };
@@ -1894,14 +1905,21 @@ pub(super) fn handle_rebase(marker: &WorkspaceMarker, args: &[String]) -> i32 {
     while i < args.len() {
         let a = args[i].as_str();
         match a {
+            "--" => {
+                pos.extend_from_slice(&args[i + 1..]);
+                break;
+            }
+            "--continue" | "--skip" | "--abort" if action != "start" => return invalid_option(a),
             "--continue" => action = "continue",
             "--skip" => action = "skip",
             "--abort" => action = "abort",
             "--onto" => {
-                if let Some(v) = args.get(i + 1) {
-                    onto = Some(v.clone());
-                    i += 1;
-                }
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("fatal: --onto requires a new base");
+                    return 128;
+                };
+                onto = Some(v.clone());
+                i += 1;
             }
             _ if a.starts_with("--onto=") => onto = Some(a["--onto=".len()..].to_string()),
             "-i" | "--interactive" => {
@@ -1915,18 +1933,15 @@ pub(super) fn handle_rebase(marker: &WorkspaceMarker, args: &[String]) -> i32 {
         i += 1;
     }
 
-    let (onto_rev, upstream_rev) = if action == "start" {
-        if let Some(o) = onto {
-            let up = pos.first().cloned().unwrap_or_else(|| o.clone());
-            (Some(o), Some(up))
-        } else if let Some(u) = pos.first() {
-            (Some(u.clone()), Some(u.clone()))
-        } else {
+    let (onto_rev, upstream_rev) = match (action, pos.as_slice()) {
+        ("start", [upstream]) if !upstream.is_empty() && onto.as_deref() != Some("") => {
+            (Some(onto.as_ref().unwrap_or(upstream)), Some(upstream))
+        }
+        ("continue" | "skip" | "abort", []) if onto.is_none() => (None, None),
+        _ => {
             eprintln!("usage: git rebase [--onto <newbase>] <upstream> | --continue | --skip | --abort");
             return 128;
         }
-    } else {
-        (None, None)
     };
 
     let author = detect_git_author();

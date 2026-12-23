@@ -55,6 +55,69 @@ class CommandScope(unittest.TestCase):
             run(self.ws, GIV, "commit", "-m", message, "--", name)
             self.assertEqual(self.git("rev-parse", "HEAD^"), old)
 
+    def commit(self, path, text):
+        (self.ws / path).write_text(text)
+        self.git("add", path)
+        self.git("commit", "-m", text)
+        return self.git("rev-parse", "HEAD")
+
+    def state(self, *branches):
+        return (
+            [self.git("rev-parse", ref) for ref in ("HEAD", *branches)],
+            self.git("symbolic-ref", "HEAD"),
+            self.git("ls-files", "-s"),
+            self.git("status", "--porcelain"),
+            (self.ws / "f").read_bytes(),
+        )
+
+    def rejected(self, branches, *args):
+        old = self.state(*branches)
+        result = run(self.ws, self.shim, *args, check=False)
+        self.assertEqual(self.state(*branches), old, args)
+        self.assertEqual(result.returncode, 128, (args, result))
+
+    def test_merge(self):
+        self.git("switch", "-c", "b")
+        tip = self.commit("f", "b")
+        self.git("switch", "-c", "c", "main")
+        self.commit("f", "c")
+        self.git("switch", "main")
+        refs = ("main", "b", "c")
+        for args in (("b", "c"), ("--ff-only", "b", "--", "c"), ("b", "-m")):
+            self.rejected(refs, "merge", *args)
+        self.git("merge", "-m", "message", "--", "b")
+        self.assertEqual(self.git("rev-parse", "HEAD"), tip)
+        before = self.state(*refs)
+        self.assertEqual(run(self.ws, self.shim, "merge", "c", check=False).returncode, 1)
+        self.assertIn(b"<<<<<<<", (self.ws / "f").read_bytes())
+        self.rejected(refs, "merge", "--abort", "b")
+        self.git("merge", "--abort")
+        self.assertEqual(self.state(*refs), before)
+
+    def test_rebase(self):
+        self.git("branch", "topic")
+        self.git("switch", "-c", "a")
+        self.commit("f", "a")
+        self.git("switch", "main")
+        main = self.commit("other", "main")
+        self.git("switch", "a")
+        refs = ("main", "a", "topic")
+        for args in (("main", "topic"), ("--onto", "main", "topic", "a"),
+                     ("--onto=main", "--", "topic", "a"), ("main", "--onto")):
+            self.rejected(refs, "rebase", *args)
+        self.git("rebase", "--onto", "main", "topic")
+        self.assertEqual(self.git("rev-parse", "HEAD^"), main)
+        self.git("switch", "main")
+        self.commit("f", "conflict")
+        self.git("switch", "a")
+        before = self.state(*refs)
+        self.assertEqual(run(self.ws, self.shim, "rebase", "main", check=False).returncode, 1)
+        self.assertIn(b"<<<<<<<", (self.ws / "f").read_bytes())
+        for action in ("--abort", "--skip", "--continue"):
+            self.rejected(refs, "rebase", action, "topic")
+        self.git("rebase", "--abort")
+        self.assertEqual(self.state(*refs), before)
+
 
 if __name__ == "__main__":
     unittest.main()
