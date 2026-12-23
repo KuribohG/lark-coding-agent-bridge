@@ -5,6 +5,7 @@ import {
   probeRunHost,
   removeRunHost,
   runHostAgent,
+  runHostMayBeActive,
   runHostsSupported,
   sweepRunHosts,
   terminateRunHost,
@@ -137,8 +138,12 @@ export class LarkTurnRunner {
         log.fail('flush', err);
       } finally {
         if (recorded && journal && !await cutOffByShutdown(signal, execution)) {
-          if (host?.attach && !execution) await this.finishUnattached(record, journal, signal.aborted);
-          else {
+          // An adapter can return a failed execution after losing the socket
+          // between probe and attach. Its result alone cannot retire the host.
+          const uncertain = host && execution && await execution.result !== 'completed' && runHostMayBeActive(host.key);
+          if ((host?.attach && !execution) || uncertain) {
+            await this.finishUnattached(record, journal, signal.aborted || execution?.handle.stopReason === 'cancelled');
+          } else {
             try {
               if (await journal.end(scope) && host) removeRunHost(host.key);
             } catch (err) {
@@ -192,7 +197,7 @@ export class LarkTurnRunner {
     return journal && runHostsSupported() ? { key: newRunHostKey() } : undefined;
   }
 
-  /** Preparation never submitted the attachment, so the old agent can still be running. */
+  /** Preserve the old identity until the agent is known to have stopped. */
   private async finishUnattached(turn: InterruptedTurn, journal: InterruptedTurns, cancelled: boolean): Promise<void> {
     if (cancelled && turn.hostKey) {
       try {

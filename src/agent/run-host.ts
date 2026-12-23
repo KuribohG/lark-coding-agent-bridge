@@ -95,7 +95,7 @@ function hostProcessAlive(dir: string): boolean {
 /** Running: a host answers on its socket. Exited: the agent finished and its output is complete. */
 export async function probeRunHost(key: string): Promise<RunHostState> {
   const dir = hostDir(key);
-  if (existsSync(join(dir, 'exit.json'))) return 'exited';
+  if (readHostExit(dir)) return 'exited';
   if (!existsSync(join(dir, 'spec.json'))) return 'missing';
   // A bound unix socket outlives the process that bound it: connects still
   // complete against the leftover file, so answering starts with a live host.
@@ -108,7 +108,7 @@ export async function probeRunHost(key: string): Promise<RunHostState> {
   });
   if (reachable) return 'running';
   // The host may have exited between the two checks.
-  return existsSync(join(dir, 'exit.json')) ? 'exited' : 'missing';
+  return readHostExit(dir) ? 'exited' : 'missing';
 }
 
 /**
@@ -145,7 +145,7 @@ export async function sweepRunHosts(maxAgeMs: number, keep: ReadonlySet<string> 
     try {
       if (Date.now() - statSync(hostDir(key)).mtimeMs < maxAgeMs) continue;
       const state = await probeRunHost(key);
-      if (state === 'exited' || (state === 'missing' && !agentAlive(hostDir(key)))) removeRunHost(key);
+      if (state === 'exited' || (state === 'missing' && !runHostMayBeActive(key))) removeRunHost(key);
     } catch { /* raced with another sweeper */ }
   }
 }
@@ -169,8 +169,7 @@ export async function terminateRunHost(key: string, graceMs = 5_000): Promise<bo
     }
     log.info('run-host', 'terminated', { key });
   }
-  const dir = hostDir(key);
-  if (!existsSync(join(dir, 'exit.json')) && agentAlive(dir)) {
+  if (runHostMayBeActive(key)) {
     log.warn('run-host', 'termination-uncertain', { key });
     return false;
   }
@@ -178,20 +177,26 @@ export async function terminateRunHost(key: string, graceMs = 5_000): Promise<bo
   return true;
 }
 
-/** Whether the agent a host started still runs. It is not the host's to end once the host was killed, and outlives it. */
-function agentAlive(dir: string): boolean {
+/** A failed socket or unreadable metadata is not proof that the agent exited. */
+export function runHostMayBeActive(key: string): boolean {
+  const dir = hostDir(key);
+  if (readHostExit(dir)) return false;
   let childPid: unknown;
   try {
     childPid = (JSON.parse(readFileSync(join(dir, 'host.json'), 'utf8')) as { childPid?: unknown }).childPid;
-  } catch {
-    // No host ever started an agent here, or its records are already gone.
-    return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return true;
+    // The journal reserves a key before preparation. A never-started key is
+    // safe, but the host may have spawned its agent just before publishing
+    // host.json. Its launch spec and streams already exist at that point.
+    try { return readdirSync(dir).length > 0; }
+    catch (err) { return (err as NodeJS.ErrnoException).code !== 'ENOENT'; }
   }
-  if (typeof childPid !== 'number' || childPid <= 0) return false;
+  if (typeof childPid !== 'number' || !Number.isSafeInteger(childPid) || childPid <= 0) return true;
   try {
     process.kill(childPid, 0);
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM';
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH';
   }
   // An orphan that nobody has reaped yet has exited all the same.
   try {
@@ -282,7 +287,8 @@ function startHostedProcess(input: {
 }): HostedProcess {
   const dir = hostDir(input.key);
   ensurePrivateRoot();
-  // A retry reuses the key; its previous process has already exited.
+  // A failed adapter connection must not let a retry replace a live host.
+  if (runHostMayBeActive(input.key)) throw new Error(`run host ${input.key} may still be active`);
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { mode: 0o700 });
   writeFileSync(join(dir, 'spec.json'), JSON.stringify({ command: input.command, args: [...input.args], agent: input.agent,
@@ -315,6 +321,16 @@ function attachHostedProcess(key: string): HostedProcess {
 }
 
 interface HostExit { code: number | null; signal: NodeJS.Signals | null; error?: string }
+
+function readHostExit(dir: string): HostExit | undefined {
+  try {
+    const exit = JSON.parse(readFileSync(join(dir, 'exit.json'), 'utf8')) as HostExit;
+    if ((exit.code === null || Number.isInteger(exit.code)) && (exit.signal === null || typeof exit.signal === 'string')) {
+      return exit;
+    }
+  } catch { /* no complete outcome */ }
+  return undefined;
+}
 
 /** The bridge side of one run host: ChildProcess-shaped, backed by the host's socket and journals. */
 class HostedProcess extends EventEmitter {
@@ -412,7 +428,7 @@ class HostedProcess extends EventEmitter {
         // A host that recorded its agent's exit leaves two seconds later, whether or not this side has read what it
         // sent: the connection then closes in the middle of the output, and the journals have the rest. A host that
         // closed without that record died.
-        const exit = this.readExit();
+        const exit = readHostExit(this.dir);
         if (exit) {
           const read = this.readJournals();
           if (read) log.warn('run-host', 'output-read-from-journal', { key: this.key, bytes: read });
@@ -439,7 +455,7 @@ class HostedProcess extends EventEmitter {
   /** The agent finished while no bridge was attached; its journals hold the whole run. */
   private replayFinishedHost(): void {
     this.readJournals();
-    this.finish(this.readExit() ?? { code: null, signal: 'SIGKILL', error: 'run host exit record unreadable' });
+    this.finish(readHostExit(this.dir) ?? { code: null, signal: 'SIGKILL', error: 'run host exit record unreadable' });
   }
 
   /** Passes on the output the journals hold beyond what the connection delivered, and returns how many bytes that was. */
@@ -461,10 +477,6 @@ class HostedProcess extends EventEmitter {
       finally { if (journal !== undefined) closeSync(journal); }
     }
     return total;
-  }
-
-  private readExit(): HostExit | undefined {
-    try { return JSON.parse(readFileSync(join(this.dir, 'exit.json'), 'utf8')) as HostExit; } catch { return undefined; }
   }
 
   private finish(exit: HostExit): void {

@@ -2,7 +2,7 @@ import type { LarkChannel, NormalizedMessage } from '@larksuite/channel';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { probeRunHost, removeRunHost, runHostAgent, sweepRunHosts, terminateRunHost } from '../../../../src/agent/run-host';
+import { probeRunHost, removeRunHost, runHostAgent, runHostMayBeActive, sweepRunHosts, terminateRunHost } from '../../../../src/agent/run-host';
 import { bridgeInput, PendingQueue, type PendingMessage } from '../../../../src/channels/lark/pending-queue';
 import { LarkTurnRunner, type TurnDispatchOptions } from '../../../../src/channels/lark/turn-runner';
 import * as atomic from '../../../../src/platform/atomic-write';
@@ -14,6 +14,7 @@ import { createTmpProfile, type TmpProfile } from '../../../helpers/tmp-profile'
 
 vi.mock('../../../../src/agent/run-host', () => ({
   runHostsSupported: () => false,
+  runHostMayBeActive: vi.fn(() => false),
   runHostAgent: vi.fn(() => 'codex'),
   probeRunHost: vi.fn(async () => 'missing'),
   terminateRunHost: vi.fn(),
@@ -40,10 +41,10 @@ afterEach(async () => {
   await tmp.cleanup();
 });
 
-async function start(onDispatch?: () => Promise<void>) {
+async function start(onDispatch?: () => Promise<void>, result: 'completed' | 'failed' = 'completed') {
   const dispatch = vi.fn(async (_scope: string, _batch: NormalizedMessage[], _options: TurnDispatchOptions) => {
     await onDispatch?.();
-    return { handle: {}, result: Promise.resolve('completed') } as RunExecution;
+    return { handle: {}, result: Promise.resolve(result) } as RunExecution;
   });
   const send = vi.fn(async () => {});
   const pending = new PendingQueue(0, (scope, batch, retain) => runner.runPending(scope, batch, retain), queuePath());
@@ -339,4 +340,20 @@ it('retries a transient failed end on close so an unhosted completion is not rep
   const next = await start();
   await next.close();
   expect(next.dispatch).not.toHaveBeenCalled();
+});
+
+it('fences the scope when a failed execution lost its host after a successful probe', async () => {
+  const previous = { scope, hostKey: 'live', messages: [input('m')], startedAt: Date.now(), attempts: 0 };
+  await journal().begin(previous);
+  vi.mocked(probeRunHost).mockResolvedValueOnce('running');
+  vi.mocked(runHostMayBeActive).mockReturnValueOnce(true);
+  const first = await start(undefined, 'failed');
+  await first.turns.settled();
+  expect(first.dispatch.mock.calls[0]?.[2].host).toEqual({ key: 'live', attach: true });
+  expect(first.pending.isBlocked(scope)).toBe(true);
+  expect(removeRunHost).not.toHaveBeenCalled();
+  expect(await journal().load()).toEqual([previous]);
+  first.pending.push(scope, input('later'));
+  await first.close();
+  expect(await queued()).toEqual(['later']);
 });

@@ -565,6 +565,18 @@ describe.skipIf(process.platform === 'win32')('run host', () => {
     expect(await terminateRunHost(key, 500)).toBe(false);
     expect(existsSync(dir)).toBe(true);
 
+    // A torn metadata file and the pre-publication window are both
+    // inconclusive. Neither termination nor the sweeper may drop the key.
+    const metadata = await readFile(join(dir, 'host.json'));
+    for (const value of ['{"pid":', '{}', undefined]) {
+      if (value === undefined) rmSync(join(dir, 'host.json'));
+      else await writeFile(join(dir, 'host.json'), value);
+      expect(await terminateRunHost(key, 500)).toBe(false);
+      await sweepRunHosts(0);
+      expect(existsSync(dir)).toBe(true);
+    }
+    await writeFile(join(dir, 'host.json'), metadata);
+
     // A different profile may sweep this shared root without knowing our journal.
     await sweepRunHosts(0);
     const kept = existsSync(dir);

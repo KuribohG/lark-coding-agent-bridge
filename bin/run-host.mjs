@@ -41,7 +41,8 @@ function send(socket, type, payload) {
 // The agent leads its own process group so its MCP servers and tools are
 // signalled with it; the host itself stays out of reach to record the exit.
 const child = crossSpawn(spec.command, spec.args ?? [], { stdio: ['pipe', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
-writeFileSync(join(dir, 'host.json'), JSON.stringify({ pid: process.pid, childPid: child.pid ?? null, startedAt: Date.now() }));
+writeFileSync(join(dir, 'host.json.tmp'), JSON.stringify({ pid: process.pid, childPid: child.pid ?? null, startedAt: Date.now() }));
+renameSync(join(dir, 'host.json.tmp'), join(dir, 'host.json'));
 
 function signalAgent(signal) {
   if (process.platform !== 'win32' && child.pid && child.exitCode === null && child.signalCode === null) {
