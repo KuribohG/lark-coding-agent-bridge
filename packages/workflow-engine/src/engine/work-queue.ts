@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { workflowDigest } from './digest';
 import { tellMember } from './durable-agents';
 import { byId } from './evolve';
-import { archivedRecord, pushEvent, taskById, workItemByKey, workOperationByKey } from './kernel-state';
+import { anyTask, archivedRecord, pushEvent, taskById, workItemByKey, workOperationByKey } from './kernel-state';
 import { emit } from './kernel-store';
 import { WORK_FLOW_SLOT_MS, WORK_FLOW_SLOTS, WORK_MAX_BYTES, WORK_MAX_CLAIMS, WORK_MAX_ITEMS, WORK_MAX_OPERATIONS } from './limits';
 import { boundedInteger, scriptText } from './script-contract';
@@ -567,7 +567,8 @@ export function recoverSwarmClaims(state: WorkflowView, now: number, hosted: Rea
 
 /** A ledger receipt proves quiescence only for the exact attempt that owned the grant. */
 export function claimSettled(state: WorkflowView, claim: ClaimView): boolean {
-  const task = taskById(state, claim.taskId);
+  // The train can return work after a newer turn has replaced the submitter in the live task window.
+  const task = anyTask(state, claim.taskId);
   return task?.agentId === claim.agentId && Boolean(task?.attempts.some(a => a.attemptId === claim.attemptId && a.completionDigest));
 }
 

@@ -5,8 +5,9 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { hostToolInstructions, WORKFLOW_GUIDE, WORKFLOW_MESSAGE_INSTRUCTIONS, WORKFLOW_TOOL_INSTRUCTIONS, WORKFLOW_WAKE_INSTRUCTIONS, workflowWorkerInstructions } from '../src/engine/tools/instructions';
 import { durableEvent } from '../src/engine/events';
+import { archiveFinished } from '../src/engine/archive';
 import { emit } from '../src/engine/kernel-store';
-import { heldWork, returnSubmission } from '../src/engine/work-queue';
+import { heldWork, holdSubmission, returnSubmission } from '../src/engine/work-queue';
 import { storeOf } from './helpers/store';
 import { WorkflowKernel } from '../src/engine/kernel';
 import { stopReasonOf, WorkflowRuntime, type WorkerRunSpec, type WorkflowRoot } from '../src';
@@ -84,7 +85,7 @@ async function harness(options: { ledger?: boolean; path?: string } = {}) {
 }
 
 // Stand in for the train accepting the handoff, then exercise its real conflict path three times.
-async function returnedClaim(h: Awaited<ReturnType<typeof harness>>, swarm = false) {
+async function returnedClaim(h: Awaited<ReturnType<typeof harness>>, swarm = false, deferLast = false) {
   const { request, grant } = await h.claimed(swarm);
   const store = storeOf(h.kernel);
   let held = grant;
@@ -94,9 +95,10 @@ async function returnedClaim(h: Awaited<ReturnType<typeof harness>>, swarm = fal
       const state = store.state(root.scopeId)!;
       emit(state, { type: 'claim_submitted', claimId: held.claimId,
         landing: { since: 1_000_000, targetCommit: 'base', headCommit: 'same', commits: 1 } });
-      returnSubmission(state, held, 1_000_000, { status: 'conflict' });
+      if (!deferLast || attempt < 3) returnSubmission(state, held, 1_000_000, { status: 'conflict' });
     });
   }
+  if (deferLast) return { request, held };
   expect(h.state().workQueue!.items[0]!.landing).toMatchObject({ status: 'returned', attempts: 3 });
   expect(await h.worker(request, 'claim_work')).toBeNull();
   const live = store.state(root.scopeId)!;
@@ -105,6 +107,35 @@ async function returnedClaim(h: Awaited<ReturnType<typeof harness>>, swarm = fal
 }
 
 describe('claims held for a repair turn', () => {
+  it('adopts a late return after the original settled turn has been archived', async () => {
+    const h = await harness();
+    const { request, held } = await returnedClaim(h, false, true);
+    h.finishers.get(request.attemptId)!({ status: 'completed', text: 'submitted', quiescence: 'quiescent' });
+    await h.settle('result_ready');
+    const next = async (key: string, count: number) => {
+      await h.kernel.scriptAgent(root.scopeId, h.state().workflowId, h.state().script!.runId,
+        { key, member: 'A', prompt: key });
+      await h.kernel.tick();
+      await vi.waitFor(() => expect(h.requests).toHaveLength(count));
+      return h.requests[count - 1]!;
+    };
+    const other = await next('other', 2);
+    h.finishers.get(other.attemptId)!({ status: 'completed', text: 'other', quiescence: 'quiescent' });
+    await vi.waitFor(() => expect(h.state().tasks[1]!.status).toBe('result_ready'));
+    // The queue can take longer than the archive window. Reduce the batch size for this fixture.
+    const store = storeOf(h.kernel);
+    h.advance(5 * 60_000);
+    store.transact(() => holdSubmission(store.state(root.scopeId)!, held, 1_300_000));
+    h.advance(6 * 60_000);
+    store.transact(() => expect(archiveFinished(store.state(root.scopeId)!, 1_660_000, undefined, 1)).toBe(1));
+    expect(h.state().tasks.some(task => task.taskId === request.task.taskId)).toBe(false);
+    store.transact(() => returnSubmission(store.state(root.scopeId)!, held, 1_660_000, { status: 'conflict' }));
+    const repair = await next('repair', 3);
+    const token = { claimId: held.claimId, generation: held.generation };
+    expect(await h.worker(repair, 'claim_work')).toMatchObject(token);
+    await expect(h.worker(repair, 'complete_work', { ...token, result: 'repaired' })).resolves.toMatchObject({ status: 'completed' });
+  });
+
   it.each([true, false])('adopts the same grant once after settlement (ledger %s)', async ledger => {
     const h = await harness({ ledger });
     const { request, held } = await returnedClaim(h);
