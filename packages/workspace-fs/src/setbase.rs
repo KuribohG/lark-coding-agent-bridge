@@ -506,7 +506,7 @@ pub fn set_base(
                     .into_iter()
                     .filter(|dir| view.has_dir(dir) && view.upper_is_empty(dir))
                     .collect();
-                let removed = each(&level, |dir| match ws.remove_dir(dir) {
+                let removed = each(&level, |dir| match fs::remove_dir(ws.real(dir)) {
                     Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
                     _ => Ok(()),
                 });

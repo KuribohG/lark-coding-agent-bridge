@@ -78,7 +78,7 @@ A move holds Git's own lock on the workspace's index (`index.lock`), so a Git co
 <state>/ws/<name>/white.log     paths of the commit the workspace deleted
 <state>/ws/<name>/times.log     when the files of the commit that a move changed became what they are
 <state>/ws/<name>/pending.json  present while a set_base is under way
-<state>/ws/<name>/tmp/          deleted files still open somewhere
+<state>/ws/<name>/tmp/          copies in progress and deleted files still open somewhere
 <mountpoint>/<name>/            the workspace
 <mountpoint>/<name>/.git        a file naming the workspace's Git directory, as in any linked worktree
 ```
@@ -103,7 +103,7 @@ Everything that describes a workspace's changes is on disk. The daemon's memory 
 - Renaming a directory that shows files of the commit fails with `EXDEV`, as a rename across filesystems; `mv` then copies and deletes. `git mv` of such a directory fails (`Invalid cross-device link`), since Git does not copy: `mv` followed by `git add -A <old> <new>` stages the same renames. Directories the workspace made itself (build output) are renamed in place.
 - Files of the commit have the modes 0644 and 0755; directories of the commit are 0755. A file no move has changed has the time 2020-01-01. A file that a `set_base` changed has the time of that move, as a file Git checks out has the time it was written, so a build makes again what it made from it. A file the workspace held that the new commit holds just so keeps the time it had.
 - Submodules show as empty directories.
-- Names beginning `.wsfs-` cannot be created; the daemon uses them inside `upper/`.
+- Names beginning `.wsfs-` cannot be created. Existing files and directories with this prefix in a commit can be edited. Older daemons used this prefix for temporary files in `upper/` and can discard these edits on restart. The current daemon preserves every entry in `upper/`, including any temporary files left there by an older daemon.
 - SHA-1 repositories only. Split and sparse indexes are refused by `set_base`.
 - Files are served as the commit stores them: no end-of-line or encoding conversion, and no filters. A repository whose shared configuration turns sparse checkout on is not for these workspaces, since they show every file.
 - One user: the mount is not shared with other users.

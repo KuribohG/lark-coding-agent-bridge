@@ -362,18 +362,6 @@ impl View {
     }
 }
 
-/// Names that begin so, in a directory below `upper`, are the daemon's own and are shown to nobody.
-///
-/// A file is put under its final name, and a deleted file is put aside, by renaming it within its directory.
-/// A rename between directories is serialised by the kernel across a whole filesystem, which every workspace
-/// on that filesystem would wait for.
-pub const HIDDEN: &[u8] = b".wsfs-";
-
-/// Where the deleted file `real` stays while the kernel holds the node `id` for it.
-pub fn orphan_beside(real: &Path, id: u64) -> PathBuf {
-    real.with_file_name(format!(".wsfs-orphan-{id:x}"))
-}
-
 /// What a node the kernel still holds stands for once its path is given to something else.
 #[derive(Clone, Debug)]
 pub enum Orphan {
@@ -586,10 +574,6 @@ impl Nodes {
         Some(id)
     }
 
-    fn keeps_file(&self, id: u64) -> bool {
-        matches!(self.orphans.get(&id), Some(Orphan::File(_)))
-    }
-
     pub fn set_orphan(&mut self, id: u64, orphan: Orphan) {
         if self.counts.contains_key(&id) {
             self.orphans.insert(id, orphan);
@@ -721,12 +705,6 @@ fn scan(view: &mut View, real: &Path, path: &mut Vec<u8>) -> io::Result<()> {
     for entry in fs::read_dir(real)? {
         let entry = entry?;
         let name = entry.file_name();
-        if name.as_bytes().starts_with(HIDDEN) {
-            // Left by a daemon that stopped: a file half copied, or a deleted file kept for a kernel that
-            // no longer holds it.
-            let _ = fs::remove_file(entry.path());
-            continue;
-        }
         let dir = entry.file_type()?.is_dir();
         let length = path.len();
         if length > 0 {
@@ -912,46 +890,9 @@ impl Workspace {
         real_path(&self.upper, path)
     }
 
-    /// Where a deleted file that has no directory to stay in is kept while the kernel holds the node `id`.
+    /// Where a deleted file stays while the kernel holds the node `id`.
     pub fn orphan_path(&self, id: u64) -> PathBuf {
         self.dir.join(format!("tmp/orphan-{id:x}"))
-    }
-
-    /// A hidden name beside `to`, for a file being written before it takes the name.
-    fn beside(&self, to: &Path) -> PathBuf {
-        to.with_file_name(format!(".wsfs-new-{}", self.temporary.fetch_add(1, Ordering::Relaxed)))
-    }
-
-    /// Removes the workspace's own directory at `path`, in which nothing shows. Deleted files the kernel
-    /// still holds are in it under hidden names: they are moved out first.
-    pub fn remove_dir(&self, path: &[u8]) -> io::Result<()> {
-        let real = self.real(path);
-        match fs::remove_dir(&real) {
-            Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {}
-            done => return done,
-        }
-        for entry in fs::read_dir(&real)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(rest) = name.as_bytes().strip_prefix(HIDDEN) else {
-                continue;
-            };
-            let id = rest
-                .strip_prefix(b"orphan-")
-                .and_then(|id| u64::from_str_radix(std::str::from_utf8(id).ok()?, 16).ok());
-            let mut nodes = self.nodes.lock().unwrap();
-            match id.filter(|id| nodes.keeps_file(*id)) {
-                Some(id) => {
-                    let aside = self.orphan_path(id);
-                    fs::rename(entry.path(), &aside)?;
-                    nodes.set_orphan(id, Orphan::File(Arc::new(aside)));
-                }
-                None => {
-                    let _ = fs::remove_file(entry.path());
-                }
-            }
-        }
-        fs::remove_dir(&real)
     }
 
     /// Records in `view` and in the log that the commit's entry at `path` is deleted.
@@ -1004,7 +945,10 @@ impl Workspace {
     /// Writes the commit's file `low` at `to`, with the time `modified` that the file had as the commit's.
     /// `empty` leaves the content out, for a file about to be cut to nothing.
     pub fn materialize(&self, store: &Store, low: &Low, to: &Path, empty: bool, modified: u64) -> io::Result<()> {
-        let temporary = self.beside(to);
+        // Every name in upper can belong to a commit, even one reserved against new user files.
+        let temporary = self
+            .dir
+            .join(format!("tmp/new-{}", self.temporary.fetch_add(1, Ordering::Relaxed)));
         match low.kind {
             Kind::Link => std::os::unix::fs::symlink(OsStr::from_bytes(&store.blob(&low.oid)?), &temporary)?,
             Kind::File | Kind::Exec => {

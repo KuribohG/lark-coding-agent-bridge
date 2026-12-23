@@ -149,11 +149,46 @@ check "the move is in the reflog" sh -c "git -C '$MNT/w' reflog -3 --format=%gs 
 
 # What a workspace holds is on disk: a daemon that starts again finds it.
 (cd "$PLAIN" && echo survive > src/f31.txt && rm src/f32.txt); (cd "$MNT/w" && echo survive > src/f31.txt && rm src/f32.txt)
+# The creation restriction does not apply to files already in a commit. Even names that look like
+# old temporary files can be tracked, and a tracked directory can hold new files.
+(
+  cd "$REPO"
+  mkdir .wsfs-dir
+  for f in .wsfs-file .wsfs-dir/child .wsfs-new-123 .wsfs-orphan-aa; do printf base > "$f"; done
+  git add -A
+  git commit -q -m reserved
+)
+ctl create name=reserved base="$(git -C "$REPO" rev-parse HEAD)" >/dev/null
+reserved="$MNT/reserved"
+printf edited >> "$reserved/.wsfs-file"
+printf child > "$reserved/.wsfs-dir/child"
+printf new > "$reserved/.wsfs-dir/new"
+: > "$reserved/.wsfs-new-123"
+printf changed > "$reserved/.wsfs-orphan-aa"
+reserved_edits() {
+  check "reserved file after $1" grep -qx baseedited "$reserved/.wsfs-file"
+  check "tracked child after $1" grep -qx child "$reserved/.wsfs-dir/child"
+  check "new child after $1" grep -qx new "$reserved/.wsfs-dir/new"
+  check "truncated file after $1" test "$(stat -c %s "$reserved/.wsfs-new-123")" = 0
+  check "orphan-like name after $1" grep -qx changed "$reserved/.wsfs-orphan-aa"
+}
+reserved_edits copy-up
+mkdir "$reserved/held"
+printf live > "$reserved/held/file"
+exec 3< "$reserved/held/file"
+rm "$reserved/held/file"
+check "an open deleted file stays outside upper" test -z "$(ls -A "$STATE/ws/reserved/upper/held")"
+rmdir "$reserved/held"
+check "the deleted file is still readable" grep -qx live <&3
+exec 3<&-
 cd /; stop; start
 same "after the daemon started again"
+reserved_edits restart
 kill -9 "$daemon"; wait "$daemon" 2>/dev/null || true; daemon=
 start
 same "after the daemon was killed and started again"
+reserved_edits crash
+ctl remove name=reserved >/dev/null
 
 ctl stat
 ctl remove name=w > /dev/null

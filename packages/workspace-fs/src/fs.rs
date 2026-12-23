@@ -6,7 +6,7 @@
 
 use crate::index::{FILE_NANOS, FILE_TIME};
 use crate::store::{Kind, Store};
-use crate::workspace::{join, orphan_beside, split, Found, Low, Orphan, Workspace, HASH_BITS, HIDDEN};
+use crate::workspace::{join, split, Found, Low, Orphan, Workspace, HASH_BITS};
 use fuser::{
     Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, InitFlags, KernelConfig,
     LockOwner, Notifier, OpenFlags, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus,
@@ -30,6 +30,8 @@ pub const KEEP: Duration = Duration::from_secs(365 * 24 * 3600);
 const BRIEF: Duration = Duration::from_secs(1);
 /// Files of workspaces held open for reads and writes.
 const OPEN_FILES: usize = 512;
+/// Reserved for compatibility with daemons that used this prefix for internal files in upper.
+const RESERVED_PREFIX: &[u8] = b".wsfs-";
 
 type Res<T> = Result<T, Errno>;
 
@@ -399,7 +401,7 @@ impl Shared {
 
     /// The path a new entry `name` gets in the directory `parent`, which must be one and not have it.
     fn vacant(&self, ws: &Workspace, parent: u64, name: &[u8]) -> Res<Vec<u8>> {
-        if name.starts_with(HIDDEN) {
+        if name.starts_with(RESERVED_PREFIX) {
             return Err(Errno::EINVAL);
         }
         let dir = self.path(ws, parent)?;
@@ -681,12 +683,12 @@ impl Mount {
                 let real = ws.real(&path);
                 // A file the kernel holds may be open: it stays readable until the kernel forgets it.
                 let kept = match ws.nodes.lock().unwrap().peek(&path) {
-                    Some(id) if !dir => Some(Arc::new(orphan_beside(&real, id))),
+                    Some(id) if !dir => Some(Arc::new(ws.orphan_path(id))),
                     _ => None,
                 };
                 match &kept {
                     Some(kept) => fs::rename(&real, &***kept)?,
-                    None if dir => ws.remove_dir(&path)?,
+                    None if dir => fs::remove_dir(&real)?,
                     None => fs::remove_file(&real)?,
                 }
                 let mut view = ws.view.write().unwrap();
@@ -728,7 +730,7 @@ impl Mount {
         };
         let from = join(&shared.path(&ws, parent)?, name);
         let to = join(&shared.path(&ws, new_parent)?, new_name);
-        if new_name.starts_with(HIDDEN) {
+        if new_name.starts_with(RESERVED_PREFIX) {
             return Err(Errno::EINVAL);
         }
         if from == to {
@@ -786,7 +788,7 @@ impl Mount {
         // What the new path was stays readable through a node the kernel holds for it.
         let replaced = match (&target, ws.nodes.lock().unwrap().peek(&to)) {
             (Some(Found::Upper { .. }), Some(id)) => {
-                let kept = Arc::new(orphan_beside(&ws.real(&to), id));
+                let kept = Arc::new(ws.orphan_path(id));
                 fs::rename(ws.real(&to), &**kept)?;
                 Some(Orphan::File(kept))
             }
