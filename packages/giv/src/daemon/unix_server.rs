@@ -1317,6 +1317,7 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
             | "ref_rename"
             | "import_git"
             | "export_git"
+            | "git_push_head"
             | "sync_remote"
             | "compact"
             | "undo"
@@ -1408,6 +1409,7 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
         "ref_rename" => vcs_ops::op_ref_rename(shared, req),
         "import_git" => vcs_ops::op_import_git(shared, req),
         "export_git" => vcs_ops::op_export_git(shared, req),
+        "git_push_head" => vcs_ops::op_git_push_head(shared, req),
         "sync_remote" => vcs_ops::op_sync_remote(shared, req),
         "compact" => vcs_ops::op_compact(shared, req),
         "refresh" => {

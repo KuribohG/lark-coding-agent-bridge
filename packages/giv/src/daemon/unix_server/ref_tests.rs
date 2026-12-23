@@ -350,3 +350,168 @@ fn fetch_rejects_unsupported_refspecs_before_import() {
         assert_eq!(r.shared.meta.list_refs(), expected);
     }
 }
+
+impl Repo {
+    fn origin_refs(&self) -> std::collections::BTreeMap<String, Oid> {
+        let out = Command::new(crate::git_shim::find_real_git())
+            .arg("--git-dir")
+            .arg(self.root.join("origin.git"))
+            .args(["for-each-ref", "--format=%(refname) %(objectname)"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let (name, oid) = line.split_once(' ').unwrap();
+                (name.to_string(), Oid::from_hex(oid).unwrap())
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn push_rejects_deletion_and_invalid_refspecs_before_export() {
+    for remote in [false, true] {
+        let r = Repo::with_origin(remote);
+        r.ok(&["git-shim", "push", "origin", "main:existing"]);
+        r.commit_on_main();
+        let local = r.shared.meta.list_refs();
+        let origin = r.origin_refs();
+        assert_eq!(origin["refs/heads/existing"], r.base);
+        for spec in [
+            ":refs/heads/new",
+            ":refs/heads/existing",
+            ":",
+            "",
+            "HEAD:",
+            "HEAD:bad:extra",
+            "HEAD:bad..name",
+            "+main:forced",
+            "HEAD:refs/heads/*",
+            "missing:other",
+        ] {
+            r.reject(&["git-shim", "push", "origin", spec]);
+            assert_eq!(r.origin_refs(), origin, "{spec}");
+            assert_eq!(r.shared.meta.list_refs(), local, "{spec}");
+        }
+        for args in [
+            &["git-shim", "push", "origin", "HEAD:one", "main:two"][..],
+            &["git-shim", "push", "origin", "--delete", "existing"],
+            &["git-shim", "push", ":refs/heads/new"],
+        ] {
+            r.reject(args);
+            assert_eq!(r.origin_refs(), origin);
+            assert_eq!(r.shared.meta.list_refs(), local);
+        }
+    }
+}
+
+#[test]
+fn push_detached_head_creates_and_fast_forwards_but_never_rebases() {
+    for remote in [false, true] {
+        let r = Repo::with_origin(remote);
+        r.create_topic(r.base);
+        let other = r.commit_on_main();
+        r.ok(&["git-shim", "switch", "--detach", "topic"]);
+        let local = r.shared.meta.list_refs();
+        r.ok(&["git-shim", "push", "origin", "HEAD:refs/heads/save"]);
+        let mut expected = std::collections::BTreeMap::from([("refs/heads/save".to_string(), r.base)]);
+        assert_eq!(r.origin_refs(), expected);
+        assert_eq!(r.shared.meta.config().last_exported_oid, Some(r.base));
+        r.reject(&["git-shim", "push", "origin", "HEAD"]);
+        r.reject(&["git-shim", "push"]);
+        r.reject(&["push", "--as", "refs/heads/implicit"]);
+        assert_eq!(r.origin_refs(), expected);
+        r.ok(&["git-shim", "switch", "--detach", "next"]);
+        r.ok(&["git-shim", "push", "origin", "HEAD:save"]);
+        expected.insert("refs/heads/save".into(), r.next);
+        assert_eq!(r.origin_refs(), expected);
+        for branch in ["topic", "main"] {
+            r.ok(&["git-shim", "switch", "--detach", branch]);
+            r.reject(&["git-shim", "push", "origin", "HEAD:save"]);
+            assert_eq!(r.origin_refs(), expected);
+            assert_eq!(r.shared.meta.list_refs(), local);
+            assert_eq!(r.shared.meta.config().last_exported_oid, Some(r.next));
+        }
+        r.ok(&["git-shim", "push", "origin", "main:explicit"]);
+        expected.insert("refs/heads/explicit".into(), other);
+        assert_eq!(r.origin_refs(), expected);
+        assert_eq!(r.shared.meta.list_refs(), local);
+    }
+}
+
+#[test]
+fn push_head_uses_workspace_even_when_attached_branch_moves() {
+    let r = Repo::with_origin(false);
+    r.shared
+        .meta
+        .set_ref_cas(MAIN, Some(r.base), r.next, "peer", "commit", json!({}))
+        .unwrap();
+    r.ok(&["git-shim", "push"]);
+    r.ok(&["git-shim", "push", "-q", "origin", "HEAD:copy"]);
+    r.ok(&["git-shim", "push", "origin", "main:named"]);
+    assert_eq!(
+        r.origin_refs(),
+        std::collections::BTreeMap::from([
+            (MAIN.into(), r.base),
+            ("refs/heads/copy".into(), r.base),
+            ("refs/heads/named".into(), r.next)
+        ])
+    );
+}
+
+#[test]
+fn push_unknown_workspace_never_falls_back_to_main() {
+    let r = Repo::with_origin(false);
+    let marker = r.root.join(".giv-ws");
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+    value["workspace"] = json!("missing");
+    fs::write(marker, value.to_string()).unwrap();
+    r.reject(&["git-shim", "push", "origin", "HEAD:save"]);
+    r.reject(&["git-shim", "push"]);
+    r.reject(&["push", "--as", "refs/heads/save"]);
+    assert!(r.origin_refs().is_empty());
+}
+
+#[test]
+fn push_head_rejects_a_concurrent_destination_change() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = Repo::with_origin(false);
+    r.ok(&["git-shim", "push", "origin", "main:save"]);
+    let concurrent = r.commit_on_main();
+    r.ok(&["git-shim", "push", "origin", "main:peer"]);
+    let wrapper = r.root.join("git-race");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+set -eu
+if [ "$3" = update-ref ]; then
+    git --git-dir "$2" update-ref refs/heads/save refs/heads/peer
+fi
+exec git "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    let result = crate::git_bridge::push_head(
+        &r.shared.store,
+        &r.shared.meta,
+        &r.shared.lfs,
+        &r.shared.repo_dir,
+        r.next,
+        "refs/heads/save",
+        &wrapper,
+    );
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(
+        r.origin_refs(),
+        std::collections::BTreeMap::from([
+            ("refs/heads/save".into(), concurrent),
+            ("refs/heads/peer".into(), concurrent),
+        ])
+    );
+    assert_eq!(r.shared.meta.get_ref(MAIN), Some(concurrent));
+    assert_eq!(r.shared.meta.config().last_exported_oid, Some(concurrent));
+}

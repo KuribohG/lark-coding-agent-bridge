@@ -1369,16 +1369,20 @@ fn read_ctx_repo_config(ctx: &super::Ctx) -> Option<Value> {
 pub(crate) fn cmd_push(args: &[String]) {
     let ctx = discover_ctx(args);
     let cfg = read_ctx_repo_config(&ctx);
-    let head_ref = ctx
-        .ws
-        .as_ref()
-        .and_then(|wn| {
-            rpc_call_ctx(&ctx, json!({ "op": "resolve_rev", "workspace": wn, "rev": "HEAD" }))
-                .ok()
-                .and_then(|v| v["target_ref"].as_str().map(str::to_string))
-        })
-        .unwrap_or_else(|| "refs/heads/main".into());
-    let src_ref = get_opt(args, "--ref").unwrap_or(&head_ref);
+    let head;
+    let src_ref = if let Some(src) = get_opt(args, "--ref") {
+        src
+    } else if let Some(ws) = &ctx.ws {
+        head = rpc_call_ctx(&ctx, json!({ "op": "resolve_rev", "workspace": ws, "rev": "HEAD" }))
+            .unwrap_or_else(|e| die(e));
+        head["target_ref"]
+            .as_str()
+            .filter(|name| name.starts_with("refs/heads/") && gix::validate::reference::name((*name).into()).is_ok())
+            .unwrap_or_else(|| die("detached HEAD: specify a source branch with --ref"))
+    } else {
+        // Preserve the repository-only CLI default when no workspace was requested.
+        "refs/heads/main"
+    };
     let dst_ref = get_opt(args, "--as").unwrap_or(src_ref);
 
     if let Some(remote) = get_opt(args, "--remote") {

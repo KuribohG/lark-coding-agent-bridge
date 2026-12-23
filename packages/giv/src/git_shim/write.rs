@@ -1413,6 +1413,19 @@ pub(super) fn handle_merge(marker: &WorkspaceMarker, args: &[String]) -> i32 {
     }
 }
 
+fn push_ref(name: &str) -> Option<String> {
+    if name.is_empty() || name.starts_with(['+', '-']) || matches!(name, "@" | "HEAD") {
+        return None;
+    }
+    let full = if name.starts_with("refs/") {
+        name.to_owned()
+    } else {
+        format!("refs/heads/{name}")
+    };
+    gix::validate::reference::name(full.as_str().into()).ok()?;
+    Some(full)
+}
+
 pub(super) fn handle_push(marker: &WorkspaceMarker, args: &[String]) -> i32 {
     if let Some(arg) = args
         .iter()
@@ -1420,7 +1433,53 @@ pub(super) fn handle_push(marker: &WorkspaceMarker, args: &[String]) -> i32 {
     {
         return invalid_option(arg);
     }
-    let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
+    let quiet = args.iter().any(|s| matches!(s.as_str(), "-q" | "--quiet"));
+    let mut pos = args.iter().map(String::as_str).filter(|s| !s.starts_with('-'));
+    if pos.next().is_some_and(|remote| remote != "origin") {
+        return invalid_option("only the configured origin is supported");
+    }
+    let spec = pos.next().unwrap_or("HEAD");
+    if pos.next().is_some() {
+        return invalid_option("multiple push refspecs are not supported");
+    }
+    let (source, destination) = match spec.split_once(':') {
+        Some((source, destination)) => {
+            let Some(dst) = push_ref(destination) else {
+                return invalid_option(spec);
+            };
+            (source, Some(dst))
+        }
+        None => (spec, None),
+    };
+
+    if source == "HEAD" {
+        // Older daemons must reject this operation, never substitute their
+        // default branch for an unsupported pinned commit parameter.
+        return match call(
+            marker,
+            json!({ "op": "git_push_head", "workspace": marker.workspace, "dst_ref": destination }),
+        ) {
+            Ok(reply) => {
+                if !quiet {
+                    println!(
+                        "Pushed {} -> {}",
+                        reply["oid"].as_str().unwrap_or("HEAD"),
+                        reply["dst_ref"].as_str().unwrap_or_default()
+                    );
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("error: push failed: {e}");
+                1
+            }
+        };
+    }
+
+    let Some(src_ref) = push_ref(source) else {
+        return invalid_option(spec);
+    };
+    let target_ref = destination.unwrap_or_else(|| src_ref.clone());
     let cfg = read_repo_config(marker);
     let base_git = cfg
         .as_ref()
@@ -1433,47 +1492,6 @@ pub(super) fn handle_push(marker: &WorkspaceMarker, args: &[String]) -> i32 {
         .and_then(|v| v.as_str())
         .map(str::to_string);
 
-    let head_ref = call(
-        marker,
-        json!({ "op": "resolve_rev", "workspace": marker.workspace, "rev": "HEAD" }),
-    )
-    .ok()
-    .and_then(|v| v["target_ref"].as_str().map(str::to_string))
-    .unwrap_or_else(|| "refs/heads/main".into());
-
-    let normalize_ref = |s: &str| -> String {
-        if s.starts_with("refs/") {
-            s.to_string()
-        } else {
-            format!("refs/heads/{s}")
-        }
-    };
-    let (src_ref, target_ref) = match pos.get(1) {
-        Some(spec) => {
-            if let Some((s, d)) = spec.split_once(':') {
-                let src = if s.is_empty() || s == "HEAD" {
-                    head_ref.clone()
-                } else {
-                    normalize_ref(s)
-                };
-                let dst = if d.is_empty() {
-                    src.clone()
-                } else {
-                    normalize_ref(d)
-                };
-                (src, dst)
-            } else {
-                let r = if *spec == "HEAD" {
-                    head_ref.clone()
-                } else {
-                    normalize_ref(spec)
-                };
-                (r.clone(), r)
-            }
-        }
-        None => (head_ref.clone(), head_ref.clone()),
-    };
-
     if let Some(git_dir) = base_git {
         match call(
             marker,
@@ -1485,12 +1503,14 @@ pub(super) fn handle_push(marker: &WorkspaceMarker, args: &[String]) -> i32 {
             }),
         ) {
             Ok(v) => {
-                println!(
-                    "Exported {} -> {} ({} commit(s))",
-                    src_ref,
-                    target_ref,
-                    v["export"]["exported_commits"].as_u64().unwrap_or(0)
-                );
+                if !quiet {
+                    println!(
+                        "Exported {} -> {} ({} commit(s))",
+                        src_ref,
+                        target_ref,
+                        v["export"]["exported_commits"].as_u64().unwrap_or(0)
+                    );
+                }
                 return 0;
             }
             Err(e) => {
@@ -1510,7 +1530,9 @@ pub(super) fn handle_push(marker: &WorkspaceMarker, args: &[String]) -> i32 {
             }),
         ) {
             Ok(_) => {
-                println!("Pushed {src_ref} -> {url} ({target_ref})");
+                if !quiet {
+                    println!("Pushed {src_ref} -> {url} ({target_ref})");
+                }
                 return 0;
             }
             Err(e) => {

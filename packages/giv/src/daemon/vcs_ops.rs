@@ -1068,6 +1068,39 @@ pub(crate) fn op_export_git(shared: &Shared, req: &Value) -> io::Result<Value> {
     Ok(json!({ "export": rep, "lfs_copied": rep.lfs_copied, "verified_export": true }))
 }
 
+pub(crate) fn op_git_push_head(shared: &Shared, req: &Value) -> io::Result<Value> {
+    let ws = super::find_ws(shared, req_str(req, "workspace")?)?;
+    ws.check_recovery()?;
+    // Sample the attachment and commit together. The branch itself may
+    // already have been advanced by a different workspace.
+    let (oid, attached) = {
+        let view = ws.view.read().unwrap();
+        let branch = ws.target_ref.read().unwrap().clone();
+        (view.base, branch)
+    };
+    let dst = match &req["dst_ref"] {
+        Value::Null => attached
+            .as_deref()
+            .filter(|name| name.starts_with("refs/heads/"))
+            .ok_or_else(|| bad("detached HEAD requires an explicit push destination"))?,
+        _ => req_str(req, "dst_ref")?,
+    };
+    if !dst.starts_with("refs/") || gix::validate::reference::name(dst.into()).is_err() {
+        return Err(bad("expected a full Git destination ref"));
+    }
+    shared.store.read_commit(&oid)?;
+    git_bridge::push_head(
+        &shared.store,
+        &shared.meta,
+        &shared.lfs,
+        &shared.repo_dir,
+        oid,
+        dst,
+        &crate::git_shim::find_real_git(),
+    )?;
+    Ok(json!({ "oid": oid, "dst_ref": dst }))
+}
+
 pub(crate) fn op_sync_remote(shared: &Shared, req: &Value) -> io::Result<Value> {
     let remote_url = match opt_str(req, "remote_url") {
         Some(u) if !u.is_empty() => u.to_string(),

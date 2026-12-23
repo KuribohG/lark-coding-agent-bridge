@@ -130,6 +130,8 @@ For `giv branch -d` and `git branch -d`, givd checks that the branch tip is merg
 
 The Git shim fetches from the linked base repository. Both `git fetch origin main` and `git fetch origin refs/heads/main` update `refs/remotes/origin/main`, leaving the local branch and workspace untouched. The shim accepts one source and rejects destination refspecs, including forced local updates.
 
+The shim supports one push refspec to the configured origin. It rejects deletion, force and malformed refspecs. `git push origin HEAD:refs/heads/topic` publishes the workspace commit and refuses non-fast-forward updates. Detached HEAD requires an explicit destination. Use a named source to push a branch tip instead. For native `giv push` from a detached workspace, choose a source branch with `--ref`.
+
 In a human workspace, `git add --dry-run` and `git commit --dry-run` preview workspace status without staging or committing. Use `git stash push -u` to include untracked files and `git stash pop --index` to restore the staged versions recorded by this release. If a branch update reports that publication succeeded but installation failed, follow [the recovery steps](#concurrent-commits-and-recovery) before retrying.
 
 The daemon checks `git add` pathspecs, including glob and exclusion rules, before staging edits or clearing conflicts. An unmatched path aborts staging. As in Git, explicitly naming an ignored file alongside valid paths can stage the valid paths and still return an error. Check `git diff --cached` after a failure.

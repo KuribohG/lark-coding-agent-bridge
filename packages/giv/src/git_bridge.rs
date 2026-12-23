@@ -1002,17 +1002,7 @@ fn push_lfs(real_git: &Path, mirror: &Path, remote_url: &str, export: &LfsExport
     Ok(())
 }
 
-/// Full bidirectional sync with a remote Git / GitLab URL (`ssh://...` or `file://...`)
-/// via a private bare mirror stored inside `<repo_dir>/git-mirror.git` (never exposed to workers).
-pub fn sync_remote(
-    store: &ObjectStore,
-    meta: &MetaStore,
-    repo_dir: &Path,
-    remote_url: &str,
-    src_ref: &str,
-    remote_ref: &str,
-    real_git: &Path,
-) -> io::Result<RemoteSyncReport> {
+fn open_mirror(meta: &MetaStore, repo_dir: &Path, real_git: &Path) -> io::Result<(std::path::PathBuf, impl Drop)> {
     // Serialize all mirror operations with an exclusive flock so concurrent sync-remote calls never race.
     let lock_file = OpenOptions::new()
         .create(true)
@@ -1026,7 +1016,7 @@ pub fn sync_remote(
             crate::sys::unlock_file(&self.0);
         }
     }
-    let _mirror_guard = FlockGuard(lock_file);
+    let guard = FlockGuard(lock_file);
 
     let mirror = repo_dir.join("git-mirror.git");
     if !mirror.exists() {
@@ -1067,6 +1057,21 @@ pub fn sync_remote(
         }
     }
 
+    Ok((mirror, guard))
+}
+
+/// Full bidirectional sync with a remote Git / GitLab URL (`ssh://...` or `file://...`)
+/// via a private bare mirror stored inside `<repo_dir>/git-mirror.git` (never exposed to workers).
+pub fn sync_remote(
+    store: &ObjectStore,
+    meta: &MetaStore,
+    repo_dir: &Path,
+    remote_url: &str,
+    src_ref: &str,
+    remote_ref: &str,
+    real_git: &Path,
+) -> io::Result<RemoteSyncReport> {
+    let (mirror, _guard) = open_mirror(meta, repo_dir, real_git)?;
     // Fetch remote ref into private mirror; only tolerate missing remote ref (new branch), not auth/network errors!
     let fetch_spec = format!("+{remote_ref}:{remote_ref}");
     let fetch_out = Command::new(real_git)
@@ -1108,10 +1113,23 @@ pub fn sync_remote(
 
     // Push mirror -> remote strictly fast-forward (never --force!).
     let push_spec = format!("{remote_ref}:{remote_ref}");
+    push_mirror(&mirror, real_git, remote_url, &push_spec)?;
+
+    Ok(RemoteSyncReport {
+        remote_url: remote_url.to_string(),
+        src_ref: src_ref.to_string(),
+        remote_ref: remote_ref.to_string(),
+        fetched,
+        pushed: true,
+        export,
+    })
+}
+
+fn push_mirror(mirror: &Path, real_git: &Path, remote_url: &str, push_spec: &str) -> io::Result<()> {
     let push_out = Command::new(real_git)
         .arg("--git-dir")
-        .arg(&mirror)
-        .args(["push", "-q", remote_url, &push_spec])
+        .arg(mirror)
+        .args(["push", "-q", "--", remote_url, push_spec])
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .output()?;
@@ -1132,21 +1150,80 @@ pub fn sync_remote(
     if pack_count > 20 {
         let _ = Command::new(real_git)
             .arg("--git-dir")
-            .arg(&mirror)
+            .arg(mirror)
             .args(["repack", "-Ad", "-q"])
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null())
             .output();
     }
 
-    Ok(RemoteSyncReport {
-        remote_url: remote_url.to_string(),
-        src_ref: src_ref.to_string(),
-        remote_ref: remote_ref.to_string(),
-        fetched,
-        pushed: true,
-        export,
-    })
+    Ok(())
+}
+
+/// Publish exactly the workspace commit, without rewriting a source branch
+/// or selecting a stale mirror ref when the histories have diverged.
+pub(crate) fn push_head(
+    store: &ObjectStore,
+    meta: &MetaStore,
+    lfs: &crate::lfs::LfsStore,
+    repo_dir: &Path,
+    oid: Oid,
+    dst: &str,
+    real_git: &Path,
+) -> io::Result<()> {
+    let config = meta.config();
+    if let Some(path) = config.base_git_dir.as_deref().filter(|s| !s.is_empty()) {
+        let target = Path::new(path);
+        let expected = match resolve_git_ref(target, dst) {
+            Ok((_, old)) => {
+                if !merge::is_ancestor(store, &old, &oid)? {
+                    return Err(io::Error::other(format!("non-fast-forward update of {dst}")));
+                }
+                old
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Oid::ZERO,
+            Err(e) => return Err(e),
+        };
+        let report = export_commit_to_git(store, lfs, target, oid, None, real_git)?;
+        let out = Command::new(real_git)
+            .arg("--git-dir")
+            .arg(open_git_repo(target)?.git_dir())
+            .args(["update-ref", "--no-deref", dst, &oid.to_hex(), &expected.to_hex()])
+            .stdin(Stdio::null())
+            .output()?;
+        if !out.status.success() {
+            return Err(io::Error::other(format!(
+                "git update-ref failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        if oid != expected {
+            meta.set_last_exported(oid)?;
+            meta.record_op(
+                "export",
+                "git-bridge",
+                Some(dst.to_string()),
+                (!expected.is_zero()).then_some(expected),
+                Some(oid),
+                serde_json::json!({
+                    "target": path,
+                    "exported_commits": report.exported_commits,
+                    "exported_objects": report.exported_objects,
+                    "pack_bytes": report.pack_bytes,
+                    "rebased_on_remote": false,
+                }),
+            )?;
+        }
+        return Ok(());
+    }
+    let url = config
+        .git_remote
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| io::Error::other("no origin configured"))?;
+    let (mirror, _guard) = open_mirror(meta, repo_dir, real_git)?;
+    export_commit_to_git(store, lfs, &mirror, oid, None, real_git)?;
+    push_mirror(&mirror, real_git, &url, &format!("{oid}:{dst}"))?;
+    meta.set_last_exported(oid)
 }
 
 /// Streams a canonical POSIX ustar tar archive of `root_tree` (optionally filtered by `path_filters`
