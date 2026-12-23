@@ -497,3 +497,123 @@ fn tag_lookup_error_is_not_a_successful_partial_batch() {
     assert_eq!(request().unwrap(), 1);
     assert_eq!(f.meta.get_ref("refs/tags/valid"), Some(f.remote));
 }
+
+fn landed_change(store: &ObjectStore, id: &str, oid: Oid) -> crate::meta::Change {
+    use crate::meta::{Change, ChangeRevision, ChangeStatus};
+    let commit = store.read_commit(&oid).unwrap();
+    Change {
+        id: id.into(),
+        status: ChangeStatus::Landed,
+        workspace: None,
+        parent_change_id: None,
+        landed_oid: Some(oid),
+        landed_rev: Some(1),
+        revisions: vec![ChangeRevision {
+            rev: 1,
+            base_commit: commit.parents[0],
+            commit_oid: oid,
+            tree_oid: commit.tree,
+            snapshot_id: None,
+            changed_paths: vec![],
+            message: commit.message,
+            author: commit.author,
+            created_at: 1_001,
+        }],
+    }
+}
+
+#[test]
+fn rewritten_landed_changes_keep_old_revisions_across_restart_and_checkpoint() {
+    use crate::meta::{ChangeEdit, ChangeStatus};
+    let f = Divergence::new();
+    let first = commit(&f.store, f.local_tree, Some(f.base), 1_001, "first");
+    let tree = set_file(&f.store, f.local_tree, "second", b"two");
+    let tip = commit(
+        &f.store,
+        tree,
+        Some(first),
+        1_002,
+        "second\n\nGiv-Change-Id: unrelated\n",
+    );
+    for (id, oid) in [("first", first), ("second", tip), ("unrelated", f.remote)] {
+        f.meta
+            .upsert_change(ChangeEdit::new(landed_change(&f.store, id, oid)))
+            .unwrap();
+    }
+    let mut draft = landed_change(&f.store, "draft", first);
+    draft.status = ChangeStatus::Open;
+    draft.landed_oid = None;
+    draft.landed_rev = None;
+    f.meta.upsert_change(ChangeEdit::new(draft)).unwrap();
+
+    let new_tip = f.export(tip).unwrap().to_oid;
+    let new_first = f.store.read_commit(&new_tip).unwrap().parents[0];
+    assert_ne!(new_tip, tip);
+    assert_ne!(new_first, first);
+    let verify = || {
+        let meta = MetaStore::open_readonly(&f.tmp.join("giv")).unwrap();
+        assert_eq!(meta.resolve_named("@1"), Some(tip));
+        assert_eq!(meta.resolve_named("@2"), Some(new_tip));
+        assert_eq!(meta.resolve_named(MAIN), Some(new_tip));
+        assert_eq!(meta.resolve_named("unrelated"), Some(f.remote));
+        assert_eq!(meta.resolve_named("draft"), Some(first));
+        for (id, before, after, parent) in [
+            ("first", first, new_first, f.remote),
+            ("second", tip, new_tip, new_first),
+        ] {
+            assert_eq!(meta.resolve_named(id), Some(after));
+            let change = meta.get_change(id).unwrap();
+            assert_eq!(change.landed_oid, Some(after));
+            assert_eq!(change.landed_rev, Some(1));
+            assert_eq!(change.revisions.len(), 2);
+            assert_eq!(change.revisions[0].commit_oid, before);
+            let revision = change.latest().unwrap();
+            assert_eq!(revision.rev, 2);
+            assert_eq!(revision.commit_oid, after);
+            assert_eq!(revision.tree_oid, f.store.commit_tree(&after).unwrap());
+            assert_eq!(revision.base_commit, parent);
+        }
+    };
+    verify();
+    export_to_git(&f.store, &f.meta, &f.target, MAIN, MAIN, &git()).unwrap();
+    f.meta.compact_meta(None, None, &Default::default()).unwrap();
+    verify();
+}
+
+#[test]
+fn export_rewrite_is_atomic_with_source_cas_and_journal_recovery() {
+    use crate::meta::ChangeEdit;
+    let f = Divergence::new();
+    let old = commit(&f.store, f.local_tree, Some(f.base), 1_001, "old");
+    let merged = set_file(&f.store, f.remote_tree, "b", b"local\n");
+    let new = commit(&f.store, merged, Some(f.remote), 1_001, "old");
+    let rewrites = HashMap::from([(
+        old,
+        ExportRewrite {
+            base_commit: f.remote,
+            commit_oid: new,
+            tree_oid: merged,
+        },
+    )]);
+    f.meta.create_ref(MAIN, old, "test", serde_json::json!({})).unwrap();
+    f.meta
+        .upsert_change(ChangeEdit::new(landed_change(&f.store, "change", old)))
+        .unwrap();
+    let path = f.tmp.join("giv/meta/events.jsonl");
+    let before = fs::read(&path).unwrap();
+    let publish = |expected| f.meta.publish_export_rebase(MAIN, expected, new, f.remote, &rewrites);
+    assert_eq!(publish(f.base).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(f.meta.resolve_named("change"), Some(old));
+    publish(old).unwrap();
+    let complete = fs::read(&path).unwrap();
+    let crash_dir = f.tmp.join("crash");
+    fs::create_dir_all(crash_dir.join("meta")).unwrap();
+    let crash_log = crash_dir.join("meta/events.jsonl");
+    fs::write(&crash_log, &complete[..complete.len() - 1]).unwrap();
+    let recovered = MetaStore::open(&crash_dir).unwrap();
+    assert_eq!(fs::read(&crash_log).unwrap(), before);
+    assert_eq!(recovered.get_ref(MAIN), Some(old));
+    assert_eq!(recovered.resolve_named("change"), Some(old));
+    assert_eq!(recovered.get_change("change").unwrap().revisions.len(), 1);
+}

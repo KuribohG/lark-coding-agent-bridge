@@ -163,6 +163,13 @@ pub struct Snapshot {
     pub created_at: i64,
 }
 
+/// A commit actually rewritten during a validated non-fast-forward Git export.
+pub(crate) struct ExportRewrite {
+    pub base_commit: Oid,
+    pub commit_oid: Oid,
+    pub tree_oid: Oid,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChangeRevision {
     pub rev: u32,
@@ -949,6 +956,47 @@ impl MetaStore {
             Vec::new(),
             None,
         )
+    }
+
+    /// Publish the source CAS and the changes it rewrote in one recoverable
+    /// event batch. Match authoritative landed OIDs, never message trailers.
+    pub(crate) fn publish_export_rebase(
+        &self,
+        source: &str,
+        expected: Oid,
+        tip: Oid,
+        remote: Oid,
+        rewrites: &HashMap<Oid, ExportRewrite>,
+    ) -> io::Result<()> {
+        let mut st = self.state.write().unwrap();
+        let mut events = Vec::new();
+        for change in st.changes.values().filter(|ch| ch.status == ChangeStatus::Landed) {
+            let Some(old) = change.landed_oid.or_else(|| change.latest().map(|r| r.commit_oid)) else {
+                continue;
+            };
+            let Some(rewrite) = rewrites.get(&old) else {
+                continue;
+            };
+            let mut updated = change.clone();
+            updated.landed_oid = Some(rewrite.commit_oid);
+            // Keep the original landing revision and @N history. A no-op
+            // landing may name someone else's commit, not a revision of this CL.
+            if let Some(last) = change.latest().filter(|r| r.commit_oid == old) {
+                updated.revisions.push(ChangeRevision {
+                    rev: next_revision(Some((last.rev, old)))?,
+                    base_commit: rewrite.base_commit,
+                    commit_oid: rewrite.commit_oid,
+                    tree_oid: rewrite.tree_oid,
+                    created_at: now_unix(),
+                    ..last.clone()
+                });
+            }
+            events.push(MetaEvent::UpsertChange { change: updated });
+        }
+        let details = serde_json::json!({ "remote_tip": remote, "old_tip": expected });
+        let update = RefUpdate::cas(source, expected, "export_rebase", details);
+        self.publish_ref_locked(&mut st, update, tip, "git-bridge", events, None)?;
+        Ok(())
     }
 
     #[cfg(unix)]

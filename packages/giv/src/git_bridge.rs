@@ -13,13 +13,13 @@
 use crate::admission;
 use crate::lfs::{LfsExport, LfsStore};
 use crate::merge;
-use crate::meta::MetaStore;
+use crate::meta::{ExportRewrite, MetaStore};
 use crate::oid::{ObjKind, Oid};
 use crate::store::{CommitObj, EntryKind, ObjectStore};
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use sha1::{Digest, Sha1};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
@@ -597,6 +597,7 @@ fn export_to_git_inner(
     }
 
     let mut pending_import = None;
+    let mut rewrites = HashMap::new();
     // Check fast-forward against target_tip; if target moved (human pushed to GitLab), import & replay!
     if let Some(orig_remote_oid) = target_tip {
         if !store.has_object(&orig_remote_oid)? || !merge::is_ancestor(store, &orig_remote_oid, &giv_tip)? {
@@ -651,7 +652,16 @@ fn export_to_git_inner(
                     message: c.message,
                     extra_headers: strip_rewritten_headers(c.extra_headers),
                 };
-                cur_parent = store.write_commit(&new_commit)?;
+                let commit_oid = store.write_commit(&new_commit)?;
+                rewrites.insert(
+                    old_cid,
+                    ExportRewrite {
+                        base_commit: cur_parent,
+                        commit_oid,
+                        tree_oid: merged.tree_oid,
+                    },
+                );
+                cur_parent = commit_oid;
             }
             store.sync_slab()?;
             giv_tip = cur_parent;
@@ -714,14 +724,7 @@ fn export_to_git_inner(
 
     let rebased_on_remote = pending_import.is_some();
     if let Some((remote_oid, imported_objects)) = pending_import {
-        meta.set_ref_cas(
-            src_ref,
-            Some(original_tip),
-            giv_tip,
-            "git-bridge",
-            "export_rebase",
-            serde_json::json!({ "remote_tip": remote_oid, "old_tip": original_tip }),
-        )?;
+        meta.publish_export_rebase(src_ref, original_tip, giv_tip, remote_oid, &rewrites)?;
         if src_ref != "refs/giv/remote-import" {
             publish_import(
                 meta,

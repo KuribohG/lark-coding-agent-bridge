@@ -85,6 +85,51 @@ def tag_failure(mount):
         assert "Fetched" in result and "1 tag" in result, result
 
 
+def exported_stack(mount):
+    run(GIT, "clone", "-q", "--no-local", "source", "upstream")
+    Path("upstream/base").unlink()
+    Path("upstream/remote").write_text("remote\n")
+    run(GIT, "-C", "upstream", "add", "-A")
+    run(GIT, "-C", "upstream", "commit", "-qm", "remote edits")
+    run(GIT, "clone", "-q", "--bare", "--no-local", "upstream", "mirror")
+
+    def resolve(spec):
+        return json.loads(ctl("resolve_rev", f"rev={spec}").stdout)["oid"]
+
+    with daemon(mount):
+        ctl("ws_create", "name=parent", "base=main")
+        (mount / "parent/local").write_text("local\n")
+        commit = json.loads(run(GIV, "commit", "--control", CONTROL, "--ws", "parent", "-m", "parent").stdout)
+        change = commit["change_id"]
+        ctl("ws_create", "name=child", "base=" + commit["commit_oid"])
+        (mount / "child/child").write_text("child\n")
+        child = json.loads(run(GIV, "commit", "--control", CONTROL, "--ws", "child",
+                               "--parent", change, "-m", "child").stdout)["change_id"]
+        land = json.loads(run(GIV, "land", "--control", CONTROL, change).stdout)
+        old = resolve(change)
+        assert old == resolve("main") == commit["commit_oid"]
+        report = json.loads(ctl("export_git", "git_path=mirror").stdout)["export"]
+        assert report["rebased_on_remote"], report
+        new = report["to_oid"]
+        assert new != old and new == resolve("main")
+        assert new == run(GIT, "--git-dir=mirror", "rev-parse", "main").stdout.strip()
+        run(GIT, "--git-dir=mirror", "fsck", "--full", "--strict")
+
+    with daemon(mount):
+        resolved = resolve(change)
+        print(f"landed {old}, exported {new}, resolved {resolved}")
+        assert resolve(f'@{land["main_rev"]}') == old
+        synced = json.loads(ctl("stack_sync", "change=" + change).stdout)
+        print(f"stack sync {synced}")
+        assert resolved == new
+        assert not synced["conflicts"]
+        assert [(r["id"], r["onto"]) for r in synced["rebased"]] == [(child, new)]
+        assert (mount / "child/remote").read_text() == "remote\n"
+        assert (mount / "child/local").read_text() == "local\n"
+        assert (mount / "child/child").read_text() == "child\n"
+        assert not (mount / "child/base").exists()
+
+
 def fixture(test, mount_parent):
     with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory(dir=mount_parent) as mount:
         cwd = Path.cwd()
@@ -108,3 +153,4 @@ if __name__ == "__main__":
                       GIT_COMMITTER_NAME="Graph", GIT_COMMITTER_EMAIL="graph@example.invalid",
                       GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIV_REAL_GIT=GIT)
     fixture(tag_failure, parent)
+    fixture(exported_stack, parent)
