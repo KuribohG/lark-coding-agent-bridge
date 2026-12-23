@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { access, mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, mkdir, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -38,7 +38,8 @@ const mounts = process.platform === 'linux' && existsSync(binary) && existsSync(
 const hasCargo = mounts && (await run(cargo, ['--version'])).code === 0;
 
 async function fixture(places: WorkspacePlaces = {}, timing: Partial<TrainTiming> = {}) {
-  const dir = await mkdtemp(join(tmpdir(), 'workflow-giv-'));
+  // mountinfo and getcwd report physical paths even when TMPDIR is a short alias for Unix sockets.
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'workflow-giv-')));
   closes.push(() => rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
   closes.push(async () => {
     await run('pkill', ['-9', '-f', `giv daemon .*${dir}/`]);
