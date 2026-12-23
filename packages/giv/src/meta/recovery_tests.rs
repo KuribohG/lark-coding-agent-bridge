@@ -276,6 +276,80 @@ fn failed_checkpoint_keeps_snapshot_and_sequence_for_retry() {
         .is_none());
 }
 
+#[cfg(unix)]
+#[test]
+fn checkpoint_directory_sync_failure_fences_publications_until_reopen() {
+    let (repo, meta) = Repo::create();
+    for id in ["expired", "pinned"] {
+        meta.put_snapshot(Snapshot {
+            id: id.into(),
+            base_commit: Oid([1; 20]),
+            base_tree: Oid([2; 20]),
+            tree_oid: None,
+            changes: vec![],
+            workspace: "trial".into(),
+            label: None,
+            created_at: 1,
+        })
+        .unwrap();
+    }
+    let peer = MetaStore::open_readonly(&repo.0).unwrap();
+    assert!(peer.get_snapshot("expired").is_some());
+    let error = crate::transaction::fail_dir_sync(&repo.0.join("meta"), 0, || {
+        meta.compact_meta(Some(0), None, &HashSet::from(["pinned".into()]))
+    })
+    .unwrap_err();
+    peer.refresh().unwrap();
+    let fresh = MetaStore::open_readonly(&repo.0).unwrap();
+    for view in [&peer, &fresh, &meta] {
+        assert!(view.get_snapshot("expired").is_none());
+        assert!(view.get_snapshot("pinned").is_some());
+    }
+    let events = fs::read(repo.log("events.jsonl")).unwrap();
+    let tree = Oid([3; 20]);
+    let update = meta.set_snapshot_tree("expired", tree);
+    assert!(
+        meta.get_snapshot("expired").is_none(),
+        "stale snapshot, tree update: {update:?}"
+    );
+    assert!(update.is_err());
+    assert!(crate::transaction::uncertain(&error));
+    assert!(meta.check_checkpoint().is_err());
+    assert!(meta.refresh().is_err());
+    assert_eq!(meta.state.read().unwrap().events, peer.state.read().unwrap().events);
+    assert!(meta.get_snapshot("pinned").is_some());
+    assert!(!meta.state.read().unwrap().snapshot_seq.contains_key("expired"));
+    assert!(meta.set_snapshot_tree("pinned", tree).is_err());
+    assert!(meta
+        .record_op("test", "me", None, None, None, serde_json::Value::Null)
+        .is_err());
+    assert!(meta.compact_meta(Some(0), None, &Default::default()).is_err());
+    assert_eq!(fs::read(repo.log("events.jsonl")).unwrap(), events);
+    assert!(!repo.log("ops.jsonl").exists());
+    drop(meta);
+
+    crate::transaction::fail_dir_sync(&repo.0.join("meta"), 0, || {
+        assert!(MetaStore::open(&repo.0).is_err());
+    });
+    let (_store, reopened) = MetaStore::open_writer(&repo.0).unwrap();
+    assert!(reopened.get_snapshot("expired").is_none());
+    assert_eq!(
+        reopened.set_snapshot_tree("expired", tree).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(reopened.get_snapshot("pinned").unwrap().tree_oid, None);
+    reopened.set_snapshot_tree("pinned", tree).unwrap();
+    assert_eq!(peer.refresh().unwrap(), 1);
+    assert_eq!(peer.get_snapshot("pinned").unwrap().tree_oid, Some(tree));
+    reopened.compact_meta(None, None, &Default::default()).unwrap();
+    peer.refresh().unwrap();
+    let fresh = MetaStore::open_readonly(&repo.0).unwrap();
+    for view in [&peer, &fresh, &reopened] {
+        assert!(view.get_snapshot("expired").is_none());
+        assert_eq!(view.get_snapshot("pinned").unwrap().tree_oid, Some(tree));
+    }
+}
+
 #[test]
 fn peer_and_restart_never_apply_half_a_rename() {
     let (repo, primary) = Repo::create();

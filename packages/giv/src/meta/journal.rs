@@ -8,6 +8,7 @@ use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::path::Path;
 
 #[derive(Default, Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(super) struct Cursor {
     offset: u64,
     ino: u64,
@@ -89,7 +90,9 @@ impl Cursor {
         self.append(&dir.join("events.jsonl"), &bytes)
     }
 
-    pub(super) fn checkpoint(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    // The caller must apply the matching in-memory changes and sync the
+    // directory before releasing the state lock, even for an empty file.
+    pub(super) fn install_checkpoint(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         match File::open(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound && self.ino == 0 && self.offset == 0 => {}
             result => {
@@ -105,9 +108,6 @@ impl Cursor {
             drop(file);
             crate::sys::atomic_replace(&temp, path)?;
             *self = next;
-            if let Some(dir) = path.parent() {
-                crate::transaction::sync_dir(dir)?;
-            }
             Ok(())
         };
         let result = install();

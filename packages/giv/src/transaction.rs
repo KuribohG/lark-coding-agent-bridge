@@ -25,9 +25,41 @@ pub(crate) enum Decision<T> {
     Published(T),
 }
 
+#[cfg(all(test, unix))]
+thread_local! {
+    static SYNC_FAILURE: std::cell::RefCell<Option<(std::path::PathBuf, usize)>> = const { std::cell::RefCell::new(None) };
+}
+
+// Fail every sync of this directory after the specified number of successful
+// calls. Keep faults local to the calling test, even under parallel execution.
+#[cfg(all(test, unix))]
+pub(crate) fn fail_dir_sync<T>(dir: &Path, skip: usize, run: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SYNC_FAILURE.set(None);
+        }
+    }
+    let _reset = Reset;
+    SYNC_FAILURE.set(Some((dir.to_owned(), skip)));
+    run()
+}
+
 // A successful rename alone does not make a journal entry durable. An
 // error here can leave the new name visible, so callers must fence writes.
 pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(all(test, unix))]
+    SYNC_FAILURE.with_borrow_mut(|fault| {
+        if let Some((target, skip)) = fault {
+            if target == dir {
+                if *skip == 0 {
+                    return Err(io::Error::from_raw_os_error(libc::EIO));
+                }
+                *skip -= 1;
+            }
+        }
+        Ok(())
+    })?;
     fs::File::open(dir)?
         .sync_all()
         .map_err(|e| io::Error::new(e.kind(), format!("cannot sync directory {}: {e}", dir.display())))

@@ -19,7 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 mod journal;
 
-// Distinguish an aborted append from an uncertain one so callers retain any
+// Distinguish an aborted publication from an uncertain one so callers retain any
 // recovery journal needed to reconcile the result after restart.
 #[derive(Debug)]
 pub(crate) struct UncertainPublication(String);
@@ -648,9 +648,19 @@ struct State {
     obs_by_tree: HashMap<Oid, Vec<Observation>>,
     events: journal::Cursor,
     ops_log: journal::Cursor,
+    checkpoint_uncertain: bool,
 }
 
 impl State {
+    fn check_checkpoint(&self) -> io::Result<()> {
+        if self.checkpoint_uncertain {
+            return Err(io::Error::other(
+                "metadata checkpoint durability uncertain, restart the writer before publishing or collecting objects",
+            ));
+        }
+        Ok(())
+    }
+
     fn has_change_ancestor(&self, start_id: &str, ancestor_id: &str) -> bool {
         let mut cur = Some(start_id.to_string());
         let mut seen = HashSet::new();
@@ -734,7 +744,6 @@ impl MetaStore {
             return Err(io::Error::other("repository configuration changed during open, retry"));
         }
         store.sync_slab()?;
-        crate::transaction::ensure_dir(&repo_dir.join("meta"))?;
         crate::transaction::ensure_dir(repo_dir)?;
         match fs::File::open(repo_dir.join("config.json")) {
             Ok(file) => file.sync_all()?,
@@ -774,8 +783,10 @@ impl MetaStore {
 
     fn open_mode(repo_dir: &Path, readonly: bool) -> io::Result<MetaStore> {
         let meta_dir = repo_dir.join("meta");
-        if !readonly && !meta_dir.exists() {
-            fs::create_dir_all(&meta_dir)?;
+        if !readonly {
+            // Every writer, including a short-lived share peer, must sync the
+            // visible checkpoint name before appending to the recovered log.
+            crate::transaction::ensure_dir(&meta_dir)?;
         }
         let mut st = State {
             config: Self::read_config(repo_dir)?,
@@ -795,7 +806,13 @@ impl MetaStore {
     /// Incrementally loads newly appended events/ops written by the primary givd on shared storage.
     /// Automatically detects checkpoint-compacted `events.jsonl` / `ops.jsonl` (inode change or file shrink) and reloads cleanly.
     pub fn refresh(&self) -> io::Result<usize> {
-        journal::load(&self.meta_dir, &mut self.state.write().unwrap(), false)
+        let mut st = self.state.write().unwrap();
+        st.check_checkpoint()?;
+        journal::load(&self.meta_dir, &mut st, false)
+    }
+
+    pub(crate) fn check_checkpoint(&self) -> io::Result<()> {
+        self.state.read().unwrap().check_checkpoint()
     }
 
     /// Capture refs and workspaces under the same publication gate. An object
@@ -1135,6 +1152,7 @@ impl MetaStore {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "meta store is read-only"));
         }
         let mut st = self.state.write().unwrap();
+        st.check_checkpoint()?;
         let op_id = st.last_op_id + 1;
         let op = OpRecord {
             op_id,
@@ -1186,6 +1204,7 @@ impl MetaStore {
     }
 
     fn append_publication(&self, st: &mut State, events: Vec<MetaEvent>, receipt: Option<&Receipt>) -> io::Result<()> {
+        st.check_checkpoint()?;
         if events.is_empty() {
             return Ok(());
         }
@@ -1283,6 +1302,12 @@ impl MetaStore {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "meta store is read-only"));
         }
         let mut st = self.state.write().unwrap();
+        if !st.snapshots.contains_key(id) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("snapshot `{id}` not found"),
+            ));
+        }
         let ev = MetaEvent::SetSnapshotTree {
             id: id.to_string(),
             tree_oid,
@@ -1855,6 +1880,8 @@ impl MetaStore {
     /// Prunes expired snapshots (while pinning snapshots referenced by open changes and the newest
     /// `keep_recent_snapshots`) and atomically rewrites `meta/events.jsonl` as a deduplicated checkpoint.
     /// Also compacts `meta/ops.jsonl` if it has grown past `OPS_COMPACT_BYTES`.
+    /// A directory sync failure after replacement leaves the installed checkpoint visible
+    /// and blocks publication until the writer reopens and syncs the repository.
     pub fn compact_meta(
         &self,
         max_snapshot_age_secs: Option<u64>,
@@ -1865,6 +1892,7 @@ impl MetaStore {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "meta store is read-only"));
         }
         let mut st = self.state.write().unwrap();
+        st.check_checkpoint()?;
         let events_path = self.meta_dir.join("events.jsonl");
         let before_bytes = fs::metadata(&events_path).map_or(0, |m| m.len());
         let before_snapshots = st.snapshots.len();
@@ -1982,7 +2010,7 @@ impl MetaStore {
             )?);
             out.push('\n');
         }
-        st.events.checkpoint(&events_path, out.as_bytes())?;
+        st.events.install_checkpoint(&events_path, out.as_bytes())?;
         let pruned_snapshots = prune.len();
         for id in prune {
             st.snapshots.remove(&id);
@@ -2003,9 +2031,19 @@ impl MetaStore {
                     ops_out.push('\n');
                 }
             }
-            if let Err(e) = st.ops_log.checkpoint(&ops_path, ops_out.as_bytes()) {
+            if let Err(e) = st.ops_log.install_checkpoint(&ops_path, ops_out.as_bytes()) {
                 log::warn!("unable to compact ops.jsonl: {e}");
             }
+        }
+
+        // Both journals share this directory. After rename, readers already see
+        // the checkpoint, but a crash could still restore the old names. Keep
+        // the visible state and fence further writes and GC until writer reopen.
+        if let Err(e) = crate::transaction::sync_dir(&self.meta_dir) {
+            st.checkpoint_uncertain = true;
+            return Err(io::Error::other(UncertainPublication(format!(
+                "metadata checkpoint installed but durability uncertain: {e}. Restart the writer before retrying"
+            ))));
         }
 
         let after_snapshots = st.snapshots.len();

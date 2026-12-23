@@ -1324,6 +1324,9 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
         shared.publication.read().unwrap()
     });
     let deletion = (op == "ref_del").then(|| shared.publication.write().unwrap());
+    if publishes {
+        shared.meta.check_checkpoint()?;
+    }
     if publication.as_ref().is_some_and(|guard| guard.rename_pending)
         || deletion.as_ref().is_some_and(|guard| guard.rename_pending)
     {
@@ -1469,6 +1472,8 @@ pub(crate) fn pin_ephemeral_root(
 }
 
 pub(crate) fn live_roots(shared: &Shared) -> io::Result<crate::gc::Roots> {
+    // An unsynced checkpoint can still roll back to the previous GC roots.
+    shared.meta.check_checkpoint()?;
     let mut roots = crate::gc::Roots::live(shared)?;
     {
         let cutoff = now_unix().saturating_sub(EPHEMERAL_ROOT_TTL_SECS);
