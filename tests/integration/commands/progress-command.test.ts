@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { tryHandleCommand, runCommandHandler, type CommandContext } from '../../../src/commands';
+import { createLarkCommandChannel } from '../../../src/channels/lark/command-channel';
 import { findCommand } from '../../../src/commands/catalog';
 import { isProgressCommandTopicMessage } from '../../../src/channels/lark/run';
 import { createDefaultProfileConfig } from '../../../src/config/profile-schema';
@@ -109,6 +110,19 @@ describe('/progress command', () => {
     vi.mocked(ctx.channel.updateCard).mockRejectedValueOnce(new Error('card expired'));
     await expect(runCommandHandler('progress', 'refresh', ctx)).resolves.toBe(true);
     expect(ctx.channel.sendCard).toHaveBeenCalledOnce();
+  });
+
+  it.each([true, false])('does not switch form after an ambiguous send (CardKit available=%s)', async available => {
+    const channel = {
+      async createCard() {
+        if (!available) throw new Error('CardKit unavailable');
+        return { cardId: 'card_1' };
+      },
+      send: vi.fn().mockRejectedValue(new Error('timeout')),
+    };
+    const ctx = makeCtx({ channel: createLarkCommandChannel(channel as never) });
+    await expect(tryHandleCommand(ctx)).resolves.toBe(true);
+    expect(channel.send).toHaveBeenCalledOnce();
   });
 
   it('falls back to raw card and plain markdown when sendCard and raw card sends fail', async () => {

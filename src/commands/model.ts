@@ -1,3 +1,4 @@
+import { UnconfirmedCardDelivery } from '../card/delivery';
 import type { AgentKind } from '../config/profile-schema';
 import type { AgentAdapter } from '../agent/types';
 import type { CommandContext } from './types';
@@ -201,6 +202,7 @@ export async function handleModelCommand(field: 'model' | 'reasoningEffort', arg
     }
     await reply(`已保存到${modelScopeLabel(ctx)}。\n${modelSettingsSummary(next)}\n下一轮新任务生效，当前任务继续原设置。全局默认请用 /config run。`);
   } catch (err) {
+    if (err instanceof UnconfirmedCardDelivery) throw err;
     if (err instanceof ModelChangeRejected) await reply(err.message);
     else await reply(`${saved ? '设置已保存，但发送回执失败' : '设置未保存'}：${err instanceof Error ? err.message : String(err)}`);
   }

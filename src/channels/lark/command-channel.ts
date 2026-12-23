@@ -1,4 +1,5 @@
 import type { LarkChannel } from '@larksuite/channel';
+import { cardSender } from '../../card/delivery';
 import { sendManagedCard, updateManagedCard } from '../../card/managed';
 import type { CommandChannel } from '../../commands/types';
 import { hasGroupMsgScope } from './app-scope';
@@ -17,7 +18,9 @@ export function createLarkCommandChannel(
 ): CommandChannel {
   return {
     botName: channel.botIdentity?.name,
-    send: (recipientId, content, options) => channel.send(recipientId, content, options),
+    send: (recipientId, content, options) => 'card' in content
+      ? cardSender(channel, recipientId, options)(content)
+      : channel.send(recipientId, content, options),
     sendCard: (recipientId, card, options) => sendManagedCard(channel, recipientId, card, options),
     updateCard: (messageId, card) => updateManagedCard(channel, messageId, card),
     stream: (recipientId, content, options) => channel.stream(recipientId, content, options),

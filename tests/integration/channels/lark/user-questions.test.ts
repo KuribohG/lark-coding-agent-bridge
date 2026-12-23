@@ -189,6 +189,18 @@ describe('native async question cards', () => {
     expect(h.steer).not.toHaveBeenCalled();
     expect(h.pending.cancel(h.identity.scopeId)).toHaveLength(0);
   });
+  it('does not send a second question when a committed card times out', async () => {
+    const h = await harness();
+    const send = h.channel.send.bind(h.channel);
+    const attempts = vi.spyOn(h.channel, 'send').mockImplementationOnce(async (...args) => {
+      await send(...args);
+      throw new Error('timeout');
+    });
+    await h.publish();
+    expect(attempts).toHaveBeenCalledOnce();
+    expect(h.channel.sent).toHaveLength(1);
+  });
+
   it('falls back to a visible topic reminder when CardKit fails', async () => {
     const h = await harness(); vi.spyOn(h.channel, 'createCard').mockRejectedValue(new Error('CardKit unavailable'));
     await h.publish();

@@ -1,3 +1,4 @@
+import { UnconfirmedCardDelivery } from '../card/delivery';
 import { progressCard, progressFallbackText, type ProgressCardInput } from '../card/progress-card';
 import { log } from '../core/logger';
 import type { RunHandle } from '../runtime/active-runs';
@@ -46,6 +47,7 @@ async function sendProgressCard(
       await ctx.channel.sendCard(ctx.msg.chatId, card, opts);
       return;
     } catch (err) {
+      if (err instanceof UnconfirmedCardDelivery) throw err;
       log.warn('progress', 'send-card-fallback', {
         scope: ctx.scope,
         err: err instanceof Error ? err.message : String(err),
@@ -55,6 +57,7 @@ async function sendProgressCard(
   try {
     await ctx.channel.send(ctx.msg.chatId, { card }, opts);
   } catch (err) {
+    if (err instanceof UnconfirmedCardDelivery) throw err;
     log.warn('progress', 'send-raw-card-fallback', {
       scope: ctx.scope,
       err: err instanceof Error ? err.message : String(err),

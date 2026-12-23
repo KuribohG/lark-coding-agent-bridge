@@ -1,4 +1,5 @@
 import type { LarkChannel } from '@larksuite/channel';
+import { cardSender, UnconfirmedCardDelivery } from './delivery';
 import { log } from '../core/logger';
 
 interface ManagedEntry {
@@ -36,16 +37,18 @@ export async function sendManagedCard(
   const sendOpts = opts.replyTo
     ? { replyTo: opts.replyTo, ...(opts.replyInThread ? { replyInThread: true } : {}) }
     : undefined;
+  const send = cardSender(channel, recipientId, sendOpts);
   let messageId: string;
   try {
-    ({ messageId } = await channel.send(recipientId, { cardId }, sendOpts));
+    ({ messageId } = await send({ cardId }));
   } catch (err) {
+    if (err instanceof UnconfirmedCardDelivery) throw err;
     log.warn('card', 'managed-send-raw-fallback', {
       err: err instanceof Error ? err.message : String(err),
       replyTo: opts.replyTo,
       replyInThread: opts.replyInThread === true,
     });
-    ({ messageId } = await channel.send(recipientId, { card }, sendOpts));
+    ({ messageId } = await send({ card }));
     byMessageId.set(messageId, { kind: 'raw-card', sequence: 0 });
     return { messageId, cardId };
   }

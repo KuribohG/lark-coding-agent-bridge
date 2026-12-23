@@ -2,6 +2,7 @@ import type { CardActionEvent, CardActionResponse, LarkChannel, NormalizedMessag
 import { buildAgentPrompt } from '../../agent/prompt';
 import type { AgentQuestion } from '../../agent/types';
 import type { CallbackAuth } from '../../card/callback-auth';
+import { UnconfirmedCardDelivery } from '../../card/delivery';
 import { forgetManagedCard, sendManagedCard, updateManagedCard } from '../../card/managed';
 import { log } from '../../core/logger';
 import type { SessionCatalog, SessionCatalogIdentity } from '../../session/catalog';
@@ -135,6 +136,7 @@ export class UserQuestions {
       return sent.messageId;
     } catch (err) {
       log.warn('question', 'card-failed', { scope: request.identity.scopeId, err: String(err) });
+      if (err instanceof UnconfirmedCardDelivery) return undefined;
       // Keep the question visible when CardKit is unavailable; a topic reply can still answer it.
       await this.deps.channel.send(request.origin.message.chatId, { markdown:
         `${mention(request)}**需要你回复**\n\n${questionsMarkdown(request.questions)}\n\n请直接在本话题回复答案。` }, replyOptions(request));

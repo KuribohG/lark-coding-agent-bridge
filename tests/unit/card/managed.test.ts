@@ -1,3 +1,4 @@
+import { createProfileChannel } from '../../../src/channels/lark/sdk';
 import { describe, expect, it, vi } from 'vitest';
 import { sendManagedCard, updateManagedCard } from '../../../src/card/managed.js';
 
@@ -64,3 +65,57 @@ describe('managed card sending', () => {
     expect(channel.updateCardById).not.toHaveBeenCalled();
   });
 });
+
+describe('ambiguous managed card delivery', () => {
+  it.each(['timeout', 'connection reset', 'missing receipt'])('does not resend after %s', async failure => {
+    const delivered: unknown[] = [];
+    const channel = {
+      createCard: async () => ({ cardId: 'card_1' }),
+      async send(_to: string, input: unknown) {
+        delivered.push(input);
+        if (failure === 'missing receipt') return { messageId: '' };
+        throw new Error(failure);
+      },
+    };
+    await expect(sendManagedCard(channel as never, 'oc_chat', {})).rejects.toThrow();
+    expect(delivered).toEqual([{ cardId: 'card_1' }]);
+  });
+
+  it.each([false, true])('keeps a single UUID through SDK retries (reply=%s)', async reply => {
+    const requests: Record<string, unknown>[] = [];
+    const channel = sdkFixture(data => {
+      requests.push(data);
+      return requests.length === 1 ? {} : { message_id: 'om_confirmed' };
+    });
+    const result = await sendManagedCard(channel, 'oc_chat', {}, reply ? { replyTo: 'om_root' } : {});
+    expect(result.messageId).toBe('om_confirmed');
+    expect(requests).toHaveLength(2);
+    expect(requests[0]!.uuid).toEqual(expect.any(String));
+    expect(requests[1]!.uuid).toBe(requests[0]!.uuid);
+  });
+
+  it('does not switch card formats when the SDK loses a receipt then gets a definite rejection', async () => {
+    const requests: Record<string, unknown>[] = [];
+    const channel = sdkFixture(data => {
+      requests.push(data);
+      if (requests.length === 1) return {};
+      throw Object.assign(new Error('rejected'), { response: { status: 400 } });
+    });
+    await expect(sendManagedCard(channel, 'oc_chat', {})).rejects.toThrow();
+    expect(requests).toHaveLength(2);
+    expect(requests[1]!.content).toEqual(requests[0]!.content);
+  });
+});
+
+function sdkFixture(send: (data: Record<string, unknown>) => object) {
+  const httpInstance = {
+    async post() { return { code: 0, tenant_access_token: 'fake', expire: 7200 }; },
+    async request(config: { url: string; data: Record<string, unknown> }) {
+      if (config.url.endsWith('/open-apis/cardkit/v1/cards')) return { code: 0, data: { card_id: 'test_card' } };
+      if (config.url.includes('/open-apis/im/v1/messages')) return { code: 0, data: send(config.data) };
+      throw new Error('Unexpected request');
+    },
+  };
+  return createProfileChannel({ accounts: { app: { id: 'cli_test', tenant: 'feishu' } } } as never,
+    { network: { httpInstance, agent: {} } } as never, 'test-secret');
+}
