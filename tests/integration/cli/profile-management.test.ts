@@ -3,6 +3,8 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as atomic from '../../../src/platform/atomic-write';
+import { activateProfile } from '../../../src/ui/fleet';
 import { resolveAppPaths } from '../../../src/config/app-paths';
 import {
   createDefaultProfileConfig,
@@ -79,6 +81,39 @@ describe('profile management commands', () => {
     await expect(readFile(join(root, 'active-profile'), 'utf8')).resolves.toBe('codex-dev\n');
     expect(rootConfig.activeProfile).toBe('codex-dev');
     expect(await readFile(registryFile, 'utf8')).toBe(beforeRegistry);
+  });
+
+  it.each(['cli', 'web'])('restores TOML when %s activation cannot update the sidecar', async entry => {
+    const root = await makeRoot();
+    await writeProfiles(root, 'claude', ['claude', 'codex-dev'], ['claude']);
+    const { configFile, activeProfileFile } = resolveAppPaths({ rootDir: root });
+    const before = await readFile(configFile, 'utf8');
+    const write = atomic.writeFileAtomic;
+    vi.spyOn(atomic, 'writeFileAtomic').mockImplementation(async (path, data, options) => {
+      if (path === activeProfileFile) throw new Error('sidecar write failed');
+      return write(path, data, options);
+    });
+    const switching = entry === 'web' ? activateProfile('codex-dev', root) : runProfileUse('codex-dev', { rootDir: root });
+    await expect(switching).rejects.toThrow('sidecar write failed');
+    expect(await readFile(configFile, 'utf8')).toBe(before);
+    expect(await readFile(activeProfileFile, 'utf8')).toBe('claude\n');
+  });
+
+  it('will not roll back over an external edit after a failed sidecar rename', async () => {
+    const root = await makeRoot();
+    await writeProfiles(root, 'claude', ['claude', 'codex-dev']);
+    const { configFile, activeProfileFile } = resolveAppPaths({ rootDir: root });
+    const write = atomic.writeFileAtomic;
+    vi.spyOn(atomic, 'writeFileAtomic').mockImplementation(async (path, data, options) => {
+      if (path === activeProfileFile) {
+        await writeFile(configFile, (await readFile(configFile, 'utf8')) + '# external edit\n');
+        throw new Error('sidecar write failed');
+      }
+      return write(path, data, options);
+    });
+    await expect(activateProfile('codex-dev', root)).rejects.toThrow(/恢复配置失败/);
+    expect(await readFile(configFile, 'utf8')).toContain('# external edit');
+    expect(await readFile(activeProfileFile, 'utf8')).toBe('claude\n');
   });
 
   it('changes the supervisor boot set without changing the active profile', async () => {

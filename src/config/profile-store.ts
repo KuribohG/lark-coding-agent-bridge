@@ -88,7 +88,12 @@ export function normalizeRootConfig(root: RootConfig): RootConfig {
   };
 }
 
-export async function saveRootConfig(root: RootConfig, path: string, resetPaths: string[][] = []): Promise<void> {
+export async function saveRootConfig(
+  root: RootConfig,
+  path: string,
+  resetPaths: string[][] = [],
+  { persistActiveProfile = false } = {},
+): Promise<void> {
   let snapshot = documents.get(root);
   if (!snapshot) {
     const current = await loadRootConfig(path);
@@ -100,6 +105,11 @@ export async function saveRootConfig(root: RootConfig, path: string, resetPaths:
     for (const change of diffValues(rootToDocument(snapshot.root), rootToDocument(root))) {
       text = editToml(text, change.path, change.value);
     }
+  }
+  // A legacy document defaults to its first profile. Inserting a new table
+  // can change that order even when the normalized active name is unchanged.
+  if (persistActiveProfile && snapshot && !snapshot.document.bridge?.active_profile && root.activeProfile) {
+    text = editToml(text, ['bridge', 'active_profile'], root.activeProfile);
   }
   for (const path of resetPaths) text = editToml(text, path, undefined);
   const document = parseDocument(text);
@@ -128,7 +138,7 @@ export async function withConfigFileLock<T>(configPath: string, fn: () => Promis
 
 export async function readActiveProfile(rootDir?: string): Promise<string | undefined> {
   // The sidecar is the runtime source of truth; config.toml.activeProfile is
-  // the serialized mirror used when importing or rebuilding a config.
+  // the serialized mirror used when the sidecar is absent.
   const activeProfileFile = join(
     rootDir ?? process.env.LARK_CHANNEL_HOME ?? resolveAppPaths().rootDir,
     'active-profile',
@@ -143,9 +153,38 @@ export async function readActiveProfile(rootDir?: string): Promise<string | unde
   }
 }
 
+/** Resolve the default for callers without an already loaded root config. */
+export async function loadActiveProfile(rootDir?: string): Promise<string | undefined> {
+  return (await readActiveProfile(rootDir)) ?? (await loadRootConfig(resolveAppPaths({ rootDir }).configFile))?.activeProfile;
+}
+
 export async function writeActiveProfile(rootDir: string, profile: string): Promise<void> {
   const activeProfileFile = join(rootDir, 'active-profile');
   await writeFileAtomic(activeProfileFile, `${profile}\n`, { mode: 0o600 });
+}
+
+/** Switch a loaded root under its config lock. A failed sidecar rename leaves
+ * the previous selection in effect, so restore its exact TOML mirror too. */
+export async function saveProfileSelection(root: RootConfig, configPath: string, name: string): Promise<void> {
+  const before = documents.get(root);
+  if (!before) throw new Error('profile selection requires a loaded config');
+  const next = cloneRootConfig(root);
+  next.activeProfile = name;
+  await saveRootConfig(next, configPath, [], { persistActiveProfile: true });
+  try {
+    await writeActiveProfile(dirname(configPath), name);
+  } catch (err) {
+    const saved = documents.get(next)!;
+    if (saved.text !== before.text) {
+      try {
+        if (await readFile(configPath, 'utf8') !== saved.text) throw new Error('配置文件已改变，无法恢复');
+        await writeFileAtomic(configPath, before.text, { mode: 0o600 });
+      } catch (rollback) {
+        throw new AggregateError([err, rollback], `写入 active-profile 失败，恢复配置失败：${String(rollback)}`);
+      }
+    }
+    throw err;
+  }
 }
 
 /** Supervisor boot set. Without `autostart_profiles`, only the active profile starts. */

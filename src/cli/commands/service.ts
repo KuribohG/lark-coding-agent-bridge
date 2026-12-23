@@ -432,11 +432,11 @@ export async function runServiceStart(opts: ServiceStartOptions = {}): Promise<v
 async function runServiceStartWebUi(opts: ServiceStartOptions): Promise<void> {
   const { profile, configPath } = await ensureBridgeConfigured(opts);
   const root = await loadRootConfig(configPath);
-  const bootProfiles = opts.profile
+  // Match foreground startup: without a boot set, use the runtime's
+  // selection (including a legacy sidecar that differs from the TOML mirror).
+  const bootProfiles = opts.profile || root?.autostartProfiles === undefined
     ? [profile]
-    : root
-      ? getAutostartProfiles(root)
-      : [profile];
+    : getAutostartProfiles(root);
   const adapter = requireAdapter('start', SUPERVISOR_SERVICE_ID,
     webUiRunArgs(opts.profile ? profile : undefined));
   printServiceTarget(adapter, { webUi: true });
@@ -444,7 +444,7 @@ async function runServiceStartWebUi(opts: ServiceStartOptions): Promise<void> {
 
   // Prepare every profile the service will auto-start before writing a
   // non-interactive launcher.
-  for (const bootProfile of bootProfiles.length > 0 ? bootProfiles : [profile]) {
+  for (const bootProfile of bootProfiles) {
     await materializeEnvSecretForService({ profile: bootProfile });
     const runtime = await resolveProfileRuntime({ profile: bootProfile, allowBootstrap: false });
     await preFlightChecks({

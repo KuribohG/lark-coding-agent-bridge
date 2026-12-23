@@ -5,7 +5,12 @@ import { agentLaunchPatch } from '../agent/capability';
 import type { AgentLaunchProfiles } from '../agent/launch-config';
 import { createDefaultProfileConfig, type AgentKind, type ProfileConfig, type ProfileMode } from '../config/profile-schema';
 import type { PermissionConfig } from '../config/permissions';
-import type { AppConfig } from '../config/schema';
+import { secretKeyForApp, type AppConfig } from '../config/schema';
+import type { AppPaths } from '../config/app-paths';
+import { setSecret } from '../config/keystore';
+import {
+  createRootConfig, loadRootConfig, readActiveProfile, saveRootConfig, withConfigFileLock, writeActiveProfile,
+} from '../config/profile-store';
 import { resolveWorkingDirectory } from '../policy/workspace';
 import { resolveExecutablePath } from '../agent/detection';
 
@@ -56,6 +61,44 @@ export async function createBootstrapProfileConfig(
     };
   }
   return profile;
+}
+
+/** CLI, web and QR onboarding all add a profile without switching an existing selection. */
+export async function saveBootstrapProfile(input: {
+  appPaths: AppPaths;
+  configPath: string;
+  profileConfig: ProfileConfig;
+  appSecret?: string;
+  conflict?: () => Error;
+}) {
+  const { appPaths, configPath, profileConfig, appSecret } = input;
+  const { profile, rootDir } = appPaths;
+  return withConfigFileLock(configPath, async () => {
+    // Another bootstrap can finish while the user is still answering prompts.
+    // Recheck before writing even the profile-local keystore.
+    const current = await loadRootConfig(configPath);
+    if (current?.profiles[profile]) throw input.conflict?.() ?? new Error(`profile already exists: ${profile}`);
+    const selected = await readActiveProfile(rootDir);
+    const next = current ?? createRootConfig(profile, profileConfig);
+    if (current) {
+      current.profiles[profile] = { ...profileConfig, secrets: undefined };
+      if (!current.secrets && profileConfig.secrets) current.secrets = profileConfig.secrets;
+    }
+    if (selected && !next.profiles[selected]) throw new Error(`active profile not found: ${selected}`);
+    next.activeProfile = selected ?? (next.activeProfile || profile);
+    if (appSecret !== undefined) await setSecret(secretKeyForApp(profileConfig.accounts.app.id), appSecret, appPaths);
+    await saveRootConfig(next, configPath, [], { persistActiveProfile: true });
+    // A missing sidecar is recoverable from TOML. Never replace an existing
+    // selection on add, and don't report a committed profile as a failed create.
+    if (!selected) {
+      try {
+        await writeActiveProfile(rootDir, next.activeProfile);
+      } catch (err) {
+        console.warn(`已保存配置，无法写入 active-profile，将使用 TOML 中的默认 profile：${String(err)}`);
+      }
+    }
+    return next;
+  });
 }
 
 function withLaunchEnv(patch: AgentLaunchProfiles, kind: AgentKind, env: Record<string, string> | undefined): AgentLaunchProfiles {

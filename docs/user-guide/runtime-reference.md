@@ -84,6 +84,8 @@ daemon 日志在 `~/.lark-channel/profiles/<profile>/logs/daemon/`。
 
 ### 多 profile：分别运行 Claude 和 Codex
 
+首次创建的 profile 自动成为默认项。通过 CLI、Web 控制台或扫码追加 profile 时保留当前选择。缺少 `active-profile` 文件时，桥接服务使用 `config.toml` 中的默认项。
+
 `profile use <name>` 只切换 CLI 默认 profile，不修改 supervisor 的自动启动集合。每个 profile 会维护独立的应用凭据、会话、工作目录和日志。只有在需要同时连接多个 PersonalAgent 应用，或分别运行 Claude 和 Codex 时，才需要创建多个 profile：
 
 ```bash

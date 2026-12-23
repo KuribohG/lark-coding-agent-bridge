@@ -10,6 +10,7 @@ import {
   readActiveProfile,
   removeProfile,
   runtimeProfileConfig,
+  saveProfileSelection,
   saveRootConfig,
   withConfigFileLock,
   writeActiveProfile,
@@ -144,9 +145,7 @@ export async function runProfileUse(
   await withConfigFileLock(configFile, async () => {
     const root = await loadRootConfig(configFile);
     if (!root?.profiles[name]) throw new Error(`profile not found: ${name}`);
-    root.activeProfile = name;
-    await saveRootConfig(root, configFile);
-    await writeActiveProfile(rootDir, name);
+    await saveProfileSelection(root, configFile, name);
   });
   console.log(`已切换到 profile: ${name}`);
 }

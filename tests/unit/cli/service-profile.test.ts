@@ -36,7 +36,8 @@ vi.mock('../../../src/cli/commands/ps', () => ({
   stopProcessEntry: mocks.stopProcessEntry,
 }));
 
-vi.mock('../../../src/config/profile-store', () => ({
+vi.mock('../../../src/config/profile-store', async importOriginal => ({
+  ...await importOriginal<typeof import('../../../src/config/profile-store')>(),
   readActiveProfile: mocks.readActiveProfile,
   loadRootConfig: mocks.loadRootConfig,
 }));
@@ -192,6 +193,27 @@ describe('profile-aware service commands', () => {
     );
     expect(lines).toContain('目标服务: /tmp/service (mock)');
     expect(lines).toContain('profile: codex-dev');
+  });
+
+  it.each([
+    { boot: undefined, expected: ['codex-dev'] },
+    { boot: ['claude'], expected: ['claude'] },
+    { boot: [], expected: [] },
+  ])('preflights the supervisor fallback or explicit boot set $boot', async ({ boot, expected }) => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    mocks.loadRootConfig.mockResolvedValue({
+      activeProfile: 'claude', autostartProfiles: boot, profiles: { claude: {}, 'codex-dev': {} },
+    });
+    if (expected.length) {
+      mocks.readRegistry.mockReturnValueOnce([]).mockReturnValue(['claude', 'codex-dev'].map(profileName =>
+        processEntry({ profileName, pid: 12345, appId: 'cli_codex', botName: 'Mock Bot' })));
+    }
+
+    await runServiceStart({ webUi: true, skipCheckLarkCli: true });
+
+    expect(mocks.materializeEnvSecretForService.mock.calls.map(([opts]) => opts.profile)).toEqual(expected);
+    expect(mocks.preFlightChecks).toHaveBeenCalledTimes(expected.length);
+    expect(mocks.adapter.start).toHaveBeenCalled();
   });
 
   it('pins an explicit profile into the supervisor service launcher', async () => {

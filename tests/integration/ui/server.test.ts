@@ -157,6 +157,12 @@ describe('ui server (supervisor-backed)', () => {
     expect(await res.text()).toContain('控制台');
   });
 
+  it('uses the TOML default for status and implicit targets without a sidecar', async () => {
+    await rm(join(rootDir, 'active-profile'));
+    expect(await json(await get('/api/status', handle.token))).toMatchObject({ activeProfile: 'claude' });
+    expect(await json(await get('/api/config', handle.token))).toMatchObject({ live: true });
+  });
+
   it('returns status and config for the active (online) profile', async () => {
     const status = await json(await get('/api/status', handle.token));
     expect(status).toMatchObject({ hosted: true, version: 'test', activeProfile: 'claude', online: 1 });

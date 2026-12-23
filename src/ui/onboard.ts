@@ -1,21 +1,16 @@
 import { defaultWorkspaceFor } from '../agent/state-layout';
 import { detectInstalledAgents } from '../agent/detection';
 import { resolveAppPaths } from '../config/app-paths';
-import { setSecret } from '../config/keystore';
 import {
-  createRootConfig,
   loadRootConfig,
   loadLarkNetworkConfig,
   readActiveProfile,
-  saveRootConfig,
-  withConfigFileLock,
-  writeActiveProfile,
 } from '../config/profile-store';
 import type { AgentKind } from '../config/profile-schema';
 import { isAgentKind } from '../agent/backend-spec';
-import { secretKeyForApp, type AppConfig, type TenantBrand } from '../config/schema';
+import type { TenantBrand } from '../config/schema';
 import { buildEncryptedAccountConfig } from '../config/store';
-import { createBootstrapProfileConfig } from '../cli/profile-bootstrap';
+import { createBootstrapProfileConfig, saveBootstrapProfile } from '../cli/profile-bootstrap';
 import { validateAppCredentials } from '../utils/feishu-auth';
 import { HttpError } from './http';
 
@@ -33,7 +28,7 @@ export async function onboardState(rootDir?: string): Promise<OnboardState> {
   const detected = await detectInstalledAgents().catch(() => []);
   return {
     hasConfig: Boolean(root),
-    activeProfile: await readActiveProfile(rootDir),
+    activeProfile: (await readActiveProfile(rootDir)) ?? root?.activeProfile,
     profiles: root ? Object.keys(root.profiles) : [],
     detectedAgents: detected.map((d) => d.kind),
   };
@@ -78,7 +73,7 @@ export interface CreateProfileInput {
  * the terminal bootstrap uses ({@link createBootstrapProfileConfig} +
  * {@link buildEncryptedAccountConfig} + keystore), so the web onboarding and
  * `run`/`start` produce identical on-disk config. The App Secret is stored only
- * in the encrypted keystore; config.json gets a SecretRef.
+ * in the encrypted keystore; config.toml gets a SecretRef.
  */
 export async function onboardCreate(body: unknown, rootDir?: string) {
   const fv = asRecord(body);
@@ -107,7 +102,7 @@ export async function onboardCreate(body: unknown, rootDir?: string) {
  * sequence the terminal bootstrap uses ({@link createBootstrapProfileConfig} +
  * {@link buildEncryptedAccountConfig} + keystore), so web onboarding, QR
  * creation, and `run`/`start` produce identical on-disk config. The App Secret
- * is stored only in the encrypted keystore; config.json gets a SecretRef.
+ * is stored only in the encrypted keystore; config.toml gets a SecretRef.
  * Returns the canonical (normalized) profile name.
  */
 export async function writeNewProfile(
@@ -132,7 +127,7 @@ export async function writeNewProfile(
     throw new HttpError(409, `profile 已存在：${profile}，请换个名字`);
   }
 
-  const encrypted = await encryptAccount(input, appPaths);
+  const encrypted = await buildEncryptedAccountConfig(input.appId, input.tenant, undefined, appPaths);
 
   let profileConfig;
   try {
@@ -148,26 +143,12 @@ export async function writeNewProfile(
     throw new HttpError(400, err instanceof Error ? err.message : String(err));
   }
 
-  await withConfigFileLock(appPaths.configFile, async () => {
-    const root = await loadRootConfig(appPaths.configFile);
-    if (!root) {
-      await saveRootConfig(createRootConfig(profile, profileConfig, encrypted.secrets), appPaths.configFile);
-      return;
-    }
-    if (root.profiles[profile]) {
-      throw new HttpError(409, `profile 已存在：${profile}，请换个名字`);
-    }
-    root.profiles[profile] = { ...profileConfig, secrets: undefined };
-    if (!root.secrets && encrypted.secrets) root.secrets = encrypted.secrets;
-    await saveRootConfig(root, appPaths.configFile);
+  await saveBootstrapProfile({
+    appPaths,
+    configPath: appPaths.configFile,
+    profileConfig,
+    appSecret: input.appSecret,
+    conflict: () => new HttpError(409, `profile 已存在：${profile}，请换个名字`),
   });
-  await writeActiveProfile(appPaths.rootDir, profile);
-
   return { profile };
-}
-
-async function encryptAccount(input: CreateProfileInput, appPaths: ReturnType<typeof resolveAppPaths>): Promise<AppConfig> {
-  const next = await buildEncryptedAccountConfig(input.appId, input.tenant, undefined, appPaths);
-  await setSecret(secretKeyForApp(input.appId), input.appSecret, appPaths);
-  return next;
 }

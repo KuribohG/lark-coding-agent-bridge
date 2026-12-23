@@ -2,9 +2,9 @@ import { resolveAppPaths } from '../config/app-paths';
 import {
   getAutostartProfiles,
   loadRootConfig,
+  saveProfileSelection,
   saveRootConfig,
   withConfigFileLock,
-  writeActiveProfile,
 } from '../config/profile-store';
 import { listAllProfiles } from '../runtime/profile-discovery';
 import type { AgentKind } from '../config/profile-schema';
@@ -98,9 +98,7 @@ export async function activateProfile(
   await withConfigFileLock(appPaths.configFile, async () => {
     const root = await loadRootConfig(appPaths.configFile);
     if (!root?.profiles[name]) throw new HttpError(404, `profile not found: ${name}`);
-    root.activeProfile = name;
-    await saveRootConfig(root, appPaths.configFile);
+    await saveProfileSelection(root, appPaths.configFile, name);
   });
-  await writeActiveProfile(appPaths.rootDir, name);
   return { ok: true, active: name };
 }

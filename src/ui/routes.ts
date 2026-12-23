@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { readActiveProfile } from '../config/profile-store';
+import { loadActiveProfile } from '../config/profile-store';
 import type { MutableProfileState } from '../config/config-ops';
 import {
   addBotToChatView,
@@ -47,7 +47,7 @@ async function resolveTargetState(
   deps: UiServerDeps,
   url: URL,
 ): Promise<{ state: MutableProfileState; live: boolean; controls?: Controls }> {
-  const profile = url.searchParams.get('profile') ?? (await readActiveProfile(deps.rootDir));
+  const profile = url.searchParams.get('profile') ?? (await loadActiveProfile(deps.rootDir));
   if (!profile) throw new HttpError(400, 'no profile');
   const controls = deps.supervisor.controlsFor(profile);
   if (controls) return { state: controls, live: true, controls };
@@ -55,7 +55,7 @@ async function resolveTargetState(
 }
 
 async function queryProfile({ deps, url }: RouteContext): Promise<string | undefined> {
-  return url.searchParams.get('profile') ?? (await readActiveProfile(deps.rootDir));
+  return url.searchParams.get('profile') ?? (await loadActiveProfile(deps.rootDir));
 }
 
 async function requireQueryProfile(ctx: RouteContext): Promise<string> {
@@ -65,7 +65,7 @@ async function requireQueryProfile(ctx: RouteContext): Promise<string> {
 }
 
 async function requireBodyProfile(deps: UiServerDeps, body: { profile?: string }): Promise<string> {
-  const profile = body.profile ?? (await readActiveProfile(deps.rootDir));
+  const profile = body.profile ?? (await loadActiveProfile(deps.rootDir));
   if (!profile) throw new HttpError(400, 'profile is required');
   return profile;
 }
@@ -138,7 +138,7 @@ async function status({ res, deps }: RouteContext): Promise<void> {
     hosted: true,
     pid: process.pid,
     version: deps.version,
-    activeProfile: await readActiveProfile(deps.rootDir),
+    activeProfile: await loadActiveProfile(deps.rootDir),
     online: deps.supervisor.list().length,
   });
 }

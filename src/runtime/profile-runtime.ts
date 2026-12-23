@@ -7,20 +7,18 @@ import { agentDisplayName } from '../agent/backends';
 import { detectInstalledAgents, type DetectedAgent } from '../agent/detection';
 import {
   createBootstrapProfileConfig,
+  saveBootstrapProfile,
 } from '../cli/profile-bootstrap';
 import { setSecret } from '../config/keystore';
 import type { PermissionConfig } from '../config/permissions';
 import { resolveAppPaths, type AppPaths } from '../config/app-paths';
 import {
   agentKindFromString,
-  createRootConfig,
   loadRootConfig,
   readActiveProfile,
   runtimeProfileConfig,
   saveRootConfig,
   loadLarkNetworkConfig,
-  withConfigFileLock,
-  writeActiveProfile,
 } from '../config/profile-store';
 import {
   type AgentKind,
@@ -82,7 +80,9 @@ export async function resolveProfileRuntime(
   const rootDir = opts.config ? dirname(opts.config) : undefined;
   const requestedAgent = agentKindFromString(opts.agent);
   const explicitProfile = opts.profile;
-  const activeProfile = explicitProfile ?? (await readActiveProfile(rootDir));
+  const configPath = opts.config ?? resolveAppPaths({ rootDir }).configFile;
+  const rootConfig = await loadRootConfig(configPath);
+  const activeProfile = explicitProfile ?? (await readActiveProfile(rootDir)) ?? rootConfig?.activeProfile;
   let profile = activeProfile ?? requestedAgent;
   if (!profile && opts.allowBootstrap) {
     const detected = await detectInstalledAgents();
@@ -103,15 +103,9 @@ export async function resolveProfileRuntime(
     throw new Error('active profile is required');
   }
   profile ??= 'claude';
-  let appPaths = resolveAppPaths({ rootDir, profile });
-  const configPath = opts.config ?? appPaths.configFile;
+  const appPaths = resolveAppPaths({ rootDir, profile });
 
-  const rootConfig = await loadRootConfig(configPath);
   if (rootConfig) {
-    if (!explicitProfile && !activeProfile) {
-      profile = rootConfig.activeProfile;
-      appPaths = resolveAppPaths({ rootDir, profile });
-    }
     const profileConfig = rootConfig.profiles[profile];
     if (!profileConfig) {
       if (opts.allowBootstrap && explicitProfile) {
@@ -158,20 +152,8 @@ export async function bootstrapNewProfile(
     mode: opts.mode,
     defaultWorkspace: defaultWorkspaceFor({ agentKind: bootstrapAgent, state: { bridgeRoot: appPaths.rootDir } }),
   });
-  const root = await withConfigFileLock(configPath, async () => {
-    // Another bootstrap can finish while the user is still answering prompts.
-    // Recheck before writing even the profile-local keystore.
-    const current = await loadRootConfig(configPath);
-    if (current?.profiles[profile]) throw new Error(`profile already exists: ${profile}`);
-    if (typeof secret === 'string') await setSecret(secretKeyForApp(id), secret, appPaths);
-    const next = current ?? createRootConfig(profile, profileConfig, encrypted.secrets);
-    if (current) {
-      current.profiles[profile] = { ...profileConfig, secrets: undefined };
-      if (!current.secrets && encrypted.secrets) current.secrets = encrypted.secrets;
-    }
-    await saveRootConfig(next, configPath);
-    if (!current) await writeActiveProfile(appPaths.rootDir, profile);
-    return next;
+  const root = await saveBootstrapProfile({
+    appPaths, configPath, profileConfig, appSecret: typeof secret === 'string' ? secret : undefined,
   });
   console.log(`配置已保存到 ${configPath}\n`);
   return {

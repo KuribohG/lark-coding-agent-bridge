@@ -119,6 +119,8 @@ Daemon logs are under `~/.lark-channel/profiles/<profile>/logs/daemon/`.
 
 ### Multiple profiles: Claude and Codex
 
+Creating the first profile selects it. Adding another profile through the CLI, web console, or QR registration keeps the current selection. If the `active-profile` file is missing, the bridge uses the default in `config.toml`.
+
 `profile use <name>` changes the CLI default only; it does not change the supervisor boot set. Each profile keeps its own app credentials, sessions, working directories, and logs. Create multiple profiles only when you need to connect multiple PersonalAgent apps, or run Claude and Codex as separate bots:
 
 ```bash
