@@ -706,7 +706,7 @@ fn write_atomic_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     }
     crate::sys::atomic_replace(&tmp, path)?;
     if let Some(parent) = path.parent() {
-        sync_dir(parent);
+        crate::transaction::sync_dir(parent)?;
     }
     Ok(())
 }
@@ -754,6 +754,9 @@ impl MetaStore {
     }
 
     pub fn init_writer(repo_dir: &Path, config: RepoConfig) -> io::Result<(ObjectStore, Self)> {
+        // Persist the repository name and newly created ancestors before
+        // publishing a baseline that can depend on an external Git store.
+        crate::transaction::ensure_dir(&std::path::absolute(repo_dir)?)?;
         let store = ObjectStore::open_new(repo_dir, config.base_git_dir.as_deref().map(Path::new))?;
         Ok((store, Self::init(repo_dir, config)?))
     }

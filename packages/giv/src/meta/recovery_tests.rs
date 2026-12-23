@@ -20,6 +20,67 @@ impl Drop for Repo {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn baseline_config_directory_sync_errors_preserve_git_access_on_reopen() {
+    use crate::transaction::fail_dir_sync;
+
+    let fixture = Repo(std::env::temp_dir().join(format!("giv-init-sync-{}", unique_suffix())));
+    let base = fixture.0.join("base.git");
+    fs::create_dir_all(&base).unwrap();
+    let git = gix::init_bare(&base).unwrap();
+    let data = b"only in the Git baseline";
+    let oid = Oid::from_hex(&git.write_blob(data).unwrap().to_string()).unwrap();
+    drop(git);
+    let config = RepoConfig {
+        base_git_dir: Some(base.to_string_lossy().into_owned()),
+        default_ref: "refs/heads/trunk".into(),
+        ..Default::default()
+    };
+    let repo = fixture.0.join("new.giv");
+    // Fail after the config rename, before any import can publish refs.
+    let result = fail_dir_sync(&repo, 1, || MetaStore::init_writer(&repo, config.clone()));
+    assert!(matches!(result, Err(ref e) if e.raw_os_error() == Some(libc::EIO)));
+    let path = repo.join("config.json");
+    let installed = fs::read(&path).unwrap();
+    assert!(!repo.join("meta/events.jsonl").exists());
+    assert_eq!(
+        MetaStore::open_readonly(&repo).unwrap().config().base_git_dir,
+        config.base_git_dir
+    );
+    fail_dir_sync(&repo, 0, || {
+        // A rewrite must surface the error at the publication site itself.
+        assert_eq!(
+            write_atomic_json(&path, &config).unwrap_err().raw_os_error(),
+            Some(libc::EIO)
+        );
+        assert!(MetaStore::open_writer(&repo).is_err());
+    });
+    assert!(matches!(
+        MetaStore::init_writer(&repo, RepoConfig::default()),
+        Err(ref e) if e.kind() == io::ErrorKind::AlreadyExists
+    ));
+    assert_eq!(fs::read(&path).unwrap(), installed);
+    let (store, meta) = MetaStore::open_writer(&repo).unwrap();
+    assert_eq!(meta.config().base_git_dir, config.base_git_dir);
+    assert_eq!(meta.default_ref(), config.default_ref);
+    assert!(!store.has_in_slab(&oid));
+    assert_eq!(store.read_raw(&oid).unwrap().1, data);
+}
+
+#[cfg(unix)]
+#[test]
+fn baseline_init_syncs_parent_before_publishing_config() {
+    let fixture = Repo(std::env::temp_dir().join(format!("giv-init-parent-{}", unique_suffix())));
+    fs::create_dir(&fixture.0).unwrap();
+    let repo = fixture.0.join("new.giv");
+    crate::transaction::fail_dir_sync(&fixture.0, 0, || {
+        assert!(MetaStore::init_writer(&repo, RepoConfig::default()).is_err());
+    });
+    assert!(!repo.join("config.json").exists());
+    MetaStore::init_writer(&repo, RepoConfig::default()).unwrap();
+}
+
 const OLD: &str = "refs/heads/old";
 const NEW: &str = "refs/heads/new";
 

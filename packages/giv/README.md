@@ -258,6 +258,8 @@ The repository writer takes the object-store lock before changing configuration 
 
 `giv init` refuses to replace an initialized repository. Use `giv import-git` for later imports. Renaming the default branch also moves the repository default. If a branch rename is interrupted after its ref update, restart the upgraded writer with the same repository and state. It uses `ref_rename.json` to finish updating attached workspaces before mounting. Preserve this file until recovery completes. Upgrade peers together so they can follow changes to the default branch.
 
+A directory sync error can leave a new `config.json` or object manifest visible even though initialization or compaction returned an error. Preserve the repository, fix the storage error and reopen it. Check the configured Git baseline and imported refs before resuming an interrupted import. Compaction keeps previous segments until the new manifest is synced, including with zero grace.
+
 If a metadata checkpoint reports uncertain durability, readers can already see the new checkpoint. Fix the storage error and restart the writer before publishing changes or collecting objects. The writer syncs the recovered journal directory before accepting new writes.
 
 New multi-event writes to `meta/events.jsonl` include a position and a count on each line. Recovery and read-only refresh wait for the entire batch before applying a branch rename or a combined snapshot, change and ref update. Older unmarked events remain readable as individual records. Upgrade readers and writers together to get batch recovery. Previously interrupted unmarked batches cannot be reconstructed automatically.
