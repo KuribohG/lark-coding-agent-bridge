@@ -80,7 +80,7 @@ export class WorkItemService<C extends WorkItemConfig = WorkItemConfig> {
       dispatch: () => this.tasks.dispatch(),
       abort: kind => this.tasks.abort(kind),
       clearAssessmentProgress: () => this.triage.clearProgress(),
-      suspend: () => { control.modeChanges++; }, resume: () => { control.modeChanges--; },
+      suspend: () => { control.suspensions++; }, resume: () => { control.suspensions--; },
     });
   }
   readonly source: SourceAdapter;
@@ -132,12 +132,13 @@ export class WorkItemService<C extends WorkItemConfig = WorkItemConfig> {
   }
   async setMode(mode: WorkItemMode, persist?: () => Promise<void>): Promise<void> {
     if (!['off', 'on'].includes(mode)) throw new Error('无效运行模式');
-    this.control.modeChanges++; this.source.invalidate();
-    if (mode === 'off') { this.tasks.abort(); this.io.cancelPending?.(); this.triage.clearProgress(); }
+    this.control.modeChanges++;
     try {
       await this.control.serial(async () => {
         if (this.control.stopped) throw new Error('助理连接已关闭');
         await persist?.();
+        this.source.invalidate();
+        if (mode === 'off') { this.tasks.abort(); this.io.cancelPending?.(); this.triage.clearProgress(); }
         const previous = this.config.enabled ? 'on' : 'off';
         this.config.enabled = mode === 'on';
         this.source.modeChanged?.(previous, mode);

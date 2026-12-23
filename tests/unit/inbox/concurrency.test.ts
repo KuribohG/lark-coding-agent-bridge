@@ -103,6 +103,74 @@ it.each(['off', 'scope', 'close'] as const)('cancels all analyses and screening 
   expect(s.io.deliver).not.toHaveBeenCalled();
 });
 
+it('freezes admission without cancelling analysis or losing screening progress when saving off fails', async () => {
+  const s = await setup();
+  s.io.cancelPending = vi.fn();
+  s.add('analysis', 'queued'); s.add('screening', 'waiting');
+  await s.service.tick(); await s.analysisStarted;
+  const analysis = s.analyses[0]!, screening = s.screenings[0]!;
+  const progress = vi.mocked(s.io.triage!).mock.calls[0]![2]!;
+  progress('reading');
+  s.add('next', 'queued');
+  await expect(s.service.setMode('off', async () => {
+    await s.service.tick();
+    expect(s.analyses).toHaveLength(1);
+    progress('checking');
+    analysis.resolve(result);
+    throw Error('disk full');
+  })).rejects.toThrow('disk full');
+  expect(s.service.config.enabled).toBe(true);
+  expect(analysis.signal.aborted).toBe(false);
+  expect(screening.signal.aborted).toBe(false);
+  expect(s.io.cancelPending).not.toHaveBeenCalled();
+  expect(s.service.get('screening')?.attention?.progress?.text).toBe('checking');
+  screening.resolve({ id: 'screening', state: 'quiet', reason: '无需处理' });
+  await vi.waitFor(() => {
+    expect(s.service.get('analysis')).toMatchObject({ state: 'ready', replyDraft: '已核实', attempt: 1 });
+    expect(s.service.get('screening')?.attention?.state).toBe('quiet');
+    expect(s.analyses.map(run => run.id)).toEqual(['analysis', 'next']);
+  });
+});
+
+it('retains a reserved analysis if saving off fails while the reservation is being written', async () => {
+  const s = await setup();
+  const job = s.add('reserved', 'queued');
+  const save = s.store.save.bind(s.store);
+  let change: Promise<void> | undefined;
+  vi.spyOn(s.store, 'save').mockImplementation(async () => {
+    if (!change && job.state === 'running') {
+      change = expect(s.service.setMode('off', async () => {
+        expect(s.io.analyze).not.toHaveBeenCalled();
+        throw Error('disk full');
+      })).rejects.toThrow('disk full');
+    }
+    await save();
+  });
+  await s.service.tick(); await change;
+  expect(change).toBeDefined();
+  expect(job.analysisRequested).toBe(true);
+  await vi.waitFor(() => expect(s.analyses).toHaveLength(1));
+  s.analyses[0]!.resolve(result);
+  await vi.waitFor(() => expect(job).toMatchObject({ state: 'ready', attempt: 1 }));
+});
+
+it('waits to start a reserved screening when a shared slot opens while saving off fails', async () => {
+  const queue = new WorkItemScheduler(1);
+  const s = await setup(undefined, queue);
+  const slot = gate<void>(new AbortController().signal);
+  const occupied = queue.run(slot.signal, () => slot.promise);
+  s.add('screening', 'waiting');
+  await s.service.tick();
+  expect(s.screenings).toHaveLength(0);
+  await expect(s.service.setMode('off', async () => {
+    slot.resolve(); await occupied;
+    expect(s.screenings).toHaveLength(0);
+    throw Error('disk full');
+  })).rejects.toThrow('disk full');
+  await vi.waitFor(() => expect(s.screenings).toHaveLength(1));
+  expect(s.store.data.triageUsage).toEqual({ '1970-01-01': 1 });
+});
+
 it('does not let a late screening overwrite manual analysis of the same item', async () => {
   const s = await setup(); s.add('manual', 'waiting');
   await s.service.tick(); expect(s.screenings).toHaveLength(1);

@@ -22,7 +22,7 @@ export class WorkItemAnalysis {
     const budgetDay = next.automatic && io.dailyAnalysisLimit !== undefined ? day : undefined;
     if (budgetDay) store.data.autoUsage[budgetDay] = (store.data.autoUsage[budgetDay] ?? 0) + 1;
     next.state = 'running'; next.attempt = (next.attempt ?? 0) + 1; await store.save();
-    if (control.blocked()) { next.state = 'waiting'; next.analysisRequested = false; await store.save(); return false; }
+    if (control.inactive()) { next.state = 'waiting'; next.analysisRequested = false; await store.save(); return false; }
     this.tasks.start('analysis', next.id, signal => this.run(next, signal, budgetDay));
     return true;
   }
@@ -40,7 +40,7 @@ export class WorkItemAnalysis {
   private async run(job: WorkItem, signal: AbortSignal, budgetDay?: string): Promise<void> {
     const { store, config, control, io, now, source, lifecycle, delivery } = this.core;
     const attempt = job.attempt;
-    const current = () => job.state === 'running' && job.attempt === attempt && !signal.aborted && !control.blocked();
+    const current = () => job.state === 'running' && job.attempt === attempt && !signal.aborted && !control.inactive();
     let announcing = false;
     try {
       signal.throwIfAborted();
@@ -86,9 +86,9 @@ export class WorkItemAnalysis {
       await control.serial(async () => {
         if (job.state === 'running') {
           const startDelivery = job.startDelivery;
-          if (announcing && !signal.aborted && !control.blocked() && startDelivery && startDelivery.attempts < 3 && now() - startDelivery.startedAt <= 180_000) {
+          if (announcing && !signal.aborted && !control.inactive() && startDelivery && startDelivery.attempts < 3 && now() - startDelivery.startedAt <= 180_000) {
             job.state = 'queued'; job.error = '分析通知暂未确认，等待重试';
-          } else if (job.external && job.automatic && !announcing && !signal.aborted && !control.blocked() &&
+          } else if (job.external && job.automatic && !announcing && !signal.aborted && !control.inactive() &&
             job.external.analysisAttempts < job.external.maxAttempts) {
             job.state = 'queued'; job.retryAt = now() + 60_000 * 2 ** Math.max(0, job.external.analysisAttempts - 1);
             job.error = `${analysisFailureReason(e)}，等待自动重试`;

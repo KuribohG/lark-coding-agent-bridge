@@ -8,6 +8,7 @@ import type { WorkItemStore } from './store';
 export class WorkItemControl {
   private chain: Promise<unknown> = Promise.resolve();
   stopped = false;
+  suspensions = 0;
   modeChanges = 0;
   lastError?: string;
   constructor(private config: WorkItemConfig) {}
@@ -16,7 +17,9 @@ export class WorkItemControl {
   }
   /** The tail of the transition chain at the time of reading. */
   get pending(): Promise<unknown> { return this.chain; }
-  blocked(): boolean { return this.stopped || !this.config.enabled || this.modeChanges > 0; }
+  // A pending mode save freezes admission. Existing work remains valid until the save commits.
+  inactive(): boolean { return this.stopped || !this.config.enabled || this.suspensions > 0; }
+  blocked(): boolean { return this.inactive() || this.modeChanges > 0; }
   assertEnabled(): void { if (this.blocked()) throw new Error('助理已关闭或正在切换模式'); }
 }
 

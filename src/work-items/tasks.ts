@@ -51,7 +51,11 @@ export class WorkItemTasks {
   }
   private launch(fn: (signal: AbortSignal) => Promise<void>, release: () => void, queue: WorkItemScheduler): RunningTask {
     const controller = new AbortController();
-    const done = Promise.resolve().then(() => queue.run(controller.signal, fn)).catch(() => this.pauseAfterFailure()).finally(() => {
+    const done = Promise.resolve().then(() => queue.run(controller.signal, async signal => {
+      // A shared slot can open while a mode change is still being persisted.
+      while (this.control.modeChanges && !signal.aborted) await this.control.pending;
+      await fn(signal);
+    })).catch(() => this.pauseAfterFailure()).finally(() => {
       release();
       // Model completion must not wait for the next collection/history round.
       if (!this.control.blocked()) void this.dispatch().catch(() => {});

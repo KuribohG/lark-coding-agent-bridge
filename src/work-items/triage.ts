@@ -19,7 +19,7 @@ export class WorkItemTriage {
   forget(id: string): void { this.progress.delete(id); }
   withProgress(job: WorkItem): WorkItem {
     const entry = this.progress.get(job.id);
-    if (entry && !this.core.control.blocked() && !resolved(job) && this.core.source.accepts(job) && job.attention?.state === 'pending' && signature(job) === entry.signature) {
+    if (entry && !this.core.control.inactive() && !resolved(job) && this.core.source.accepts(job) && job.attention?.state === 'pending' && signature(job) === entry.signature) {
       job.attention.progress = { ...entry.progress };
     }
     return job;
@@ -38,13 +38,13 @@ export class WorkItemTriage {
       await store.save();
     } else {
       usage[day] = (usage[day] ?? 0) + 1; await store.save();
-      if (!control.blocked()) this.tasks.start('triage', job.id, signal => this.triage(job, signal));
+      if (!control.inactive()) this.tasks.start('triage', job.id, signal => this.triage(job, signal));
     }
     return true;
   }
   private async triage(job: WorkItem, signal: AbortSignal): Promise<void> {
     const { store, control, now, lifecycle } = this.core;
-    if (signal.aborted || control.blocked() || !this.core.source.safe(job) || resolved(job) || job.analysisRequested ||
+    if (signal.aborted || control.inactive() || !this.core.source.safe(job) || resolved(job) || job.analysisRequested ||
       ['queued', 'running'].includes(job.state) || job.attention?.state !== 'pending') return;
     const input = structuredClone(job);
     const startedAt = now();
@@ -54,13 +54,13 @@ export class WorkItemTriage {
       let result: Awaited<ReturnType<ItemAssessmentPolicy['evaluate']>> | undefined;
       let failure: string | undefined;
       try { result = await this.itemPolicy!.evaluate(input, signal, text => {
-        if (signal.aborted || control.blocked()) return;
+        if (signal.aborted || control.inactive()) return;
         const entry = this.progress.get(input.id);
         if (entry && entry.progress.text !== text) entry.progress = { ...entry.progress, text: text.slice(0, 240), updatedAt: now() };
       }); }
       catch (error) { failure = this.itemPolicy?.failureReason?.(error) ?? '筛选未正常完成'; }
       await control.serial(async () => {
-        if (signal.aborted || control.blocked()) return;
+        if (signal.aborted || control.inactive()) return;
         const current = store.data.jobs.find(j => j.id === input.id);
         if (!current || resolved(current) || !this.core.source.accepts(current) || signature(current) !== signature(input) || (current.revision ?? 0) !== (input.revision ?? 0) ||
           current.analysisRequested || ['queued', 'running'].includes(current.state) || current.attention?.state !== 'pending') return;
