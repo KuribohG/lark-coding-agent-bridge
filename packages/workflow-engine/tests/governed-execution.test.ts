@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { hostToolInstructions, WORKFLOW_GUIDE, WORKFLOW_MESSAGE_INSTRUCTIONS, WORKFLOW_TOOL_INSTRUCTIONS, WORKFLOW_WAKE_INSTRUCTIONS, workflowWorkerInstructions } from '../src/engine/tools/instructions';
+import { durableEvent } from '../src/engine/events';
+import { storeOf } from './helpers/store';
 import { WorkflowKernel } from '../src/engine/kernel';
 import { stopReasonOf, WorkflowRuntime, type WorkerRunSpec, type WorkflowRoot } from '../src';
 import type { ExecutionObservation, WorkflowTask, WorkflowWorkerRequest, WorkflowWorkerResult } from '../src/engine/types';
@@ -78,6 +80,72 @@ async function harness(options: { ledger?: boolean; path?: string } = {}) {
 }
 
 describe('workflow kernel with a host execution ledger', () => {
+  it.each(['cancel_workflow', 'pause'])('rejects a late success after restarting a committed %s', async method => {
+    const dir = await mkdtemp(join(tmpdir(), 'cancel-recovery-'));
+    cleanup.push(() => rm(dir, { recursive: true, force: true }));
+    const h = await harness({ path: join(dir, 'live.sqlite') });
+    const { request } = await h.claimed();
+    const { executionId } = request;
+    const workflowId = h.state().workflowId;
+    const refs = h.state().artifacts.map(entry => entry.ref);
+    await h.call(method);
+    // Reopen exactly the committed cancellation, before the old executor acknowledges its signal.
+    const path = join(dir, 'crash.sqlite');
+    await storeOf(h.kernel).db.backup(path);
+    const receipts = new Map<string, ExecutionObservation>();
+    const recovered = new WorkflowKernel(path, {
+      resolveRoot: async () => root, wakeMain: async () => {},
+      execute: async () => { throw new Error('Unexpected resubmission'); },
+      executionLedger: { lookupExecution: async id => receipts.get(id) ?? { state: 'unknown' } },
+    });
+    cleanup.push(() => recovered.close());
+    const state = () => recovered.state(root.scopeId, workflowId)!;
+    await recovered.reconcileExecutions();
+    expect(state().tasks[0]).toMatchObject({ status: 'unknown', quiescence: 'unknown' });
+    expect(state().workQueue!.claims[0]).toMatchObject({ status: 'active', frozen: true });
+    const pending = state().status;
+    receipts.set(executionId, { state: 'completed', result: { status: 'completed', quiescence: 'quiescent', text: 'late' } });
+    expect(await recovered.reconcileExecutions()).toEqual({ failures: [] });
+    expect(state().tasks[0]).toMatchObject({ status: 'cancelled', quiescence: 'quiescent', resultRefs: [] });
+    expect(state().artifacts.map(entry => entry.ref)).toEqual(refs);
+    expect(state().workQueue!.claims[0]!.status).toBe('cancelled');
+    if (method === 'cancel_workflow') {
+      expect(pending).toBe('cancelling');
+      expect(state()).toMatchObject({ status: 'cancelled', script: { status: 'cancelled' } });
+      expect(state().workQueue!.items[0]!.status).toBe('cancelled');
+      expect(recovered.state(root.scopeId)).toBeUndefined();
+    } else {
+      expect(state().status).toBe('interrupted');
+      expect(state().workQueue!.items[0]!.status).toBe('pending');
+    }
+    await expect(recovered.notifyExecution(root.scopeId, workflowId, executionId)).resolves.toMatchObject({ accepted: true });
+    expect(state().tasks[0]!.resultRefs).toEqual([]);
+  });
+
+  it('only sends a stop signal after the cancellation transaction commits', async () => {
+    const h = await harness();
+    const { request } = await h.claimed();
+    const store = storeOf(h.kernel);
+    const modes: unknown[] = [];
+    let rollback = true;
+    store.beforeCommit = events => {
+      if (!events.some(event => event.type === 'workflow_cancel_requested')) return;
+      modes.push(store.db.pragma('synchronous', { simple: true }));
+      if (rollback) throw new Error('injected failure');
+    };
+    await expect(h.call('cancel_workflow')).rejects.toThrow('injected failure');
+    expect(request.signal.aborted).toBe(false);
+    expect(h.state().tasks[0]!.status).toBe('running');
+    rollback = false;
+    let inTransaction: boolean | undefined;
+    request.signal.addEventListener('abort', () => { inTransaction = store.db.inTransaction; });
+    await h.call('cancel_workflow');
+    expect(inTransaction).toBe(false);
+    expect(modes).toEqual([2, 2]);
+    for (const event of ['workflow_cancel_requested', 'execution_stop_requested', 'task_cancelled', 'task_script_cancelled'])
+      expect(durableEvent(event), event).toBe(true);
+  });
+
   it('freezes a claim on cancel until the old native turn proves quiescence', async () => {
     const h = await harness();
     const { request, grant } = await h.claimed();

@@ -201,6 +201,8 @@ const DURABLE = new Set<DomainEvent['type']>([
   'board_posted', 'message_sent', 'receipt_opened', 'direct_message_recorded',
   // Native execution receipts, which restart reconciliation reads back.
   'execution_settled', 'execution_uncertain',
+  // The host can stop a worker as soon as cancellation commits.
+  'workflow_cancel_requested', 'task_cancelled', 'task_script_cancelled', 'execution_stop_requested',
   // Terminal outcomes: losing one makes a restart treat the workflow as still active.
   'script_succeeded', 'script_failed', 'workflow_created',
   'workflow_completed', 'workflow_cancelled', 'workflow_paused', 'workflow_interrupted',

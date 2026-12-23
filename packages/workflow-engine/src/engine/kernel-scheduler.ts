@@ -125,15 +125,16 @@ export class WorkflowScheduler {
     const uncertain = task.quiescence === 'unknown' || task.status === 'unknown';
     if (active || uncertain) {
       freezeWorkClaims(state, 'Cancellation requested; retain claim until native quiescence', task.taskId);
+      if (this.ctx.host.executionLedger && !task.attempts.at(-1)?.cancelRequested)
+        emit(state, { type: 'execution_stop_requested', taskId: task.taskId });
       if (!uncertain) {
-        if (this.ctx.host.executionLedger) emit(state, { type: 'execution_stop_requested', taskId: task.taskId });
         emit(state, { type: 'task_cancelled', taskId: task.taskId, pending: true, ...(error ? { error } : {}) });
       }
     } else {
       releaseWorkClaims(state, this.ctx.now(), 'Member execution cancelled', task.taskId);
       emit(state, { type: 'task_cancelled', taskId: task.taskId, ...(active ? { pending: true } : {}), ...(error ? { error } : {}) });
     }
-    active?.controller.abort(new WorkflowStopped('cancelled'));
+    if (active) this.ctx.store.afterCommit(() => active.controller.abort(new WorkflowStopped('cancelled')));
   }
 
   /**
@@ -538,8 +539,9 @@ export class WorkflowScheduler {
       const release = Boolean(ctx.host.executionLedger) || stopped() !== 'shutdown';
       // Only a turn that broke down by itself counts against the item it held: one that was stopped, cancelled or
       // ended while its member still held the item returns it as it is.
-      const broke = Boolean(this.stalledAttempt(taskId, attemptId)) || result.status === 'failed' && !stopped() && !signal?.aborted
-        && task.status !== 'cancelling' && !['cancelling', 'cancelled', 'binding_attention'].includes(state.status);
+      const cancelled = Boolean(attempt.cancelRequested || task.scriptCancelled || task.status === 'cancelling'
+        || ['cancelling', 'cancelled', 'binding_attention'].includes(state.status));
+      const broke = !cancelled && (Boolean(this.stalledAttempt(taskId, attemptId)) || result.status === 'failed' && !stopped() && !signal?.aborted);
       if ((task.agentId || task.workflowTool) && result.status === 'completed' && !state.sessions.find(session => session.sessionRef === task.sessionRef)?.nativeSessionId) {
         result = { status: 'failed', error: 'Member completed without a native session ID; cannot safely continue its conversation' };
       }
@@ -549,16 +551,16 @@ export class WorkflowScheduler {
       }
       const stopReason = stopped();
       const stalled = this.stalledAttempt(taskId, attemptId);
-      const cancelled = task.status === 'cancelling' || ['cancelling', 'cancelled', 'binding_attention'].includes(state.status);
       let outcome: string = result.status;
       let status: StoredTask['status'];
       let error: string | undefined;
       let resultRef: string | undefined;
       let truncated = false;
-      if (stopReason === 'shutdown') {
-        status = 'interrupted';
-      } else if (cancelled) {
+      if (cancelled) {
         status = 'cancelled';
+        outcome = 'stopped';
+      } else if (stopReason === 'shutdown') {
+        status = 'interrupted';
       } else if (stalled) {
         // Not a cancellation: the host watchdog stopped a worker that went silent, which is worth another attempt.
         outcome = 'stalled';

@@ -175,7 +175,13 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       delete found.retryAt;
       return;
     }
-    case 'execution_stop_requested': task(state, event.taskId).quiescence = 'requested'; return;
+    case 'execution_stop_requested': {
+      const found = task(state, event.taskId);
+      if (found.status !== 'unknown') found.quiescence = 'requested';
+      const attempt = found.attempts.at(-1);
+      if (attempt) attempt.cancelRequested = true;
+      return;
+    }
     case 'execution_uncertain': {
       const found = task(state, event.taskId);
       found.status = 'unknown'; found.quiescence = 'unknown'; found.error = event.error;

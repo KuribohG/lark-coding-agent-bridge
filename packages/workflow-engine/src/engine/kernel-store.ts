@@ -103,6 +103,7 @@ export interface CleanupSelection {
 interface Transaction {
   cause: string;
   events: PendingEvent[];
+  afterCommit?: Array<() => void>;
   /**
    * Lease renewals of the transaction. They are metadata rather than workflow state: they go to `wf_leases`, not to
    * the journal, so a replay never has to read a heartbeat (see append).
@@ -717,6 +718,11 @@ export class WorkflowStore {  readonly db: Database.Database;
     return result;
   }
 
+  /** Schedule an external effect only if the outermost transaction commits. */
+  afterCommit(effect: () => void): void {
+    (this.transaction().afterCommit ??= []).push(effect);
+  }
+
   /** Whether a transaction is open; workflow changes outside one are rejected. */
   get transacting(): boolean {
     return Boolean(this.tx);
@@ -921,7 +927,7 @@ export class WorkflowStore {  readonly db: Database.Database;
       this.chill(state.workflowId);
     }
     if (this.verify) for (const aggregate of tx.touched) this.check(aggregate);
-    if (!tx.events.length) return;
+    if (!tx.events.length && !tx.afterCommit) return;
     const listeners = new Set<() => void>();
     for (const pending of tx.events) {
       const topics = this.watchers.get(pending.aggregate.state.workflowId);
@@ -933,6 +939,11 @@ export class WorkflowStore {  readonly db: Database.Database;
       try { listener(); }
       catch (error) { if (this.options.listenerFailed) this.options.listenerFailed(error); else failures.push(error); }
     };
+    for (const effect of tx.afterCommit ?? []) deliver(effect);
+    if (!tx.events.length) {
+      if (failures.length) throw failures[0];
+      return;
+    }
     for (const listener of listeners) deliver(listener);
     for (const scope of scopes) for (const listener of this.changes.get(scope) ?? []) deliver(listener);
     for (const listener of [...this.commits]) deliver(listener);

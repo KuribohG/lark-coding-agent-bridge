@@ -104,6 +104,8 @@ export interface AgentCheckpoint {
 export interface TurnAttempt {
   executionId?: string;
   logicalCallId?: string;
+  /** Persists while an execution awaiting a stop acknowledgement is unknown. */
+  cancelRequested?: boolean;
   completionDigest?: string;
   completedRevision?: number;
   stopReason?: WorkflowStopReason;

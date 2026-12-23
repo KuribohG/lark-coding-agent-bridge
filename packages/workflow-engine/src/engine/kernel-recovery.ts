@@ -36,7 +36,8 @@ export class RestartRecovery {
       // Standalone turns can continue a hosted process. Swarm workers must pull again.
       const keep = !governed && resuming.has(state.parent?.rootWorkflowId ?? state.workflowId) && ['active', 'interrupted'].includes(state.status);
       // Workflows a previous restart already interrupted have nothing left to retire.
-      if (state.status !== 'interrupted' || state.script!.status !== 'interrupted') {
+      // Cancellation remains authoritative until the last outstanding execution settles.
+      if (!(governed && state.status === 'cancelling') && (state.status !== 'interrupted' || state.script!.status !== 'interrupted')) {
         emit(state, { type: 'workflow_interrupted', ...(state.status !== 'interrupted'
           ? { restart: { since, resume: !state.parent && resumable(state) } } : {}) });
       }
@@ -52,9 +53,12 @@ export class RestartRecovery {
       // child's result. A shutdown has already marked such a turn interrupted, a crash has left it running.
       if (!governed) this.ctx.hosts.discardTasks(state.workflowId, state.tasks.filter(task => task.waitingWorkflowId).map(task => task.taskId));
       for (const task of state.tasks) if (BUSY.has(task.status) || task.status === 'waiting_workflow' || task.status === 'waiting_input') {
-        if (governed && task.attempts.length)
+        if (governed && task.attempts.length) {
+          // Older snapshots recorded the stop only on the task.
+          if (task.status === 'cancelling' && !task.attempts.at(-1)?.cancelRequested)
+            emit(state, { type: 'execution_stop_requested', taskId: task.taskId });
           emit(state, { type: 'execution_uncertain', taskId: task.taskId, error: 'Bridge restarted; native execution requires reconciliation.' });
-        else emit(state, { type: 'task_interrupted', taskId: task.taskId, error: 'Bridge restarted; explicitly replay the script to continue.' });
+        } else emit(state, { type: 'task_interrupted', taskId: task.taskId, error: 'Bridge restarted; explicitly replay the script to continue.' });
       }
     }, 'restart');
   }
