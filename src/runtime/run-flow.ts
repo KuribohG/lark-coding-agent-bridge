@@ -45,6 +45,8 @@ export interface RunFlowContextInput {
 }
 
 export interface StartRunFlowInput extends RunFlowContextInput {
+  /** Called on acceptance or when the executor cannot rule out submission, before the error is translated. */
+  onPossibleSubmission?(): void;
   /** Snapshot the adapter before asynchronous policy checks and queue waits. */
   agent?: AgentAdapter;
   env?: Readonly<Record<string, string>>;
@@ -250,6 +252,7 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
       observability: input.observability,
     });
   } catch (err) {
+    if ((err as { confirmedNotSubmitted?: boolean } | null)?.confirmedNotSubmitted !== true) input.onPossibleSubmission?.();
     if (err instanceof RunRejected) {
       return {
         ok: false,
@@ -269,6 +272,7 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
     throw err;
   }
 
+  input.onPossibleSubmission?.();
   return {
     ok: true,
     execution,

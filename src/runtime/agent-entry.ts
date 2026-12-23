@@ -3,7 +3,8 @@ import type { WorkflowRuntime } from '@kuribohg/agent-workflows';
 /** Selected by the bridge before preparing an agent turn, never inferred by the model. */
 export type AgentEntry =
   | { kind: 'direct' }
-  | { kind: 'workflow'; trigger: 'command' | 'event' };
+  | { kind: 'workflow'; trigger: 'command' }
+  | { kind: 'workflow'; trigger: 'event'; onPossibleSubmission?(eventIds: string[]): void };
 
 /** What a workflow wake sends in place of user input; `instructions` are the entry binding's. */
 export function workflowWakePrompt(instructions = ''): string {
@@ -30,13 +31,15 @@ export function bindAgentEntry(entry: AgentEntry, scope: string, workflows?: Wor
     case 'direct': {
       // A user who asks about the workflow of this scope, or wants it changed, is answered in an ordinary turn.
       const binding = workflows?.bindMessage(scope);
-      return binding && { ...binding, onStarted: () => {} };
+      return binding && { ...binding, onPossibleSubmission: undefined, onStarted: () => {} };
     }
     case 'workflow': {
       if (!workflows) throw new Error('Workflow entry is unavailable');
       const binding = workflows.bindMain(scope, entry.trigger === 'command' ? 'start' : 'continue');
       // The turn has started with these notices in its prompt: they are delivered.
-      return { ...binding, onStarted: () => workflows.kernel.markNotified(scope, binding.eventIds, true) };
+      return { ...binding,
+        onPossibleSubmission: entry.trigger === 'event' ? () => entry.onPossibleSubmission?.(binding.eventIds) : undefined,
+        onStarted: () => workflows.kernel.markNotified(scope, binding.eventIds, true) };
     }
     default: {
       const unsupported: never = entry;

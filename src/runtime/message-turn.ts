@@ -174,6 +174,7 @@ export async function startMessageTurn<M, T extends MessageTurn<M>>(
   });
 
   const flow = await startTurn(deps.stores, {
+    onPossibleSubmission: entryBinding?.onPossibleSubmission,
     env: mergeRunEnv(entryBinding?.env, prepared.runOptions?.env),
     ...(model.settings ? { modelSettings: model.settings } : {}),
     signal: turn.signal,

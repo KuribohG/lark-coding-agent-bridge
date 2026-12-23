@@ -6,6 +6,7 @@ import {
   type ConversationRuntime,
   type ConversationRuntimeOptions,
 } from '../../../src/runtime/conversation';
+import { RunRejected } from '../../../src/runtime/errors';
 import type { RunOutputPlugin } from '../../../src/runtime/run-output';
 import type { AgentEvent } from '../../../src/agent/types';
 import type { RunProfileConfig } from '../../../src/config/profile-schema';
@@ -50,6 +51,103 @@ async function run(runtime: ConversationRuntime, who = alice) {
 }
 
 describe('host-owned conversations', () => {
+  async function wakeHarness() {
+    const h = await harness({ workflows: true }, [answered('root'), answered('root')]);
+    await run(h.runtime);
+    const host = h.runtime['workflows']!;
+    const workflows = host.current!;
+    const scopeId = h.runtime.scopeKey(alice);
+    const state = () => workflows.kernel.state(scopeId)!;
+    const start = () => workflows.kernel.call({ kind: 'main', scopeId, allowStart: true }, 'run_script', {
+      operationId: 'start', goal: 'Wake on completion', plan: 'Return a result.', script: 'return 42;',
+    });
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const tick = async (ms: number) => {
+      now += ms;
+      await workflows.tick();
+      await host['deps'].turns.settled();
+    };
+    cleanups.push(async () => { vi.restoreAllMocks(); });
+    const originalDispatch = host['deps'].frontend.dispatch;
+    const dispatch = vi.spyOn(host['deps'].frontend, 'dispatch');
+    const prepare = vi.spyOn(h.agent, 'prepareRun');
+    const raise = async () => {
+      await start();
+      await vi.waitFor(() => expect(dispatch).toHaveBeenCalledOnce());
+      await host['deps'].turns.settled();
+      expect(state().events).toHaveLength(1);
+    };
+    return { ...h, workflows, scopeId, state, tick, raise, dispatch, originalDispatch, prepare };
+  }
+
+  it('retries a rejected workflow wake after backoff without another notice', async () => {
+    const h = await wakeHarness();
+    h.prepare.mockRejectedValueOnce(new RunRejected('pool-full', 'full'));
+    await h.raise();
+    expect(h.state().events[0]).toMatchObject({ notified: false, acknowledged: false });
+    await h.tick(999);
+    expect(h.dispatch).toHaveBeenCalledOnce();
+    await h.tick(1);
+    expect(h.dispatch).toHaveBeenCalledTimes(2);
+    expect(h.agent.runOptions).toHaveLength(2);
+    expect(h.agent.runOptions[1]!.prompt).toContain(h.state().events[0]!.id);
+    expect(h.state().events[0]!.notified).toBe(true);
+  });
+
+  it('bounds failed attempts for the same workflow notice and leaves it available in status', async () => {
+    const h = await wakeHarness();
+    h.prepare.mockRejectedValue(new Error('preparation failed'));
+    await h.raise();
+    await h.tick(1_000);
+    await h.tick(4_999);
+    expect(h.dispatch).toHaveBeenCalledTimes(2);
+    await h.tick(1);
+    await h.tick(60_000);
+    expect(h.dispatch).toHaveBeenCalledTimes(3);
+    expect(h.state().events[0]).toMatchObject({ notified: false, acknowledged: false });
+    expect(h.agent.runOptions).toHaveLength(1);
+    h.prepare.mockRestore();
+    await h.workflows.kernel.call({ kind: 'main', scopeId: h.scopeId }, 'replay_script', {
+      operationId: 'replay', workflowId: h.state().workflowId, expectedStateVersion: h.state().stateVersion,
+    });
+    await vi.waitFor(() => expect(h.dispatch).toHaveBeenCalledTimes(4));
+    await h.tick(0);
+    expect(h.agent.runOptions).toHaveLength(2);
+  });
+
+  it('does not undo an explicit cancellation during workflow wake preparation', async () => {
+    const h = await wakeHarness();
+    h.prepare.mockImplementationOnce(async () => {
+      h.runtime['workflows']!['deps'].turns.cancel(h.scopeId);
+      throw new RunRejected('run-cancelled', 'stopped');
+    });
+    await h.raise();
+    await h.tick(60_000);
+    expect(h.dispatch).toHaveBeenCalledOnce();
+    expect(h.agent.runOptions).toHaveLength(1);
+    expect(h.state().events[0]).toMatchObject({ notified: false, acknowledged: false });
+  });
+
+  it.each(['uncertain', 'accepted', 'registration failed'])('does not repeat a possibly submitted workflow wake (%s)', async receipt => {
+    const h = await wakeHarness();
+    if (receipt === 'uncertain') {
+      const start = h.agent.run.bind(h.agent);
+      vi.spyOn(h.agent, 'run').mockImplementationOnce(options => { start(options); throw new Error('start receipt timeout'); });
+    } else if (receipt === 'registration failed') {
+      // The executor also reports a RunRejected when registration fails *after* starting the agent.
+      vi.spyOn(h.runtime['active'], 'register').mockImplementationOnce(() => { throw new Error('late conflict'); });
+    } else {
+      h.dispatch.mockImplementationOnce(async (...args) => { await h.originalDispatch(...args); throw new Error('render timeout'); });
+    }
+    await h.raise();
+    await h.tick(60_000);
+    expect(h.dispatch).toHaveBeenCalledOnce();
+    expect(h.agent.runOptions).toHaveLength(2);
+    expect(h.state().events[0]).toMatchObject({ notified: true, acknowledged: false,
+      notificationReceipt: receipt === 'accepted' ? 'accepted' : 'unknown' });
+  });
+
   it('resolves run settings for each conversation', async () => {
     const tmp = await createTmpProfile('bridge-conversation-settings-'); cleanups.push(tmp.cleanup);
     const first = join(tmp.root, 'first'), second = join(tmp.root, 'second');

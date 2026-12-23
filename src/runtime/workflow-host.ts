@@ -51,7 +51,7 @@ export interface WorkflowFrontend<M> {
   conversation(origin: M, profileConfig: RunProfileConfig): { scope: ScopeContext; access: AccessDecision; systemPrompt?: string };
   /** Queues `content` as a workflow turn sent from the origin; false when the queue is full. */
   queue(scope: string, origin: M, content: string, entry: AgentEntry): boolean;
-  /** Runs one turn of the main conversation for the given inputs. */
+  /** Runs a message turn, passing the entry through so the host learns when submission is possible. */
   dispatch(scope: string, batch: M[], options: { signal: AbortSignal; entry: AgentEntry }): Promise<unknown>;
   progress?(kernel: WorkflowKernel, origins: ReadonlyMap<string, M>, stateDir: string): WorkflowProgress;
 }
@@ -97,6 +97,9 @@ export interface WorkflowHostControl<M> {
 // The fork shares the main session's request prefix, so this prompt is all it adds; the answer is discarded.
 const KEEPALIVE_PROMPT = '这是 bridge 发出的缓存保活请求，不是用户输入。只回复 ok，不要调用任何工具，不要继续之前的任务。';
 
+/** Scheduler ticks drive the retries. A new notice has its own allowance. */
+const WAKE_RETRY_MS = [1_000, 5_000];
+
 /** The workflow runtime of one channel connection, with its origin messages and progress display. */
 export class WorkflowHost<M> {
   readonly origins: WorkflowOrigins<M>;
@@ -106,6 +109,7 @@ export class WorkflowHost<M> {
   private keepalive: CacheKeepalive | undefined;
   /** Gives a main agent that is in a turn the notices its workflow raises meanwhile. */
   private readonly handIn: NoticeHandIn | undefined;
+  private readonly failedWakes = new Map<string, { eventId: string; failures: number; retryAt: number }>();
 
   constructor(private readonly deps: WorkflowHostDeps<M>) {
     this.origins = new WorkflowOrigins(deps.stateDir ? join(deps.stateDir, 'workflow-origins.json') : undefined,
@@ -227,13 +231,33 @@ export class WorkflowHost<M> {
         const message = this.origins.get(scope);
         if (!message) return;
         if (!turns.isIdle(scope)) return this.handIn?.run(scope);
+        const eventId = this.runtime?.kernel.undelivered(scope).at(-1)?.id;
+        if (!eventId) return;
+        const prior = this.failedWakes.get(scope);
+        if (prior?.eventId === eventId && prior.retryAt > Date.now()) return;
+        let submitted: string[] | undefined;
+        let cancelled = false;
         const turn = turns.claim(scope);
-        const eventIds = this.runtime?.kernel.contextWithEvents(scope).eventIds ?? [];
         try {
-          await turn.run(async signal => { await this.deps.frontend.dispatch(scope, [message], { signal, entry: { kind: 'workflow', trigger: 'event' } }); });
+          await turn.run(async signal => {
+            try {
+              await this.deps.frontend.dispatch(scope, [message], { signal, entry: {
+                kind: 'workflow', trigger: 'event', onPossibleSubmission: ids => { submitted = ids; },
+              } });
+            } finally { cancelled = signal.aborted; }
+          });
+          this.failedWakes.delete(scope);
         } catch (error) {
-          // Failed automatic wakes remain visible through /workflow status, without a retry loop.
-          this.runtime?.kernel.markNotified(scope, eventIds, false);
+          if (submitted) {
+            // A lost receipt can follow a successful submission. The actual prompt may have changed during preparation.
+            this.failedWakes.delete(scope);
+            this.runtime?.kernel.markNotified(scope, submitted, false);
+          } else {
+            const failures = prior?.eventId === eventId ? prior.failures + 1 : 1;
+            const delay = cancelled ? undefined : WAKE_RETRY_MS[failures - 1];
+            for (const key of this.failedWakes.keys()) if (!this.origins.has(key)) this.failedWakes.delete(key);
+            this.failedWakes.set(scope, { eventId, failures, retryAt: delay === undefined ? Infinity : Date.now() + delay });
+          }
           throw error;
         }
       },
