@@ -130,53 +130,104 @@ pub fn format_pointer(sha256: &str, size: u64) -> Vec<u8> {
     format!("version https://git-lfs.github.com/spec/v1\noid sha256:{sha256}\nsize {size}\n").into_bytes()
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Assignment {
+    Filter(bool),
+    Macro(usize, bool),
+}
+
 /// Parsed `filter=lfs` rules from `.gitattributes`.
 #[derive(Clone, Debug, Default)]
 pub struct LfsRules {
-    patterns: Vec<(gix::glob::Pattern, bool)>, // (pattern, is_lfs) in order; last match wins
+    patterns: Vec<(gix::glob::Pattern, Vec<Assignment>)>,
+    macros: Vec<Vec<Assignment>>,
 }
 
 impl LfsRules {
     pub fn empty() -> Self {
-        Self { patterns: Vec::new() }
+        Self::default()
     }
 
     pub fn from_attributes_bytes(data: &[u8]) -> Self {
-        let mut patterns = Vec::new();
-        for (_, pattern, attrs) in crate::admission::attribute_lines(data) {
-            let filter = attrs
-                .split(u8::is_ascii_whitespace)
-                .rev()
-                .find(|tok| matches!(*tok, b"-filter" | b"!filter" | b"filter") || tok.starts_with(b"filter="));
-            if let Some(filter) = filter {
-                patterns.push((pattern, filter == b"filter=lfs"));
+        use crate::admission::AttributeTarget;
+        let lines: Vec<_> = crate::admission::attribute_lines(data).collect();
+        // Definitions apply throughout the file, including to earlier rules.
+        let mut ids = HashMap::new();
+        for (_, target, _) in &lines {
+            if let AttributeTarget::Macro(name) = target {
+                let next = ids.len();
+                ids.entry(name.clone()).or_insert(next);
             }
         }
-        Self { patterns }
+        let mut rules = Self {
+            patterns: vec![],
+            macros: vec![vec![]; ids.len()],
+        };
+        for (_, target, attrs) in lines {
+            let mut assignments = Vec::new();
+            for token in attrs.split(u8::is_ascii_whitespace).filter(|t| !t.is_empty()) {
+                let name = token
+                    .strip_prefix(b"-")
+                    .or_else(|| token.strip_prefix(b"!"))
+                    .unwrap_or(token);
+                let name = name.split(|b| *b == b'=').next().unwrap();
+                if name == b"filter" {
+                    assignments.push(Assignment::Filter(token == b"filter=lfs"));
+                } else if let Some(&id) = ids.get(name) {
+                    assignments.push(Assignment::Macro(id, token == name));
+                }
+            }
+            match target {
+                AttributeTarget::Macro(name) => rules.macros[ids[&name]] = assignments,
+                AttributeTarget::Pattern(pattern) if !assignments.is_empty() => {
+                    rules.patterns.push((pattern, assignments))
+                }
+                _ => {}
+            }
+        }
+        rules
     }
 
     pub fn is_active(&self) -> bool {
-        self.patterns.iter().any(|(_, enabled)| *enabled)
+        self.patterns
+            .iter()
+            .map(|(_, attrs)| attrs)
+            .chain(&self.macros)
+            .flatten()
+            .any(|a| matches!(a, Assignment::Filter(true)))
     }
 
     pub fn matches(&self, rel_path: &[u8]) -> bool {
-        if self.patterns.is_empty() {
-            return false;
-        }
         let basename = rel_path.iter().rposition(|b| *b == b'/').map(|p| p + 1);
-        self.patterns
-            .iter()
-            .rev()
-            .find(|(pattern, _)| {
-                pattern.matches_repo_relative_path(
-                    rel_path.into(),
-                    basename,
-                    Some(false),
-                    gix::glob::pattern::Case::Sensitive,
-                    gix::glob::wildmatch::Mode::NO_MATCH_SLASH_LITERAL,
-                )
-            })
-            .is_some_and(|(_, enabled)| *enabled)
+        let mut seen = vec![false; self.macros.len()];
+        let mut pending = Vec::new();
+        for (pattern, attrs) in self.patterns.iter().rev() {
+            if !pattern.matches_repo_relative_path(
+                rel_path.into(),
+                basename,
+                Some(false),
+                gix::glob::pattern::Case::Sensitive,
+                gix::glob::wildmatch::Mode::NO_MATCH_SLASH_LITERAL,
+            ) {
+                continue;
+            }
+            // Git resolves each attribute once, last assignment first. An unset
+            // macro suppresses earlier uses, and a cycle cannot recurse forever.
+            pending.extend_from_slice(attrs);
+            while let Some(assignment) = pending.pop() {
+                match assignment {
+                    Assignment::Filter(enabled) => return enabled,
+                    Assignment::Macro(id, set) if !seen[id] => {
+                        seen[id] = true;
+                        if set {
+                            pending.extend_from_slice(&self.macros[id]);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
     }
 }
 

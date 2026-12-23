@@ -22,11 +22,22 @@ def quoted_attributes(root):
 "data/yes.dat" filter=lfs
 "data/mixed case.bin" filter=lfs -FILTER
 "data/upper case.bin" FILTER=lfs
+"data/macro file.bin" myfilter
+"data/nested.bin" nested
+"data/disabled.bin" myfilter
+"data/disabled.bin" -myfilter
+"data/reset.bin" myfilter -filter
+"data/value.bin" myfilter=false
+"data/cycle.bin" loop
+[attr]myfilter filter=lfs
+[attr]nested myfilter
+[attr]loop loop nested
 '''
     (seed / ".gitattributes").write_bytes(rules + b'"data/skip ident this.bin" diff\n')
     names = ["a b.bin", 'q"uote.bin', "octal.bin", "new.dat", "no way.dat",
              "off.dat", "yes.dat", "sub/new.dat", "skip ident this.bin",
-             "mixed case.bin", "upper case.bin"]
+             "mixed case.bin", "upper case.bin", "macro file.bin", "nested.bin",
+             "disabled.bin", "reset.bin", "value.bin", "cycle.bin"]
     with mounted(root):
         ws = repo.create("w", "topic")
         (ws / ".gitattributes").write_bytes(rules)

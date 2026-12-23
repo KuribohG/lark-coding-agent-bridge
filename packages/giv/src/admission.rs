@@ -25,9 +25,14 @@ pub struct TreeFeatures {
     pub has_lfs: bool,
 }
 
+pub(crate) enum AttributeTarget {
+    Pattern(gix::glob::Pattern),
+    Macro(Vec<u8>),
+}
+
 /// Share Git's C-quoted pattern boundary between admission and the LFS filter.
 /// Attributes themselves are unquoted, whitespace-separated tokens.
-pub(crate) fn attribute_lines(data: &[u8]) -> impl Iterator<Item = (usize, gix::glob::Pattern, &[u8])> {
+pub(crate) fn attribute_lines(data: &[u8]) -> impl Iterator<Item = (usize, AttributeTarget, &[u8])> {
     data.strip_prefix(b"\xef\xbb\xbf")
         .unwrap_or(data)
         .split(|b| *b == b'\n')
@@ -37,6 +42,20 @@ pub(crate) fn attribute_lines(data: &[u8]) -> impl Iterator<Item = (usize, gix::
             if line.is_empty() || line.starts_with(b"#") {
                 return None;
             }
+            if let Some(definition) = line.strip_prefix(b"[attr]") {
+                let definition = definition.trim_ascii_start();
+                let n = definition
+                    .iter()
+                    .position(u8::is_ascii_whitespace)
+                    .unwrap_or(definition.len());
+                return (n > 0).then(|| {
+                    (
+                        idx + 1,
+                        AttributeTarget::Macro(definition[..n].to_vec()),
+                        &definition[n..],
+                    )
+                });
+            }
             let (pattern, attrs) = match line.starts_with(b"\"").then(|| gix::quote::ansi_c::undo(line.into())) {
                 Some(Ok((pattern, n))) => (gix::glob::Pattern::from_bytes(&pattern)?, &line[n..]),
                 _ => {
@@ -44,7 +63,7 @@ pub(crate) fn attribute_lines(data: &[u8]) -> impl Iterator<Item = (usize, gix::
                     (gix::glob::Pattern::from_bytes(&line[..n])?, &line[n..])
                 }
             };
-            (!pattern.is_negative()).then_some((idx + 1, pattern, attrs))
+            (!pattern.is_negative()).then_some((idx + 1, AttributeTarget::Pattern(pattern), attrs))
         })
 }
 
