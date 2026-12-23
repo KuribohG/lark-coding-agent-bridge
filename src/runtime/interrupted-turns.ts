@@ -189,7 +189,7 @@ export class InterruptedTurns<M extends TurnInput = TurnInput> {
     if (this.path) {
       const payload = `${JSON.stringify({ version: 1, turns: [...turns.values()] })}\n`;
       await mkdir(dirname(this.path), { recursive: true, mode: 0o700 });
-      await writeFileAtomic(this.path, payload, { mode: 0o600 });
+      await writeFileAtomic(this.path, payload, { mode: 0o600, directorySync: 'if-supported' });
     }
     this.dirty = false;
   }

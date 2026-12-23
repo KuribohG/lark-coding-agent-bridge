@@ -1,8 +1,15 @@
+import { open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import * as atomic from '../../../src/platform/atomic-write';
 import { InterruptedTurns } from '../../../src/runtime/interrupted-turns';
+import { PendingQueue } from '../../../src/runtime/pending-queue';
 import { createTmpProfile, type TmpProfile } from '../../helpers/tmp-profile';
+
+vi.mock('node:fs/promises', async original => {
+  const fs = await original<typeof import('node:fs/promises')>();
+  return { ...fs, open: vi.fn(fs.open) };
+});
 
 let tmp: TmpProfile;
 let path: string;
@@ -16,6 +23,23 @@ beforeEach(async () => {
 afterEach(async () => {
   vi.restoreAllMocks();
   await tmp.cleanup();
+});
+
+it.each(['pending', 'journal'] as const)('rejects a %s handoff on directory I/O failure after rename', async step => {
+  const journal = new InterruptedTurns(path);
+  const pending = new PendingQueue(0, () => {}, join(tmp.profile, 'pending.json'));
+  pending.suspend();
+  if (step === 'pending') pending.push('m', record('m').messages[0]!);
+  const fs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+  const error = Object.assign(new Error('directory I/O failure'), { code: 'EIO' });
+  vi.mocked(open).mockImplementationOnce(fs.open).mockRejectedValueOnce(error);
+  try {
+    const save = () => step === 'pending' ? pending.flushPersistence() : journal.begin(record('m'));
+    await expect(save()).rejects.toBe(error);
+    await save();
+  } finally {
+    pending.detach();
+  }
 });
 
 it('rejects a failed begin without leaking its uncommitted turn into another scope’s queued write', async () => {

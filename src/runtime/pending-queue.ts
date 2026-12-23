@@ -328,7 +328,7 @@ export class PendingQueue<M extends PendingItem = PendingItem> {
               queuedAt: entry.queuedAt,
               messages: entry.messages,
             }));
-          await writeFileAtomic(path, `${JSON.stringify(payload)}\n`, { mode: 0o600 });
+          await writeFileAtomic(path, `${JSON.stringify(payload)}\n`, { mode: 0o600, directorySync: 'if-supported' });
           this.persistenceError = undefined;
         }
       })
