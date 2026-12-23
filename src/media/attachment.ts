@@ -14,6 +14,8 @@ export interface AttachmentCandidate {
   sourceMessageId: string;
   sourceFileKey: string;
   originalName?: string;
+  /** A failed download has no local file and consumes no attachment quota. */
+  downloadFailed?: true;
 }
 
 export interface NormalizedAttachment extends AttachmentCandidate {
@@ -110,9 +112,7 @@ export function toPromptAttachment(attachment: NormalizedAttachment): BridgeProm
   return {
     path: attachment.absPath,
     kind: attachment.kind,
-    hash: attachment.hash,
-    size: attachment.size,
-    mime: attachment.mime,
+    ...(!attachment.downloadFailed ? { hash: attachment.hash, size: attachment.size, mime: attachment.mime } : {}),
     sourceMessageId: attachment.sourceMessageId,
     requiredness: attachment.requiredness,
     decision: attachment.decision,
@@ -123,6 +123,7 @@ export function toPromptAttachment(attachment: NormalizedAttachment): BridgeProm
 function earlyDecision(
   candidate: AttachmentCandidate,
 ): Pick<NormalizedAttachment, 'decision' | 'rejectionReason'> | undefined {
+  if (candidate.downloadFailed) return { decision: 'rejected', rejectionReason: 'download-failed' };
   if (candidate.kind === 'sticker') {
     return { decision: 'skipped', rejectionReason: 'sticker' };
   }

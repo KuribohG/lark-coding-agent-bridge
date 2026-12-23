@@ -138,6 +138,32 @@ describe('hash media attachment resolver', () => {
     expect((await pending)[0]?.decision).toBe('accepted');
   });
 
+  it('preserves failed slots without using the accepted quota and retries with a clean app download', async () => {
+    const root = await tempDir();
+    const cache = new MediaCache({
+      async downloadResourceToFile(_id: string, key: string, _type: string, path: string) {
+        await writeFile(path, 'tenant', { flag: 'wx' });
+        if (key === 'bad') throw new Error('tenant failed');
+        return { contentType: 'image/png' };
+      },
+    } as never, root, {
+      async downloadResource(_id, _key, _type, path) {
+        await writeFile(path, 'partial');
+        throw new Error('user failed');
+      },
+    });
+    const items = ['bad', 'good'].map(fileKey => ({
+      messageId: 'om_' + fileKey, resource: { type: 'image' as const, fileKey },
+    }));
+    const [bad, good] = await cache.resolve(items, { maxCount: 1 });
+    expect(bad).toMatchObject({
+      kind: 'image', decision: 'rejected', rejectionReason: 'download-failed', sourceMessageId: 'om_bad',
+    });
+    expect(good?.decision).toBe('accepted');
+    expect(await readFile(good!.absPath, 'utf8')).toBe('tenant');
+    expect(await readdir(root)).toEqual([basename(good!.absPath)]);
+  });
+
   it('removes current files that attachment policy rejects', async () => {
     const root = await tempDir();
     const bytes = Buffer.from('oversized-image');

@@ -1,7 +1,7 @@
 import type { LarkChannel, NormalizedMessage, ResourceDescriptor } from '@larksuite/channel';
 import { supportsRunInput } from '../../agent/execution';
 import type { MediaCache, MediaLease } from '../../media/cache';
-import { runMedia } from './attachments';
+import { downloadFailureNotice, runMedia } from './attachments';
 import type { AgentAdapter } from '../../agent/types';
 import type { ChatModeCache } from './chat-mode-cache';
 import { CotPublisher, type CotClient } from './cot';
@@ -321,10 +321,12 @@ export async function intakeMessage(deps: IntakeDeps): Promise<void> {
   const lease = active && runMedia.get(active);
   if (!commandFollowUp && isSteerableSupplement(emsg.resources) && supportsRunInput(active?.run)
     && (emsg.resources.length === 0 || lease)) {
+    let failureNotice: string | undefined;
     const result = await deps.followups.deliver({
       scope, messageId: emsg.messageId, activeRuns, record: deps.recordFollowup?.(scope, emsg),
       prepare: async () => {
         const attachments = await resolveSteerAttachments(media, controls, emsg, lease);
+        failureNotice = downloadFailureNotice(attachments);
         const images = attachments
           .filter((attachment) => attachment.kind === 'image' && attachment.decision === 'accepted')
           .map((attachment) => attachment.absPath);
@@ -346,10 +348,11 @@ export async function intakeMessage(deps: IntakeDeps): Promise<void> {
       throw error;
     });
     if (result !== 'queued') {
-      const markdown = result instanceof FollowupPersistenceError ? result.message
+      const status = result instanceof FollowupPersistenceError ? result.message
         : result === 'accepted' ? '已送入当前任务，等待模型处理。'
         : result === 'cancelled' ? '当前任务已收到停止请求，这条补充不会另起任务执行。'
         : '未收到当前任务的接收确认，暂时无法确定这条补充是否送达。为避免重复执行，没有自动重发。';
+      const markdown = failureNotice ? `${status}\n\n${failureNotice}` : status;
       await channel.send(emsg.chatId, { markdown }, { replyTo: emsg.messageId,
         ...(chatMode === 'topic' ? { replyInThread: true } : {}) });
       return;

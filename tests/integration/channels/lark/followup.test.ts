@@ -204,6 +204,40 @@ describe.each(['codex', 'claude'] as const)('in-flight %s IM delivery', agentKin
   });
 });
 
+describe('attachment download feedback', () => {
+  it('reports an attachment-only failure and a partial steer to the user and the model', async () => {
+    const h = await harness();
+    const download = vi.spyOn(h.channel, 'downloadResourceToFile');
+    download.mockRejectedValueOnce(new Error('private download error'));
+    await h.message('![image](img_secret)', {
+      messageId: 'failed', resources: [{ type: 'image', fileKey: 'img_secret' }],
+    });
+    await vi.waitFor(() => expect(h.agent.options).toHaveLength(1), runWait);
+    const prompt = h.agent.options[0]!.prompt;
+    expect(prompt).toContain('download-failed');
+    expect(prompt).toContain('附件下载失败');
+    expect(prompt).not.toMatch(/ping|img_secret|private download error/);
+    expect(h.agent.options[0]!.images ?? []).toEqual([]);
+    expect(h.channel.sent).toContainEqual(expect.objectContaining({
+      content: { markdown: expect.stringContaining('附件下载失败') },
+      options: { replyTo: 'failed', replyInThread: true },
+    }));
+    download.mockRejectedValueOnce(new Error('private download error'));
+    await h.message('check these', {
+      messageId: 'partial', resources: [{ type: 'image', fileKey: 'bad' }, { type: 'image', fileKey: 'ok' }],
+    });
+    expect(h.agent.inputs[0]!.images).toHaveLength(1);
+    expect(h.agent.inputs[0]!.text).toContain('check these');
+    expect(h.agent.inputs[0]!.text).toContain('download-failed');
+    expect(h.channel.sent.at(-1)).toMatchObject({
+      content: { markdown: expect.stringContaining('附件下载失败') },
+      options: { replyTo: 'partial', replyInThread: true },
+    });
+    expect(JSON.stringify(h.channel.sent)).not.toMatch(/img_secret|private download error/);
+    h.agent.finish(0);
+  });
+});
+
 describe('attachment leases', () => {
   it('keeps initial and steered images readable until their run finishes, then allows eviction', async () => {
     const h = await harness();

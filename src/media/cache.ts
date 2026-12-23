@@ -113,6 +113,11 @@ export class MediaCache {
           }
         } catch (err) {
           log.fail('media', err, { fileKey: item.resource.fileKey });
+          candidates.push({
+            kind: item.resource.type, source: 'lark', sourceMessageId: item.messageId,
+            sourceFileKey: item.resource.fileKey, downloadFailed: true,
+            absPath: '', mime: '', hash: '', size: 0,
+          });
         }
       }
       const normalized = normalizeAttachments(candidates, options);

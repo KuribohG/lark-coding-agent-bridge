@@ -18,7 +18,7 @@ import { getCotMessages, getMessageReplyMode } from '../../config/schema';
 import { log } from '../../core/logger';
 import { toPolicyAttachment } from '../../media/attachment';
 import { MediaLease, type MediaCache } from '../../media/cache';
-import { runMedia } from './attachments';
+import { downloadFailureNotice, runMedia } from './attachments';
 import { canUseDm, canUseGroup, type AccessDecision } from '../../policy/access';
 import type { ScopeContext } from '../../policy/run-policy';
 import type { RunExecution } from '../../runtime/run-executor';
@@ -116,6 +116,13 @@ async function prepareTurn(
   if (!wake) turn.workflowOrigins?.set(turn.scope, firstMsg);
 
   const attachments = await resolveAttachments(media, controls, input, lease);
+  for (const message of input) {
+    const markdown = downloadFailureNotice(attachments.filter(item => item.sourceMessageId === message.messageId));
+    if (!markdown) continue;
+    await channel.send(message.chatId, { markdown }, {
+      replyTo: message.messageId, ...(turn.mode === 'topic' ? { replyInThread: true } : {}),
+    }).catch(err => log.warn('media', 'download-notice-failed', { err: String(err) }));
+  }
   const quoted = await fetchBatchQuotes(channel, input, turn.mode, services.userReads);
   const accessDecision =
     firstMsg.chatType === 'p2p'

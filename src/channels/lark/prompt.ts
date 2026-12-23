@@ -34,12 +34,15 @@ export function buildPrompt(
       return annotate ? `${senderAnnotation(m)} ${text}` : text;
     })
     .filter(Boolean);
+  const failed = attachments.filter(item => item.downloadFailed).length;
   const userPart =
     texts.length > 0
       ? texts.join('\n\n')
-      : attachments.length > 0
-        ? '请看下面的附件。'
-        : '（对方发来一条没有正文的消息——通常是只 @ 了你的唤醒（ping）。请简短回应。）';
+      : failed > 0 && failed === attachments.length
+        ? '消息中的附件下载失败。'
+        : attachments.length > 0
+          ? '请看下面的附件。'
+          : '（对方发来一条没有正文的消息——通常是只 @ 了你的唤醒（ping）。请简短回应。）';
 
   const senderType = senderTypeOf(first);
   const mentions = mergeMentions(batch);
@@ -47,7 +50,9 @@ export function buildPrompt(
 
   return buildAgentPrompt({
     ...(context ? { context } : {}),
-    instructions: extraInstructions,
+    instructions: failed > 0
+      ? [...(extraInstructions ?? []), `有 ${failed} 个附件下载失败。不要猜测缺失内容，如任务依赖这些附件，请说明需要重发。`]
+      : extraInstructions,
     userInput: userPart,
     ...(topicContext.length > 0 ? { topicContext: topicContext.map(toPromptTopicMessage) } : {}),
     quotedMessages: quotes.map(toPromptQuote),
