@@ -991,7 +991,16 @@ pub(crate) fn op_export_git(shared: &Shared, req: &Value) -> io::Result<Value> {
         let src_ref = opt_str(req, "src_ref")
             .map(str::to_string)
             .unwrap_or_else(|| shared.meta.default_ref());
-        git_bridge::export_to_git(&shared.store, &shared.meta, &git_path, &src_ref, dst_ref, &real_git)?
+        if objects_only {
+            // Pin the exact source before any destination-ref inspection or rebase.
+            let oid = shared
+                .meta
+                .get_ref(&src_ref)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("giv ref {src_ref} not found")))?;
+            git_bridge::export_commit_to_git(&shared.store, &git_path, oid, None, &real_git)?
+        } else {
+            git_bridge::export_to_git(&shared.store, &shared.meta, &git_path, &src_ref, dst_ref, &real_git)?
+        }
     };
     let lfs_copied = shared.lfs.copy_objects_to_git(&git_path).unwrap_or(0);
     Ok(json!({ "export": rep, "lfs_copied": lfs_copied }))
