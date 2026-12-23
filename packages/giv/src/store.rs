@@ -924,13 +924,15 @@ fn read_legacy_retired(dir: &Path) -> Vec<RetiredSegment> {
 }
 
 fn write_manifest(dir: &Path, manifest: &SegmentManifest) -> io::Result<()> {
-    install_manifest(dir, manifest)?;
+    if let Some(error) = install_manifest(dir, manifest)? {
+        return Err(error);
+    }
     sync_manifest(dir)
 }
 
 // After replacement the new generation is visible. Its files must survive
 // even if the following directory sync fails.
-fn install_manifest(dir: &Path, manifest: &SegmentManifest) -> io::Result<()> {
+fn install_manifest(dir: &Path, manifest: &SegmentManifest) -> io::Result<Option<io::Error>> {
     let data = serde_json::to_vec_pretty(manifest).map_err(io::Error::other)?;
     let seq = STORE_TMP_SEQ.fetch_add(1, AtomOrd::Relaxed);
     let tmp = dir.join(format!(".manifest.json.tmp.{}.{seq}", std::process::id()));
@@ -939,7 +941,7 @@ fn install_manifest(dir: &Path, manifest: &SegmentManifest) -> io::Result<()> {
         f.write_all(&data)?;
         f.sync_all()?;
     }
-    crate::sys::atomic_replace(&tmp, &manifest_path(dir))
+    crate::transaction::replace_publication(&tmp, &manifest_path(dir))
 }
 
 fn sync_manifest(dir: &Path) -> io::Result<()> {
@@ -2050,7 +2052,7 @@ impl ObjectStore {
             let retired = read_manifest_result(&self.objects_dir)?
                 .map(|m| m.retired)
                 .unwrap_or_default();
-            install_manifest(
+            let late_error = install_manifest(
                 &self.objects_dir,
                 &SegmentManifest {
                     version: 1,
@@ -2071,6 +2073,10 @@ impl ObjectStore {
             writer.file = next_file;
             writer.offset = 0;
             writer.records.clear();
+            if let Some(error) = late_error {
+                writer_guard.take();
+                return Err(error);
+            }
             sync_manifest(&self.objects_dir)?;
         }
 
@@ -2111,6 +2117,8 @@ impl ObjectStore {
         let writer = self.writer.lock().unwrap();
         if let Some(w) = writer.as_ref() {
             w.file.sync_data()?;
+        } else if !self.readonly {
+            return Err(io::Error::other("object store is sealed; reopen before publishing"));
         }
         crate::transaction::sync_dir(&self.objects_dir)
     }
@@ -2140,7 +2148,10 @@ impl ObjectStore {
         if self.readonly {
             return Ok(0);
         }
-        let _writer = self.writer.lock().unwrap();
+        let writer = self.writer.lock().unwrap();
+        if writer.is_none() {
+            return Err(io::Error::other("object store is sealed; reopen before sweeping"));
+        }
         let manifest = match read_manifest_result(&self.objects_dir)? {
             Some(m) => m,
             None => {
@@ -2510,10 +2521,10 @@ impl ObjectStore {
             crate::transaction::sync_dir(&self.objects_dir)?;
             let compact_reader = Arc::new(File::open(&compact_path)?);
             let next_active_reader = Arc::new(File::open(&next_active_path)?);
-            install_manifest(&self.objects_dir, &manifest)?;
-            Ok((compact_reader, next_active_reader))
+            let late_error = install_manifest(&self.objects_dir, &manifest)?;
+            Ok((compact_reader, next_active_reader, late_error))
         };
-        let (compact_reader, next_active_reader) = match publish() {
+        let (compact_reader, next_active_reader, late_error) = match publish() {
             Ok(readers) => readers,
             Err(e) => {
                 let _ = fs::remove_file(&compact_path);
@@ -2541,6 +2552,13 @@ impl ObjectStore {
         writer.offset = 0;
         writer.records.clear();
 
+        // Both generations contain every retained object. If the rename
+        // outcome is uncertain, read the conservative new set but never
+        // append to it or sweep the old files until a writer reopens.
+        if let Some(error) = late_error {
+            writer_guard.take();
+            return Err(error);
+        }
         sync_manifest(&self.objects_dir)?;
         if grace_secs == 0 {
             self.unlink_retired(manifest)?;

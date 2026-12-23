@@ -1,5 +1,6 @@
 """A backing rename can have taken effect even when its caller sees EIO."""
 import errno
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -47,6 +48,40 @@ class RenameOutcomes(unittest.TestCase):
         with mounted(self.root):
             self.assertIn(b"not found", self.reject("snap_get", "snapshot=" + snap))
             self.repo.rpc("compact", "gc=true")
+
+    def test_manifest(self):
+        manifest = self.root / "repo/objects/manifest.json"
+        fault = self.fault(manifest)
+        old = json.loads(manifest.read_bytes())
+        with mounted(self.root, fault.env):
+            self.reject("compact", "gc=true", "grace_secs=0")
+            self.assertEqual(fault.hits(), 1)
+            new = json.loads(manifest.read_bytes())
+            self.assertEqual(new["generation"], old["generation"] + 1)
+            for number in old["segments"] + new["segments"]:
+                self.assertTrue((manifest.parent / f"seg-{number:06}.gseg").is_file(), number)
+            self.assertIn(b"sealed", self.reject("compact", "gc=true"))
+            self.assertEqual(fault.hits(), 1)
+        with mounted(self.root):
+            ws = self.repo.create("w", "topic")
+            self.assertEqual((ws / "f").read_bytes(), b"base\n")
+            self.repo.rpc("compact", "gc=true", "grace_secs=0")
+        with mounted(self.root):
+            self.assertEqual((ws / "f").read_bytes(), b"base\n")
+
+    def test_unapplied_manifest(self):
+        manifest = self.root / "repo/objects/manifest.json"
+        fault = Barrier(self.root, self.library, manifest, "rename", "eio")
+        fault.release()
+        with mounted(self.root, fault.env):
+            before = manifest.read_bytes()
+            self.reject("compact", "gc=true")
+            self.assertEqual(fault.hits(), 1)
+            self.assertEqual(manifest.read_bytes(), before)
+            # A definite pre-rename error must not fence subsequent writes.
+            ws = self.repo.create("w", "topic")
+            (ws / "f").write_bytes(b"still writable")
+            self.repo.rpc("ws_snap", "name=w")
 
     def check_upper(self, swap):
         with mounted(self.root):
