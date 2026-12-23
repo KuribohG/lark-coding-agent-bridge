@@ -1059,17 +1059,24 @@ export class WorkflowWorkspaces {
           || pinned.headCommit !== integration.headCommit) throw new Error('Passing checks must cover the unchanged integration revision');
         const accepted = this.internal(op, 'accepted', 'accepted', id => ({ id, workspace: ws.id, checks: checks.id,
           headCommit: pinned.headCommit, branch: integration.targetRef, completed: false }));
-        const current = await this.refHead(ws.repository, integration.targetRef, ctx.signal);
-        if (current !== integration.expectedHead && current !== pinned.headCommit) throw new Error('Integration target advanced; prepare and validate a new integration');
-        if (current !== pinned.headCommit) {
-          await this.notCheckedOut(ws, integration.targetRef, ctx.signal);
-          await this.git(ws.repository, ['update-ref', '-m', `bridge-workflow: accepted integration ${accepted.id}`, integration.targetRef, pinned.headCommit, current ?? '0'.repeat(pinned.headCommit.length)], ctx.signal);
-          await this.syncGivTargetRef(ws, integration.targetRef, pinned.headCommit, ctx.signal);
-          // A script may integrate onto the branch that members also land on: the queue vouches for this commit too.
-          if (this.record<LandingHead>(op.workflow, this.headKey(ws.commonDir))?.targetRef === integration.targetRef) this.putHead(ws, { targetRef: integration.targetRef, head: pinned.headCommit });
-        }
-        accepted.completed = true;
-        this.save(this.row(accepted.id, op.workflow, 'accepted'), accepted);
+        // Serialize the branch move and its endorsement with the train. The checked revision is still
+        // authoritative on replay if Git committed the CAS before the service recorded its completion.
+        await this.exclusive(this.trainKey(ws), 'branch', async () => {
+          const { targetRef } = integration, head = pinned.headCommit;
+          const current = await this.refHead(ws.repository, targetRef, ctx.signal);
+          if (current !== integration.expectedHead && current !== head) throw new Error('Integration target advanced; prepare and validate a new integration');
+          const known = this.record<LandingHead>(op.workflow, this.headKey(ws.commonDir));
+          const shared = (known?.targetRef ?? this.landing(op.workflow)?.targetRef) === targetRef;
+          if (current !== head) {
+            await this.notCheckedOut(ws, targetRef, ctx.signal);
+            const message = `bridge-workflow: accepted integration ${accepted.id}`;
+            if (shared) await this.advance(ws, targetRef, head, current, message, ctx.signal);
+            else await this.git(ws.repository, ['update-ref', '-m', message, targetRef, head, current ?? '0'.repeat(head.length)], ctx.signal);
+          } else if (shared) this.putHead(ws, { targetRef, head });
+          await this.syncGivTargetRef(ws, targetRef, head, ctx.signal);
+          accepted.completed = true;
+          this.save(this.row(accepted.id, op.workflow, 'accepted'), accepted);
+        });
         return accepted;
       }
       throw new Error('Unknown workspace operation');
@@ -2103,7 +2110,7 @@ export class WorkflowWorkspaces {
   /** Moves the landing branch from `expected` to `head`, with a reflog entry that names the queue, and vouches for `head`. */
   private async advance(ws: WorkspaceBinding, targetRef: string, head: string, expected: string | null, message: string, signal: AbortSignal): Promise<void> {
     const known = this.record<LandingHead>(ws.workflowId, this.headKey(ws.commonDir));
-    if (expected) this.putHead(ws, { targetRef, head: expected, next: head });
+    if (expected) this.putHead(ws, { ...(known?.targetRef === targetRef ? known : { targetRef, head: expected }), next: head });
     try {
       await this.git(ws.repository, ['update-ref', '-m', message, targetRef, head, expected ?? '0'.repeat(head.length)], signal);
     } catch (error) {

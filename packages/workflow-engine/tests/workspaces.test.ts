@@ -323,6 +323,40 @@ describe('managed workflow worktrees with real Git', () => {
     expect(await git(h.repo, 'rev-parse', 'HEAD')).toBe(h.base);
   }, 60_000);
 
+  it('finishes the landing endorsement before replaying a checked acceptance after the branch CAS', async () => {
+    const h = await fixture(), member = await h.create('member');
+    await h.op('landing', 'configure', { checks: [{ argv: [process.execPath, '-e', '0'] }], protect: [{ paths: ['guard'] }] });
+    const token = h.manager.begin(member, 'worker');
+    const land = () => h.manager.land(h.ctx, { workspace: member.id, taskId: 'worker' });
+    await h.commit(member, 'first', 'first');
+    const first = await git(member.path, 'rev-parse', 'HEAD');
+    expect(await land()).toMatchObject({ status: 'landed', headCommit: first });
+    const a = await h.candidate('a', 'guard', 'reviewed\n');
+    const merged = await h.op<WorkspaceIntegration>('integrate', 'merge', { approvals: [a.approval.id] });
+    const checks = await h.checks(merged.workspace);
+    const accept = () => h.op('accept', 'accept', { workspace: merged.workspace.id, checks: checks.id });
+    const db = new Database(h.path);
+    try {
+      const record = (kind: string) => JSON.parse((db.prepare('SELECT data FROM workspace_records WHERE kind=?').get(kind) as { data: string }).data);
+      db.exec(`CREATE TRIGGER fail_endorse BEFORE UPDATE ON workspace_records
+        WHEN NEW.kind='landing-head' AND json_extract(NEW.data, '$.head')='${merged.headCommit}'
+        BEGIN SELECT RAISE(ABORT, 'endorsement unavailable'); END;`);
+      await expect(accept()).rejects.toThrow('endorsement unavailable');
+      expect(await git(h.repo, 'rev-parse', merged.targetRef)).toBe(merged.headCommit);
+      expect(record('accepted').completed).toBe(false);
+      expect(record('landing-head')).toMatchObject({ head: first, next: merged.headCommit });
+      db.exec('DROP TRIGGER fail_endorse');
+      await h.restart();
+      expect(await accept()).toMatchObject({ completed: true });
+      expect(record('landing-head')).toEqual({ targetRef: merged.targetRef, head: merged.headCommit });
+      expect(record('accepted').completed).toBe(true);
+      expect(await git(h.repo, 'rev-parse', merged.targetRef)).toBe(merged.headCommit);
+    } finally { db.close(); }
+    await h.commit(member, 'next', 'next');
+    expect(await land()).toMatchObject({ status: 'landed', commits: 1 });
+    h.manager.end(member, token);
+  }, 60_000);
+
   it('reconciles update-ref-before-journal and remove-before-journal crash windows', async () => {
     const h = await fixture(), a = await h.candidate('a', 'a.txt', 'A\n');
     const merged = await h.op<WorkspaceIntegration>('integrate', 'merge', { approvals: [a.approval.id] });
