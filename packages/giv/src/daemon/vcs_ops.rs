@@ -655,8 +655,33 @@ pub(crate) fn op_ref_del(shared: &Shared, req: &Value) -> io::Result<Value> {
                 ws.name
             )));
         }
+        drop(table);
+        // The dispatcher holds publication.write() across the attachment check,
+        // tip lookup, ancestry walk and deletion, including for legacy ref_del.
+        let tip = shared
+            .meta
+            .get_ref(name)
+            .ok_or_else(|| bad(format!("branch {name} not found")))?;
+        if !flag(req, "force") {
+            let workspace = opt_str(req, "workspace")
+                .ok_or_else(|| bad("branch deletion requires a workspace to prove the merge (use -D to force)"))?;
+            let ws = super::find_ws(shared, workspace)?;
+            ws.check_recovery()?;
+            let head = ws.view.read().unwrap().base;
+            // is_ancestor short-circuits on equality, even for missing objects.
+            if tip == head {
+                shared.store.read_commit(&tip)?;
+            } else if !merge::is_ancestor(&shared.store, &tip, &head)? {
+                return Err(bad(format!("branch {name} is not fully merged (use -D to force)")));
+            }
+        }
+    } else if req["op"] == "branch_delete" {
+        return Err(bad("expected a local branch under refs/heads/"));
     }
     let deleted = shared.meta.delete_ref(name, actor)?;
+    if !deleted && name.starts_with("refs/heads/") {
+        return Err(bad(format!("branch {name} not found")));
+    }
     Ok(json!({ "name": name, "deleted": deleted }))
 }
 

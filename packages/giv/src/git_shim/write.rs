@@ -966,52 +966,19 @@ pub(super) fn handle_branch_write(marker: &WorkspaceMarker, args: &[String]) -> 
         };
     }
     if delete {
-        let head_info = call(
-            marker,
-            json!({ "op": "resolve_rev", "workspace": marker.workspace, "rev": "HEAD" }),
-        )
-        .ok();
-        let cur_ref = head_info
-            .as_ref()
-            .and_then(|v| v["target_ref"].as_str())
-            .map(str::to_string);
-        let head_oid = head_info
-            .as_ref()
-            .and_then(|v| v["oid"].as_str())
-            .map(str::to_string);
+        if pos.is_empty() {
+            return invalid_option("branch deletion requires a branch name");
+        }
         for b in pos {
             let full = if b.starts_with("refs/") {
                 b.clone()
             } else {
                 format!("refs/heads/{b}")
             };
-            if cur_ref.as_deref() == Some(full.as_str()) {
-                eprintln!("error: cannot delete branch '{b}' used by current workspace");
-                return 1;
-            }
-            if !force {
-                let br_oid = call(
-                    marker,
-                    json!({ "op": "resolve_rev", "workspace": marker.workspace, "rev": &full }),
-                )
-                .ok()
-                .and_then(|v| v["oid"].as_str().map(str::to_string));
-                if let (Some(bo), Some(ho)) = (br_oid, &head_oid) {
-                    let mb = call(
-                        marker,
-                        json!({ "op": "merge_base", "workspace": marker.workspace, "a": &bo, "b": ho }),
-                    )
-                    .ok()
-                    .and_then(|v| v["merge_base"].as_str().map(str::to_string));
-                    if mb.as_deref() != Some(bo.as_str()) {
-                        eprintln!(
-                            "error: the branch '{b}' is not fully merged.\nIf you are sure you want to delete it, run 'git branch -D {b}'."
-                        );
-                        return 1;
-                    }
-                }
-            }
-            if let Err(e) = call(marker, json!({ "op": "ref_del", "name": full })) {
+            if let Err(e) = call(
+                marker,
+                json!({ "op": "branch_delete", "name": full, "workspace": marker.workspace, "force": force }),
+            ) {
                 eprintln!("error: {e}");
                 return 1;
             }

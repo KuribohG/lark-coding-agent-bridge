@@ -701,30 +701,11 @@ pub(crate) fn cmd_branch(args: &[String]) {
         } else {
             format!("refs/heads/{name}")
         };
-        if let Some(wn) = ctx.ws.as_deref() {
-            if let Ok(head_v) = rpc_call_ctx(&ctx, json!({ "op": "resolve_rev", "workspace": wn, "rev": "HEAD" })) {
-                if head_v["target_ref"].as_str() == Some(full.as_str()) {
-                    die(format!("cannot delete branch `{name}` currently checked out"));
-                }
-                if !delete_force {
-                    let head_oid = head_v["oid"].as_str().unwrap_or("");
-                    if let Ok(br_v) = rpc_call_ctx(&ctx, json!({ "op": "resolve_rev", "workspace": wn, "rev": full })) {
-                        let br_oid = br_v["oid"].as_str().unwrap_or("");
-                        if !head_oid.is_empty() && !br_oid.is_empty() && br_oid != head_oid {
-                            let mb = rpc_call_ctx(
-                                &ctx,
-                                json!({ "op": "merge_base", "workspace": wn, "a": head_oid, "b": br_oid }),
-                            );
-                            let merged = mb.ok().and_then(|v| v["base"].as_str().map(|s| s == br_oid)).unwrap_or(false);
-                            if !merged {
-                                die(format!("branch `{name}` is not fully merged (use -D to force)"));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        rpc_call_ctx(&ctx, json!({ "op": "ref_del", "name": full })).unwrap_or_else(|e| die(e));
+        rpc_call_ctx(
+            &ctx,
+            json!({ "op": "branch_delete", "name": full, "workspace": ctx.ws, "force": delete_force }),
+        )
+        .unwrap_or_else(|e| die(e));
         println!("deleted branch {name}");
         return;
     }

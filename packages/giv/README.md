@@ -126,6 +126,8 @@ With the upgraded daemon, `giv ws remove NAME --abandon` records the open Change
 
 Upgrade the shim and daemon together before using Git writes. The shim checks daemon support before operations that depend on the new write semantics. Older daemons cannot interpret an index containing intent-to-add entries.
 
+For `giv branch -d` and `git branch -d`, givd checks that the branch tip is merged into the current workspace HEAD. When using `giv --control`, specify `--ws` for this check. Use `-D` to delete without a merge check. Even forced deletion refuses a missing or checked-out branch. Upgrade the clients and daemon together. Administrative `ref_del` requests for local branches also need a workspace or explicit `force=true`.
+
 In a human workspace, `git add --dry-run` and `git commit --dry-run` preview workspace status without staging or committing. Use `git stash push -u` to include untracked files and `git stash pop --index` to restore the staged versions recorded by this release. If a branch update reports that publication succeeded but installation failed, follow [the recovery steps](#concurrent-commits-and-recovery) before retrying.
 
 The daemon checks `git add` pathspecs, including glob and exclusion rules, before staging edits or clearing conflicts. An unmatched path aborts staging. As in Git, explicitly naming an ignored file alongside valid paths can stage the valid paths and still return an error. Check `git diff --cached` after a failure.

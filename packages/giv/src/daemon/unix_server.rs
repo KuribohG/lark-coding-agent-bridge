@@ -1313,6 +1313,7 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
             | "ref_set"
             | "ref_create"
             | "ref_del"
+            | "branch_delete"
             | "ref_rename"
             | "import_git"
             | "export_git"
@@ -1338,12 +1339,13 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
             op,
             "ws_create" | "ws_clone" | "ws_remove" | "ws_sync" | "snap_mount" | "snap_materialize"
         );
-    let publication = (publishes && !matches!(op, "compact" | "ref_rename" | "ref_del")).then(|| {
+    let deletes_ref = matches!(op, "ref_del" | "branch_delete");
+    let publication = (publishes && !deletes_ref && !matches!(op, "compact" | "ref_rename")).then(|| {
         #[cfg(test)]
         publication_tests::before_publish(shared);
         shared.publication.read().unwrap()
     });
-    let deletion = (op == "ref_del").then(|| shared.publication.write().unwrap());
+    let deletion = deletes_ref.then(|| shared.publication.write().unwrap());
     if publishes {
         shared.meta.check_checkpoint()?;
     }
@@ -1402,7 +1404,7 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
         "land" => vcs_ops::op_land(shared, req),
         "revert" => vcs_ops::op_revert(shared, req),
         "ref_set" | "ref_create" => vcs_ops::op_ref_set(shared, req),
-        "ref_del" => vcs_ops::op_ref_del(shared, req),
+        "ref_del" | "branch_delete" => vcs_ops::op_ref_del(shared, req),
         "ref_rename" => vcs_ops::op_ref_rename(shared, req),
         "import_git" => vcs_ops::op_import_git(shared, req),
         "export_git" => vcs_ops::op_export_git(shared, req),
@@ -1663,6 +1665,9 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 pub(super) mod publication_tests;
+
+#[cfg(test)]
+mod ref_tests;
 
 #[cfg(test)]
 mod scratch_tests {

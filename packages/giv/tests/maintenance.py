@@ -109,7 +109,7 @@ def exercise(root):
                 json.dumps(dict(oid=oid, label="source", author="QA", message="draft"))
             )
             call("ws_remove", "name=" + source.name, "abandon_changes=true")
-            call("ref_del", "name=refs/heads/" + source.name)
+            call("ref_del", "name=refs/heads/" + source.name, "force=true")
             records[oid] = name
 
         call("compact", "gc=true", "keep_snapshots=0")
