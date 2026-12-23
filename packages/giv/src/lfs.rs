@@ -67,7 +67,7 @@ pub fn format_pointer(sha256: &str, size: u64) -> Vec<u8> {
 /// Parsed `filter=lfs` rules from `.gitattributes`.
 #[derive(Clone, Debug, Default)]
 pub struct LfsRules {
-    patterns: Vec<(String, bool)>, // (pattern, is_lfs) in order; last match wins
+    patterns: Vec<(gix::glob::Pattern, bool)>, // (pattern, is_lfs) in order; last match wins
 }
 
 impl LfsRules {
@@ -77,24 +77,17 @@ impl LfsRules {
 
     pub fn from_attributes_bytes(data: &[u8]) -> Self {
         let mut patterns = Vec::new();
-        let text = String::from_utf8_lossy(data);
-        for raw in text.lines() {
-            let line = raw.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let mut parts = line.split_whitespace();
-            let Some(pat) = parts.next() else { continue };
-            let mut lfs_state: Option<bool> = None;
-            for tok in parts {
-                if tok.eq_ignore_ascii_case("filter=lfs") {
-                    lfs_state = Some(true);
-                } else if tok.eq_ignore_ascii_case("-filter") || tok.eq_ignore_ascii_case("!filter") {
-                    lfs_state = Some(false);
-                }
-            }
-            if let Some(enabled) = lfs_state {
-                patterns.push((pat.to_string(), enabled));
+        for (_, pattern, attrs) in crate::admission::attribute_lines(data) {
+            let filter = attrs.split(u8::is_ascii_whitespace).rev().find(|tok| {
+                tok.eq_ignore_ascii_case(b"-filter")
+                    || tok.eq_ignore_ascii_case(b"!filter")
+                    || tok.eq_ignore_ascii_case(b"filter")
+                    || tok
+                        .get(..7)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"filter="))
+            });
+            if let Some(filter) = filter {
+                patterns.push((pattern, filter.eq_ignore_ascii_case(b"filter=lfs")));
             }
         }
         Self { patterns }
@@ -105,52 +98,24 @@ impl LfsRules {
     }
 
     pub fn matches(&self, rel_path: &[u8]) -> bool {
-        if !self.is_active() {
+        if self.patterns.is_empty() {
             return false;
         }
-        let path_str = String::from_utf8_lossy(rel_path);
-        let basename = path_str.rsplit('/').next().unwrap_or(path_str.as_ref());
-        let mut matched = false;
-        for (pat, enabled) in &self.patterns {
-            let target = if pat.contains('/') {
-                path_str.as_ref()
-            } else {
-                basename
-            };
-            if glob_match(pat.trim_start_matches('/'), target) {
-                matched = *enabled;
-            }
-        }
-        matched
+        let basename = rel_path.iter().rposition(|b| *b == b'/').map(|p| p + 1);
+        self.patterns
+            .iter()
+            .rev()
+            .find(|(pattern, _)| {
+                pattern.matches_repo_relative_path(
+                    rel_path.into(),
+                    basename,
+                    Some(false),
+                    gix::glob::pattern::Case::Sensitive,
+                    gix::glob::wildmatch::Mode::NO_MATCH_SLASH_LITERAL,
+                )
+            })
+            .is_some_and(|(_, enabled)| *enabled)
     }
-}
-
-fn glob_match(pat: &str, text: &str) -> bool {
-    let p = pat.as_bytes();
-    let t = text.as_bytes();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_p: Option<usize> = None;
-    let mut star_t = 0usize;
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
-            star_p = Some(pi);
-            pi += 1;
-            star_t = ti;
-        } else if let Some(sp) = star_p {
-            pi = sp + 1;
-            star_t += 1;
-            ti = star_t;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == b'*' {
-        pi += 1;
-    }
-    pi == p.len()
 }
 
 /// Pure-Rust streaming SHA-256 (FIPS 180-4) so `giv` needs zero extra Cargo dependencies.
@@ -533,6 +498,28 @@ mod tests {
         assert!(rules.is_active());
         assert!(rules.matches(b"tools/kvcache_sim/data/raw_logs.parquet"));
         assert!(!rules.matches(b"src/main.cc"));
+    }
+
+    #[test]
+    fn quoted_rules_keep_path_bytes_and_last_filter_assignment() {
+        let data = br#""data/a b.bin" filter=lfs
+"data/q\"uote.bin" filter=lfs
+"data/\377.bin" filter=lfs
+"data/*.dat" filter=lfs
+"data/no way.dat" -filter
+"data/again.dat" !filter filter=lfs
+"contains ident here" diff
+"#;
+        assert!(crate::admission::check_attributes_bytes(".gitattributes", data).is_empty());
+        assert!(crate::admission::has_lfs_attribute(data));
+        assert!(!crate::admission::has_lfs_attribute(br#""not filter=lfs here" diff"#));
+        let rules = LfsRules::from_attributes_bytes(data);
+        assert!(rules.matches(b"data/a b.bin"));
+        assert!(rules.matches(b"data/q\"uote.bin"));
+        assert!(rules.matches(b"data/\xff.bin"));
+        assert!(rules.matches(b"data/again.dat"));
+        assert!(!rules.matches(b"data/no way.dat"));
+        assert!(!rules.matches(b"data/sub/new.dat"));
     }
 
     #[test]

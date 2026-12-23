@@ -25,17 +25,35 @@ pub struct TreeFeatures {
     pub has_lfs: bool,
 }
 
+/// Share Git's C-quoted pattern boundary between admission and the LFS filter.
+/// Attributes themselves are unquoted, whitespace-separated tokens.
+pub(crate) fn attribute_lines(data: &[u8]) -> impl Iterator<Item = (usize, gix::glob::Pattern, &[u8])> {
+    data.strip_prefix(b"\xef\xbb\xbf")
+        .unwrap_or(data)
+        .split(|b| *b == b'\n')
+        .enumerate()
+        .filter_map(|(idx, raw)| {
+            let line = raw.trim_ascii();
+            if line.is_empty() || line.starts_with(b"#") {
+                return None;
+            }
+            let (pattern, attrs) = match line.starts_with(b"\"").then(|| gix::quote::ansi_c::undo(line.into())) {
+                Some(Ok((pattern, n))) => (gix::glob::Pattern::from_bytes(&pattern)?, &line[n..]),
+                _ => {
+                    let n = line.iter().position(u8::is_ascii_whitespace)?;
+                    (gix::glob::Pattern::from_bytes(&line[..n])?, &line[n..])
+                }
+            };
+            (!pattern.is_negative()).then_some((idx + 1, pattern, attrs))
+        })
+}
+
 /// Checks `.gitattributes` bytes for unsupported byte-altering attributes.
 /// `filter=lfs` is supported natively by `LfsStore`; other filters/encodings/CRLF transforms are rejected.
 pub fn check_attributes_bytes(rel_path: &str, data: &[u8]) -> Vec<Violation> {
     let mut out = Vec::new();
-    let text = String::from_utf8_lossy(data);
-    for (idx, raw) in text.lines().enumerate() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        for tok in line.split_whitespace().skip(1) {
+    for (line, _, attrs) in attribute_lines(data) {
+        for tok in String::from_utf8_lossy(attrs).split_ascii_whitespace() {
             let lower = tok.to_ascii_lowercase();
             let bad = (lower.starts_with("filter=") && lower != "filter=lfs")
                 || lower == "ident"
@@ -43,7 +61,7 @@ pub fn check_attributes_bytes(rel_path: &str, data: &[u8]) -> Vec<Violation> {
                 || lower.starts_with("working-tree-encoding=");
             if bad {
                 out.push(Violation {
-                    path: format!("{rel_path}:{}", idx + 1),
+                    path: format!("{rel_path}:{line}"),
                     reason: format!("byte-transforming .gitattributes rule `{tok}` is not allowed"),
                 });
             }
@@ -54,21 +72,11 @@ pub fn check_attributes_bytes(rel_path: &str, data: &[u8]) -> Vec<Violation> {
 
 /// Returns true if `.gitattributes` bytes declare any `filter=lfs` pattern.
 pub fn has_lfs_attribute(data: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(data);
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line
-            .split_whitespace()
-            .skip(1)
-            .any(|tok| tok.eq_ignore_ascii_case("filter=lfs"))
-        {
-            return true;
-        }
-    }
-    false
+    attribute_lines(data).any(|(_, _, attrs)| {
+        attrs
+            .split(u8::is_ascii_whitespace)
+            .any(|tok| tok.eq_ignore_ascii_case(b"filter=lfs"))
+    })
 }
 
 /// Verifies an entire tree stored in `ObjectStore` against giv admission rules.
