@@ -72,7 +72,12 @@ export class PiRpcInput {
         continue;
       }
       if (record.type === 'steer' && typeof record.id === 'string' && record.id.startsWith('msg:')) {
-        this.deliveries.set(record.id.slice(4), Promise.resolve('accepted'));
+        // The stdin journal proves only a write. The matching answer will be
+        // replayed from stdout, possibly after a duplicate has already arrived.
+        const messageId = record.id.slice(4);
+        if (!this.deliveries.has(messageId)) {
+          this.deliveries.set(messageId, this.waitForResponse(record.id, this.ackTimeoutMs).then(steerReceipt));
+        }
       }
     }
     this.requestState();
@@ -131,6 +136,14 @@ export class PiRpcInput {
       this.sendPrompt();
     }
     const id = typeof response.id === 'string' ? response.id : undefined;
+    if (id?.startsWith('msg:')) {
+      if (response.command !== 'steer' || typeof response.success !== 'boolean') return;
+      const messageId = id.slice(4);
+      if (this.deliveries.has(messageId)) {
+        // A late answer also resolves uncertainty for subsequent duplicates.
+        this.deliveries.set(messageId, Promise.resolve(response.success ? 'accepted' : 'inactive'));
+      }
+    }
     const settle = id === undefined ? undefined : this.pending.get(id);
     if (id !== undefined && settle) {
       this.pending.delete(id);
@@ -155,9 +168,7 @@ export class PiRpcInput {
       { id: `msg:${messageId}`, type: 'steer', message: text, ...(images.length > 0 ? { images } : {}) },
       this.ackTimeoutMs,
     );
-    if (!settled.sent) return 'inactive';
-    if (!settled.response) return 'unknown';
-    return settled.response.success === true ? 'accepted' : 'inactive';
+    return steerReceipt(settled);
   }
 
   private requestState(): void {
@@ -189,13 +200,17 @@ export class PiRpcInput {
 
   private request(command: Record<string, unknown> & { id: string }, timeoutMs: number): Promise<PendingRequest> {
     if (!this.write(command)) return Promise.resolve({ sent: false });
+    return this.waitForResponse(command.id, timeoutMs);
+  }
+
+  private waitForResponse(id: string, timeoutMs: number): Promise<PendingRequest> {
     return new Promise(resolve => {
       const timer = setTimeout(() => {
-        this.pending.delete(command.id);
+        this.pending.delete(id);
         resolve({ sent: true });
       }, timeoutMs);
       timer.unref?.();
-      this.pending.set(command.id, settled => {
+      this.pending.set(id, settled => {
         clearTimeout(timer);
         resolve(settled);
       });
@@ -218,6 +233,12 @@ export class PiRpcInput {
   private writable(): boolean {
     return this.active && !this.stdin.destroyed && !this.stdin.writableEnded;
   }
+}
+
+function steerReceipt(settled: PendingRequest): PiRpcReceipt {
+  if (!settled.sent) return 'inactive';
+  if (!settled.response) return 'unknown';
+  return settled.response.success === true ? 'accepted' : 'inactive';
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

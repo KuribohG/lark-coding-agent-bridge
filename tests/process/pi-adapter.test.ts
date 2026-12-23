@@ -436,6 +436,7 @@ describe.skipIf(process.platform === 'win32')('PiAdapter under a run host', () =
       '    out({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "working" } });',
       '    watchRelease();',
       '  } else if (command.type === "steer") {',
+      '    if (command.message === "reject") return out({ id: command.id, type: "response", command: "steer", success: false });',
       '    out({ id: command.id, type: "response", command: "steer", success: true, data: { disposition: "queued" } });',
       '  } else if (command.type === "abort") {',
       '    out({ id: command.id, type: "response", command: "abort", success: true });',
@@ -531,6 +532,24 @@ describe.skipIf(process.platform === 'win32')('PiAdapter under a run host', () =
     expect(readRunHostInput(key).filter(line => line.includes('"prompt"'))).toHaveLength(1);
     expect(existsSync(record.promptPath)).toBe(false);
   }, 20_000);
+
+  it('replays both accepted and rejected Pi receipts when the same IM IDs arrive again', async () => {
+    const pi = await hostedPi();
+    const key = newRunHostKey();
+    const options = { runId: 'pi-receipts', prompt: 'hosted prompt', cwd: dir };
+    for (const attach of [false, true]) {
+      const run = (await pi.adapter.prepareRun({ ...options, host: { key, attach } })).start();
+      const draining = collect(run.events);
+      if (!attach) await until(() => existsSync(join(dir, 'record.json')));
+      expect(await run.sendInput!({ text: 'reject', messageId: 'im-1' })).toMatchObject({ status: 'inactive' });
+      expect(await run.sendInput!({ text: 'accept', messageId: 'im-2' })).toMatchObject({ status: 'accepted' });
+      if (!attach) await run.stop('shutdown');
+      else await writeFile(join(dir, 'release'), '');
+      await draining;
+    }
+    const commands = readRunHostInput(key).map(line => JSON.parse(line)).filter(command => command.type === 'steer');
+    expect(commands.map(command => command.id)).toEqual(['msg:im-1', 'msg:im-2']);
+  });
 
   it('delivers a run that finished while no bridge was attached', async () => {
     const pi = await hostedPi();

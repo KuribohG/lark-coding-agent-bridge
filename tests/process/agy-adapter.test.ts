@@ -920,6 +920,11 @@ rl.on('line', line => {
     send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-hosted-1', models: { currentModelId: 'gemini-4-carbon' }, configOptions: [] } });
   } else if (msg.method === 'session/prompt') {
     const promptText = msg.params?.prompt?.[0]?.text || '';
+    if (promptText === 'no response') return;
+    if (promptText === 'rejected') {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32002, message: 'not active' } });
+      return;
+    }
     prompts.push(promptText);
     if (activePromptId !== null) {
       const prevId = activePromptId;
@@ -966,6 +971,26 @@ rl.on('close', () => {
     try { process.kill(pid, 0); } catch { return false; }
     try { return readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1]?.[0] !== 'Z'; } catch { return true; }
   }
+
+  it.each([['accepted prompt', 'accepted'], ['rejected', 'inactive'], ['no response', 'unknown']] as const)(
+    'restores the ACP receipt for %s without repeating the prompt', async (text, status) => {
+      const { binary } = await hostedAcpAgy();
+      const adapter = new AgyAdapter({ binary, transport: 'acp', authMode: 'oauth', steerAckTimeoutMs: 500 });
+      const key = newRunHostKey();
+      const options = { runId: 'acp-receipt', prompt: 'initial', cwd: dir };
+      const first = (await adapter.prepareRun({ ...options, host: { key } })).start();
+      await next(first.events[Symbol.asyncIterator](), 'tool_use');
+      expect(await first.sendInput!({ text, messageId: 'im-1' })).toMatchObject({ status });
+      await first.stop('shutdown');
+
+      const second = (await adapter.prepareRun({ ...options, host: { key, attach: true } })).start();
+      const duplicate = second.sendInput!({ text: 'changed', messageId: 'im-1' });
+      await next(second.events[Symbol.asyncIterator](), 'tool_use');
+      expect(await duplicate).toMatchObject({ status });
+      await second.stop('shutdown');
+      expect(readRunHostInput(key).filter(line => JSON.parse(line).method === 'session/prompt')).toHaveLength(2);
+    },
+  );
 
   it('survives shutdown detach, supports mid-turn steering after reattach, and auto-detects ACP transport', async () => {
     const agy = await hostedAcpAgy();

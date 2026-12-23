@@ -280,6 +280,27 @@ describe.skipIf(process.platform === 'win32')('run host', () => {
     expect(await probeRunHost(key)).toBe('exited');
   }, 20_000);
 
+  it('replays a Claude supplement receipt without writing the same IM ID a second time', async () => {
+    const adapter = claude(await fakeAgent(FAKE_CLAUDE));
+    const key = newRunHostKey();
+    const first = await start(adapter, key);
+    const consume = async (run: AgentRun) => { for await (const _event of run.events) { /* drain receipts */ } };
+    const draining = consume(first);
+    expect(await first.sendInput!({ text: 'before restart', messageId: 'om-1' })).toMatchObject({ status: 'accepted' });
+    await first.stop('shutdown');
+    await draining;
+
+    const second = await start(adapter, key, true);
+    const replay = consume(second);
+    expect(await second.sendInput!({ text: 'changed', messageId: 'om-1' })).toMatchObject({ status: 'accepted' });
+    expect(await second.sendInput!({ text: 'before restart', messageId: 'om-2' })).toMatchObject({ status: 'accepted' });
+    await writeFile(join(tmp.root, 'release'), '');
+    await replay;
+    const users = readRunHostInput(key).map(line => JSON.parse(line)).filter(message => message.type === 'user');
+    expect(users.map(message => message.message.content)).toEqual(['hosted prompt', 'before restart', 'before restart']);
+    expect(new Set(users.map(message => message.uuid)).size).toBe(3);
+  });
+
   it('delivers a turn that completed while no bridge was attached', async () => {
     const adapter = claude(await fakeAgent(FAKE_CLAUDE));
     const key = newRunHostKey();

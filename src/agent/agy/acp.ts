@@ -117,6 +117,21 @@ export function startAgyAcpRun(input: AgyAcpRunInput): NativeAgentRun {
     waiter.resolve(receipt);
   }
 
+  function waitForSteer(messageId: string, prevId: number, steerId: number): Promise<AgentInputReceipt> {
+    return new Promise<AgentInputReceipt>(resolve => {
+      const timer = setTimeout(() => {
+        settleWaiter(waiter, {
+          status: 'unknown',
+          messageId,
+          message: 'agy acp did not acknowledge the steering prompt; delivery is unknown',
+        });
+      }, ackTimeoutMs);
+      timer.unref?.();
+      const waiter: SteerWaiter = { prevId, steerId, messageId, timer, resolve };
+      waiters.add(waiter);
+    });
+  }
+
   function failAllWaiters(message: string): void {
     for (const waiter of [...waiters]) {
       settleWaiter(waiter, { status: 'unknown', messageId: waiter.messageId, message });
@@ -271,7 +286,8 @@ export function startAgyAcpRun(input: AgyAcpRunInput): NativeAgentRun {
   });
 
   const ready = attached
-    ? restoreHostedRequests(opts.host!.key, rpc, protocol, state, inFlight, onPromptSettled, onPromptFailed)
+    ? restoreHostedRequests(opts.host!.key, rpc, protocol, state, inFlight, onPromptSettled, onPromptFailed,
+      (messageId, prevId, steerId) => deliveries.set(messageId, waitForSteer(messageId, prevId, steerId)))
     : startSessionAndPrompt(
       input,
       rpc,
@@ -329,6 +345,9 @@ export function startAgyAcpRun(input: AgyAcpRunInput): NativeAgentRun {
       const sent = rpc.sendRequest('session/prompt', {
         sessionId: state.sessionId,
         prompt: content,
+        // ACP acknowledges steering by settling the previous prompt. Preserve both
+        // IDs in the same journal record, including when earlier steers failed.
+        ...(hosted ? { _meta: { 'lark-channel-bridge/steer': { messageId, prevId } } } : {}),
       }, 0);
       if (sent.id < 0) {
         void sent.promise.catch(() => {});
@@ -337,18 +356,7 @@ export function startAgyAcpRun(input: AgyAcpRunInput): NativeAgentRun {
       const steerId = sent.id;
       inFlight.push({ id: steerId, messageId });
 
-      const receiptPromise = new Promise<AgentInputReceipt>(resolve => {
-        const timer = setTimeout(() => {
-          settleWaiter(waiter, {
-            status: 'unknown',
-            messageId,
-            message: 'agy acp did not acknowledge the steering prompt; delivery is unknown',
-          });
-        }, ackTimeoutMs);
-        timer.unref?.();
-        const waiter: SteerWaiter = { prevId, steerId, messageId, timer, resolve };
-        waiters.add(waiter);
-      });
+      const receiptPromise = waitForSteer(messageId, prevId, steerId);
 
       void sent.promise.then(
         result => onPromptSettled(steerId, result),
@@ -635,6 +643,7 @@ async function restoreHostedRequests(
   inFlight: InFlightPrompt[],
   onPromptSettled: (promptId: number, result: ObjectValue) => void,
   onPromptFailed: (promptId: number, error: Error) => void,
+  restoreSteer: (messageId: string, prevId: number, steerId: number) => void,
 ): Promise<void> {
   const written = readRunHostInput(key);
   let sawAcp = false;
@@ -671,6 +680,10 @@ async function restoreHostedRequests(
         }
       });
     } else if (method === 'session/prompt') {
+      const steer = object(object(params._meta)['lark-channel-bridge/steer']);
+      if (typeof steer.messageId === 'string' && typeof steer.prevId === 'number') {
+        restoreSteer(steer.messageId, steer.prevId, id);
+      }
       inFlight.push({ id });
       rpc.restorePending(
         id,

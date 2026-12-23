@@ -58,6 +58,27 @@ describe('Claude streaming input', () => {
     expect(sent).toEqual(['a', 'b']);
   });
 
+  it.each([true, false])('correlates a duplicate with its journaled UUID (acknowledged=%s)', async acknowledged => {
+    vi.useFakeTimers();
+    const first = harness();
+    const original = first.input.steer('second', 'im-1');
+    first.ack(1);
+    await original;
+    const uuid = first.messages[1]!.uuid;
+    const stdin = new PassThrough();
+    const attached = new ClaudeStreamInput(stdin, { sent: vi.fn() }, undefined, 100);
+    attached.restore(first.messages.map(message => JSON.stringify(message)));
+    const duplicate = attached.steer('changed', 'im-1');
+    attached.receive({ type: 'user', isReplay: true, uuid: first.messages[0]!.uuid });
+    if (acknowledged) attached.receive({ type: 'command_lifecycle', state: 'started', command_uuid: uuid });
+    const receipt = acknowledged ? expect(duplicate).resolves.toBe('accepted')
+      : expect(duplicate).rejects.toThrow('delivery is unknown');
+    await vi.advanceTimersByTimeAsync(100);
+    await receipt;
+    expect(stdin.readableLength).toBe(0);
+    attached.close();
+  });
+
   it('times out without replaying', async () => {
     vi.useFakeTimers();
     const h = harness();
