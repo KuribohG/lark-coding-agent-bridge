@@ -1701,7 +1701,8 @@ describe('swarm', () => {
     // It named no time. Members with nothing to do are not put off for good: the answer stands for half an hour,
     // which is not recorded with it, so that an answer recorded before there was such a time is held to it as well.
     const answered = h.todos('dry')[0]!.deferred!.at;
-    expect(h.results).toMatchObject([{ id: 1, deferred: true, until: new Date(answered + 30 * MIN).toISOString() }]);
+    // The state can be visible before the lead receives the IPC response.
+    await h.until(() => expect(h.results).toMatchObject([{ id: 1, deferred: true, until: new Date(answered + 30 * MIN).toISOString() }]));
     expect(h.todos('dry')[0]!.deferred).not.toHaveProperty('until');
     const main = h.runtime.bindMain(h.root.scopeId, 'continue'); cleanup.push(async () => main.release());
     const status = async () => await callWorkflow('status', { workflowId: h.state().workflowId }, main.env) as { todos: unknown[] };

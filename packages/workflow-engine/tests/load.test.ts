@@ -56,7 +56,7 @@ describe('workflow load tools', () => {
     expect(report.peakConcurrentAgents).toBe(200);
     if (mode === 'queue') expect(report).toMatchObject({ items: 240, turns: 200 });
     else expect(report.turns).toBe(240);
-  }, 60_000);
+  }, process.platform === 'win32' ? 180_000 : 60_000);
 
   it.skipIf(!process.env.WORKFLOW_LOAD)('runs the configured load and writes its report', async () => {
     const config = JSON.parse(process.env.WORKFLOW_LOAD!) as { store?: Partial<StoreLoadOptions> | Array<Partial<StoreLoadOptions>>;

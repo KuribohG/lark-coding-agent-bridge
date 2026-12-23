@@ -82,8 +82,11 @@ it('keeps a queued cancellation across restart and new messages until the owner 
   // Replayed or stale stop requests must not cancel a newly requested analysis.
   await resumed.stopAnalysis(input, 'ou_owner', 'stop-1');
   await expect(resumed.stopAnalysis(input, 'ou_owner', 'stop-2')).rejects.toThrow('已更新');
-  expect(resumed.list()[0]?.state).toBe('queued'); expect(resumed.list()[0]?.analysisStoppedAt).toBeUndefined();
-  await resumed.tick(); await vi.waitFor(() => expect(s.io.analyze).toHaveBeenCalledOnce());
+  // Screening completion can dispatch the retry before the next tick.
+  await resumed.tick();
+  await vi.waitFor(() => expect(resumed.list()[0]?.state).toBe('ready'));
+  expect(resumed.list()[0]?.analysisStoppedAt).toBeUndefined();
+  expect(s.io.analyze).toHaveBeenCalledOnce();
 });
 
 it('preserves a late-created topic but never starts the model after stopping its announcement', async () => {
