@@ -8,6 +8,8 @@ const gracefulRename = promisify(gracefulFs.rename);
 
 export interface AtomicWriteOptions {
   mode?: number;
+  /** Surface directory sync failures after rename on filesystems that support it. */
+  directorySync?: 'best-effort' | 'if-supported';
   maxRenameAttempts?: number;
   retryDelayMs?: number;
   rename?: (
@@ -44,7 +46,7 @@ export async function writeFileAtomic(
     }
     await chmod(tmp, opts.mode ?? 0o600);
     await renameWithRetry(tmp, path, opts);
-    await fsyncDir(dirname(path));
+    await fsyncDir(dirname(path), opts.directorySync);
   } catch (err) {
     await rm(tmp, { force: true }).catch(() => {});
     throw err;
@@ -82,7 +84,7 @@ function isIgnorableWindowsFsyncError(err: unknown): boolean {
   return process.platform === 'win32' && (err as NodeJS.ErrnoException | undefined)?.code === 'EPERM';
 }
 
-async function fsyncDir(path: string): Promise<void> {
+async function fsyncDir(path: string, policy: AtomicWriteOptions['directorySync']): Promise<void> {
   try {
     const handle = await open(path, 'r');
     try {
@@ -90,8 +92,12 @@ async function fsyncDir(path: string): Promise<void> {
     } finally {
       await handle.close();
     }
-  } catch {
-    // Directory fsync is best-effort across platforms.
+  } catch (error) {
+    if (policy !== 'if-supported') return;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'EINVAL' || code === 'ENOTSUP' || code === 'EOPNOTSUPP' || code === 'ENOSYS') return;
+    if (process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES' || code === 'EISDIR')) return;
+    throw error;
   }
 }
 

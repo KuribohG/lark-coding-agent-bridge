@@ -3,7 +3,7 @@ import { isAbsolute } from 'node:path';
 import { workspacesCard } from '../card/templates';
 import { resolveWorkingDirectory } from '../policy/workspace';
 import type { CommandContext } from './types';
-import { reply, commandReplyOptions } from './presentation';
+import { reply, replyAfterSessionChange, commandReplyOptions } from './presentation';
 import { abandonScopeWork, effectiveWorkspaceCwd } from './context';
 
 function defaultChatName(agentName = 'Agent'): string {
@@ -32,14 +32,22 @@ export async function handleNew(args: string, ctx: CommandContext): Promise<void
   }
 
   const wasRunning = await abandonScopeWork(ctx);
+  resetScopeSession(ctx);
+  await replyAfterSessionChange(ctx, wasRunning ? '已中断当前任务并开始新会话。' : '已开始新会话。');
+}
+
+function resetScopeSession(ctx: CommandContext, destination?: string): void {
   if (ctx.sessionCatalog && ctx.sessionCatalogIdentity) {
     ctx.sessionCatalog.archiveActive({
       ...ctx.sessionCatalogIdentity,
       now: Date.now(),
     });
   }
+  // A previous switch may have left an active session at the destination.
+  if (destination && destination !== ctx.sessionCatalogIdentity?.cwdRealpath) {
+    ctx.sessionCatalog?.archiveScope(ctx.scope, { agentId: ctx.agentKind, cwdRealpath: destination });
+  }
   ctx.sessions.clear(ctx.scope);
-  await reply(ctx, wasRunning ? '已中断当前任务并开始新会话。' : '已开始新会话。');
 }
 
 async function handleNewChat(rawName: string, ctx: CommandContext): Promise<void> {
@@ -96,8 +104,8 @@ export async function handleCd(args: string, ctx: CommandContext): Promise<void>
   }
   await abandonScopeWork(ctx);
   ctx.workspaces.setCwd(ctx.scope, workspace.cwdRealpath);
-  ctx.sessions.clear(ctx.scope);
-  await reply(ctx, `✓ 已切换 cwd 到 \`${workspace.cwdRealpath}\`\n（session 已重置）`);
+  resetScopeSession(ctx, workspace.cwdRealpath);
+  await replyAfterSessionChange(ctx, `✓ 已切换 cwd 到 \`${workspace.cwdRealpath}\`\n（session 已重置）`);
 }
 
 export async function handleWs(args: string, ctx: CommandContext): Promise<void> {
@@ -161,8 +169,8 @@ async function handleWsUse(name: string, ctx: CommandContext): Promise<void> {
   }
   await abandonScopeWork(ctx);
   ctx.workspaces.setCwd(ctx.scope, workspace.cwdRealpath);
-  ctx.sessions.clear(ctx.scope);
-  await reply(ctx, `✓ 已切换到 \`${name}\` (${workspace.cwdRealpath})\n（session 已重置）`);
+  resetScopeSession(ctx, workspace.cwdRealpath);
+  await replyAfterSessionChange(ctx, `✓ 已切换到 \`${name}\` (${workspace.cwdRealpath})\n（session 已重置）`);
 }
 
 async function handleWsRemove(name: string, ctx: CommandContext): Promise<void> {

@@ -1,7 +1,12 @@
+import { readFileSync } from 'node:fs';
+import { mkdir, realpath, rename, rmdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CardActionEvent, NormalizedMessage } from '@larksuite/channel';
 import { claudeCapability, codexCapability } from '../../../src/agent/capability.js';
+import { startRunFlow } from '../../../src/runtime/run-flow.js';
+import { RunExecutor } from '../../../src/runtime/run-executor.js';
+import { ProcessPool } from '../../../src/runtime/process-pool.js';
 import { ActiveRuns } from '../../../src/runtime/active-runs.js';
 import { ChatModeCache } from '../../../src/channels/lark/chat-mode-cache.js';
 import { PendingQueue } from '../../../src/channels/lark/pending-queue.js';
@@ -16,7 +21,7 @@ import { SessionStore } from '../../../src/session/store.js';
 import { WorkspaceStore } from '../../../src/workspace/store.js';
 import { CodexHistoryError, type CodexThreadHistoryEntry } from '../../../src/session/codex-history.js';
 import type { SessionSummary } from '../../../src/session/history.js';
-import { createFakeAgent } from '../../helpers/fake-agent.js';
+import { createFakeAgent, FakeAgentAdapter } from '../../helpers/fake-agent.js';
 import { createFakeChannel, type FakeChannel } from '../../helpers/fake-channel.js';
 import { createTmpProfile, type TmpProfile } from '../../helpers/tmp-profile.js';
 import { fakeCommandChannel } from '../../helpers/fake-command-channel';
@@ -42,6 +47,113 @@ const cleanups: Array<() => Promise<void>> = [];
 describe('agent-aware resume commands', () => {
   afterEach(async () => {
     await Promise.all(cleanups.splice(0).map((cleanup) => cleanup()));
+  });
+
+  it('has durable bindings at the instant /resume and /new send their confirmations', async () => {
+    const h = await createHarness('claude');
+    h.sessions.set('chat-1', 'previous', h.identity.cwdRealpath);
+    h.catalog.upsertActive({ ...h.identity, sessionId: 'previous' });
+    await Promise.all([h.sessions.flush(), h.catalog.flush()]);
+    h.claudeHistory.push(claudeSession('selected', 'target prompt', 1_700_000_000_000));
+    await h.run('/resume');
+    const [nonce] = resumeArgsFromCard(lastContent(h.channel));
+
+    const snapshots: unknown[] = [];
+    const send = h.channel.send.bind(h.channel);
+    h.channel.send = async (...args) => {
+      const read = (name: string) => JSON.parse(readFileSync(join(h.tmp.profile, name), 'utf8'));
+      snapshots.push([read('sessions.json')['chat-1']?.sessionId, read('session-catalog.json')[0]]);
+      return send(...args);
+    };
+    await h.run(`/resume use ${nonce}`);
+    expect(lastMarkdown(h.channel)).toContain('已完成');
+    await h.run('/new');
+    expect(lastMarkdown(h.channel)).toContain('已开始新会话');
+    expect(snapshots).toEqual([
+      ['selected', expect.objectContaining({ status: 'active', sessionId: 'selected' })],
+      [undefined, expect.objectContaining({ status: 'archived', sessionId: 'selected' })],
+    ]);
+  });
+
+  it.each(['sessions.json', 'session-catalog.json'])('does not confirm a switch or reset while %s cannot be replaced', async name => {
+    const h = await createHarness('claude');
+    h.claudeHistory.push(claudeSession('selected', 'target prompt', 1_700_000_000_000));
+    await h.run('/resume');
+    const [nonce] = resumeArgsFromCard(lastContent(h.channel));
+    const blocked = join(h.tmp.profile, name);
+    await mkdir(blocked);
+    try {
+      await h.run(`/resume use ${nonce}`);
+      expect.soft(lastMarkdown(h.channel)).toContain('保存失败');
+      await h.run('/new');
+      expect.soft(lastMarkdown(h.channel)).toContain('保存失败');
+    } finally {
+      await rmdir(blocked);
+    }
+    await h.run('/new');
+    expect(lastMarkdown(h.channel)).toContain('已开始新会话');
+    const sessions = new SessionStore(join(h.tmp.profile, 'sessions.json'));
+    const catalog = new SessionCatalog(join(h.tmp.profile, 'session-catalog.json'));
+    await Promise.all([sessions.load(), catalog.load()]);
+    expect(sessions.getRaw('chat-1')).toBeUndefined();
+    expect(catalog.entries()).toContainEqual(expect.objectContaining({ status: 'archived', sessionId: 'selected' }));
+  });
+
+  it('persists the new cwd and resets both old and pre-existing destination bindings before confirming /cd', async () => {
+    const h = await createHarness('claude');
+    const cwd = await realpath(h.tmp.profile);
+    h.sessions.set('chat-1', 'previous', h.identity.cwdRealpath);
+    h.catalog.upsertActive({ ...h.identity, sessionId: 'previous' });
+    const destination = { ...h.identity, cwdRealpath: cwd };
+    h.catalog.upsertActive({ ...destination, sessionId: 'stale' });
+    await Promise.all([h.sessions.flush(), h.catalog.flush(), h.workspaces.flush()]);
+    const restarted = new WorkspaceStore(join(h.tmp.profile, 'workspaces.json'));
+    const catalog = new SessionCatalog(join(h.tmp.profile, 'session-catalog.json'));
+    const sessions = new SessionStore(join(h.tmp.profile, 'sessions.json'));
+    const send = h.channel.send.bind(h.channel);
+    h.channel.send = async (...args) => {
+      await Promise.all([restarted.load(), catalog.load(), sessions.load()]);
+      return send(...args);
+    };
+    await h.run(`/cd ${cwd}`);
+    expect(lastMarkdown(h.channel)).toContain('已切换');
+    expect(restarted.cwdFor('chat-1')).toBe(cwd);
+    expect(catalog.activeFor(h.identity)).toBeUndefined();
+    expect(catalog.activeFor(destination)).toBeUndefined();
+    expect(sessions.getRaw('chat-1')).toBeUndefined();
+  });
+
+  it('does not confirm /cd or launch a run with a partially saved selection', async () => {
+    const h = await createHarness('claude');
+    h.sessions.set('chat-1', 'previous', h.identity.cwdRealpath);
+    h.catalog.upsertActive({ ...h.identity, sessionId: 'previous' });
+    await Promise.all([h.sessions.flush(), h.catalog.flush(), h.workspaces.flush()]);
+    const file = join(h.tmp.profile, 'workspaces.json');
+    await rename(file, `${file}.previous`);
+    await mkdir(file);
+    try {
+      await h.run(`/cd ${h.tmp.profile}`);
+      expect.soft(lastMarkdown(h.channel)).toContain('保存失败');
+      const agent = new FakeAgentAdapter({ id: 'claude' });
+      const executor = new RunExecutor({
+        activeRuns: h.activeRuns, pool: new ProcessPool(() => 1), resolveAgent: () => agent,
+      });
+      const next = await startRunFlow({
+        scopeId: 'chat-1', scope: { source: 'im', chatId: 'chat-1', actorId: 'ou-user' },
+        prompt: 'next', attachments: [], access: { ok: true, reason: 'allowed-user' },
+        capability: claudeCapability(h.controls.profileConfig), profileConfig: h.controls.profileConfig,
+        sessions: h.sessions, sessionCatalog: h.catalog, workspaces: h.workspaces, executor, now: Date.now(),
+      });
+      expect(next).toMatchObject({ ok: false, rejectReason: { code: 'session-persist-failed' } });
+      expect(agent.runOptions).toHaveLength(0);
+    } finally {
+      await rmdir(file);
+    }
+    await h.run(`/cd ${h.tmp.profile}`);
+    expect(lastMarkdown(h.channel)).toContain('已切换');
+    const restarted = new WorkspaceStore(file);
+    await restarted.load();
+    expect(restarted.cwdFor('chat-1')).toBe(await realpath(h.tmp.profile));
   });
 
   it('archives only the current catalog entry when starting a new conversation', async () => {

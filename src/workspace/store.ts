@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { paths } from '../config/paths';
-import { log } from '../core/logger';
 import { writeFileAtomic } from '../platform/atomic-write';
+import { SessionWriter } from '../session/persistence';
 
 interface WorkspaceData {
   chats: Record<string, { cwd: string }>;
@@ -10,7 +10,8 @@ interface WorkspaceData {
 
 export class WorkspaceStore {
   private data: WorkspaceData = { chats: {}, named: {} };
-  private saving: Promise<void> = Promise.resolve();
+  private readonly writer = new SessionWriter('workspace', () =>
+    writeFileAtomic(this.path, `${JSON.stringify(this.data, null, 2)}\n`, { mode: 0o600, directorySync: 'if-supported' }));
   private readonly path: string;
 
   constructor(path: string = paths.workspacesFile) {
@@ -37,13 +38,13 @@ export class WorkspaceStore {
 
   setCwd(chatId: string, cwd: string): void {
     this.data.chats[chatId] = { cwd };
-    this.schedulePersist();
+    this.writer.schedule();
   }
 
   removeCwd(chatId: string): boolean {
     if (!(chatId in this.data.chats)) return false;
     delete this.data.chats[chatId];
-    this.schedulePersist();
+    this.writer.schedule();
     return true;
   }
 
@@ -66,29 +67,17 @@ export class WorkspaceStore {
 
   saveNamed(name: string, cwd: string): void {
     this.data.named[name] = cwd;
-    this.schedulePersist();
+    this.writer.schedule();
   }
 
   removeNamed(name: string): boolean {
     if (!(name in this.data.named)) return false;
     delete this.data.named[name];
-    this.schedulePersist();
+    this.writer.schedule();
     return true;
   }
 
-  async flush(): Promise<void> {
-    await this.saving;
-  }
-
-  private schedulePersist(): void {
-    this.saving = this.saving
-      .then(async () => {
-        await writeFileAtomic(this.path, `${JSON.stringify(this.data, null, 2)}\n`, {
-          mode: 0o600,
-        });
-      })
-      .catch((err: unknown) => {
-        log.fail('workspace', err, { step: 'persist' });
-      });
+  flush(): Promise<void> {
+    return this.writer.flush();
   }
 }

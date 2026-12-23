@@ -13,7 +13,7 @@ import {
   type AgentCapabilityId,
 } from '../agent/backend-spec';
 import type { CommandContext } from './types';
-import { reply, commandReplyOptions } from './presentation';
+import { reply, replyAfterSessionChange, commandReplyOptions } from './presentation';
 import { abandonScopeWork, commandProfilePaths, effectiveWorkspaceCwd } from './context';
 
 interface ResumeCandidate {
@@ -160,7 +160,7 @@ async function applyResume(sessionId: string, ctx: CommandContext): Promise<void
           ctx.sessions.set(ctx.scope, resolved.sessionId!, ctx.sessionCatalogIdentity.cwdRealpath);
         }
       }
-      await reply(ctx, RESUME_APPLIED_REPLY);
+      await replyAfterSessionChange(ctx, RESUME_APPLIED_REPLY);
       return;
     }
     if (identitySpec.sessionIdField === 'threadId') {
@@ -176,7 +176,7 @@ async function applyResume(sessionId: string, ctx: CommandContext): Promise<void
     if (identitySpec.legacySessionStore) {
       ctx.sessions.set(ctx.scope, sessionId, ctx.sessionCatalogIdentity.cwdRealpath);
     }
-    await reply(ctx, RESUME_APPLIED_REPLY);
+    await replyAfterSessionChange(ctx, RESUME_APPLIED_REPLY);
     return;
   }
 
@@ -196,7 +196,7 @@ async function applyResume(sessionId: string, ctx: CommandContext): Promise<void
   }
   await abandonScopeWork(ctx);
   ctx.sessions.set(ctx.scope, sessionId, cwd);
-  await reply(ctx, RESUME_APPLIED_REPLY);
+  await replyAfterSessionChange(ctx, RESUME_APPLIED_REPLY);
 }
 
 function issueResumeCandidate(

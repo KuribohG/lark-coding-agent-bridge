@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { paths } from '../config/paths';
-import { log } from '../core/logger';
 import { writeFileAtomic } from '../platform/atomic-write';
+import { SessionWriter } from './persistence';
 
 export interface SessionEntry {
   /** May be absent if the entry was created by /timeout before any run
@@ -20,7 +20,8 @@ type SessionMap = Record<string, SessionEntry>;
 
 export class SessionStore {
   private data: SessionMap = {};
-  private saving: Promise<void> = Promise.resolve();
+  private readonly writer = new SessionWriter('session', () =>
+    writeFileAtomic(this.path, `${JSON.stringify(this.data, null, 2)}\n`, { mode: 0o600, directorySync: 'if-supported' }));
   private readonly path: string;
 
   constructor(path: string = paths.sessionsFile) {
@@ -86,7 +87,7 @@ export class SessionStore {
         ? { idleTimeoutMinutes: prev.idleTimeoutMinutes }
         : {}),
     };
-    this.schedulePersist();
+    this.writer.schedule();
   }
 
   clear(chatId: string): void {
@@ -100,7 +101,7 @@ export class SessionStore {
     } else {
       delete this.data[chatId];
     }
-    this.schedulePersist();
+    this.writer.schedule();
   }
 
   /** Per-scope idle-timeout override. `undefined` means no override set. */
@@ -116,7 +117,7 @@ export class SessionStore {
       idleTimeoutMinutes: clamped,
       updatedAt: Date.now(),
     };
-    this.schedulePersist();
+    this.writer.schedule();
   }
 
   /** Remove the override so this scope falls back to the global default.
@@ -126,23 +127,11 @@ export class SessionStore {
     if (!prev || prev.idleTimeoutMinutes === undefined) return false;
     const { idleTimeoutMinutes: _, ...rest } = prev;
     this.data[chatId] = { ...rest, updatedAt: Date.now() };
-    this.schedulePersist();
+    this.writer.schedule();
     return true;
   }
 
-  async flush(): Promise<void> {
-    await this.saving;
-  }
-
-  private schedulePersist(): void {
-    this.saving = this.saving
-      .then(async () => {
-        await writeFileAtomic(this.path, `${JSON.stringify(this.data, null, 2)}\n`, {
-          mode: 0o600,
-        });
-      })
-      .catch((err: unknown) => {
-        log.fail('session', err, { step: 'persist' });
-      });
+  flush(): Promise<void> {
+    return this.writer.flush();
   }
 }

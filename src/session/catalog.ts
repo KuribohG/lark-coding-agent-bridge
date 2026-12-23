@@ -1,6 +1,6 @@
-import { randomUUID } from 'node:crypto';
-import { open, readFile, rename, mkdir } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { readFile } from 'node:fs/promises';
+import { writeFileAtomic } from '../platform/atomic-write';
+import { SessionWriter } from './persistence';
 import { paths } from '../config/paths';
 import { log } from '../core/logger';
 import {
@@ -91,9 +91,10 @@ export function sessionCatalogKey(input: SessionCatalogIdentity): string {
 
 export class SessionCatalog {
   private data = new Map<string, SessionCatalogEntry>();
-  private saving: Promise<void> = Promise.resolve();
-  private persistTimer?: NodeJS.Timeout;
-  private dirty = false;
+  private readonly writer = new SessionWriter('session-catalog', () =>
+    writeFileAtomic(this.path, `${JSON.stringify(this.entries(), null, 2)}\n`, {
+      mode: 0o600, directorySync: 'if-supported',
+    }), PERSIST_DELAY_MS);
   private gcTimer?: NodeJS.Timeout;
   private readonly path: string;
 
@@ -192,7 +193,7 @@ export class SessionCatalog {
       ...(lastSummary ? { lastSummary } : {}),
     };
     this.data.set(key, entry);
-    this.schedulePersist();
+    this.writer.schedule();
     return { ...entry };
   }
 
@@ -205,7 +206,7 @@ export class SessionCatalog {
       status: 'archived',
       updatedAt: input.now ?? Date.now(),
     });
-    this.schedulePersist();
+    this.writer.schedule();
     return true;
   }
 
@@ -235,19 +236,20 @@ export class SessionCatalog {
       ...(contextUsage ? { contextUsage } : {}),
       ...(lastSummary ? { lastSummary } : {}),
     });
-    this.schedulePersist();
+    this.writer.schedule();
     return true;
   }
 
   /** Archive every active backend entry for one channel conversation. */
-  archiveScope(scopeId: string): number {
+  archiveScope(scopeId: string, target?: Pick<SessionCatalogIdentity, 'agentId' | 'cwdRealpath'>): number {
     let archived = 0;
     for (const [key, entry] of this.data) {
       if (entry.scopeId !== scopeId || entry.status !== 'active') continue;
+      if (target && (entry.agentId !== target.agentId || entry.cwdRealpath !== target.cwdRealpath)) continue;
       this.data.set(key, { ...entry, status: 'archived', updatedAt: Date.now() });
       archived++;
     }
-    if (archived > 0) this.schedulePersist();
+    if (archived > 0) this.writer.schedule();
     return archived;
   }
 
@@ -282,64 +284,18 @@ export class SessionCatalog {
     for (const entry of all.slice(maxEntriesPerProfile)) {
       this.data.delete(entry.key);
     }
-    if (this.data.size !== before) this.schedulePersist();
+    if (this.data.size !== before) this.writer.schedule();
   }
 
-  async flush(): Promise<void> {
-    if (this.persistTimer) { clearTimeout(this.persistTimer); this.persistTimer = undefined; }
-    this.scheduleWrite();
-    await this.saving;
+  flush(): Promise<void> {
+    return this.writer.flush();
   }
 
   async replaceForTest(entries: SessionCatalogEntry[]): Promise<void> {
-    await this.saving;
+    await this.flush();
     this.data = new Map(entries.map((entry) => [entry.key, { ...entry }]));
-    await this.persist();
-  }
-
-  private schedulePersist(): void {
-    this.dirty = true;
-    if (this.persistTimer) return;
-    this.persistTimer = setTimeout(() => { this.persistTimer = undefined; this.scheduleWrite(); }, PERSIST_DELAY_MS);
-    this.persistTimer.unref();
-  }
-
-  private scheduleWrite(): void {
-    if (!this.dirty) return;
-    this.saving = this.saving
-      .then(async () => {
-        while (this.dirty) {
-          this.dirty = false;
-          await this.persist();
-        }
-      })
-      .catch((err: unknown) => {
-        log.fail('session-catalog', err, { step: 'persist' });
-      });
-  }
-
-  private async persist(): Promise<void> {
-    await mkdir(dirname(this.path), { recursive: true });
-    const tmp = `${this.path}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`;
-    const payload = `${JSON.stringify(this.entries(), null, 2)}\n`;
-    const fh = await open(tmp, 'w', 0o600);
-    try {
-      await fh.writeFile(payload, 'utf8');
-      await fh.sync();
-    } finally {
-      await fh.close();
-    }
-    await rename(tmp, this.path);
-    try {
-      const dir = await open(dirname(this.path), 'r');
-      try {
-        await dir.sync();
-      } finally {
-        await dir.close();
-      }
-    } catch {
-      // Directory fsync is not available on every platform.
-    }
+    this.writer.schedule();
+    await this.flush();
   }
 }
 

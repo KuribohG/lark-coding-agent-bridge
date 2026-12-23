@@ -1,7 +1,17 @@
 import { log, reportMetric } from '../core/logger';
+import { flushSessionState, SESSION_SAVE_FAILED } from '../session/persistence';
 import type { CommandContext } from './types';
 
 const AUDIT_SAFE_COMMAND_REPLY = '命令已处理。';
+
+export async function replyAfterSessionChange(ctx: CommandContext, confirmation: string): Promise<void> {
+  try {
+    await flushSessionState(ctx);
+  } catch {
+    return reply(ctx, SESSION_SAVE_FAILED);
+  }
+  return reply(ctx, confirmation);
+}
 
 /**
  * Send a plain markdown reply, swallowing any send error. Used by command

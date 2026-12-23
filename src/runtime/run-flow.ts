@@ -20,6 +20,7 @@ import {
 import type { RunExecution, RunExecutor } from '../runtime/run-executor';
 import { RunRejected, type RunRejectedCode } from '../runtime/errors';
 import type { SessionCatalog } from '../session/catalog';
+import { flushSessionState, SESSION_SAVE_FAILED } from '../session/persistence';
 import type { SessionStore } from '../session/store';
 import type { WorkspaceStore } from '../workspace/store';
 
@@ -71,6 +72,7 @@ export interface StartRunFlowInput extends RunFlowContextInput {
 
 export type RunFlowRejectCode =
   | 'parent-session-missing'
+  | 'session-persist-failed'
   | WorkingDirectoryRejectReason
   | RunPolicyReject['rejectReason']['code']
   | RunRejectedCode;
@@ -204,6 +206,12 @@ export async function resolveRunFlowContext(
 }
 
 export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFlowResult> {
+  // A failed switch may have updated only some files. Retry before using the in-memory selection.
+  try {
+    await flushSessionState(input);
+  } catch {
+    return { ok: false, rejectReason: { code: 'session-persist-failed', userVisible: SESSION_SAVE_FAILED } };
+  }
   const context = await resolveRunFlowContext(input);
   if (!context.ok) return context;
   const { policy, workspace, resumeFrom, sessionId, threadId } = context;
