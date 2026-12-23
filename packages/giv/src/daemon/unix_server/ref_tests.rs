@@ -263,3 +263,90 @@ fn delete_refuses_missing_branch_and_unknown_workspace() {
     r.ok(&["git-shim", "branch", "-d", "topic"]);
     assert_eq!(r.shared.meta.get_ref(TOPIC), None);
 }
+
+impl Repo {
+    fn with_origin(remote: bool) -> Self {
+        Self::with_config(|root| {
+            let target = root.join("origin.git");
+            let created = Command::new(crate::git_shim::find_real_git())
+                .args(["init", "-q", "--bare", "--template=", "-b", "main"])
+                .arg(&target)
+                .output()
+                .unwrap();
+            assert!(created.status.success(), "{created:?}");
+            RepoConfig {
+                base_git_dir: (!remote).then(|| target.display().to_string()),
+                git_remote: remote.then(|| format!("file://{}", target.display())),
+                ..Default::default()
+            }
+        })
+    }
+
+    fn commit_on_main(&self) -> Oid {
+        ws_ops::op_ws_commit(
+            &self.shared,
+            &json!({"name":"w", "allow_empty":true, "require_staged":false, "message":"local"}),
+        )
+        .unwrap();
+        let tip = self.shared.meta.get_ref(MAIN).unwrap();
+        assert_ne!(tip, self.base);
+        tip
+    }
+}
+
+#[test]
+fn fetch_short_and_full_names_only_move_tracking_refs() {
+    for (src, dst) in [
+        ("main", "refs/remotes/origin/main"),
+        (MAIN, "refs/remotes/origin/main"),
+        ("HEAD", "refs/remotes/origin/HEAD"),
+    ] {
+        let r = Repo::with_origin(false);
+        r.ok(&["git-shim", "push", "origin", "main"]);
+        let tip = r.commit_on_main();
+        let mut expected = r.shared.meta.list_refs();
+        expected.insert(dst.to_string(), r.base);
+        r.ok(&["git-shim", "fetch", "origin", src]);
+        assert_eq!(r.shared.meta.list_refs(), expected, "{src}");
+        let w = daemon::find_ws(&r.shared, "w").unwrap();
+        assert_eq!(w.view.read().unwrap().base, tip);
+        assert_eq!(w.target_ref.read().unwrap().as_deref(), Some(MAIN));
+    }
+}
+
+#[test]
+fn fetch_after_concurrent_commit_cannot_rewind_main() {
+    let r = Repo::with_origin(false);
+    r.ok(&["git-shim", "push", "origin", "main"]);
+    thread::scope(|scope| {
+        let publisher = r.shared.publication.write().unwrap();
+        let fetch = scope.spawn(|| r.ok(&["git-shim", "fetch", "origin", MAIN]));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while *r.shared.active_rpcs.0.lock().unwrap() == 0 {
+            assert!(!fetch.is_finished() && std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        let tip = r.commit_on_main();
+        drop(publisher);
+        fetch.join().unwrap();
+        assert_eq!(r.shared.meta.get_ref(MAIN), Some(tip));
+        assert_eq!(r.shared.meta.get_ref("refs/remotes/origin/main"), Some(r.base));
+    });
+}
+
+#[test]
+fn fetch_rejects_unsupported_refspecs_before_import() {
+    let r = Repo::with_origin(false);
+    r.ok(&["git-shim", "push", "origin", "main"]);
+    r.commit_on_main();
+    let expected = r.shared.meta.list_refs();
+    for args in [
+        &["git-shim", "fetch", "origin", "main:refs/heads/main"][..],
+        &["git-shim", "fetch", "origin", "+refs/heads/main:refs/heads/main"],
+        &["git-shim", "fetch", "origin", MAIN, "extra"],
+        &["git-shim", "fetch", "origin", ":main"],
+    ] {
+        r.reject(args);
+        assert_eq!(r.shared.meta.list_refs(), expected);
+    }
+}

@@ -1541,13 +1541,21 @@ pub(super) fn handle_fetch(marker: &WorkspaceMarker, args: &[String]) -> i32 {
         return 128;
     };
     let src_ref = pos.get(1).map(|s| s.as_str()).unwrap_or("HEAD");
-    let dst_ref = if src_ref == "HEAD" {
-        "refs/remotes/origin/HEAD".to_string()
+    // This shim supports one source and no destination refspec. Never pass
+    // a caller-supplied local branch to the unconditional import endpoint.
+    if pos.len() > 2 || src_ref.is_empty() || src_ref.starts_with('+') || src_ref.contains(':') {
+        return invalid_option("fetch expects a single source without a destination");
+    }
+    let dst_ref = if let Some(branch) = src_ref.strip_prefix("refs/heads/") {
+        format!("refs/remotes/origin/{branch}")
     } else if src_ref.starts_with("refs/") {
-        src_ref.to_string()
+        "refs/remotes/origin/FETCH_HEAD".to_string()
     } else {
         format!("refs/remotes/origin/{src_ref}")
     };
+    if gix::validate::reference::name(dst_ref.as_str().into()).is_err() {
+        return invalid_option(src_ref);
+    }
     match call(
         marker,
         json!({
