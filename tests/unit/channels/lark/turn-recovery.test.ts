@@ -174,6 +174,28 @@ it.each([
   expect(next.dispatch).not.toHaveBeenCalled();
 });
 
+it.each(['accepted', 'pending', 'unknown'] as const)(
+  'reconciles a queued text redelivery with its %s receipt without dropping another click', async status => {
+    const text = input('om_reply');
+    const answer = bridgeInput(text, 'recorded answer');
+    const click = bridgeInput(text, 'different click');
+    await seed([text, click]);
+    await journal().begin({
+      scope,
+      messages: status === 'accepted' ? [input('original'), answer] : [input('original')],
+      followups: [{ id: text.messageId, status, ...(status === 'accepted' ? {} : { message: answer }) }],
+    });
+    const first = await start();
+    await vi.waitFor(() => expect(first.dispatch).toHaveBeenCalledTimes(2));
+    await first.close();
+    expect(first.dispatch.mock.calls.map(([, batch]) => batch.map(item => item.content))).toEqual([
+      status === 'accepted' ? ['original', 'recorded answer'] : ['original'],
+      ['different click'],
+    ]);
+    expect(await queued()).toEqual([]);
+  },
+);
+
 it('keeps the batch in every pending snapshot until begin commits and removes it before dispatch', async () => {
   await seed([input('m')]);
   const write = atomic.writeFileAtomic;

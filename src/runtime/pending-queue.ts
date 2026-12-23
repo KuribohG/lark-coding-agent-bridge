@@ -194,11 +194,10 @@ export class PendingQueue<M extends PendingItem = PendingItem> {
   protected inputKey(message: M): string { return message.messageId; }
 
   /** A durable journal owns these inputs, including any overlap left by a crash. */
-  async acknowledge(scope: string, messages: readonly M[]): Promise<void> {
+  protected async acknowledgeKeys(scope: string, owned: ReadonlySet<string>): Promise<void> {
     if (this.detached || this.writesHeld) throw new Error('Pending queue is not writable');
     const entry = this.map.get(scope);
     if (entry) {
-      const owned = new Set(messages.map(message => this.inputKey(message)));
       const remaining = entry.messages.filter(message => !owned.has(this.inputKey(message)));
       if (remaining.length === 0) this.cancel(scope);
       else if (remaining.length !== entry.messages.length) {

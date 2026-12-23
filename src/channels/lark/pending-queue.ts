@@ -64,6 +64,14 @@ export class PendingQueue extends InputQueue<PendingMessage> {
     super(delayMs, onFlush, path, restoreLarkMessage);
   }
 
+  acknowledge(scope: string, messages: readonly PendingMessage[], followups?: readonly { id: string }[]): Promise<void> {
+    const owned = new Set(messages.map(message => this.inputKey(message)));
+    // A text answer is recorded as a synthetic prompt, but a second connection can
+    // queue the original IM. Even a pending receipt rules out automatic redelivery.
+    for (const input of followups ?? []) owned.add(`message:${input.id}`);
+    return this.acknowledgeKeys(scope, owned);
+  }
+
   protected override inputKey(message: PendingMessage): string {
     if (message.agentEntry?.kind === 'workflow') return `workflow:${message.messageId}`;
     if (message.bridgeInputId) return `bridge:${message.bridgeInputId}`;

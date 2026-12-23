@@ -167,7 +167,7 @@ export class LarkTurnRunner {
       try {
         // Both files can contain the same input if the process died after begin().
         // Retire that pending copy before replay, reattachment or terminal cleanup.
-        await this.deps.pending.acknowledge(turn.scope, turn.messages);
+        await this.deps.pending.acknowledge(turn.scope, turn.messages, turn.followups);
         await this.resumeTurn(turn, journal);
       } catch (err) {
         this.deps.turns.deferUntilRestart(turn.scope);
