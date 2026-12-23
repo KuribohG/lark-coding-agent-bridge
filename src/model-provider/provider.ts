@@ -185,6 +185,18 @@ export class ModelProviderRegistry {
     return provider.bind(agentKind, modelId, credentials);
   }
 
+  /** Conversation input has already split service/model and checked conflicting choices.
+   * A slash in the stored ID belongs to the model, even if that service was added later. */
+  async resolveStored(agentKind: AgentKind, selection: ModelProviderSelection, credentials = true): Promise<ResolvedModelProvider | undefined> {
+    const requested = selection.provider?.trim();
+    if (!requested) return this.resolveRun(agentKind, selection, credentials);
+    if (requested === NATIVE_MODEL_PROVIDER) return undefined;
+    const provider = this.requireProvider(agentKind, requested);
+    const model = selection.model && selection.model !== 'default' ? selection.model : provider.defaultModel(agentKind);
+    if (!model) throw new Error(`Provider「${provider.displayName}」没有默认模型，请填写模型 ID`);
+    return provider.bind(agentKind, model, credentials);
+  }
+
   /** The backend-bound service when there is exactly one; ambiguity is an error, not a guess. */
   private soleProvider(agentKind: AgentKind): ModelProvider | undefined {
     const providers = this.providers.filter(candidate => candidate.supports(agentKind));

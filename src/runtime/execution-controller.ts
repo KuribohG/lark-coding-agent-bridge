@@ -126,7 +126,7 @@ export class ProfileExecutionController implements ExecutionController {
         if (!this.modelProviders?.options(agentKind).some(option => option.id === requested)) return undefined;
       } else if (!this.modelProviders?.list().some(option => model.startsWith(`${option.id}/`))) return undefined;
     }
-    return this.modelProviders?.resolveRun(agentKind, { model, provider }, runtimeSwitchesProvider);
+    return this.modelProviders?.resolveStored(agentKind, { model, provider }, runtimeSwitchesProvider);
   }
 
   setBotIdentity(identity: AgentBotIdentity): void {

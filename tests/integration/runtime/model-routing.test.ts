@@ -132,6 +132,22 @@ it.each(['b', 'native'])('submits a conversation with the selected provider %s',
   expectPiRoute(h.prepare.mock.calls[0]![0], provider, 'next');
 });
 
+it.each(['a/custom', 'b/custom'])('does not reinterpret a stored Pi model ID %s as a service selection', async model => {
+  const h = await fixture();
+  const runtime = await createConversationRuntime({ execution: h.execution, config: h.config, channelId: 'web',
+    namespace: 'test', stateDir: h.tmp.profile, modelChoice: { providers: h.providers }, authorize: async () => true });
+  cleanups.push(() => runtime.close());
+  const identity = { actorId: 'owner', conversationId: 'topic' };
+  await expect(runtime.setModelSettings(identity, { provider: 'b', model: 'a/custom' })).rejects.toThrow('不一致');
+  expect(await runtime.setModelSettings(identity, { model: `b/${model}` })).toMatchObject({ provider: 'b', model });
+  const result = await runtime.start({ ...identity, prompt: 'run' }, {
+    id: 'test', async render({ events }) { for await (const _event of events) { /* drain */ } },
+  });
+  if (!result.ok) throw new Error(result.rejectReason.code);
+  await result.done;
+  expectPiRoute(h.prepare.mock.calls[0]![0], 'b', model);
+});
+
 it('keeps Codex on the launch provider when a saved conversation requests another service', async () => {
   const { execution, providers, tmp } = await fixture();
   const adapter = new CodexAdapter({
@@ -139,6 +155,8 @@ it('keeps Codex on the launch provider when a saved conversation requests anothe
     startupProvider: () => providers.resolveStartup('codex', 'startup-model', 'a'),
   });
   vi.spyOn(adapter, 'checkAvailability').mockResolvedValue({ ok: true });
+  const nested = await execution.resolveModelProvider('codex', 'a/custom', 'b');
+  expect(nested).toMatchObject({ id: 'b', model: 'a/custom', env: {} });
   const requested = await execution.resolveModelProvider('codex', 'other-model', 'b');
   expect(requested?.id).toBe('b');
   expect(requested?.env).toEqual({});
