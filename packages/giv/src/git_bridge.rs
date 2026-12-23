@@ -49,6 +49,15 @@ pub struct ExportReport {
     pub lfs_copied: usize,
 }
 
+const MAX_EXPORT_COMMITS: usize = 100_000;
+
+fn history_limit_error(operation: &str, limit: usize) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{operation} exceeds the {limit}-commit limit; refusing to publish incomplete history"),
+    )
+}
+
 fn other(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
@@ -587,8 +596,17 @@ fn export_to_git_inner(
     }
 
     // Determine which objects are missing in `target_git`.
-    let mut trees = vec![store.commit_tree(&giv_tip)?];
-    let commits = merge::rev_walk(store, &giv_tip, target_tip.as_ref(), 100_000)?;
+    let mut trees = Vec::new();
+    // Neither index-pack nor update-ref guarantees connectivity. Prove that every
+    // edge outside this walk leads back to the history already on the target.
+    let commits = merge::rev_walk(store, &giv_tip, target_tip.as_ref(), MAX_EXPORT_COMMITS + 1)?;
+    if commits.len() > MAX_EXPORT_COMMITS {
+        return Err(history_limit_error("git export", MAX_EXPORT_COMMITS));
+    }
+    let included: HashSet<_> = commits.iter().copied().collect();
+    if target_tip != Some(giv_tip) && !included.contains(&giv_tip) {
+        return Err(io::Error::other(format!("git export omitted tip {giv_tip}")));
+    }
     let mut objects: Vec<(ObjKind, Vec<u8>)> = Vec::new();
     let mut visited: HashSet<Oid> = HashSet::new();
 
@@ -596,19 +614,28 @@ fn export_to_git_inner(
         if !visited.insert(*cid) {
             continue;
         }
-        if target_repo.try_find_header(gix::ObjectId::from(*cid)).ok().flatten().is_some() {
-            // A preinstalled pack does not guarantee its LFS files exist.
-            if *cid != giv_tip {
-                trees.push(store.commit_tree(cid)?);
-            }
-            continue;
-        }
         let (kind, raw) = store.read_raw(cid)?;
         let parsed = CommitObj::parse(&raw)?;
-        if *cid != giv_tip {
-            trees.push(parsed.tree);
+        trees.push(parsed.tree);
+        for parent in parsed.parents {
+            if included.contains(&parent) {
+                continue;
+            }
+            if let Some(stop) = target_tip {
+                if merge::is_ancestor(store, &parent, &stop)? {
+                    continue;
+                }
+            }
+            return Err(io::Error::other(format!("git export omitted parent {parent} of {cid}")));
         }
-        objects.push((kind, raw));
+        // A dangling, preloaded commit or tree need not have its children.
+        if target_repo
+            .try_find_header(gix::ObjectId::from(*cid))
+            .map_err(other)?
+            .is_none()
+        {
+            objects.push((kind, raw));
+        }
         collect_missing_tree(store, &target_repo, parsed.tree, &mut visited, &mut objects)?;
     }
 
@@ -821,11 +848,13 @@ fn collect_missing_tree(
     if !visited.insert(tree_oid) {
         return Ok(());
     }
-    if target_repo.try_find_header(gix::ObjectId::from(tree_oid)).ok().flatten().is_some() {
-        return Ok(());
+    if target_repo
+        .try_find_header(gix::ObjectId::from(tree_oid))
+        .map_err(other)?
+        .is_none()
+    {
+        out.push(store.read_raw(&tree_oid)?);
     }
-    let (kind, raw) = store.read_raw(&tree_oid)?;
-    out.push((kind, raw));
     let tree = store.tree_shallow(&tree_oid)?;
     for e in &tree.entries {
         if e.kind == EntryKind::Dir {
@@ -834,7 +863,11 @@ fn collect_missing_tree(
             if !visited.insert(e.oid) {
                 continue;
             }
-            if target_repo.try_find_header(gix::ObjectId::from(e.oid)).ok().flatten().is_some() {
+            if target_repo
+                .try_find_header(gix::ObjectId::from(e.oid))
+                .map_err(other)?
+                .is_some()
+            {
                 continue;
             }
             let (bk, braw) = store.read_raw(&e.oid)?;
@@ -1239,6 +1272,9 @@ fn write_tar_padded(out: &mut dyn Write, data: &[u8]) -> io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod history_tests;
 
 #[cfg(test)]
 mod tests {
