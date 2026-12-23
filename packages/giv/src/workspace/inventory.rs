@@ -141,23 +141,23 @@ impl Inventory {
 
     fn validate(&self, view: &View) -> io::Result<()> {
         let exists = |path: &[u8]| view.has_upper(path) && !view.has_dir(path);
+        // One syscall selects a single layout for the entire tree. In particular,
+        // one surviving exchange endpoint cannot stand in for both files.
+        let mut before = true;
+        let mut after = self.moving.as_ref().filter(|m| m.exchange || !view.has_upper(&m.from));
         for path in &self.files {
-            if exists(path) {
-                continue;
+            let present = exists(path);
+            before &= present;
+            after = after.filter(|m| match m.destination(path) {
+                Some(to) => exists(&to),
+                None => present || (!m.exchange && within(path, &m.to)),
+            });
+            if !before && after.is_none() {
+                return Err(io::Error::other(format!(
+                    "lost persistent upper file near {:?}; restore workspace data before restarting",
+                    String::from_utf8_lossy(path)
+                )));
             }
-            if let Some(movement) = &self.moving {
-                if movement.destination(path).is_some_and(|to| exists(&to)) {
-                    continue;
-                }
-                // A rename is explicitly allowed to replace its destination.
-                if !movement.exchange && within(path, &movement.to) {
-                    continue;
-                }
-            }
-            return Err(io::Error::other(format!(
-                "lost persistent upper file {:?}; restore workspace data before restarting",
-                String::from_utf8_lossy(path)
-            )));
         }
         Ok(())
     }
@@ -296,6 +296,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pending_move_requires_a_complete_layout_before_checkpointing() {
+        let dir = std::env::temp_dir().join(format!("giv-inventory-{}", crate::meta::unique_suffix()));
+        fs::create_dir(&dir).unwrap();
+        let mut unexpected = Vec::new();
+        for exchange in [false, true] {
+            let journal = format!(
+                "{{\"op\":\"checkpoint\",\"files\":[[97],[98]]}}\n\
+                 {{\"op\":\"moving\",\"movement\":{{\"from\":[97],\"to\":[98],\"exchange\":{exchange}}}}}\n"
+            );
+            for mask in 0..4 {
+                fs::write(dir.join(NAME), &journal).unwrap();
+                let mut view = View::new(Oid::ZERO, Oid::ZERO, 1);
+                if mask & 1 != 0 {
+                    view.add_upper(b"a", false);
+                }
+                if mask & 2 != 0 {
+                    view.add_upper(b"b", false);
+                }
+                let allowed = mask == 3 || (!exchange && mask == 2);
+                let result = Inventory::open(&dir, &view, true);
+                if result.is_ok() != allowed {
+                    unexpected.push((exchange, mask));
+                } else if !allowed {
+                    assert_eq!(fs::read(dir.join(NAME)).unwrap(), journal.as_bytes());
+                }
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+        assert!(
+            unexpected.is_empty(),
+            "invalid decisions (exchange, mask): {unexpected:?}"
+        );
+    }
+
+    #[test]
     fn rename_recovery_checks_each_required_file_outside_the_move() {
         let mut inventory = Inventory::default();
         for path in [b"a/one".to_vec(), b"a/two".to_vec(), b"local/keep".to_vec()] {
@@ -310,6 +345,11 @@ mod tests {
                 },
             })
             .unwrap();
+        let mut mixed = View::new(Oid::ZERO, Oid::ZERO, 1);
+        for path in ["a/one", "b/two", "local/keep"] {
+            mixed.add_upper(path.as_bytes(), false);
+        }
+        assert!(inventory.validate(&mixed).is_err());
         for prefix in ["a", "b"] {
             let mut view = View::new(Oid::ZERO, Oid::ZERO, 1);
             for path in [format!("{prefix}/one"), format!("{prefix}/two"), "local/keep".into()] {
