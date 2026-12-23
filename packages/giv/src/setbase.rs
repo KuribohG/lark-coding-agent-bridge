@@ -1117,7 +1117,7 @@ impl CleanPlan {
         // -x disables standard excludes, while -e still has highest precedence.
         // -X selects ignored paths, including those matched by -e.
         if opts.include_ignored {
-            ig = crate::ignore::IgnoreRules::default();
+            ig.clear_patterns();
         }
         for rule in &opts.excludes {
             ig.add_exclude(rule);

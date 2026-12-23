@@ -187,6 +187,19 @@ class IgnoreScope(Fixture):
         self.assertEqual(preview, b"Would remove ordinary\n")
         self.assertEqual((matched.returncode, matched.stdout), (expected.returncode, expected.stdout))
 
+    def test_clean_x_preserves_case_policy_for_explicit_excludes(self):
+        run(self.seed, GIT, "config", "core.ignoreCase", "true")
+        (self.seed / ".gitignore").write_text("private\nremove\n")
+        self.start()
+        for repo, exe in [(self.seed, GIT), (self.ws, self.shim)]:
+            (repo / "private").write_bytes(b"keep")
+            (repo / "remove").touch()
+            preview = run(repo, exe, "clean", "-nx", "-e", "PRIVATE")
+            self.assertEqual(preview.stdout, b"Would remove remove\n")
+            run(repo, exe, "clean", "-fx", "-e", "PRIVATE")
+            self.assertEqual((repo / "private").read_bytes(), b"keep")
+            self.assertFalse((repo / "remove").exists())
+
     def test_clean(self):
         self.global_config.write_text("[core]\n    excludesFile = ~/rules\n")
         home = self.root / "home"

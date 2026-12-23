@@ -296,6 +296,10 @@ impl IgnoreRules {
         }
     }
 
+    pub(crate) fn clear_patterns(&mut self) {
+        self.rules.clear();
+    }
+
     // A command-line -e value is one pattern. File syntax for comments,
     // trailing spaces and line endings does not apply to argv.
     pub(crate) fn add_exclude(&mut self, pattern: &str) {
