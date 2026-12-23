@@ -7,7 +7,7 @@ import unittest
 
 from exchange_recovery import exchange
 from namespace_contract import Barrier
-from transactions import Repo, mounted
+from transactions import Repo, mounted, run
 
 
 class RenameOutcomes(unittest.TestCase):
@@ -29,6 +29,24 @@ class RenameOutcomes(unittest.TestCase):
         fault = Barrier(self.root, self.library, target, "renamed", "eio")
         fault.release()
         return fault
+
+    def reject(self, *args):
+        result = run(self.root, *self.repo.ctl, *args, check=False)
+        self.assertNotEqual(result.returncode, 0, result)
+        return result.stderr
+
+    def test_checkpoint(self):
+        fault = self.fault(self.root / "repo/meta/events.jsonl")
+        with mounted(self.root, fault.env):
+            self.repo.create("w", "topic")
+            snap = self.repo.rpc("ws_snap", "name=w")["snapshot"]["id"]
+            self.reject("compact", "keep_snapshots=0")
+            self.assertEqual(fault.hits(), 1)
+            self.assertIn(b"not found", self.reject("snap_get", "snapshot=" + snap))
+            self.assertIn(b"durability uncertain", self.reject("compact", "gc=true"))
+        with mounted(self.root):
+            self.assertIn(b"not found", self.reject("snap_get", "snapshot=" + snap))
+            self.repo.rpc("compact", "gc=true")
 
     def check_upper(self, swap):
         with mounted(self.root):

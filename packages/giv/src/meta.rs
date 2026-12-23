@@ -2048,7 +2048,7 @@ impl MetaStore {
             )?);
             out.push('\n');
         }
-        st.events.install_checkpoint(&events_path, out.as_bytes())?;
+        let mut late_error = st.events.install_checkpoint(&events_path, out.as_bytes())?;
         let pruned_snapshots = prune.len();
         for id in prune {
             st.snapshots.remove(&id);
@@ -2061,7 +2061,7 @@ impl MetaStore {
         // Compact `ops.jsonl` if it has grown past `OPS_COMPACT_BYTES`, keeping the recent in-memory ring.
         let ops_path = self.meta_dir.join("ops.jsonl");
         let ops_len = fs::metadata(&ops_path).map_or(0, |m| m.len());
-        if ops_len >= OPS_COMPACT_BYTES {
+        if late_error.is_none() && ops_len >= OPS_COMPACT_BYTES {
             let mut ops_out = String::new();
             for op in &st.ops {
                 if let Ok(line) = serde_json::to_string(op) {
@@ -2069,18 +2069,20 @@ impl MetaStore {
                     ops_out.push('\n');
                 }
             }
-            if let Err(e) = st.ops_log.install_checkpoint(&ops_path, ops_out.as_bytes()) {
-                log::warn!("unable to compact ops.jsonl: {e}");
+            match st.ops_log.install_checkpoint(&ops_path, ops_out.as_bytes()) {
+                Ok(error) => late_error = error,
+                Err(e) => log::warn!("unable to compact ops.jsonl: {e}"),
             }
         }
 
         // Both journals share this directory. After rename, readers already see
         // the checkpoint, but a crash could still restore the old names. Keep
         // the visible state and fence further writes and GC until writer reopen.
-        if let Err(e) = crate::transaction::sync_dir(&self.meta_dir) {
+        let sync = crate::transaction::sync_dir(&self.meta_dir);
+        if let Err(e) = late_error.map_or(sync, Err) {
             st.checkpoint_uncertain = true;
             return Err(io::Error::other(UncertainPublication(format!(
-                "metadata checkpoint installed but durability uncertain: {e}. Restart the writer before retrying"
+                "metadata checkpoint durability uncertain: {e}. Restart the writer before retrying"
             ))));
         }
 

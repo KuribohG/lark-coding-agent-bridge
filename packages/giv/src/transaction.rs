@@ -84,6 +84,19 @@ pub(crate) fn ensure_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+// The writer exclusively owns this temporary name. Only an error with
+// the source still present proves the replacement failed. A missing or
+// unreadable source means the new state may already be visible. Return
+// that error separately so the caller retains both generations, updates
+// its view and fences writes until recovery.
+pub(crate) fn replace_publication(temp: &Path, path: &Path) -> io::Result<Option<io::Error>> {
+    match crate::sys::atomic_replace(temp, path) {
+        Ok(()) => Ok(None),
+        Err(e) if temp.try_exists().is_ok_and(|exists| exists) => Err(e),
+        Err(e) => Ok(Some(e)),
+    }
+}
+
 pub(crate) fn write_record(path: &Path, data: &[u8]) -> io::Result<()> {
     replace_file(path, data, None)?;
     if let Some(dir) = path.parent() {

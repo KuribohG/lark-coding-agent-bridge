@@ -93,7 +93,7 @@ impl Cursor {
 
     // The caller must apply the matching in-memory changes and sync the
     // directory before releasing the state lock, even for an empty file.
-    pub(super) fn install_checkpoint(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    pub(super) fn install_checkpoint(&mut self, path: &Path, bytes: &[u8]) -> io::Result<Option<io::Error>> {
         match File::open(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound && self.ino == 0 && self.offset == 0 => {}
             result => {
@@ -102,14 +102,14 @@ impl Cursor {
         }
         let temp = path.with_added_extension(format!("tmp.{}", unique_suffix()));
         let mut file = OpenOptions::new().create_new(true).write(true).open(&temp)?;
-        let install = || -> io::Result<()> {
+        let install = || -> io::Result<Option<io::Error>> {
             file.write_all(bytes)?;
             file.sync_all()?;
             let next = Self::of(&file)?;
             drop(file);
-            crate::sys::atomic_replace(&temp, path)?;
+            let late_error = crate::transaction::replace_publication(&temp, path)?;
             *self = next;
-            Ok(())
+            Ok(late_error)
         };
         let result = install();
         if result.is_err() {
