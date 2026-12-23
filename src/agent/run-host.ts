@@ -127,6 +127,18 @@ function filesDir(key: string): string {
   return `${hostDir(key)}.files`;
 }
 
+/** Include detached hosts and those whose agent may have outlived them. */
+export function activeRunHostFileDirs(): string[] {
+  let entries: string[];
+  try { entries = readdirSync(runHostRoot()); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+  return entries.filter(name => name.endsWith('.files')).map(name => name.slice(0, -6))
+    .filter(key => KEY_PATTERN.test(key) && runHostMayBeActive(key)).map(filesDir);
+}
+
 export function removeRunHost(key: string): void {
   try {
     rmSync(hostDir(key), { recursive: true, force: true });

@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
-import { createReadStream } from 'node:fs';
+import { appendFileSync, createReadStream, readFileSync } from 'node:fs';
 import { mkdir, readdir, rename, rm, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import type { LarkChannel, ResourceDescriptor } from '@larksuite/channel';
+import { activeRunHostFileDirs, runHostFilesDir } from '../agent/run-host';
 import { paths } from '../config/paths';
 import { log } from '../core/logger';
 import {
@@ -42,12 +43,22 @@ export interface MediaUserReads {
 const readers = new Map<string, number>();
 const removing = new Map<string, Promise<void>>();
 
+const HOST_MEDIA = 'media-paths.jsonl';
+let hostedReleases = 0;
+
 export class MediaLease {
   private readonly paths = new Set<string>();
   private closed = false;
 
+  constructor(private readonly hostKey?: string) {}
+
   hold(path: string): Promise<void> | undefined {
     if (this.closed || this.paths.has(path)) return;
+    // The host can keep using the exact prompt path after shutdown, even
+    // when a replacement channel cannot download the resource again.
+    if (this.hostKey) {
+      appendFileSync(join(runHostFilesDir(this.hostKey), HOST_MEDIA), `${JSON.stringify(path)}\n`, { mode: 0o600 });
+    }
     this.paths.add(path);
     readers.set(path, (readers.get(path) ?? 0) + 1);
     // Eviction may already have started. Wait before looking up or publishing
@@ -56,6 +67,7 @@ export class MediaLease {
   }
 
   release(): void {
+    if (this.hostKey && this.paths.size) hostedReleases++;
     this.closed = true;
     for (const path of this.paths) {
       const count = readers.get(path)!;
@@ -66,16 +78,42 @@ export class MediaLease {
   }
 }
 
-async function evict(path: string): Promise<boolean> {
-  if (readers.has(path) || removing.has(path)) return false;
-  const deletion = rm(path, { force: true });
-  removing.set(path, deletion);
-  try {
-    await deletion;
-    return true;
-  } finally {
-    removing.delete(path);
-  }
+// Snapshot host leases lazily once per collection pass. Refresh if a local
+// lease handed ownership to its host while the collector awaited another file.
+function evictionPass() {
+  let observed = -1;
+  const hosted = new Set<string>();
+  let uncertain = false;
+  return async (path: string): Promise<boolean> => {
+    if (uncertain || readers.has(path) || removing.has(path)) return false;
+    if (observed !== hostedReleases) {
+      observed = hostedReleases;
+      try {
+        for (const dir of activeRunHostFileDirs()) {
+          let lines: string;
+          try { lines = readFileSync(join(dir, HOST_MEDIA), 'utf8'); }
+          catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+            throw error;
+          }
+          for (const line of lines.split('\n')) if (line) hosted.add(JSON.parse(line) as string);
+        }
+      } catch (error) {
+        uncertain = true;
+        log.fail('media', error, { step: 'read-host-leases' });
+        return false;
+      }
+    }
+    if (hosted.has(path)) return false;
+    const deletion = rm(path, { force: true });
+    removing.set(path, deletion);
+    try {
+      await deletion;
+      return true;
+    } finally {
+      removing.delete(path);
+    }
+  };
 }
 
 export class MediaCache {
@@ -239,6 +277,7 @@ export async function gcMediaCache(
     return;
   }
   const cutoff = Date.now() - maxAgeMs;
+  const evict = evictionPass();
   let removed = 0;
   const files = await listFiles(resolve(root));
   for (const p of files) {
@@ -303,6 +342,7 @@ async function enforceCacheMaxBytes(
       return { path, size: fileStat.size, mtimeMs: fileStat.mtimeMs };
     }),
   )).filter(file => file !== undefined);
+  const evict = evictionPass();
   let total = files.reduce((sum, file) => sum + file.size, 0);
   for (const file of files.sort((a, b) => a.mtimeMs - b.mtimeMs)) {
     if (total <= maxBytes) break;
@@ -327,6 +367,6 @@ async function removeRejectedResolvedFiles(
   await Promise.all(
     [...rejectedNewPaths]
       .filter((path) => !acceptedPaths.has(path))
-      .map(evict),
+      .map(evictionPass()),
   );
 }

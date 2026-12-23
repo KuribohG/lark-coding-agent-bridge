@@ -2,8 +2,10 @@ import { readFile, readdir, rm, stat, utimes } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { afterEach, describe, expect, it } from 'vitest';
+import { newRunHostKey, removeRunHost } from '../../../src/agent/run-host';
+import { isolateRunHosts } from '../../helpers/run-hosts';
 import { gcMediaCache, MediaCache, MediaLease } from '../../../src/media/cache.js';
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -107,6 +109,29 @@ describe('hash media attachment resolver', () => {
     second.release();
     await gcMediaCache(1000, root);
     await expect(stat(file!.absPath)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('protects an agent’s original cache path across disconnect until its host exits', async () => {
+    const root = await tempDir();
+    const hosts = await tempDir();
+    cleanups.push(isolateRunHosts(join(hosts, 'private')));
+    const key = newRunHostKey();
+    const dir = join(process.env.LARK_RUN_HOST_DIR!, key);
+    const item = { messageId: 'om', resource: { type: 'image' as const, fileKey: 'img' } };
+    const lease = new MediaLease(key);
+    const media = new MediaCache(fakeChannel(Buffer.from('aaaaaaaa')), root);
+    const [file] = await media.resolve([item], {}, lease);
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'host.json'), JSON.stringify({ childPid: process.pid }));
+    lease.release();
+    await utimes(file!.absPath, 1, 1);
+    await new MediaCache(fakeChannel(Buffer.from('bbbbbbbb')), root).resolve([item], { cacheMaxBytes: 10 });
+    await gcMediaCache(1000, root);
+    expect(await readFile(file!.absPath, 'utf8')).toBe('aaaaaaaa');
+    await writeFile(join(dir, 'exit.json'), JSON.stringify({ code: 0, signal: null }));
+    await gcMediaCache(1000, root);
+    await expect(stat(file!.absPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    removeRunHost(key);
   });
 
   it('protects a partial download from concurrent capacity and age collection', async () => {

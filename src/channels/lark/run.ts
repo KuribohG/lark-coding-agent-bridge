@@ -71,7 +71,7 @@ export async function runAgentBatch(
   services: LarkRunServices,
   turn: LarkTurnRequest,
 ): Promise<RunExecution | undefined> {
-  const lease = new MediaLease();
+  const lease = new MediaLease(turn.host?.key);
   return runMessageTurn(
     {
       stores: services,
