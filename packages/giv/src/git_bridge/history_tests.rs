@@ -144,7 +144,16 @@ fn direct_export_accepts_exact_history_limit_and_rejects_100001_commits() {
         .unwrap();
     let exact_git = tmp.join("exact.git");
     init_bare(&exact_git);
-    let report = export_to_git(&store, &meta, &exact_git, exact_ref, "refs/heads/main", &git()).unwrap();
+    let report = export_to_git(
+        &store,
+        &meta,
+        &LfsStore::open(None, None),
+        &exact_git,
+        exact_ref,
+        "refs/heads/main",
+        &git(),
+    )
+    .unwrap();
     assert_eq!(report.exported_commits, 100_000);
     assert_eq!(git_ref(&exact_git, "refs/heads/main").unwrap(), at_limit.to_hex());
     assert_eq!(show_file(&exact_git, "refs/heads/main:f"), b"root\n");
@@ -154,7 +163,15 @@ fn direct_export_accepts_exact_history_limit_and_rejects_100001_commits() {
     meta.create_ref(over_ref, tip, "test", serde_json::json!({})).unwrap();
     let over_git = tmp.join("over.git");
     init_bare(&over_git);
-    let result = export_to_git(&store, &meta, &over_git, over_ref, "refs/heads/main", &git());
+    let result = export_to_git(
+        &store,
+        &meta,
+        &LfsStore::open(None, None),
+        &over_git,
+        over_ref,
+        "refs/heads/main",
+        &git(),
+    );
     if let Ok(report) = &result {
         let check = run_git_at(&over_git, &["fsck", "--full", "--strict", "--no-dangling"]);
         panic!(
@@ -190,7 +207,16 @@ fn direct_export_completes_preloaded_commit_and_tree() {
     assert!(!run_git_at(&target, &["fsck", "--full", "--strict", &tip.to_hex()])
         .status
         .success());
-    let report = export_to_git(&store, &meta, &target, branch, branch, &git()).unwrap();
+    let report = export_to_git(
+        &store,
+        &meta,
+        &LfsStore::open(None, None),
+        &target,
+        branch,
+        branch,
+        &git(),
+    )
+    .unwrap();
     assert_eq!(report.exported_objects, 1);
     assert_eq!(show_file(&target, "refs/heads/main:a"), b"not preloaded\n");
     fsck(&target);
@@ -205,7 +231,16 @@ fn direct_export_installs_physical_empty_tree() {
     init_bare(&target);
     let branch = "refs/heads/main";
     meta.create_ref(branch, tip, "test", serde_json::json!({})).unwrap();
-    let report = export_to_git(&store, &meta, &target, branch, branch, &git()).unwrap();
+    let report = export_to_git(
+        &store,
+        &meta,
+        &LfsStore::open(None, None),
+        &target,
+        branch,
+        branch,
+        &git(),
+    )
+    .unwrap();
     assert_eq!(report.exported_objects, 2);
     fsck(&target);
 }
@@ -234,7 +269,7 @@ impl Divergence {
         let local_tree = set_file(&store, empty, "b", b"local\n");
         let target = tmp.join("remote.git");
         init_bare(&target);
-        export_commit_to_git(&store, &target, remote, Some(MAIN), &git()).unwrap();
+        export_commit_to_git(&store, &LfsStore::open(None, None), &target, remote, Some(MAIN), &git()).unwrap();
         Self {
             store,
             meta,
@@ -250,7 +285,15 @@ impl Divergence {
     fn export(&self, tip: Oid) -> io::Result<ExportReport> {
         self.store.sync_slab()?;
         self.meta.create_ref(MAIN, tip, "test", serde_json::json!({}))?;
-        export_to_git(&self.store, &self.meta, &self.target, MAIN, MAIN, &git())
+        export_to_git(
+            &self.store,
+            &self.meta,
+            &LfsStore::open(None, None),
+            &self.target,
+            MAIN,
+            MAIN,
+            &git(),
+        )
     }
 
     fn assert_unpublished(&self, tip: Oid) {
@@ -430,7 +473,15 @@ fn import_can_still_link_an_immutable_git_base_without_copying() {
 fn tag_batch_failure_reports_published_branch_and_allows_retry() {
     let f = Divergence::new();
     let side = commit(&f.store, f.local_tree, Some(f.base), 1_001, "only on tagged branch");
-    export_commit_to_git(&f.store, &f.target, side, Some("refs/tags/side"), &git()).unwrap();
+    export_commit_to_git(
+        &f.store,
+        &LfsStore::open(None, None),
+        &f.target,
+        side,
+        Some("refs/tags/side"),
+        &git(),
+    )
+    .unwrap();
     git_ok(
         &f.target,
         &[
@@ -575,7 +626,16 @@ fn rewritten_landed_changes_keep_old_revisions_across_restart_and_checkpoint() {
         }
     };
     verify();
-    export_to_git(&f.store, &f.meta, &f.target, MAIN, MAIN, &git()).unwrap();
+    export_to_git(
+        &f.store,
+        &f.meta,
+        &LfsStore::open(None, None),
+        &f.target,
+        MAIN,
+        MAIN,
+        &git(),
+    )
+    .unwrap();
     f.meta.compact_meta(None, None, &Default::default()).unwrap();
     verify();
 }
