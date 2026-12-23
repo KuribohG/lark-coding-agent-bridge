@@ -47,6 +47,7 @@ export interface LarkTurnRunnerDeps {
 
 interface ConversationTurnOptions {
   preparedCot?: CotPublisher;
+  onRecorded?: () => void;
   resumeAttempt?: number;
   startedAt?: number;
   attempts?: number;
@@ -88,19 +89,23 @@ export class LarkTurnRunner {
       const host = this.hostFor(journal, options.attachHost);
       const attempts = options.resumeAttempt ?? options.attempts;
       let execution: RunExecution | undefined;
+      let recorded = false;
       try {
         await journal?.begin({ scope, messages: batch,
           ...(host ? { hostKey: host.key } : {}),
           ...(attempts ? { attempts } : {}),
           ...(options.startedAt ? { startedAt: options.startedAt } : {}) });
+        recorded = true;
+        options.onRecorded?.();
         execution = await this.deps.dispatch(scope, batch, { signal, entry, preparedCot: options.preparedCot,
           ...(options.resumeAttempt ? { resumeAttempt: options.resumeAttempt } : {}),
           ...(host ? { host } : {}) });
       } catch (err) {
+        if (!recorded) this.deps.turns.deferUntilRestart(scope);
         await options.preparedCot?.finish('error');
         log.fail('flush', err);
       } finally {
-        if (journal && !await cutOffByShutdown(signal, execution)) endJournaled(journal, scope, host);
+        if (recorded && journal && !await cutOffByShutdown(signal, execution)) endJournaled(journal, scope, host);
         log.info('flush', 'end');
       }
     });
@@ -178,9 +183,9 @@ export class LarkTurnRunner {
     const claimed = this.deps.turns.claim(turn.scope);
     void claimed.run(signal => this.runConversationTurn(turn.scope, messages, signal, reattach
       ? { attachHost: reattach, attempts: resume.attempt, startedAt: resume.startedAt }
-      : { resumeAttempt: resume.attempt, startedAt: resume.startedAt }))
+      : { resumeAttempt: resume.attempt, startedAt: resume.startedAt,
+        onRecorded: () => { void notify(`bridge 重启前这条消息的任务被中断，正在自动续跑（第 ${resume.attempt} 次）。发送 /stop 可取消。`); } }))
       .catch(err => log.fail('flush', err));
-    if (!reattach) await notify(`bridge 重启前这条消息的任务被中断，正在自动续跑（第 ${resume.attempt} 次）。发送 /stop 可取消。`);
   }
 }
 

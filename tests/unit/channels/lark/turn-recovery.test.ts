@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { removeRunHost, sweepRunHosts, terminateRunHost } from '../../../../src/agent/run-host';
 import { PendingQueue } from '../../../../src/channels/lark/pending-queue';
 import { LarkTurnRunner, type TurnDispatchOptions } from '../../../../src/channels/lark/turn-runner';
+import * as atomic from '../../../../src/platform/atomic-write';
 import { ActiveRuns } from '../../../../src/runtime/active-runs';
 import { InterruptedTurns, MAX_RESUME_AGE_MS, MAX_RESUME_ATTEMPTS } from '../../../../src/runtime/interrupted-turns';
 import { ConversationTurns } from '../../../../src/runtime/turns';
@@ -56,6 +57,19 @@ async function start() {
   pending.resume();
   return { dispatch, send, pending, turns, close };
 }
+
+it('keeps the former journal and reports no replay if recording the attempt fails', async () => {
+  const previous = { scope, messages: [input('m')], startedAt: Date.now(), attempts: 1 };
+  await journal().begin(previous);
+  vi.spyOn(atomic, 'writeFileAtomic').mockRejectedValueOnce(new Error('disk full'));
+  const first = await start();
+  await first.turns.settled();
+  await first.close();
+  expect(await journal().load()).toEqual([previous]);
+  expect(first.dispatch).not.toHaveBeenCalled();
+  expect(first.send).not.toHaveBeenCalled();
+  expect(first.pending.isBlocked(scope)).toBe(true);
+});
 
 it.each(['replay', 'expired', 'exhausted'] as const)('defers %s and queued work until the old agent is gone', async mode => {
   const turn = { scope, hostKey: 'old', messages: [input('m')],

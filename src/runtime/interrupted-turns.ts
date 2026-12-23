@@ -60,9 +60,9 @@ export class InterruptedTurns<M extends TurnInput = TurnInput> {
 
   /** Resolves once the record is durable, so the run never starts unrecorded. */
   begin(turn: Omit<InterruptedTurn<M>, 'startedAt' | 'attempts'> & Partial<Pick<InterruptedTurn<M>, 'startedAt' | 'attempts'>>): Promise<void> {
-    this.turns.set(turn.scope, { ...turn, messages: [...turn.messages],
+    if (this.detached) return Promise.reject(new Error('Turn journal is detached'));
+    return this.persist({ ...turn, messages: [...turn.messages],
       startedAt: turn.startedAt ?? Date.now(), attempts: turn.attempts ?? 0 });
-    return this.persist();
   }
 
   /** A follow-up accepted by the running native session must be replayed with it. */
@@ -85,15 +85,22 @@ export class InterruptedTurns<M extends TurnInput = TurnInput> {
   /** Hands the file to the next channel; late settlements of old turns are not written. */
   detach(): void { this.detached = true; }
 
-  private persist(): Promise<void> {
+  private persist(begin?: InterruptedTurn<M>): Promise<void> {
     const path = this.path;
-    if (!path || this.detached) return this.writes;
-    const payload = `${JSON.stringify({ version: 1, turns: [...this.turns.values()] })}\n`;
-    this.writes = this.writes.then(async () => {
-      await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-      await writeFileAtomic(path, payload, { mode: 0o600 });
-    }).catch(error => log.warn('resume', 'persist-failed', { error: String(error) }));
-    return this.writes;
+    if (this.detached) return this.writes;
+    const write = this.writes.then(async () => {
+      // Stage a begin inside the serial writer. A failed replacement must not
+      // overwrite the old host or leak into another scope's queued snapshot.
+      if (path) {
+        const turns = begin ? new Map(this.turns).set(begin.scope, begin) : this.turns;
+        const payload = `${JSON.stringify({ version: 1, turns: [...turns.values()] })}\n`;
+        await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+        await writeFileAtomic(path, payload, { mode: 0o600 });
+      }
+      if (begin) this.turns.set(begin.scope, begin);
+    });
+    this.writes = write.catch(error => log.warn('resume', 'persist-failed', { error: String(error) }));
+    return write;
   }
 
   private normalizeTurn(value: unknown): InterruptedTurn<M> | undefined {
