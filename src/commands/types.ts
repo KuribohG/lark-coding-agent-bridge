@@ -139,7 +139,7 @@ export interface ChannelControls {
   flushPendingInput(): Promise<void>;
   pausePendingInput(): void;
   resumePendingInput(): void;
-  detachPendingInput(): void;
+  detachPendingInput(): void | Promise<void>;
   reloadPendingInput(): Promise<void>;
   /** Notify live consumers that cached derived state (e.g. the pool cap) changed. */
   onConfigApplied(): void;

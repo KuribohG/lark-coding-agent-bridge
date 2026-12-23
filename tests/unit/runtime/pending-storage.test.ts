@@ -74,3 +74,78 @@ it('retries a failed atomic write even if no other input arrived', async () => {
   await queue.flushPersistence();
   expect(JSON.parse(await readFile(path, 'utf8'))[0].messages).toEqual([input('m')]);
 });
+
+it('keeps both sides of a capacity-sized takeover across another restart', async () => {
+  queue.suspend();
+  const original = Array.from({ length: 100 }, (_, i) => input(String(i)));
+  for (const message of original) queue.push('s', message);
+  await queue.flushPersistence();
+  const next = new PendingQueue(0, () => {}, path);
+  next.suspend();
+  next.holdPersistence();
+  next.push('s', input('next'));
+  queue.detach();
+  await next.reload();
+  const restored = new PendingQueue(0, () => {}, path);
+  await restored.load();
+  expect(restored.push('s', input('overflow'))).toBeUndefined();
+  expect(restored.cancel('s')).toEqual([...original, input('next')]);
+  restored.detach();
+});
+
+it('drains in-flight and coalesced old writes before yielding the file', async () => {
+  queue.suspend();
+  const write = atomic.writeFileAtomic;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const save = vi.spyOn(atomic, 'writeFileAtomic').mockImplementationOnce(async (...args) => {
+    await gate;
+    await write(...args);
+  });
+  queue.push('s', input('old'));
+  const first = queue.flushPersistence();
+  await vi.waitFor(() => expect(save).toHaveBeenCalled());
+  queue.push('s', input('last'));
+  const next = new PendingQueue(0, () => {}, path);
+  next.suspend();
+  next.holdPersistence();
+  next.push('s', input('next'));
+  const handoff = (async () => {
+    await queue.retire();
+    await next.reload();
+  })();
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    expect(queue.push('s', input('too-late'))).toBeUndefined();
+    expect(save).toHaveBeenCalledTimes(1);
+  } finally {
+    release();
+    await Promise.all([first, handoff]);
+  }
+  expect(JSON.parse(await readFile(path, 'utf8'))[0].messages).toEqual([input('old'), input('last'), input('next')]);
+});
+
+it('allows the old writer to resume after a failed final save', async () => {
+  queue.suspend();
+  queue.push('s', input('old'));
+  vi.spyOn(atomic, 'writeFileAtomic').mockRejectedValueOnce(new Error('disk full'));
+  await expect(queue.retire()).rejects.toThrow('disk full');
+  expect(queue.push('s', input('retry'))).toBe(2);
+  await queue.flushPersistence();
+  expect(JSON.parse(await readFile(path, 'utf8'))[0].messages).toEqual([input('old'), input('retry')]);
+});
+
+it('splits a merged batch at the character budget without losing the second part', async () => {
+  const batches: string[][] = [];
+  const next = new PendingQueue(0, (_scope, batch) => batches.push(batch.map(m => m.messageId)), path);
+  queue.suspend();
+  queue.push('s', { ...input('old'), content: 'x'.repeat(150_000) });
+  await queue.retire();
+  next.suspend();
+  next.holdPersistence();
+  next.push('s', { ...input('new'), content: 'x'.repeat(150_000) });
+  await next.reload();
+  next.resume();
+  await vi.waitFor(() => expect(batches).toEqual([['old'], ['new']]));
+  await next.flushPersistence();
+});

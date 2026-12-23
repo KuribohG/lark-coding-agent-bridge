@@ -56,6 +56,7 @@ export class PendingQueue<M extends PendingItem = PendingItem> {
   private loadError: unknown;
   private persistenceError: unknown;
   private detached = false;
+  private retiring = false;
   private writesHeld = false;
 
   constructor(
@@ -138,11 +139,24 @@ export class PendingQueue<M extends PendingItem = PendingItem> {
     this.suspend();
   }
 
+  /** Freeze admission before draining even the write already inside rename(). */
+  async retire(): Promise<void> {
+    this.suspend();
+    this.retiring = true;
+    try {
+      await this.flushPersistence();
+      this.detach();
+    } finally {
+      this.retiring = false;
+    }
+  }
+
   holdPersistence(): void {
     this.writesHeld = true;
   }
 
   push(scope: string, msg: M): number | undefined {
+    if (this.retiring || this.detached) return undefined;
     const existing = this.map.get(scope);
     if (existing) {
       if (
@@ -285,7 +299,15 @@ export class PendingQueue<M extends PendingItem = PendingItem> {
     const isDirect = (message: M) => !message.agentEntry || message.agentEntry.kind === 'direct';
     const boundary = entry.messages[0] && !isDirect(entry.messages[0]) ? 1
       : entry.messages.findIndex(message => !isDirect(message));
-    const count = boundary < 0 ? entry.messages.length : boundary;
+    // Two independently admitted queues may exceed the per-scope character
+    // budget after takeover. Preserve the remainder for the next turn.
+    const end = boundary < 0 ? entry.messages.length : boundary;
+    let count = 0, chars = 0;
+    while (count < end) {
+      chars += entry.messages[count]!.content.length;
+      if (count && chars > MAX_PENDING_CHARS_PER_SCOPE) break;
+      count++;
+    }
     const batch = entry.messages.slice(0, count);
     let retained = false;
     try {
@@ -356,7 +378,9 @@ export class PendingQueue<M extends PendingItem = PendingItem> {
     return {
       scope: raw.scope,
       queuedAt: Number.isFinite(raw.queuedAt) ? raw.queuedAt! : Date.now(),
-      messages: messages.slice(-MAX_MESSAGES_PER_SCOPE),
+      // Admission limits apply to push, never to inputs already accepted by
+      // either writer before the handoff merged their queues.
+      messages,
     };
   }
 }

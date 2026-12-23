@@ -188,7 +188,7 @@ export async function startLarkChannel(deps: StartChannelDeps): Promise<BridgeCh
     flushPendingInput: () => pending.flushPersistence(),
     pausePendingInput: () => pending.suspend(),
     resumePendingInput: () => { if (recovered) pending.resume(); },
-    detachPendingInput: () => pending.detach(),
+    detachPendingInput: () => pending.retire(),
     reloadPendingInput: async () => { await pending.reload(); await recover(); },
     onConfigApplied: () => pool.refresh(),
   };
