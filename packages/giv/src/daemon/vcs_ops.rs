@@ -986,7 +986,7 @@ pub(crate) fn op_export_git(shared: &Shared, req: &Value) -> io::Result<Value> {
     let rep = if let Some(commit_spec) = opt_str(req, "commit") {
         let oid = resolve_rev_spec(shared, opt_str(req, "workspace"), commit_spec)?;
         let opt_ref = if objects_only { None } else { Some(dst_ref) };
-        git_bridge::export_commit_to_git(&shared.store, &git_path, oid, opt_ref, &real_git)?
+        git_bridge::export_commit_to_git(&shared.store, &shared.lfs, &git_path, oid, opt_ref, &real_git)?
     } else {
         let src_ref = opt_str(req, "src_ref")
             .map(str::to_string)
@@ -997,13 +997,20 @@ pub(crate) fn op_export_git(shared: &Shared, req: &Value) -> io::Result<Value> {
                 .meta
                 .get_ref(&src_ref)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("giv ref {src_ref} not found")))?;
-            git_bridge::export_commit_to_git(&shared.store, &git_path, oid, None, &real_git)?
+            git_bridge::export_commit_to_git(&shared.store, &shared.lfs, &git_path, oid, None, &real_git)?
         } else {
-            git_bridge::export_to_git(&shared.store, &shared.meta, &git_path, &src_ref, dst_ref, &real_git)?
+            git_bridge::export_to_git(
+                &shared.store,
+                &shared.meta,
+                &shared.lfs,
+                &git_path,
+                &src_ref,
+                dst_ref,
+                &real_git,
+            )?
         }
     };
-    let lfs_copied = shared.lfs.copy_objects_to_git(&git_path).unwrap_or(0);
-    Ok(json!({ "export": rep, "lfs_copied": lfs_copied }))
+    Ok(json!({ "export": rep, "lfs_copied": rep.lfs_copied }))
 }
 
 pub(crate) fn op_sync_remote(shared: &Shared, req: &Value) -> io::Result<Value> {

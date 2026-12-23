@@ -184,10 +184,9 @@ pub(crate) fn cmd_export_git(args: &[String]) {
     let repo_dir = PathBuf::from(get_opt(args, "--repo").unwrap_or_else(|| die("--repo required")));
     let (store, meta) = MetaStore::open_writer(&repo_dir).unwrap_or_else(|e| die(e));
     let real_git = git_shim::find_real_git();
-    let rep = git_bridge::export_to_git(&store, &meta, &to_git, src_ref, dst_ref, &real_git)
-        .unwrap_or_else(|e| die(e));
     let lfs = LfsStore::open(Some(&repo_dir), meta.config().base_git_dir.as_deref().map(Path::new));
-    let _ = lfs.copy_objects_to_git(&to_git);
+    let rep =
+        git_bridge::export_to_git(&store, &meta, &lfs, &to_git, src_ref, dst_ref, &real_git).unwrap_or_else(|e| die(e));
     println!("{}", serde_json::to_string_pretty(&rep).unwrap());
 }
 

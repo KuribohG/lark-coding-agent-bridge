@@ -11,6 +11,7 @@
 #![cfg_attr(not(unix), allow(dead_code))]
 
 use crate::admission;
+use crate::lfs::LfsStore;
 use crate::merge;
 use crate::meta::MetaStore;
 use crate::oid::{ObjKind, Oid};
@@ -43,6 +44,9 @@ pub struct ExportReport {
     pub exported_objects: usize,
     pub pack_bytes: usize,
     pub rebased_on_remote: bool,
+    // The control protocol reports this separately alongside the export report.
+    #[serde(skip)]
+    pub lfs_copied: usize,
 }
 
 fn other(e: impl std::fmt::Display) -> io::Error {
@@ -245,6 +249,28 @@ pub fn import_from_git(
     copy_objects: bool,
     skip_admission: bool,
 ) -> io::Result<ImportReport> {
+    let (commit_oid, root_tree, imported_objects) =
+        import_git_objects(store, git_path, src_ref, copy_objects, skip_admission)?;
+    let main_rev = publish_import(meta, git_path, src_ref, dst_ref, commit_oid, imported_objects)?;
+    Ok(ImportReport {
+        ref_name: dst_ref.to_string(),
+        commit_oid,
+        tree_oid: root_tree,
+        imported_objects,
+        fast_linked: !copy_objects,
+        main_rev,
+    })
+}
+
+// A divergent export also needs these objects for validation and replay.
+// Keep its tracking ref unpublished until the full export is ready.
+fn import_git_objects(
+    store: &ObjectStore,
+    git_path: &Path,
+    src_ref: &str,
+    copy_objects: bool,
+    skip_admission: bool,
+) -> io::Result<(Oid, Oid, usize)> {
     let (repo, commit_oid) = resolve_git_ref(git_path, src_ref)?;
     let commit = repo.find_commit(gix::ObjectId::from(commit_oid)).map_err(other)?;
     let root_tree = Oid::from(commit.tree_id().map_err(other)?.detach());
@@ -306,6 +332,17 @@ pub fn import_from_git(
         store.sync_slab()?;
     }
 
+    Ok((commit_oid, root_tree, imported_objects))
+}
+
+fn publish_import(
+    meta: &MetaStore,
+    git_path: &Path,
+    src_ref: &str,
+    dst_ref: &str,
+    commit_oid: Oid,
+    imported_objects: usize,
+) -> io::Result<u64> {
     let (_, main_rev) = meta.set_ref_cas(
         dst_ref,
         None,
@@ -318,15 +355,7 @@ pub fn import_from_git(
             "imported_objects": imported_objects,
         }),
     )?;
-
-    Ok(ImportReport {
-        ref_name: dst_ref.to_string(),
-        commit_oid,
-        tree_oid: root_tree,
-        imported_objects,
-        fast_linked: !copy_objects,
-        main_rev,
-    })
+    Ok(main_rev)
 }
 
 fn ingest_gix_tree(
@@ -420,14 +449,18 @@ pub fn build_git_packfile_v2(objects: &[(ObjKind, Vec<u8>)]) -> io::Result<Vec<u
 pub fn export_to_git(
     store: &ObjectStore,
     meta: &MetaStore,
+    lfs: &LfsStore,
     target_git: &Path,
     src_ref: &str,
     dst_git_ref: &str,
     real_git: &Path,
 ) -> io::Result<ExportReport> {
-    let mut giv_tip = meta
+    let original_tip = meta
         .get_ref(src_ref)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("giv ref {src_ref} not found")))?;
+
+    let mut giv_tip = original_tip;
+    let target_repo = open_git_repo(target_git)?;
 
     // Inspect target Git repo's current ref (propagate I/O errors; only treat NotFound as absent branch).
     let mut target_tip = match resolve_git_ref(target_git, dst_git_ref) {
@@ -445,17 +478,17 @@ pub fn export_to_git(
             exported_objects: 0,
             pack_bytes: 0,
             rebased_on_remote: false,
+            lfs_copied: lfs.copy_objects_to_git(store, target_repo.common_dir(), [store.commit_tree(&giv_tip)?])?,
         });
     }
 
-    let mut rebased_on_remote = false;
+    let mut pending_import = None;
     // Check fast-forward against target_tip; if target moved (human pushed to GitLab), import & replay!
     if let Some(orig_remote_oid) = target_tip {
         if !store.has_object(&orig_remote_oid)? || !merge::is_ancestor(store, &orig_remote_oid, &giv_tip)? {
             // Import remote commits into giv first (copying objects so we can merge in-memory),
             // and use the freshly imported commit OID as our rebase target & CAS expectation.
-            let imp = import_from_git(store, meta, target_git, dst_git_ref, "refs/giv/remote-import", true, false)?;
-            let remote_oid = imp.commit_oid;
+            let (remote_oid, _, imported_objects) = import_git_objects(store, target_git, dst_git_ref, true, false)?;
             target_tip = Some(remote_oid);
             let base = merge::merge_base(store, &remote_oid, &giv_tip)?.ok_or_else(|| {
                 io::Error::new(
@@ -508,21 +541,13 @@ pub fn export_to_git(
                 cur_parent = store.write_commit(&new_commit)?;
             }
             store.sync_slab()?;
-            meta.set_ref_cas(
-                src_ref,
-                Some(giv_tip),
-                cur_parent,
-                "git-bridge",
-                "export_rebase",
-                serde_json::json!({ "remote_tip": remote_oid, "old_tip": giv_tip }),
-            )?;
             giv_tip = cur_parent;
-            rebased_on_remote = true;
+            pending_import = Some((remote_oid, imported_objects));
         }
     }
 
     // Determine which objects are missing in `target_git`.
-    let target_repo = open_git_repo(target_git)?;
+    let mut trees = vec![store.commit_tree(&giv_tip)?];
     let commits = merge::rev_walk(store, &giv_tip, target_tip.as_ref(), 100_000)?;
     let mut objects: Vec<(ObjKind, Vec<u8>)> = Vec::new();
     let mut visited: HashSet<Oid> = HashSet::new();
@@ -532,20 +557,48 @@ pub fn export_to_git(
             continue;
         }
         if target_repo.try_find_header(gix::ObjectId::from(*cid)).ok().flatten().is_some() {
+            // A preinstalled pack does not guarantee its LFS files exist.
+            if *cid != giv_tip {
+                trees.push(store.commit_tree(cid)?);
+            }
             continue;
         }
         let (kind, raw) = store.read_raw(cid)?;
         let parsed = CommitObj::parse(&raw)?;
+        if *cid != giv_tip {
+            trees.push(parsed.tree);
+        }
         objects.push((kind, raw));
         collect_missing_tree(store, &target_repo, parsed.tree, &mut visited, &mut objects)?;
     }
 
+    let lfs_copied = lfs.copy_objects_to_git(store, target_repo.common_dir(), trees)?;
     let exported_objects = objects.len();
     let mut pack_bytes = 0usize;
     if !objects.is_empty() {
         let pack = build_git_packfile_v2(&objects)?;
         pack_bytes = pack.len();
         install_pack_into_git(real_git, &target_repo, &pack)?;
+    }
+
+    let rebased_on_remote = pending_import.is_some();
+    if let Some((remote_oid, imported_objects)) = pending_import {
+        publish_import(
+            meta,
+            target_git,
+            dst_git_ref,
+            "refs/giv/remote-import",
+            remote_oid,
+            imported_objects,
+        )?;
+        meta.set_ref_cas(
+            src_ref,
+            Some(original_tip),
+            giv_tip,
+            "git-bridge",
+            "export_rebase",
+            serde_json::json!({ "remote_tip": target_tip, "old_tip": original_tip }),
+        )?;
     }
 
     // Atomically update target ref (strict CAS against expected old tip, or 40 zeros for brand-new ref).
@@ -592,15 +645,17 @@ pub fn export_to_git(
         exported_objects,
         pack_bytes,
         rebased_on_remote,
+        lfs_copied,
     })
 }
 
 /// Exports an arbitrary commit OID (and any ancestors/trees/blobs missing from `target_git`)
 /// via a single canonical Git packfile (`git index-pack`, 0 loose objects), and optionally updates `dst_git_ref`.
-/// When `dst_git_ref` is `None`, only installs the packfile into `<target_git>/objects/pack/` (zero loose objects,
-/// leaving ref CAS/reflog updates to the caller).
+/// When `dst_git_ref` is `None`, installs the pack and required LFS payloads,
+/// leaving ref CAS/reflog updates to the caller.
 pub fn export_commit_to_git(
     store: &ObjectStore,
+    lfs: &LfsStore,
     target_git: &Path,
     commit_oid: Oid,
     dst_git_ref: Option<&str>,
@@ -610,12 +665,14 @@ pub fn export_commit_to_git(
     let from_oid = dst_git_ref.and_then(|r| resolve_git_ref(target_git, r).ok().map(|(_, oid)| oid));
 
     // BFS ancestors stopping whenever `target_repo` already holds the commit.
+    let mut packed_tips = Vec::new();
     let mut queue = VecDeque::new();
     let mut visited_commits = HashSet::new();
     let mut visited_objs = HashSet::new();
     let mut objects: Vec<(ObjKind, Vec<u8>)> = Vec::new();
     let mut exported_commits = 0usize;
 
+    let mut trees = vec![store.commit_tree(&commit_oid)?];
     queue.push_back(commit_oid);
     visited_commits.insert(commit_oid);
 
@@ -626,6 +683,9 @@ pub fn export_commit_to_git(
             .flatten()
             .is_some()
         {
+            if Some(cid) != from_oid {
+                packed_tips.push(cid);
+            }
             continue;
         }
         if !visited_objs.insert(cid) {
@@ -633,6 +693,9 @@ pub fn export_commit_to_git(
         }
         let (kind, raw) = store.read_raw(&cid)?;
         let parsed = CommitObj::parse(&raw)?;
+        if cid != commit_oid {
+            trees.push(parsed.tree);
+        }
         objects.push((kind, raw));
         exported_commits += 1;
         collect_missing_tree(store, &target_repo, parsed.tree, &mut visited_objs, &mut objects)?;
@@ -643,6 +706,32 @@ pub fn export_commit_to_git(
         }
     }
 
+    // The pack walk stops at existing objects. A previous objects-only
+    // export may have installed an entire unpublished history there. Check
+    // its trees as well, without scanning history already reachable by refs.
+    for tips in packed_tips.chunks(128) {
+        let out = Command::new(real_git)
+            .arg("--git-dir")
+            .arg(target_repo.git_dir())
+            .args(["rev-list", "--format=%T", "--no-commit-header"])
+            .args(tips.iter().map(Oid::to_hex))
+            .args(["--not", "--all"])
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .output()?;
+        if !out.status.success() {
+            return Err(io::Error::other(format!(
+                "cannot inspect preinstalled Git history: {}",
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        for tree in std::str::from_utf8(&out.stdout).map_err(other)?.lines() {
+            trees.push(Oid::from_hex(tree)?);
+        }
+    }
+
+    let lfs_copied = lfs.copy_objects_to_git(store, target_repo.common_dir(), trees)?;
     let exported_objects = objects.len();
     let mut pack_bytes = 0usize;
     if !objects.is_empty() {
@@ -677,6 +766,7 @@ pub fn export_commit_to_git(
         exported_objects,
         pack_bytes,
         rebased_on_remote: false,
+        lfs_copied,
     })
 }
 
@@ -812,7 +902,8 @@ pub fn sync_remote(
     };
 
     // Export giv -> mirror (auto-imports remote human commits & rebases in-memory if non-FF!).
-    let export = export_to_git(store, meta, &mirror, src_ref, remote_ref, real_git)?;
+    let lfs = LfsStore::open(Some(repo_dir), meta.config().base_git_dir.as_deref().map(Path::new));
+    let export = export_to_git(store, meta, &lfs, &mirror, src_ref, remote_ref, real_git)?;
 
     // Push mirror -> remote strictly fast-forward (never --force!).
     let push_spec = format!("{remote_ref}:{remote_ref}");

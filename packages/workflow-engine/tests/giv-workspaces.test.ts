@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { access, mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { WorkflowKernel } from '../src/engine/kernel';
 import { GivMounts } from '../src/engine/workspace-giv';
 import { workspaceCommand } from '../src/engine/workspace-process';
-import { WorkflowWorkspaces, nextTrainProbe, type WorkspacePlaces } from '../src/engine/workspaces';
+import { WorkflowWorkspaces, nextTrainProbe, type TrainTiming, type WorkspacePlaces } from '../src/engine/workspaces';
 import type { LandingChange, WorkspaceBinding, WorkspaceChange, WorkspaceChecks, WorkspaceLanding, WorkspaceSnapshot, WorkspaceTapReport } from '../src/engine/workspace-types';
 
 const closes: Array<() => Promise<unknown>> = [];
@@ -37,7 +37,7 @@ const mounts = process.platform === 'linux' && existsSync(binary) && existsSync(
   && (await run('fusermount3', ['--version'])).code === 0;
 const hasCargo = mounts && (await run(cargo, ['--version'])).code === 0;
 
-async function fixture(places: WorkspacePlaces = {}) {
+async function fixture(places: WorkspacePlaces = {}, timing: Partial<TrainTiming> = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'workflow-giv-'));
   closes.push(() => rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
   closes.push(async () => {
@@ -55,7 +55,7 @@ async function fixture(places: WorkspacePlaces = {}) {
   closes.push(() => kernel.close());
   await kernel.call({ kind: 'main', scopeId: 'scope', allowStart: true }, 'run_script', { operationId: 'start', goal: 'test', plan: 'test giv workspaces', script: 'return null;' });
   const state = kernel.state('scope')!;
-  const open = () => { const manager = new WorkflowWorkspaces(join(dir, 'workspaces.sqlite'), join(dir, 'worktrees'), undefined, {}, places); closes.push(() => manager.close()); return manager; };
+  const open = () => { const manager = new WorkflowWorkspaces(join(dir, 'workspaces.sqlite'), join(dir, 'worktrees'), undefined, timing, places); closes.push(() => manager.close()); return manager; };
   const manager = open();
   const ctx = { state, signal: signal() };
   const op = <T>(kind: string, key: string, args: object = {}) => manager.perform(ctx, { kind, key, ...args }) as Promise<T>;
@@ -241,6 +241,62 @@ describe.skipIf(!mounts)('giv workspaces', () => {
     expect((await readFile('/proc/self/mountinfo', 'utf8')).includes(mount)).toBe(false);
     for (const left of [mount, `${mount}.state`, `${mount}.giv`, `${mount}.json`]) expect(await exists(left)).toBe(false);
     expect((await run('pgrep', ['-f', `giv daemon .*${h.dir}/`])).stdout.trim()).toBe('');
+  }, 60_000);
+
+  it('keeps the landing ref and GIV payload intact when LFS export fails, then lands on retry', async () => {
+    const h = await fixture({}, { retryDelaysMs: [] });
+    await writeFile(join(h.repo, '.gitattributes'), '*.bin filter=lfs\n');
+    await git(h.repo, 'add', '.gitattributes');
+    await git(h.repo, 'commit', '-m', 'enable LFS');
+    const landing = await h.configure();
+    const a = await h.member('lfs');
+    const body = 'new binary payload\0\n';
+    const head = await a.commit('sample.bin', body);
+    const sha = createHash('sha256').update(body).digest('hex');
+    const object = join('lfs', 'objects', sha.slice(0, 2), sha.slice(2, 4), sha);
+    const local = join(`${dirname(a.ws.path)}.giv`, object);
+    expect(await readFile(local)).toEqual(Buffer.from(body));
+    const ref = () => git(h.repo, 'for-each-ref', '--format=%(objectname)', landing.targetRef);
+    const before = await ref();
+    const blocker = join(h.repo, '.git', 'lfs', 'objects');
+    await mkdir(dirname(blocker), { recursive: true });
+    await writeFile(blocker, 'not a directory');
+    await expect(a.land()).rejects.toThrow(/export_git/);
+    expect(await ref()).toBe(before);
+    expect(await readFile(local)).toEqual(Buffer.from(body));
+    await rm(blocker);
+    // Boarding reset the worktree. Recover the submitted commit before retrying it.
+    await h.manager.position(h.ctx, { workspace: a.ws.id, taskId: 'lfs', commits: `${a.ws.baseCommit}..${head}` });
+    expect(await a.land()).toMatchObject({ status: 'landed', headCommit: head, commits: 1 });
+    expect(await ref()).toBe(head);
+    expect(await git(h.repo, 'show', `${head}:sample.bin`)).toContain(`oid sha256:${sha}\nsize ${Buffer.byteLength(body)}`);
+    const payload = await readFile(join(h.repo, '.git', object));
+    expect(payload.length).toBe(Buffer.byteLength(body));
+    expect(createHash('sha256').update(payload).digest('hex')).toBe(sha);
+    a.idle();
+    await h.op('cleanup', 'clean-lfs', { workspace: a.ws.id });
+  }, 60_000);
+
+  it('retains a cleaned LFS payload after cleanup even when the rules were ignored', async () => {
+    const h = await fixture();
+    await writeFile(join(h.repo, '.gitignore'), '.gitattributes\n');
+    await git(h.repo, 'commit', '-am', 'ignore local attributes');
+    const landing = await h.configure();
+    const a = await h.member('ignored-lfs');
+    await writeFile(join(a.ws.path, '.gitattributes'), '*.bin filter=lfs\n');
+    const body = 'binary payload\0\n';
+    const head = await a.commit('sample.bin', body);
+    const sha = createHash('sha256').update(body).digest('hex');
+    const object = join('lfs', 'objects', sha.slice(0, 2), sha.slice(2, 4), sha);
+    const source = join(`${dirname(a.ws.path)}.giv`, object);
+    expect(await readFile(source)).toEqual(Buffer.from(body));
+    expect(await a.land()).toMatchObject({ status: 'landed', headCommit: head });
+    expect(await git(h.repo, 'ls-tree', landing.targetRef, '.gitattributes')).toBe('');
+    expect(await git(h.repo, 'show', `${landing.targetRef}:sample.bin`)).toContain(`oid sha256:${sha}`);
+    a.idle();
+    expect(await h.op('cleanup', 'clean-lfs', { workspace: a.ws.id })).toMatchObject({ removed: true });
+    expect(await exists(source)).toBe(false);
+    expect(await readFile(join(h.repo, '.git', object))).toEqual(Buffer.from(body));
   }, 60_000);
 
   it('freezes changes, detects conflicts, and positions workspaces cleanly', async () => {

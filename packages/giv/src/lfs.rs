@@ -1,6 +1,6 @@
 //! Transparent Git LFS object reader & writer (`filter=lfs` in `.gitattributes`).
 //!
-//! Zero-overhead on repositories without LFS: a single root `.gitattributes` check per
+//! For ordinary reads, a single root `.gitattributes` check per
 //! `root_tree` caches `LfsRules::empty()` (`is_active() == false`), so non-LFS repositories
 //! never inspect blobs or hit disk for LFS.
 //!
@@ -13,8 +13,8 @@
 use crate::oid::Oid;
 use crate::store::{EntryKind, ObjectStore};
 use crate::submodule::resolve_git_dirs;
-use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,6 +31,54 @@ static LFS_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 pub struct LfsPointer {
     pub sha256: String,
     pub size: u64,
+}
+
+impl LfsPointer {
+    fn path_in(&self, root: &Path) -> PathBuf {
+        root.join(&self.sha256[..2]).join(&self.sha256[2..4]).join(&self.sha256)
+    }
+
+    fn verify(&self, path: &Path) -> io::Result<()> {
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.is_file() || meta.len() != self.size || sha256_file(path)? != (self.sha256.clone(), self.size) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "LFS payload size or SHA-256 mismatch for {} at {}",
+                    self.sha256,
+                    path.display()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn install(&self, src: &Path, dst: &Path) -> io::Result<()> {
+        let dir = dst.parent().expect("LFS object always has a parent directory");
+        #[cfg(unix)]
+        crate::transaction::ensure_dir(dir)?;
+        #[cfg(not(unix))]
+        fs::create_dir_all(dir)?;
+        let tmp = dir.join(format!(
+            ".lfs-tmp-{}-{}",
+            std::process::id(),
+            LFS_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut output = File::create_new(&tmp)?;
+        let result = (|| {
+            io::copy(&mut File::open(src)?, &mut output)?;
+            output.sync_all()?;
+            self.verify(&tmp)?;
+            fs::rename(&tmp, dst)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result?;
+        #[cfg(unix)]
+        crate::transaction::sync_dir(dir)?;
+        Ok(())
+    }
 }
 
 /// Parses a canonical Git LFS v1 pointer file.
@@ -392,80 +440,98 @@ impl LfsStore {
             io::Error::new(io::ErrorKind::PermissionDenied, "LFS store is read-only")
         })?;
         let (sha256, size) = sha256_file(src_path)?;
-        if self.object_path(&sha256).is_some() {
-            return Ok(LfsPointer { sha256, size });
+        let ptr = LfsPointer { sha256, size };
+        if let Some(existing) = self.object_path(&ptr.sha256) {
+            ptr.verify(&existing)?;
+            #[cfg(unix)]
+            crate::transaction::sync_dir(existing.parent().unwrap())?;
+        } else {
+            ptr.install(src_path, &ptr.path_in(write_root))?;
         }
-        let dir = write_root.join(&sha256[0..2]).join(&sha256[2..4]);
-        fs::create_dir_all(&dir)?;
-        let final_path = dir.join(&sha256);
-        let tmp = dir.join(format!(
-            ".lfs-tmp-{}-{}",
-            std::process::id(),
-            LFS_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        {
-            let mut src = File::open(src_path)?;
-            let mut dst = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp)?;
-            io::copy(&mut src, &mut dst)?;
-            dst.sync_all()?;
-        }
-        fs::rename(&tmp, &final_path)?;
-        Ok(LfsPointer { sha256, size })
+        Ok(ptr)
     }
 
-    /// Copies any locally written LFS objects from `<repo>/lfs/objects` into `<target_git>/lfs/objects`.
-    pub fn copy_objects_to_git(&self, target_git: &Path) -> io::Result<usize> {
-        let Some(ref src_root) = self.write_root else {
-            return Ok(0);
-        };
-        if !src_root.is_dir() {
-            return Ok(0);
+    /// Export only payloads required by the selected trees. A Git pack can already be present
+    /// after a previous export, so checking for missing Git blobs alone is insufficient.
+    pub fn copy_objects_to_git(
+        &self,
+        store: &ObjectStore,
+        common_dir: &Path,
+        roots: impl IntoIterator<Item = Oid>,
+    ) -> io::Result<usize> {
+        let dst_root = common_dir.join("lfs/objects");
+        // The clean filter runs before staging/ignore selection. A locally generated
+        // pointer can thus outlive its rule, even in a tree without .gitattributes.
+        let mut has_payloads = false;
+        for root in &self.read_roots {
+            has_payloads |= root.try_exists()?;
         }
-        let (common, _) = resolve_git_dirs(target_git);
-        let Some(cg) = common else {
-            return Ok(0);
-        };
-        let dst_root = cg.join("lfs").join("objects");
-        let mut copied = 0usize;
-        for e1 in fs::read_dir(src_root)? {
-            let e1 = e1?;
-            if !e1.file_type()?.is_dir() {
+        let mut seen_dirs = HashSet::new();
+        let mut seen_blobs = HashSet::new();
+        let mut copied = 0;
+        for root in roots {
+            let rules = self.rules_for_tree(store, &root)?;
+            if !rules.is_active() && !has_payloads {
                 continue;
             }
-            let n1 = e1.file_name();
-            for e2 in fs::read_dir(e1.path())? {
-                let e2 = e2?;
-                if !e2.file_type()?.is_dir() {
+            let attrs = store.lookup_path_shallow(&root, b".gitattributes")?.map(|e| e.oid);
+            let mut pending = vec![(root, Vec::new())];
+            while let Some((tree, prefix)) = pending.pop() {
+                // Identical subtrees can match different filters after a rename or rules change.
+                if !seen_dirs.insert((tree, attrs, prefix.clone())) {
                     continue;
                 }
-                let n2 = e2.file_name();
-                for obj in fs::read_dir(e2.path())? {
-                    let obj = obj?;
-                    if !obj.file_type()?.is_file() {
-                        continue;
+                for entry in &store.tree_shallow(&tree)?.entries {
+                    let mut path = prefix.clone();
+                    path.extend_from_slice(&entry.name);
+                    if entry.kind == EntryKind::Dir {
+                        path.push(b'/');
+                        pending.push((entry.oid, path));
+                    } else if matches!(entry.kind, EntryKind::File | EntryKind::Exec)
+                        && (has_payloads || rules.matches(&path))
+                        && seen_blobs.insert(entry.oid)
+                        && (MIN_POINTER_BYTES..=MAX_POINTER_BYTES).contains(&store.object_size(&entry.oid)?)
+                    {
+                        if let Some(ptr) = parse_pointer(&store.blob(&entry.oid)?) {
+                            if !rules.matches(&path) && self.object_path(&ptr.sha256).is_none() {
+                                // A literal example may also appear under a filtered path later.
+                                seen_blobs.remove(&entry.oid);
+                                continue;
+                            }
+                            let installed = self.copy_object_to_git(&ptr, &dst_root).map_err(|e| {
+                                io::Error::new(e.kind(), format!("cannot export LFS object sha256:{}: {e}", ptr.sha256))
+                            })?;
+                            copied += usize::from(installed);
+                        }
                     }
-                    let name = obj.file_name();
-                    if name.to_string_lossy().starts_with('.') {
-                        continue;
-                    }
-                    let dst_dir = dst_root.join(&n1).join(&n2);
-                    let dst = dst_dir.join(&name);
-                    if dst.exists() {
-                        continue;
-                    }
-                    fs::create_dir_all(&dst_dir)?;
-                    let tmp = dst_dir.join(format!(
-                        ".lfs-exp-{}-{}",
-                        std::process::id(),
-                        LFS_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-                    ));
-                    fs::copy(obj.path(), &tmp)?;
-                    fs::rename(&tmp, &dst)?;
-                    copied += 1;
                 }
             }
         }
         Ok(copied)
+    }
+
+    fn copy_object_to_git(&self, ptr: &LfsPointer, dst_root: &Path) -> io::Result<bool> {
+        let dst = ptr.path_in(dst_root);
+        if dst.try_exists()? {
+            ptr.verify(&dst)?;
+            // Retry this barrier if a previous rename succeeded but its directory sync failed.
+            #[cfg(unix)]
+            crate::transaction::sync_dir(dst.parent().unwrap())?;
+            return Ok(false);
+        }
+
+        let mut error = io::Error::new(io::ErrorKind::NotFound, "payload missing from local LFS storage");
+        for root in &self.read_roots {
+            let path = ptr.path_in(root);
+            if path.try_exists()? {
+                match ptr.install(&path, &dst) {
+                    Ok(()) => return Ok(true),
+                    Err(e) if e.kind() == io::ErrorKind::InvalidData => error = e,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Err(error)
     }
 }
 
@@ -546,8 +612,15 @@ mod tests {
         f.read_to_end(&mut read_back).unwrap();
         assert_eq!(read_back, payload);
 
-        let copied = lfs.copy_objects_to_git(&git_repo).unwrap();
-        assert_eq!(copied, 1);
+        let dst_root = git_repo.join("lfs/objects");
+        assert!(lfs.copy_object_to_git(&ptr, &dst_root).unwrap());
+        assert!(!lfs.copy_object_to_git(&ptr, &dst_root).unwrap());
+        let mut wrong_size = ptr.clone();
+        wrong_size.size += 1;
+        assert_eq!(
+            lfs.copy_object_to_git(&wrong_size, &dst_root).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
         let exported = git_repo
             .join("lfs/objects")
             .join(&ptr.sha256[0..2])
