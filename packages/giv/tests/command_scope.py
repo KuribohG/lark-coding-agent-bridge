@@ -140,6 +140,23 @@ class IgnoreScope(Fixture):
         self.assertEqual((self.ws / "private").read_text(), "only copy")
         self.assertFalse((self.ws / "remove").exists())
 
+    def test_bom_on_first_exclusion(self):
+        rules = self.root / "global-rules"
+        rules.write_bytes(b"\xef\xbb\xbfprivate\n")
+        run(self.seed, GIT, "config", "core.excludesFile", rules)
+        self.start()
+        (self.ws / "private").write_text("only copy")
+        (self.ws / "ordinary").touch()
+        expected = run(self.seed, GIT, "check-ignore", "-v", "private")
+        matched = run(self.ws, self.shim, "check-ignore", "-v", "private", check=False)
+        preview = self.git("clean", "-n")
+        self.git("clean", "-f")
+        self.assertTrue((self.ws / "private").is_file(), (matched, preview))
+        self.assertEqual((self.ws / "private").read_text(), "only copy")
+        self.assertFalse((self.ws / "ordinary").exists())
+        self.assertEqual(preview, b"Would remove ordinary\n")
+        self.assertEqual((matched.returncode, matched.stdout), (expected.returncode, expected.stdout))
+
     def test_clean(self):
         self.global_config.write_text("[core]\n    excludesFile = ~/rules\n")
         home = self.root / "home"

@@ -275,6 +275,8 @@ impl IgnoreRules {
     fn add_source(&mut self, base_dir: &str, source: &str, text: &str) {
         let source: Arc<str> = source.into();
         let base = base_dir.trim_matches('/');
+        // Git skips a UTF-8 BOM only at the start of an exclude file.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         for (index, raw_line) in text.lines().enumerate() {
             let line = trim_unescaped_trailing_spaces(raw_line.trim_end_matches('\r'));
             if line.is_empty() || line.starts_with('#') {
