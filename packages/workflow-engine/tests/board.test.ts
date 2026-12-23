@@ -1452,6 +1452,16 @@ describe('swarm', () => {
     // Delivered to a turn, a review is settled, and with it the one an earlier turn was given and left open.
     h.runtime.kernel.markNotified(h.root.scopeId, [reviews()[2]!.id], true);
     expect(reviews().map(review => review.acknowledged)).toEqual([true, true, true]);
+    // A lost receipt, however, cannot be settled by a later review.
+    await h.calm(); ahead.by(31 * MIN);
+    await h.until(() => expect(reviews()).toHaveLength(4));
+    h.runtime.kernel.markNotified(h.root.scopeId, [reviews()[3]!.id], false);
+    await h.calm(); ahead.by(31 * MIN);
+    await h.until(() => expect(reviews()).toHaveLength(5));
+    h.runtime.kernel.markNotified(h.root.scopeId, [reviews()[4]!.id], true);
+    expect(reviews().slice(3).map(review => review.acknowledged)).toEqual([false, true]);
+    h.runtime.kernel.markNotified(h.root.scopeId, [reviews()[3]!.id], true);
+    expect(reviews()[3]!.acknowledged).toBe(true);
     // A to-do that has reached the main agent reports a state that still stands: being delivered does not settle it.
     await h.until(() => expect(h.notices('todo').filter(notice => !notice.acknowledged)).toHaveLength(1));
     const todo = h.notices('todo').find(notice => !notice.acknowledged)!;

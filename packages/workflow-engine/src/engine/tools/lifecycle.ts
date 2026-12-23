@@ -29,7 +29,7 @@ const FINISHED = new Set<WorkflowView['tasks'][number]['status']>(['result_ready
 type Summary = Record<string, unknown>;
 interface SummaryList { path: string; holder: Summary; field: string; items: unknown[] }
 
-function fullSummary(ctx: KernelContext, state: WorkflowView): Summary {
+function fullSummary(ctx: KernelContext, state: WorkflowView): Summary & { events: WorkflowView['events'] } {
   const now = ctx.now();
   const demand = inspectSwarms(state, now);
   // Archived tasks are counted; the lists below hold the ones still in the state.
@@ -90,13 +90,20 @@ function summaryLists(summary: Summary): SummaryList[] {
  * Each growing list keeps only its latest entries, fewer of them until the whole fits the budget; `omitted` counts the
  * rest, which `status` pages through.
  */
-export function workflowSummary(ctx: KernelContext, state: WorkflowView): unknown {
+export function workflowSummary(ctx: KernelContext, state: WorkflowView, wake = false) {
   const summary = fullSummary(ctx, state);
   const lists = summaryLists(summary);
   // Tasks in progress are what the reader acts on, so they are the last to be cut, after queued and then finished ones.
   const rank = (task: unknown) => { const { status } = task as WorkflowView['tasks'][number]; return FINISHED.has(status) ? 0 : status === 'queued' ? 1 : 2; };
   const latest = (list: SummaryList, keep: number) => {
     if (list.items.length <= keep) return list.items;
+    if (wake && list.path === 'events') {
+      // Keep an unsent reply visible even behind a full page of notified but still open events.
+      const events = list.items as WorkflowView['events'];
+      const selected = new Set([...events.filter(event => event.notified), ...events.filter(event => !event.notified)]
+        .slice(events.length - keep));
+      return events.filter(event => selected.has(event));
+    }
     if (list.path !== 'tasks') return list.items.slice(list.items.length - keep);
     const kept = new Set([0, 1, 2].flatMap(level => list.items.filter(task => rank(task) === level)).slice(list.items.length - keep));
     return list.items.filter(task => kept.has(task));
@@ -108,6 +115,15 @@ export function workflowSummary(ctx: KernelContext, state: WorkflowView): unknow
       if (list.items.length > keep) omitted[list.path] = list.items.length - keep;
     }
     if (Object.keys(omitted).length) summary.omitted = omitted;
+    if (wake && !keep) {
+      // Even the non-list fields (such as the goal) can crowd out every event. An empty wake would loop.
+      const pending = state.events.filter(event => !event.acknowledged && !event.notified).at(-1);
+      if (pending) return {
+        workflowId: state.workflowId, stateVersion: state.stateVersion, status: state.status,
+        events: [pending], omitted: { ...omitted, events: omitted.events! - 1 },
+        contextTruncated: 'Read status for the rest of the workflow context.',
+      };
+    }
     if (!keep || JSON.stringify(summary).length <= SUMMARY_MAX_CHARS) return summary;
   }
 }

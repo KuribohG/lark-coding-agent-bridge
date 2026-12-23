@@ -140,7 +140,7 @@ export class KernelOperations {
     return tool.call(this.ctx, state, task, caller, args);
   }
 
-  summary(state: WorkflowView): unknown {
-    return workflowSummary(this.ctx, state);
+  summary(state: WorkflowView, wake = false) {
+    return workflowSummary(this.ctx, state, wake);
   }
 }

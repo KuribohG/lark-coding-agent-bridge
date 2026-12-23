@@ -81,10 +81,21 @@ export class WorkflowKernel {
   }
 
   context(scopeId: string): string {
+    return this.contextWithEvents(scopeId).instructions;
+  }
+
+  /** IDs are taken from the same bounded summary that goes into the prompt. */
+  contextWithEvents(scopeId: string): { instructions: string; eventIds: string[] } {
     const state = this.ctx.store.state(scopeId);
-    return state
-      ? `${state.definition.mainInstructions}\n<workflow_context source="bridge">\n${JSON.stringify(this.ctx.operations.summary(state))}\n</workflow_context>`
-      : '当前没有绑定工作流；仅 /workflow start 或 /workflow script 命令授权的本轮可调用 run_script。';
+    if (!state) return {
+      instructions: '当前没有绑定工作流；仅 /workflow start 或 /workflow script 命令授权的本轮可调用 run_script。',
+      eventIds: [],
+    };
+    const summary = this.ctx.operations.summary(state, true);
+    return {
+      instructions: `${state.definition.mainInstructions}\n<workflow_context source="bridge">\n${JSON.stringify(summary)}\n</workflow_context>`,
+      eventIds: summary.events.map(event => event.id),
+    };
   }
 
   /** A few lines on the scope's workflow for a turn that may inspect it; `status` has the rest. */
@@ -252,7 +263,7 @@ export class WorkflowKernel {
     return this.ctx.lifecycle.undelivered(scopeId);
   }
 
-  markNotified(scopeId: string, ids: string[], delivered = false): void {
+  markNotified(scopeId: string, ids: string[], delivered?: boolean): void {
     this.ctx.lifecycle.markNotified(scopeId, ids, delivered);
   }
 

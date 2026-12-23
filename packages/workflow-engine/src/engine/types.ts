@@ -715,6 +715,8 @@ export interface WorkflowEvent {
   subject?: string;
   acknowledged: boolean;
   notified: boolean;
+  /** The initial wake receipt. Older journals did not distinguish a lost receipt from a wake. */
+  notificationReceipt?: 'unknown' | 'woken' | 'accepted';
   /** Absent on events recorded before timing was tracked. */
   createdAt?: number;
   notifiedAt?: number;

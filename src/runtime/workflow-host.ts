@@ -228,12 +228,12 @@ export class WorkflowHost<M> {
         if (!message) return;
         if (!turns.isIdle(scope)) return this.handIn?.run(scope);
         const turn = turns.claim(scope);
-        const eventIds = this.runtime?.kernel.state(scope)?.events.filter(event => !event.acknowledged).map(event => event.id) ?? [];
+        const eventIds = this.runtime?.kernel.contextWithEvents(scope).eventIds ?? [];
         try {
           await turn.run(async signal => { await this.deps.frontend.dispatch(scope, [message], { signal, entry: { kind: 'workflow', trigger: 'event' } }); });
         } catch (error) {
           // Failed automatic wakes remain visible through /workflow status, without a retry loop.
-          this.runtime?.kernel.markNotified(scope, eventIds);
+          this.runtime?.kernel.markNotified(scope, eventIds, false);
           throw error;
         }
       },

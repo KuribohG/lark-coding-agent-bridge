@@ -31,18 +31,22 @@ export class WorkflowLifecycle {
   }
 
   /**
-   * The main agent was woken for these notices, or the wake failed and is not tried again. `delivered` says that a
-   * turn of its has them, at its start or handed in while it runs: the ones that only told it something are settled
-   * with that, and so are those of their kind that an earlier turn was given and never acknowledged.
+   * A running turn either accepted its batch (true) or lost the receipt (false). Hosts that only report a wake
+   * omit the argument. Only such a known earlier review can be superseded by the next delivered review.
    */
-  markNotified(scopeId: string, ids: string[], delivered = false): void {
+  markNotified(scopeId: string, ids: string[], delivered?: boolean): void {
     const state = this.ctx.store.state(scopeId);
     if (!state) return;
-    const pending = state.events.filter(event => ids.includes(event.id) && !event.notified).map(event => event.id);
-    const told = delivered ? state.events.filter(event => TOLD.has(event.kind) && !event.acknowledged && (event.notified || ids.includes(event.id))) : [];
+    const batch = new Set(ids);
+    const pending = state.events.filter(event => batch.has(event.id) && !event.notified).map(event => event.id);
+    const lastReview = delivered ? state.events.reduce((last, event, i) =>
+      event.kind === 'review_due' && batch.has(event.id) ? i : last, -1) : -1;
+    const told = delivered ? state.events.filter((event, i) => TOLD.has(event.kind) && !event.acknowledged
+      && (batch.has(event.id) || i < lastReview && event.kind === 'review_due' && event.notificationReceipt === 'woken')) : [];
     if (!pending.length && !told.length) return;
     this.ctx.store.transact(() => {
-      if (pending.length) emit(state, { type: 'notices_notified', ids: pending, at: this.ctx.now() });
+      if (pending.length) emit(state, { type: 'notices_notified', ids: pending, at: this.ctx.now(),
+        receipt: delivered === undefined ? 'woken' : delivered ? 'accepted' : 'unknown' });
       acknowledge(state, told, this.ctx.now());
     }, 'host:notified');
   }

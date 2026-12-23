@@ -54,7 +54,11 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       for (const notice of state.events) if (event.ids.includes(notice.id) && !notice.acknowledged) { notice.acknowledged = true; notice.acknowledgedAt = event.at; }
       return;
     case 'notices_notified':
-      for (const notice of state.events) if (event.ids.includes(notice.id) && !notice.notified) { notice.notified = true; notice.notifiedAt = event.at; }
+      for (const notice of state.events) if (event.ids.includes(notice.id) && !notice.notified) {
+        notice.notified = true;
+        notice.notifiedAt = event.at;
+        if (event.receipt) notice.notificationReceipt = event.receipt;
+      }
       return;
 
     case 'script_set': state.script = event.script; return;

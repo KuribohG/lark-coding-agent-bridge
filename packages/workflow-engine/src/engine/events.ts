@@ -37,7 +37,7 @@ export type DomainEvent =
   | { type: 'artifact_added'; artifact: StoredArtifact }
   | { type: 'notice_raised'; notice: WorkflowEvent }
   | { type: 'notices_acknowledged'; ids: string[]; at: number }
-  | { type: 'notices_notified'; ids: string[]; at: number }
+  | { type: 'notices_notified'; ids: string[]; at: number; receipt?: WorkflowEvent['notificationReceipt'] }
   // Script run
   | { type: 'script_set'; script: WorkflowScript }
   | { type: 'script_started' }

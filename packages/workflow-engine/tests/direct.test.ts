@@ -37,6 +37,79 @@ async function harness(canReceive = true) {
 }
 
 describe('the main agent talking to a running worker', () => {
+  async function notices() {
+    const h = await harness();
+    cleanup.unshift(async () => { h.fixer.finish('done'); h.audit.finish('done'); });
+    return h;
+  }
+
+  async function reply(h: Awaited<ReturnType<typeof harness>>, text: string) {
+    expect(await h.call('tell_worker', { target: 'fixer', text: 'progress?' })).toMatchObject({ status: 'accepted' });
+    await callWorkflow('reply_main', { text }, h.fixer.spec.env);
+  }
+
+  function wake(h: Awaited<ReturnType<typeof harness>>) {
+    const binding = h.runtime.bindMain('chat', 'continue');
+    binding.release();
+    const json = binding.instructions.split('<workflow_context source="bridge">\n')[1]!.split('\n</workflow_context>')[0]!;
+    const summary = JSON.parse(json) as { events: { id: string }[] };
+    expect(json.length).toBeLessThanOrEqual(40_000);
+    expect(binding.eventIds).toEqual(summary.events.map(event => event.id));
+    return binding.eventIds;
+  }
+
+  it('leaves a lost receipt pending when the next hand-in succeeds, until that reply itself is delivered', async () => {
+    const h = await notices();
+    const { kernel } = h.runtime;
+    await reply(h, 'first');
+    const first = h.state().events[0]!.id;
+    kernel.markNotified('chat', [first], false);
+    expect(kernel.hasWake('chat')).toBe(false);
+    await reply(h, 'second');
+    const second = h.state().events[1]!.id;
+    expect(kernel.undelivered('chat').map(event => event.id)).toEqual([second]);
+    kernel.markNotified('chat', [second], true);
+    expect(h.state().events.map(event => event.acknowledged)).toEqual([false, true]);
+    expect(await h.call('status')).toMatchObject({ events: [{ id: first, notified: true }] });
+    kernel.markNotified('chat', [first], true);
+    expect(h.state().events.every(event => event.acknowledged)).toBe(true);
+  });
+
+  it('confirms only the 32 replies in a wake and prioritizes older unsent replies over notified ones', async () => {
+    const h = await notices();
+    const { kernel } = h.runtime;
+    for (let i = 0; i < 32; i++) await reply(h, 'progress ' + i);
+    expect(wake(h)).toHaveLength(32);
+    await reply(h, 'progress 32');
+    const page = wake(h);
+    expect(page).toHaveLength(32);
+    const oldest = h.state().events[0]!.id;
+    expect(page).not.toContain(oldest);
+    kernel.markNotified('chat', page, false);
+    expect(kernel.hasWake('chat')).toBe(true);
+    expect(wake(h)).toContain(oldest);
+    kernel.markNotified('chat', page, true);
+    expect(kernel.undelivered('chat').map(event => event.id)).toEqual([oldest]);
+    expect(wake(h)).toEqual([oldest]);
+  });
+
+  it('keeps replies omitted by the JSON character budget eligible for the next wake', async () => {
+    const h = await notices();
+    const { kernel } = h.runtime;
+    for (let i = 0; i < 16; i++) await reply(h, 'progress ' + i + '\u0001'.repeat(590));
+    const page = wake(h);
+    expect(page.length).toBeGreaterThan(0);
+    expect(page.length).toBeLessThan(16);
+    kernel.markNotified('chat', page, true);
+    const omitted = h.state().events.filter(event => !page.includes(event.id));
+    expect(omitted.every(event => !event.acknowledged && !event.notified)).toBe(true);
+    expect(kernel.hasWake('chat')).toBe(true);
+    expect(wake(h)).toContain(omitted.at(-1)!.id);
+    // Even one of these replies no longer fits alongside the new goal.
+    await h.call('set_goal', { operationId: randomUUID(), workflowId: h.state().workflowId, text: '\u0001'.repeat(6000) });
+    expect(wake(h)).toContain(omitted.at(-1)!.id);
+  });
+
   it('delivers a message into the running turn, takes one reply and wakes the main agent with it', async () => {
     const h = await harness();
     const told = await h.call('tell_worker', { target: 'fixer', text: 'Skip the lexer, it is already fixed. Which file are you in?' }) as { status: string; worker: string; messageId: string };

@@ -396,9 +396,10 @@ export class WorkflowRuntime {
     const binding: { env: Record<string, string>; release(): void } = this.deps.hostTools ? { env: {}, release() {} } : this.ipc.bind(caller, deadlineAt);
     // The turn that starts a workflow writes its script; a wake only runs what exists, and is told no script API.
     const instructions = mode === 'start' ? WORKFLOW_TOOL_INSTRUCTIONS : WORKFLOW_WAKE_INSTRUCTIONS;
-    return { ...binding, instructions: `${this.deps.hostTools ? hostToolInstructions(instructions) : instructions}\n\n${this.kernel.context(scopeId)}`,
+    const context = this.kernel.contextWithEvents(scopeId);
+    return { ...binding, instructions: `${this.deps.hostTools ? hostToolInstructions(instructions) : instructions}\n\n${context.instructions}`,
       ...(this.deps.hostTools ? { definitions: workflowToolDefinitions('main'), call: (method: string, args: Record<string, unknown>) => this.call(caller, method, args) } : {}),
-      eventIds: state?.events.filter(event => !event.acknowledged).map(event => event.id) ?? [] };
+      eventIds: context.eventIds };
   }
 
   /**
