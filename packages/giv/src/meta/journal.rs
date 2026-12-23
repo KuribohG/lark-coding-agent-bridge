@@ -122,8 +122,26 @@ impl Cursor {
             let next = Self::of(&file)?;
             drop(file);
             let late_error = crate::transaction::replace_publication(&temp, path)?;
+            if let Some(error) = late_error {
+                // An unreadable temporary name does not prove installation.
+                // Compare the visible file with both known generations.
+                match File::open(path) {
+                    Ok(visible) if next.check(path, &visible).is_ok() => {
+                        *self = next;
+                        return Ok(Some(error));
+                    }
+                    Ok(visible) if self.ino != 0 && self.check(path, &visible).is_ok() => return Err(error),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound && self.ino == 0 => return Err(error),
+                    _ => {
+                        return Err(io::Error::other(super::UncertainPublication(format!(
+                            "cannot identify visible checkpoint {} after rename failed: {error}",
+                            path.display()
+                        ))));
+                    }
+                }
+            }
             *self = next;
-            Ok(late_error)
+            Ok(None)
         };
         let result = install();
         if result.is_err() {

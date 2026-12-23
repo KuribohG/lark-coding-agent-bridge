@@ -75,6 +75,21 @@ class RenameOutcomes(unittest.TestCase):
             self.assertIn(b"not found", self.reject("snap_get", "snapshot=" + snap))
             self.repo.rpc("compact", "gc=true")
 
+    def test_missing_temporary_name_does_not_prove_checkpoint_installation(self):
+        events = self.root / "repo/meta/events.jsonl"
+        fault = Barrier(self.root, self.library, events, "rename-lost-source", "eio")
+        fault.release()
+        with mounted(self.root, fault.env):
+            self.repo.create("w", "topic")
+            snap = self.repo.rpc("ws_snap", "name=w")["snapshot"]["id"]
+            before = events.read_bytes()
+            self.reject("compact", "keep_snapshots=0")
+            self.assertEqual(fault.hits(), 1)
+            self.assertEqual(events.read_bytes(), before)
+            self.repo.rpc("snap_get", "snapshot=" + snap)
+        with mounted(self.root):
+            self.repo.rpc("snap_get", "snapshot=" + snap)
+
     def test_manifest(self):
         manifest = self.root / "repo/objects/manifest.json"
         fault = self.fault(manifest)

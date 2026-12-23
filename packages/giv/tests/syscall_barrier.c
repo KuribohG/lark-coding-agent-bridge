@@ -57,6 +57,11 @@ static int barrier(const char *kind, int dirfd, const char *path) {
 }
 
 int rename(const char *src, const char *dst) {
+    if (barrier("rename-lost-source", AT_FDCWD, dst)) {
+        if (unlink(src)) _exit(96);
+        errno = EIO;
+        return -1;
+    }
     if (barrier("rename", AT_FDCWD, dst) || barrier("rename-source", AT_FDCWD, src)) return -1;
     int (*real)(const char *, const char *) = dlsym(RTLD_NEXT, "rename");
     int rc = real(src, dst);

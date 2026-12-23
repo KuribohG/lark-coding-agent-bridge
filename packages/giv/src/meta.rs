@@ -2120,7 +2120,12 @@ impl MetaStore {
             )?);
             out.push('\n');
         }
-        let mut late_error = st.events.install_checkpoint(&events_path, out.as_bytes())?;
+        let mut late_error = st.events.install_checkpoint(&events_path, out.as_bytes()).inspect_err(|e| {
+            if crate::transaction::uncertain(e) {
+                st.view_unavailable = true;
+                st.publication_uncertain = true;
+            }
+        })?;
         let pruned_snapshots = prune.len();
         for id in prune {
             st.snapshots.remove(&id);
@@ -2143,6 +2148,10 @@ impl MetaStore {
             }
             match st.ops_log.install_checkpoint(&ops_path, ops_out.as_bytes()) {
                 Ok(error) => late_error = error,
+                Err(e) if crate::transaction::uncertain(&e) => {
+                    st.view_unavailable = true;
+                    late_error = Some(e);
+                }
                 Err(e) => log::warn!("unable to compact ops.jsonl: {e}"),
             }
         }
