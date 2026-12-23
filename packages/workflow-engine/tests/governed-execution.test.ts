@@ -215,12 +215,25 @@ describe('claims held for a repair turn', () => {
     expect(h.state().workQueue!.claims.filter(c => c.status === 'active')).toEqual([]);
   });
 
-  it('keeps an uncertain writer fenced even after the repair timeout', async () => {
+  it('does not expire a returned claim while the ledger attempt is still running', async () => {
     const h = await harness();
-    const { request } = await returnedClaim(h);
+    await returnedClaim(h);
+    h.advance(30 * 60_000 + 1);
+    await h.kernel.tick();
+    expect(h.state().workQueue!.claims.at(-1)).toMatchObject({ frozen: true, status: 'active' });
+  });
+
+  it.each([false, true])('keeps an uncertain writer fenced after the repair timeout, late return=%s', async late => {
+    const h = await harness();
+    const { request, held } = await returnedClaim(h, false, late);
     h.receipts.set(request.executionId, { state: 'unknown' });
     h.finishers.get(request.attemptId)!({ status: 'unknown', quiescence: 'unknown' });
     await h.settle('unknown');
+    if (late) {
+      const store = storeOf(h.kernel);
+      store.transact(() => returnSubmission(store.state(root.scopeId)!, held, 1_000_000, { status: 'conflict' }));
+    }
+    expect(h.state().workQueue!.claims.at(-1)).toMatchObject({ frozen: true, status: 'active' });
     h.advance(30 * 60_000 + 1);
     await h.kernel.tick();
     expect(h.state().workQueue!.claims.at(-1)).toMatchObject({ frozen: true, status: 'active' });

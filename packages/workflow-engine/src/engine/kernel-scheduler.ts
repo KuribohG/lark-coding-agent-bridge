@@ -98,7 +98,7 @@ export class WorkflowScheduler {
       }
     }
     // A process that outlived the restart must not go on with a claim that is no longer its member's.
-    const abandoned = abandonHeldClaims(state, this.ctx.now());
+    const abandoned = abandonHeldClaims(state, this.ctx.now(), Boolean(this.ctx.host.executionLedger));
     if (abandoned.length) this.ctx.hosts.discardTasks(state.workflowId, abandoned.map(claim => claim.taskId));
     if (this.ctx.host.executionLedger || this.ctx.now() >= state.deadlineAt) {
       for (const claim of state.workQueue?.claims ?? []) {

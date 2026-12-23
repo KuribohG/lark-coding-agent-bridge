@@ -597,10 +597,18 @@ export function holdWorkClaims(state: WorkflowView, until: number, taskId?: stri
  * Ends the held claims whose member did not come back in time, and returns them. A held claim has no turn to renew
  * it, so its lease does not count; a member whose next turn is queued is coming back.
  */
-export function abandonHeldClaims(state: WorkflowView, now: number): ClaimView[] {
-  const abandoned = state.workQueue?.claims.filter(claim => claim.status === 'active' && !claim.frozen && claim.heldUntil !== undefined && claim.heldUntil <= now
+export function abandonHeldClaims(state: WorkflowView, now: number, governed = false): ClaimView[] {
+  const due = state.workQueue?.claims.filter(claim => claim.status === 'active' && !claim.frozen && claim.heldUntil !== undefined && claim.heldUntil <= now
     && !state.tasks.some(task => task.agentId === claim.agentId && task.status === 'queued')) ?? [];
-  for (const claim of abandoned) {
+  const abandoned: ClaimView[] = [];
+  for (const claim of due) {
+    // Older snapshots and a still-running submitter can both reach expiry
+    // without an execution_uncertain event on the returned reservation.
+    if (governed && !claimSettled(state, claim)) {
+      emit(state, { type: 'claim_frozen', claimId: claim.id, reason: 'Reservation expired before execution settlement' });
+      continue;
+    }
+    abandoned.push(claim);
     // What kept the claim says why nobody came back for it: a restart or a new session, or commits the landing queue returned three times.
     const returned = itemById(state, claim.itemId).landing?.status === 'returned';
     endClaim(state, claim, now, 'cancelled', returned
@@ -860,6 +868,12 @@ function turnBack(state: WorkflowView, claim: ClaimView, now: number, back: { st
     // The claim stays with the member, so the item is nobody else's: its next attempt adopts the claim and takes the
     // commits over where they were submitted.
     emit(state, { type: 'claim_returned', claimId: claim.id, until: now + RETURNED_CLAIM_MS });
+    // An earlier freeze skipped this grant while the train owned it.
+    const task = anyTask(state, claim.taskId);
+    if (task?.attempts.at(-1)?.attemptId === claim.attemptId && !claimSettled(state, claim)
+      && (task.status === 'unknown' || task.quiescence === 'unknown' || task.quiescence === 'requested')) {
+      emit(state, { type: 'claim_frozen', claimId: claim.id, reason: 'Submission returned before execution settlement' });
+    }
     // No assignee: once the time to come back has passed, the item is the queue's again rather than this member's alone.
     emit(state, { type: 'work_updated', itemId: item.id, assignee: null, landing: returned, at: now });
   } else {
