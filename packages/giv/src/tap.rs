@@ -1467,11 +1467,7 @@ fn run_in_temp_workspace(
     };
 
     let mut command = Command::new(&expanded_cmd[0]);
-    command
-        .args(&expanded_cmd[1..])
-        .current_dir(&run_cwd)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    command.args(&expanded_cmd[1..]).current_dir(&run_cwd);
 
     let mut explicit_env: Vec<(String, String)> = vec![
         ("GIV_WS_ROOT".into(), ws_root_str.clone()),
@@ -1502,47 +1498,15 @@ fn run_in_temp_workspace(
     };
     let sandbox_guard = sandbox::apply(sandbox, &sb_ctx, &mut command, &explicit_env)?;
 
-    let mut child = command.spawn()?;
-    let _child_job = crate::sys::ChildJob::attach(&child);
-    drop(sandbox_guard);
-    let mut out_r = child.stdout.take();
-    let mut err_r = child.stderr.take();
-    let out_t = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        if let Some(mut s) = out_r.take() {
-            let _ = s.read_to_end(&mut b);
-        }
-        b
-    });
-    let err_t = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        if let Some(mut s) = err_r.take() {
-            let _ = s.read_to_end(&mut b);
-        }
-        b
-    });
-
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
-    let mut timed_out = false;
-    let status = loop {
-        if let Some(st) = child.try_wait()? {
-            break st;
-        }
-        if Instant::now() >= deadline {
-            timed_out = true;
-            let _ = child.kill();
-            break child.wait()?;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    };
-
-    let stdout = String::from_utf8_lossy(&out_t.join().unwrap_or_default()).into_owned();
-    let mut stderr = String::from_utf8_lossy(&err_t.join().unwrap_or_default()).into_owned();
+    let limit = Duration::from_secs(timeout_secs.max(1));
+    let (output, timed_out) = exec::command::run(&mut command, sandbox_guard, true, Some(limit), false)?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let mut stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     let exit_code = if timed_out {
         stderr.push_str(&format!("\ngiv tap: auxiliary command timed out after {timeout_secs}s\n"));
         124
     } else {
-        status.code().unwrap_or(1)
+        output.status.code().unwrap_or(1)
     };
 
     let captured_trace = if let (Some(sock), Some(ref tws)) = (daemon_sock, &trace_ws_name) {

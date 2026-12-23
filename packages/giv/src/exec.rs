@@ -14,6 +14,8 @@
 //! 4. Atomically records a lock-free observation (`pass`/`fail`, duration, exit code, host) back into
 //!    `<repo.giv>/meta/obs/`.
 
+pub(crate) mod command;
+
 use crate::daemon::rpc_call;
 use crate::git_shim;
 use crate::lfs::LfsStore;
@@ -38,7 +40,7 @@ static EXEC_TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
 extern "C" fn exec_signal_handler(sig: libc::c_int) {
     EXEC_GOT_SIGNAL.store(sig, Ordering::Relaxed);
     let pid = EXEC_CHILD_PID.load(Ordering::Relaxed);
-    if pid > 0 {
+    if pid != 0 {
         unsafe {
             libc::kill(pid, sig);
         }
@@ -669,73 +671,21 @@ pub fn run_exec_result(opts: ExecOptions) -> io::Result<ExecResult> {
 
     let started = Instant::now();
     let capture = opts.json_output || opts.capture_output;
-    let (exit_code, stdout_tail, stderr_tail) = if capture {
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = cmd.spawn()?;
-        let _child_job = crate::sys::ChildJob::attach(&child);
-        drop(sandbox_guard);
-        if !opts.capture_output {
-            EXEC_CHILD_PID.store(child.id() as i32, Ordering::Release);
-        }
-        let code_out = if let Some(limit_secs) = opts.timeout_secs.filter(|&s| s > 0) {
-            let mut stdout_r = child.stdout.take();
-            let mut stderr_r = child.stderr.take();
-            let out_t = std::thread::spawn(move || {
-                let mut b = Vec::new();
-                if let Some(mut s) = stdout_r.take() {
-                    let _ = std::io::Read::read_to_end(&mut s, &mut b);
-                }
-                b
-            });
-            let err_t = std::thread::spawn(move || {
-                let mut b = Vec::new();
-                if let Some(mut s) = stderr_r.take() {
-                    let _ = std::io::Read::read_to_end(&mut s, &mut b);
-                }
-                b
-            });
-            let deadline = Instant::now() + Duration::from_secs(limit_secs);
-            let mut timed_out = false;
-            let status = loop {
-                if let Some(st) = child.try_wait()? {
-                    break st;
-                }
-                if Instant::now() >= deadline {
-                    timed_out = true;
-                    let _ = child.kill();
-                    break child.wait()?;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            };
-            let out_b = out_t.join().unwrap_or_default();
-            let mut err_b = err_t.join().unwrap_or_default();
-            if timed_out {
-                err_b.extend_from_slice(format!("\ngiv exec: timed out after {limit_secs}s\n").as_bytes());
-                (124, Some(tail_utf8(&out_b, 16_384)), Some(tail_utf8(&err_b, 16_384)))
-            } else {
-                (exit_code_of(status), Some(tail_utf8(&out_b, 16_384)), Some(tail_utf8(&err_b, 16_384)))
-            }
+    let limit = opts.timeout_secs.filter(|&secs| secs > 0).map(Duration::from_secs);
+    let (mut output, timed_out) = command::run(&mut cmd, sandbox_guard, capture, limit, !opts.capture_output)?;
+    let exit_code = if timed_out {
+        let message = format!("giv exec: timed out after {}s", limit.unwrap().as_secs());
+        if capture {
+            output.stderr.extend_from_slice(format!("\n{message}\n").as_bytes());
         } else {
-            let out = child.wait_with_output()?;
-            (
-                exit_code_of(out.status),
-                Some(tail_utf8(&out.stdout, 16_384)),
-                Some(tail_utf8(&out.stderr, 16_384)),
-            )
-        };
-        if !opts.capture_output {
-            EXEC_CHILD_PID.store(0, Ordering::Release);
+            eprintln!("{message}");
         }
-        code_out
+        124
     } else {
-        let mut child = cmd.spawn()?;
-        let _child_job = crate::sys::ChildJob::attach(&child);
-        drop(sandbox_guard);
-        EXEC_CHILD_PID.store(child.id() as i32, Ordering::Release);
-        let status = child.wait()?;
-        EXEC_CHILD_PID.store(0, Ordering::Release);
-        (exit_code_of(status), None, None)
+        exit_code_of(output.status)
     };
+    let stdout_tail = capture.then(|| tail_utf8(&output.stdout, 16_384));
+    let stderr_tail = capture.then(|| tail_utf8(&output.stderr, 16_384));
     let duration_ms = started.elapsed().as_millis() as u64;
     let status_str = if exit_code == 0 { "pass" } else { "fail" };
 
