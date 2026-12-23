@@ -1494,6 +1494,29 @@ describe('changing the landing while the workflow runs', () => {
     expect(await second).toMatchObject({ status: 'check_failed', commands: [{ code: 4 }] });
   }, 60_000);
 
+  it('merges a slow checks trial with concurrent protect, batch, precheck and reset changes', async () => {
+    const h = await fixture();
+    await h.configure();
+    const a = await h.member('a'); await a.commit('a.txt', 'a\n');
+    expect(await a.land()).toMatchObject({ status: 'landed' });
+    await h.manager.configure(h.ctx, { batch: 3, protect: [{ paths: ['old'] }], precheck: [node('0')] });
+    const checks = [h.logged('', true)], precheck = [node('1')];
+    const slow = h.manager.configure(h.ctx, { checks });
+    await vi.waitFor(async () => expect(await h.runs()).toHaveLength(1), { timeout: 20_000, interval: 20 });
+    // Changes which need no trial may commit while the check is running. A reset must not be undone.
+    expect(await h.manager.configure(h.ctx, { reset: true })).toMatchObject({ changed: true });
+    expect(await h.manager.configure(h.ctx, { protect: [{ paths: ['guard'] }] })).toMatchObject({ changed: true });
+    expect(await h.manager.configure(h.ctx, { batch: 7 })).toMatchObject({ changed: true });
+    const other = h.manager.configure(h.ctx, { precheck });
+    await writeFile(h.gate, '');
+    expect(await Promise.all([slow, other])).toMatchObject([
+      { changed: true, landing: { batch: 7, protect: [{ paths: ['guard'] }] } }, { changed: true },
+    ]);
+    expect(h.manager.landing(h.state.workflowId)).toMatchObject({ commands: checks, precheck, batch: 7, protect: [{ paths: ['guard'], allow: [] }] });
+    await a.commit('guard', 'blocked\n');
+    expect(await a.land()).toMatchObject({ status: 'rejected', files: ['guard'] });
+  }, 60_000);
+
   it('tries new checks once when the same change is asked for again while the try runs', async () => {
     const h = await fixture();
     await h.configure();

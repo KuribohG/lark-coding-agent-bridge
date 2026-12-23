@@ -2795,14 +2795,28 @@ export class WorkflowWorkspaces {
     const fresh = [...(wanted.precheck && differs(wanted.precheck, current.precheck) ? wanted.precheck : []), ...(differs(wanted.commands, current.commands) ? wanted.commands : [])];
     const freshTap = wanted.tap && differs(wanted.tap, current.tap) ? wanted.tap : undefined;
     // Every train of the workflow waits while the commands are tried, so none lands under the old ones meanwhile.
+    let stale = false;
     const apply = (index: number): Promise<LandingRefusal | undefined> => {
-      if (index === repos.length) { if (changed) this.put(workflow, LANDING_OVERRIDE, 'landing-override', next); return Promise.resolve(undefined); }
+      if (index === repos.length) {
+        // A trial may span other override writes or a new script configuration. Check both snapshots and
+        // publish in one transaction. Retry outside the train locks so the new effective checks are tried too.
+        this.db.transaction(() => {
+          stale = differs(base, this.record(workflow, '@landing')) || differs(stored, this.record(workflow, LANDING_OVERRIDE) ?? {});
+          if (!stale) this.put(workflow, LANDING_OVERRIDE, 'landing-override', next);
+        }).immediate();
+        return Promise.resolve(undefined);
+      }
       if (!fresh.length && !freshTap) return apply(index + 1);
       const detail = [...(freshTap ? [`giv tap run${freshTap.stage ? ` --stage ${freshTap.stage}` : ''}${freshTap.filter ? ` --filter ${freshTap.filter}` : ''}`] : []),
         ...fresh.map(command => command.argv.join(' ').slice(0, 160))].join('；').slice(0, 480);
       return this.exclusive(this.trainKey(repos[index]!), 'new checks', async () => await this.tryOn(repos[index]!, base.targetRef, fresh, freshTap, ctx.state.deadlineAt, signal) ?? apply(index + 1), detail);
     };
     const refused = changed ? await apply(0) : undefined;
+    if (stale) {
+      // A branch restore/adoption is an independent side effect, already performed above.
+      const retried = await this.configureInner(ctx, { ...input, branch: undefined });
+      return settled.length ? { ...retried, settled } : retried;
+    }
     return { changed: changed && !refused, ...(refused ? { refused } : {}), ...(settled.length ? { settled } : {}),
       landing: await this.view(base, refused ? stored : next, repos, signal),
       ...(trains === undefined ? {} : { trains: this.ledger(workflow, trains).map(({ checked: _checked, ...train }) => train) }) };
