@@ -1,4 +1,8 @@
+import { createHash } from 'node:crypto';
+import { existsSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { LarkChannel } from '@larksuite/channel';
+import { runHostFilesDir } from '../../agent/run-host';
 import type { RunOutputContext, RunOutputPlugin } from '../../runtime/run-output';
 import type { FileLinkRenderOptions } from '../../card/file-links';
 import { renderCard } from '../../card/run-renderer';
@@ -15,6 +19,7 @@ const STREAM_TERMINAL_GRACE_MS = 3000;
 const REACTION_CLEANUP_GRACE_MS = 1000;
 
 export interface LarkRunOutputOptions {
+  hostKey?: string;
   channel: LarkChannel;
   chatId: string;
   replyMode: ReturnType<typeof getMessageReplyMode>;
@@ -173,12 +178,25 @@ async function renderCotOutput(input: RunOutputInput): Promise<boolean> {
  */
 async function sendInterimAnswers(input: RunOutputInput): Promise<{ sent: boolean; unsent: string[] }> {
   let sent = false;
+  let ordinal = 0;
   const unsent: string[] = [];
   try {
     for await (const evt of input.subscribe()) {
       if (evt.type === 'done' || evt.type === 'error') break;
       if (evt.type !== 'interim_answer') continue;
+      ordinal++;
+      let receipt: string | undefined;
       try {
+        if (input.hostKey) {
+          // The host replays from zero. The ordinal distinguishes repeated text,
+          // while the digest avoids hiding changed content at the same position.
+          const digest = createHash('sha256').update(evt.content).digest('hex');
+          receipt = join(runHostFilesDir(input.hostKey), `lark-interim-${ordinal}-${digest}.sent`);
+          if (existsSync(receipt)) {
+            sent = true;
+            continue;
+          }
+        }
         // Keep order: once one answer is left for the final reply, later ones follow it.
         if (unsent.length > 0) throw new Error('earlier interim answer unsent');
         await sendFinalReply({ ...input, state: {
@@ -188,6 +206,13 @@ async function sendInterimAnswers(input: RunOutputInput): Promise<{ sent: boolea
       } catch (err) {
         unsent.push(evt.content);
         log.fail('outbound', err, { scope: input.scope, step: 'interim-answer' });
+        continue;
+      }
+      if (receipt) {
+        // sendFinalReply checked the IM receipt. A checkpoint error must not
+        // put this already delivered answer back into the final reply.
+        try { writeFileSync(receipt, '', { mode: 0o600 }); }
+        catch (err) { log.fail('outbound', err, { scope: input.scope, step: 'interim-receipt' }); }
       }
     }
   } catch (err) {

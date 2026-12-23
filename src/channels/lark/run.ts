@@ -271,7 +271,7 @@ async function presentTurn(
       : {}),
   };
   await started.present(createLarkRunOutput({
-    channel, chatId, replyMode, sendOpts, cardRenderOptions,
+    channel, chatId, replyMode, sendOpts, cardRenderOptions, hostKey: context.turn.host?.key,
     cotMessages, cotClient, preparedCot, originMessageId: lastMsg.messageId, inputPreview: lastMsg.content,
   }), { filterForPrefs });
 }
