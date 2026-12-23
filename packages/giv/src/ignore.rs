@@ -274,39 +274,49 @@ impl IgnoreRules {
 
     fn add_source(&mut self, base_dir: &str, source: &str, text: &str) {
         let source: Arc<str> = source.into();
-        let base = base_dir.trim_matches('/').to_string();
+        let base = base_dir.trim_matches('/');
         for (index, raw_line) in text.lines().enumerate() {
             let line = trim_unescaped_trailing_spaces(raw_line.trim_end_matches('\r'));
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let (negated, rest) = match line.strip_prefix('!') {
-                Some(r) => (true, r),
-                None => (false, line),
-            };
-            let (dir_only, rest) = match rest.strip_suffix('/') {
-                Some(r) => (true, r),
-                None => (false, rest),
-            };
-            let (anchored, rest) = match rest.strip_prefix('/') {
-                Some(r) => (true, r),
-                None => (false, rest),
-            };
-            if rest.is_empty() {
-                continue;
-            }
-            let has_slash = rest.contains('/');
-            self.rules.push(Rule {
-                source: source.clone(),
-                line: index + 1,
-                base: base.clone(),
-                negated,
-                dir_only,
-                anchored,
-                has_slash,
-                pattern: rest.to_string(),
-            });
+            self.add_pattern(base, source.clone(), index + 1, line);
         }
+    }
+
+    // A command-line -e value is one pattern. File syntax for comments,
+    // trailing spaces and line endings does not apply to argv.
+    pub(crate) fn add_exclude(&mut self, pattern: &str) {
+        self.add_pattern("", "command line".into(), 1, pattern);
+    }
+
+    fn add_pattern(&mut self, base: &str, source: Arc<str>, number: usize, line: &str) {
+        let (negated, rest) = match line.strip_prefix('!') {
+            Some(r) => (true, r),
+            None => (false, line),
+        };
+        let (dir_only, rest) = match rest.strip_suffix('/') {
+            Some(r) => (true, r),
+            None => (false, rest),
+        };
+        let (anchored, rest) = match rest.strip_prefix('/') {
+            Some(r) => (true, r),
+            None => (false, rest),
+        };
+        if rest.is_empty() {
+            return;
+        }
+        let has_slash = rest.contains('/');
+        self.rules.push(Rule {
+            source,
+            line: number,
+            base: base.to_owned(),
+            negated,
+            dir_only,
+            anchored,
+            has_slash,
+            pattern: rest.to_string(),
+        });
     }
 
     /// Returns whether `rel_path` (slash-separated, no leading slash) is ignored.

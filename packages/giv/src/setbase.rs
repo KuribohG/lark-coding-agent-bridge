@@ -1120,7 +1120,7 @@ impl CleanPlan {
             ig = crate::ignore::IgnoreRules::default();
         }
         for rule in &opts.excludes {
-            ig.add_rules("", rule);
+            ig.add_exclude(rule);
         }
         let matches_filter = |rel: &str| -> bool { git_filter.matches(rel) };
 

@@ -196,6 +196,16 @@ class IgnoreScope(Fixture):
         (self.seed / ".git/info/exclude").write_bytes(self.oversized())
         self.check_limit()
 
+    def test_literal_exclude_arguments(self):
+        self.start()
+        for name in ("#keep", "trailing ", "one\ntwo"):
+            with self.subTest(name=name):
+                (self.ws / name).write_text("only copy")
+                self.assertEqual(self.git("clean", "-nx", "-e", name, "--", name), b"")
+                self.git("clean", "-fx", "-e", name, "--", name)
+                self.assertEqual((self.ws / name).read_text(), "only copy")
+                (self.ws / name).unlink()
+
     def test_exclude_scope(self):
         (self.seed / "sub").mkdir()
         (self.seed / "sub/f").write_text("base")
