@@ -85,6 +85,7 @@ pub(crate) fn die(msg: impl std::fmt::Display) -> ! {
 }
 
 pub(crate) fn get_opt<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    let args = before_paths(args);
     let mut i = 0;
     while i < args.len() {
         if args[i] == flag {
@@ -115,7 +116,11 @@ pub(crate) fn parse_opt_some<T: std::str::FromStr>(args: &[String], flag: &str) 
 }
 
 pub(crate) fn has_flag(args: &[String], flag: &str) -> bool {
-    args.iter().any(|a| a == flag)
+    before_paths(args).iter().any(|a| a == flag)
+}
+
+pub(super) fn before_paths(args: &[String]) -> &[String] {
+    &args[..args.iter().position(|a| a == "--").unwrap_or(args.len())]
 }
 
 const GLOBAL_VALUE_FLAGS: &[&str] = &["--control", "--ws", "--workspace", "--token"];
@@ -218,6 +223,110 @@ pub(crate) fn rpc_call_ctx(ctx: &Ctx, mut req: Value) -> std::io::Result<Value> 
 /// Extracts leading global options (e.g. `giv --control <sock> --ws <name> commit ...`) and
 /// reinserts them right before `--` (or at the end of subcommand args) so global flags work
 /// identically whether placed before or after the subcommand.
+// Normalize option-looking values once, before help, workspace discovery and
+// command-specific parsers see the argv. Short options can have different arity.
+fn takes_value(cmd: &str, arg: &str) -> bool {
+    if HOISTABLE_GLOBAL_FLAGS.contains(&arg) {
+        return !(cmd == "undo" && arg == "--workspace");
+    }
+    let flags: &[&str] = match cmd {
+        "open" => &["--ref", "--branch", "--mount"],
+        "ws" => &["--branch", "--rev", "--base"],
+        "switch" => &["-c", "--create", "-C"],
+        "restore" => &["-s", "--source"],
+        "rebase" => &["--onto", "--author"],
+        "stash" => &["-m", "--message"],
+        "merge" => &["--author", "-m", "--message"],
+        "cherry-pick" => &["--author"],
+        "blame" => &["--rev", "-L"],
+        "describe" => &["--abbrev"],
+        "push" | "export-git" => &["--ref", "--as", "--remote", "--to-git"],
+        "pull" | "init" | "import-git" | "check-git" => &["--from-git", "--ref", "--as"],
+        "sync-remote" => &["--remote", "--ref", "--remote-ref"],
+        "materialize" => &["--snapshot", "--rev", "--threads"],
+        "compact" => &["--grace-secs", "--prune-snapshots-older-than", "--keep-snapshots"],
+        "daemon" => &[
+            "--worker-control",
+            "--threads",
+            "--gc-interval-secs",
+            "--snapshot-ttl-secs",
+            "--keep-snapshots",
+            "--compact-grace-secs",
+            "--auto-compact-segments",
+            "--auto-compact-events-mb",
+            "--max-rss-mb",
+        ],
+        "snap" => &["--label"],
+        "exec" => &[
+            "--daemon-socket",
+            "--mode",
+            "--threads",
+            "--inputs",
+            "--inputs-file",
+            "--sandbox",
+            "--sandbox-net",
+            "--snapshot",
+            "--rev",
+            "--extra-fingerprint",
+            "--cwd",
+            "--timeout-secs",
+            "--cache-target",
+            "--sandbox-pass-env",
+            "--sandbox-ro",
+            "--sandbox-rw",
+        ],
+        "tap" => &[
+            "--snapshot",
+            "--rev",
+            "--daemon-socket",
+            "--mode",
+            "--jobs",
+            "-j",
+            "--shard",
+            "--threads",
+            "--sandbox",
+            "--sandbox-net",
+            "--config",
+            "--build-dir",
+            "--stage",
+            "--filter",
+            "--good",
+            "--bad",
+            "--target",
+            "--targets",
+            "--heads",
+            "--from",
+            "--base",
+            "--to",
+            "--interval-secs",
+            "--ref",
+            "--state-file",
+        ],
+        "share" => &["--store", "--branch"],
+        "commit" => COMMIT_VALUE_FLAGS,
+        "sync" => &["--mode"],
+        "land" => &["--target"],
+        "stack" => &["--onto"],
+        "revert" => &["--target", "--author", "-m", "--message"],
+        "changes" => &["--status"],
+        "obs" => &[
+            "--inputs",
+            "--tree",
+            "--snapshot",
+            "--rev",
+            "--target",
+            "--status",
+            "--duration-ms",
+            "--change",
+        ],
+        "log" | "index-history" | "history" | "op-log" => &["-n"],
+        _ => &[],
+    };
+    flags.contains(&arg)
+}
+
+const COMMIT_VALUE_FLAGS: &[&str] = &["-m", "--message", "--author", "--parent", "--snapshot"];
+
 fn normalize_cli_args(args: &[String]) -> (String, Vec<String>) {
     if args.is_empty() {
         return ("--help".into(), Vec::new());
@@ -231,8 +340,12 @@ fn normalize_cli_args(args: &[String]) -> (String, Vec<String>) {
         let a = args[i].as_str();
         if HOISTABLE_GLOBAL_FLAGS.contains(&a) {
             if let Some(val) = args.get(i + 1) {
-                hoisted.push(args[i].clone());
-                hoisted.push(val.clone());
+                if val.starts_with('-') {
+                    hoisted.push(format!("{a}={val}"));
+                } else {
+                    hoisted.push(args[i].clone());
+                    hoisted.push(val.clone());
+                }
                 i += 2;
                 continue;
             }
@@ -250,18 +363,27 @@ fn normalize_cli_args(args: &[String]) -> (String, Vec<String>) {
     }
     let cmd = args[i].clone();
     let tail = &args[i + 1..];
-    if hoisted.is_empty() {
-        return (cmd, tail.to_vec());
-    }
     let mut rest = Vec::with_capacity(tail.len() + hoisted.len());
-    if let Some(dd_pos) = tail.iter().position(|s| s == "--") {
-        rest.extend_from_slice(&tail[..dd_pos]);
-        rest.extend(hoisted);
-        rest.extend_from_slice(&tail[dd_pos..]);
-    } else {
-        rest.extend_from_slice(tail);
-        rest.extend(hoisted);
+    let mut it = tail.iter().peekable();
+    while let Some(arg) = it.next() {
+        if arg == "--" {
+            rest.extend(hoisted);
+            rest.push(arg.clone());
+            rest.extend(it.cloned());
+            return (cmd, rest);
+        }
+        if takes_value(&cmd, arg) && it.peek().is_some_and(|value| value.starts_with('-')) {
+            if it.peek().is_some_and(|value| *value == "--") {
+                die(format!(
+                    "missing value for {arg} before -- (use {arg}=-- for a literal value)"
+                ));
+            }
+            rest.push(format!("{arg}={}", it.next().unwrap()));
+        } else {
+            rest.push(arg.clone());
+        }
     }
+    rest.extend(hoisted);
     (cmd, rest)
 }
 
@@ -438,6 +560,32 @@ mod tests {
         assert!(!wants_help(&rest), "--help after -- belongs to child command");
         assert_eq!(get_opt(&rest, "--control"), Some("/tmp/a.sock"));
         assert_eq!(get_opt(&rest, "--workspace"), Some("w1"));
+    }
+
+    #[test]
+    fn flags_and_values_do_not_leak_into_other_options() {
+        let parse = |args: &[&str]| normalize_cli_args(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>()).1;
+        let args = parse(&[
+            "--token",
+            "--help",
+            "commit",
+            "-m",
+            "--amend",
+            "--author",
+            "--ws",
+            "--",
+            "-A",
+            "--control=x",
+        ]);
+        assert_eq!(get_opt(&args, "-m"), Some("--amend"));
+        assert_eq!(get_opt(&args, "--token"), Some("--help"));
+        assert_eq!(get_opt(&args, "--author"), Some("--ws"));
+        assert_eq!(get_opt(&args, "--ws"), None);
+        assert_eq!(get_opt(&args, "--control"), None);
+        assert!(!wants_help(&args) && !has_flag(&args, "--amend") && !has_flag(&args, "-A"));
+        assert_eq!(positional(&args, &["-m", "--author"]), ["-A", "--control=x"]);
+        assert!(has_flag(&parse(&["switch", "-m", "--detach"]), "--detach"));
+        assert!(has_flag(&parse(&["revert", "-n", "--target", "main"]), "-n"));
     }
 
     #[test]

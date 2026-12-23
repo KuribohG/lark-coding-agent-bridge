@@ -1506,13 +1506,18 @@ pub(crate) fn cmd_sparse(args: &[String]) {
     while i < rest.len() {
         let a = rest[i].as_str();
         match a {
+            "--" => {
+                let target = if in_exclude { &mut exclude } else { &mut include };
+                target.extend_from_slice(&rest[i + 1..]);
+                break;
+            }
             "--exclude" | "-x" => {
                 in_exclude = true;
             }
             "--include" | "-i" => {
                 in_exclude = false;
             }
-            "--control" | "--ws" | "--token" => {
+            "--control" | "--ws" | "--workspace" | "--token" => {
                 i += 1;
             }
             s if s.starts_with('-') => {}

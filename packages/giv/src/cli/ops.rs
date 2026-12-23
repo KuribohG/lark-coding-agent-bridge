@@ -1004,7 +1004,7 @@ pub(crate) fn cmd_share(args: &[String]) {
 }
 
 pub(crate) fn cmd_commit(args: &[String]) {
-    const VALUE_FLAGS: &[&str] = &["-m", "--message", "--author", "--parent", "--snapshot"];
+    use super::COMMIT_VALUE_FLAGS as VALUE_FLAGS;
     let mut auto_merge = false;
     let mut snapshot = None;
     let mut iter = args.iter();
@@ -1199,6 +1199,7 @@ pub(crate) fn cmd_index_history(args: &[String]) {
 }
 
 fn collect_inputs_arg(args: &[String]) -> Vec<String> {
+    let args = super::before_paths(args);
     let mut out = Vec::new();
     let mut i = 0;
     while i < args.len() {
