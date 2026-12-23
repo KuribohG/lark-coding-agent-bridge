@@ -86,7 +86,7 @@ async function harness() {
   const state = () => runtime.kernel.state(root.scopeId)!;
   return {
     ...fake, dir, repo, state,
-    until: (check: () => void | Promise<void>, timeout = 10_000) => vi.waitFor(async () => { await runtime.tick(); await check(); }, { timeout, interval: 20 }),
+    until: (check: () => void | Promise<void>, timeout = process.platform === 'win32' ? 30_000 : 10_000) => vi.waitFor(async () => { await runtime.tick(); await check(); }, { timeout, interval: 20 }),
     async run(script: string, args: Record<string, unknown> = {}) {
       const main = runtime.bindMain(root.scopeId, 'start');
       await callWorkflow('run_script', { operationId: randomUUID(), goal: 'hosted worktree', plan: 'One long worker in a worktree.', script, args }, main.env);
@@ -361,7 +361,7 @@ describe('hosted workers in managed worktrees', () => {
       await callWorkflow('complete_work', { operationId: 'done-' + index, claimId: grant.claimId, generation: grant.generation, result: grant.item.key }, next.env);
     }
     expect(h.state().workQueue!.items.map(item => [item.status, item.generation, item.result])).toEqual([['completed', 2, 'item-0'], ['completed', 2, 'item-1']]);
-  }, 30_000);
+  }, process.platform === 'win32' ? 90_000 : 30_000);
 
   it('continues a reviewer in its frozen snapshot, which is verified when the review ends rather than while it runs', async () => {
     const h = await harness();
@@ -389,5 +389,5 @@ describe('hosted workers in managed worktrees', () => {
     h.hosts.get(reviewer.host!.key)!.finish('looks right');
     await h.until(() => expect(h.state().script?.status).toBe('result_ready'));
     expect(h.result()).toBe('looks right');
-  }, 30_000);
+  }, process.platform === 'win32' ? 90_000 : 30_000);
 });

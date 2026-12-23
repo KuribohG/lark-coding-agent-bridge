@@ -26,9 +26,16 @@ describe('workflow origins', () => {
   it('keeps the most recent scopes and ignores unreadable files', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'workflow-origins-')); dirs.push(dir);
     const path = join(dir, 'workflow-origins.json');
+    // Exercise both pruning paths without writing hundreds of full snapshots.
+    const entries = Array.from({ length: 519 }, (_, i) => ['scope-' + i, message('om_' + i)]);
+    await writeFile(path, JSON.stringify({ version: 1, origins: entries }));
     const origins = new WorkflowOrigins<ReturnType<typeof message>>(path);
-    for (let i = 0; i < 520; i++) origins.set('scope-' + i, message('om_' + i));
+    await origins.load();
+    expect(origins.size).toBe(512);
+    expect(origins.has('scope-7')).toBe(true);
+    origins.set('scope-519', message('om_519'));
     await origins.flush();
+    expect(JSON.parse(await readFile(path, 'utf8')).origins).toHaveLength(512);
     const restored = new WorkflowOrigins<ReturnType<typeof message>>(path);
     await restored.load();
     expect(restored.size).toBe(512);

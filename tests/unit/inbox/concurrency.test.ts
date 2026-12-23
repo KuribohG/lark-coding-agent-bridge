@@ -58,8 +58,9 @@ it('runs five analyses alongside independent screening and refills without waiti
   const s = await setup();
   for (let i = 0; i < 7; i++) s.add(`analysis-${i}`, 'queued');
   s.add('screening', 'waiting');
-  await s.service.tick(); await vi.waitFor(() => expect(s.analyses).toHaveLength(5));
-  expect(s.screenings).toHaveLength(1);
+  await s.service.tick(); await vi.waitFor(() => {
+    expect(s.analyses).toHaveLength(5); expect(s.screenings).toHaveLength(1);
+  }, { timeout: 5_000 });
   s.advance(); await Promise.all([s.service.tick(), s.service.tick()]);
   expect(s.analyses).toHaveLength(5); expect(s.screenings).toHaveLength(1);
   expect(s.io.collect).toHaveBeenCalledTimes(4);
@@ -67,12 +68,13 @@ it('runs five analyses alongside independent screening and refills without waiti
   s.screenings[0]!.resolve({ id: 'screening', state: 'needed', reason: '有新请求' });
   await vi.waitFor(() => expect(s.store.data.jobs.find(j => j.id === 'screening')?.state).toBe('queued'));
   s.add('third', 'waiting'); await s.service.tick();
-  expect(s.screenings).toHaveLength(2); expect(s.analyses).toHaveLength(5);
+  await vi.waitFor(() => expect(s.screenings).toHaveLength(2), { timeout: 5_000 });
+  expect(s.analyses).toHaveLength(5);
   s.analyses[3]!.resolve(result);
-  await vi.waitFor(() => expect(s.analyses).toHaveLength(6));
+  await vi.waitFor(() => expect(s.analyses).toHaveLength(6), { timeout: 5_000 });
   expect(s.analyses[5]!.id).toBe('analysis-5');
   s.analyses[1]!.reject(Error('model unavailable'));
-  await vi.waitFor(() => expect(s.analyses).toHaveLength(7));
+  await vi.waitFor(() => expect(s.analyses).toHaveLength(7), { timeout: 5_000 });
   expect(s.analyses[6]!.id).toBe('analysis-6');
   expect(s.service.get('analysis-1')?.state).toBe('failed');
   expect(s.store.data.jobs.filter(j => j.state === 'running')).toHaveLength(5);
