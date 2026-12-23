@@ -357,6 +357,42 @@ describe('managed workflow worktrees with real Git', () => {
     h.manager.end(member, token);
   }, 60_000);
 
+  it('finishes only the missing registration named by an interrupted worktree cleanup', async () => {
+    const h = await fixture(), ws = await h.create('interrupted'), other = await h.create('other');
+    const cleanup = () => h.op('cleanup', 'remove', { workspace: ws.id });
+    const registered = () => git(h.repo, 'worktree', 'list', '--porcelain');
+    // Leave an unrelated, prunable registration in the same repository.
+    await git(h.repo, 'worktree', 'unlock', other.path);
+    await rm(other.path, { recursive: true });
+    const spawn = nodeProcesses.spawn;
+    const fail = vi.spyOn(nodeProcesses, 'spawn').mockImplementation((command, argv, options) => {
+      if (argv.includes('worktree') && argv.includes('remove') && argv.includes(ws.path)) {
+        return spawn(process.execPath, ['-e', 'require("fs").rmSync(process.argv[1], { recursive: true }); process.exit(1)', ws.path], options);
+      }
+      return spawn(command, argv, options);
+    });
+    try { await expect(cleanup()).rejects.toThrow('Git worktree failed'); }
+    finally { fail.mockRestore(); }
+    expect(await exists(ws.path)).toBe(false);
+    expect(await registered()).toContain(`worktree ${ws.path}\n`);
+    await h.restart();
+    await expect(h.op('cleanup', 'different', { workspace: ws.id })).rejects.toThrow();
+    await git(h.repo, 'worktree', 'lock', '--reason', 'somebody else', ws.path);
+    await expect(cleanup()).rejects.toThrow('lock ownership changed');
+    expect(await registered()).toContain('locked somebody else');
+    await git(h.repo, 'worktree', 'unlock', ws.path);
+    expect(await registered()).toContain(`worktree ${ws.path}\n`);
+    expect(await cleanup()).toEqual({ workspace: ws.id, removed: true });
+    await h.restart();
+    expect(await cleanup()).toEqual({ workspace: ws.id, removed: true });
+    expect(await registered()).not.toContain(`worktree ${ws.path}\n`);
+    expect(await registered()).toContain(`worktree ${other.path}\n`);
+    const db = new Database(h.path);
+    try {
+      expect(db.prepare("SELECT json_extract(data,'$.status') AS status FROM workspace_records WHERE id=?").get(ws.id)).toEqual({ status: 'removed' });
+    } finally { db.close(); }
+  }, 30_000);
+
   it('reconciles update-ref-before-journal and remove-before-journal crash windows', async () => {
     const h = await fixture(), a = await h.candidate('a', 'a.txt', 'A\n');
     const merged = await h.op<WorkspaceIntegration>('integrate', 'merge', { approvals: [a.approval.id] });

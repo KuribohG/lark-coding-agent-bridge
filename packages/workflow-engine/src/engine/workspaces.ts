@@ -1,7 +1,7 @@
 import Database from 'better-sqlite3';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync } from 'node:fs';
-import { access, mkdir, readdir, realpath, rm, rmdir, stat } from 'node:fs/promises';
+import { access, lstat, mkdir, readdir, realpath, rm, rmdir, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { workflowDigest } from './digest';
 import { MAX_WORKSPACES, MAX_WORKSPACE_RECORDS, TRAIN_HALT_POLL_MS, TRAIN_LEDGER_KEPT, TRAIN_PACK_GC_PID_MS, TRAIN_PACK_LOOSE_OBJECTS, TRAIN_PACK_STALE_LOCK_MS, TRAIN_RETRY_DELAYS_MS, TRAIN_SLOW_CHECK_EXTRA_MS, TRAIN_SLOW_CHECK_FACTOR, TRAIN_STALE_LOCK_MS, TRAIN_STALL_WAIT_MS, TRAIN_USUAL_CHECKS, TRAIN_USUAL_CHECKS_MIN, WORKSPACE_CHECKOUT_PROCESSES, WORKSPACE_CHECKOUT_SLOTS, WORKSPACE_LARGE_CHECKOUTS } from './limits';
@@ -1089,6 +1089,21 @@ export class WorkflowWorkspaces {
     return JSON.parse(row.data) as WorkspaceIntegration;
   }
 
+  /** A recorded removal can be interrupted after Git deletes the checkout but before it drops the registration. */
+  private async removeRegistration(ws: WorkspaceBinding, signal: AbortSignal): Promise<void> {
+    const common = (await this.git(ws.repository, ['rev-parse', '--git-common-dir'], signal)).stdout.trim();
+    if (ws.path !== this.home(ws) || await realpath(resolve(ws.repository, common)) !== ws.commonDir) throw new Error('Workspace path or repository identity changed');
+    const path = this.home(ws, await realpath(this.directory));
+    const listed = (await this.worktree(ws, ['list', '--porcelain', '-z'], signal)).stdout;
+    const entry = listed.split('\0\0').map(block => block.split('\0')).find(lines => lines[0] === `worktree ${path}`);
+    if (!entry) return;
+    const lock = entry.find(line => line === 'locked' || line.startsWith('locked '));
+    if (lock && lock !== `locked bridge-workflow:${ws.id}`) throw new Error('Worktree lock ownership changed');
+    if (lock) await this.worktree(ws, ['unlock', path], signal);
+    // Never prune the repository, or force a removal if another checkout appeared in the meantime.
+    await this.worktree(ws, ['remove', path], signal);
+  }
+
   private async cleanup(ctx: WorkspaceContext, op: RecordRow, workspaceId: string): Promise<unknown> {
     let ws = this.value<WorkspaceBinding>(workspaceId, op.workflow, 'workspace');
     if (ws.rootDigest !== workflowDigest(ctx.state.root)) throw new Error('Workspace authorization changed');
@@ -1110,20 +1125,23 @@ export class WorkflowWorkspaces {
         const unlock = await this.worktree(ws, ['unlock', ws.path], ctx.signal, true);
         if (unlock.code && !unlock.stderr.includes('not locked')) throw new Error('Cannot unlock worktree');
         await this.worktree(ws, ['remove', '--force', ws.path], ctx.signal);
-      } else await rm(ws.path, { recursive: true, force: true, maxRetries: 3 });
+      } else {
+        await rm(ws.path, { recursive: true, force: true, maxRetries: 3 });
+        await this.removeRegistration(ws, ctx.signal);
+      }
       await this.checkRunner.remove(ws.path);
       this.putWorkspace({ ...ws, status: 'removed' });
       if (ws.kind === 'task') await this.retireTrain(ws, ctx.signal);
       return { workspace: ws.id, removed: true };
     }
     // A clone or a wsfs workspace whose removal was interrupted may be half deleted; nothing in it is needed, so the removal is finished.
-    if (intent.removing && (ws.isolation || !await access(ws.path).then(() => true, () => false))) {
+    if (intent.removing && (ws.isolation || await lstat(ws.path).then(() => false, (error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+      return true;
+    }))) {
       if (ws.busy && ws.busy.token !== intent.token) throw new Error('Workspace execution ownership changed');
       if (ws.isolation) await this.drop(ws, ctx.signal);
-      else {
-        const listed = (await this.worktree(ws, ['list', '--porcelain'], ctx.signal)).stdout;
-        if (listed.split('\n').includes(`worktree ${ws.path}`)) throw new Error('Missing worktree is still registered; preserve for recovery');
-      }
+      else await this.removeRegistration(ws, ctx.signal);
       await this.checkRunner.remove(ws.path);
       this.putWorkspace({ ...ws, status: 'removed', busy: undefined });
       if (ws.kind === 'task') await this.retireTrain(ws, ctx.signal);
