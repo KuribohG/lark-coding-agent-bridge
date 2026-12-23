@@ -1,6 +1,7 @@
 """Git export publication contracts on disposable GIV mounts and Git repositories."""
 
 import hashlib
+import os
 from pathlib import Path
 import tempfile
 
@@ -87,6 +88,16 @@ def lfs_publication(root):
     assert failure.returncode and b"LFS" in failure.stderr, failure
     assert git_refs(target) == original
     blocker.unlink()
+    blocker.mkdir()
+    blocker.chmod(0o555)
+    try:
+        if not os.access(blocker, os.W_OK):
+            failure = run(root, *offline, check=False)
+            assert failure.returncode and b"LFS" in failure.stderr, failure
+            assert git_refs(target) == original
+            print("PASS unwritable directory (0555)")
+    finally:
+        blocker.chmod(0o755)
     dest.parent.mkdir(parents=True)
     # Matching size alone cannot establish that an existing file or a new copy is valid.
     damaged = b"!" * len(payload)
@@ -179,6 +190,14 @@ def staged_lfs(root):
             sha = hashlib.sha256(payload).hexdigest()
             tip = repo.git(ws, "rev-parse", "HEAD").decode()
             export = ("export_git", f"git_path={target}", f"commit={tip}")
+            source = root / "repo/lfs/objects" / sha[:2] / sha[2:4] / sha
+            assert source.read_bytes() == payload
+            source.unlink()
+            before = git_refs(target)
+            missing = run(root, *repo.ctl, *export, check=False)
+            assert missing.returncode and sha.encode() in missing.stderr, missing
+            assert git_refs(target) == before
+            source.write_bytes(payload)
             assert repo.rpc(*export)["lfs_copied"] == 1
             assert sha.encode() in run(target, GIT, "show", f"main:{name}").stdout
             assert (target / "lfs/objects" / sha[:2] / sha[2:4] / sha).read_bytes() == payload
@@ -198,6 +217,10 @@ def linked_payload(root):
     (seed / ".gitattributes").write_text('"a b.bin" filter=lfs\n')
     (seed / "a b.bin").write_text(
         f"version https://git-lfs.github.com/spec/v1\noid sha256:{sha}\nsize {len(payload)}\n"
+    )
+    # An embedded example followed by prose is not a pointer according to Git LFS.
+    (seed / "guide.txt").write_text(
+        f"version https://git-lfs.github.com/spec/v1\noid sha256:{'0' * 64}\nsize 77\ntrailing documentation\n"
     )
     run(seed, GIT, "add", ".")
     run(seed, GIT, "commit", "-qm", "pointer")
@@ -344,3 +367,4 @@ if __name__ == "__main__":
     for case in (quoted_attributes, objects_only, lfs_publication, staged_lfs, linked_payload, corrupt_clean, remote_payload):
         with tempfile.TemporaryDirectory() as directory:
             case(Path(directory))
+            print(f"PASS {case.__name__}")

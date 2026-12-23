@@ -99,16 +99,21 @@ pub fn parse_pointer(data: &[u8]) -> Option<LfsPointer> {
     let text = std::str::from_utf8(data).ok()?;
     let mut sha256: Option<String> = None;
     let mut size: Option<u64> = None;
-    for line in text.lines() {
+    for line in text.lines().skip(1) {
         if let Some(rest) = line.strip_prefix("oid sha256:") {
             let hex = rest.trim();
-            if hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-                sha256 = Some(hex.to_string());
+            if sha256.is_some() || hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                return None;
             }
+            sha256 = Some(hex.to_string());
         } else if let Some(rest) = line.strip_prefix("size ") {
-            if let Ok(n) = rest.trim().parse::<u64>() {
-                size = Some(n);
+            if size.is_some() {
+                return None;
             }
+            size = Some(rest.trim().parse::<u64>().ok()?);
+        } else if !line.is_empty() && !line.starts_with("ext-") {
+            // A document containing an example followed by prose is an ordinary Git blob.
+            return None;
         }
     }
     Some(LfsPointer {
@@ -470,51 +475,33 @@ impl LfsStore {
         roots: impl IntoIterator<Item = Oid>,
     ) -> io::Result<LfsExport> {
         let dst_root = common_dir.join("lfs/objects");
-        // The clean filter runs before staging/ignore selection. A locally generated
-        // pointer can thus outlive its rule, even in a tree without .gitattributes.
-        let mut has_payloads = false;
-        for root in &self.read_roots {
-            has_payloads |= root.try_exists()?;
-        }
-        let mut seen_dirs = HashSet::new();
-        let mut seen_blobs = HashSet::new();
+        // Like Git LFS, identify dependencies by pointer contents. A clean filter can
+        // run before the final attributes are staged, and even the source payload
+        // may have disappeared since then. Neither is evidence of a literal blob.
+        let mut seen = HashSet::new();
         let mut export = LfsExport::default();
-        for root in roots {
-            let rules = self.rules_for_tree(store, &root)?;
-            if !rules.is_active() && !has_payloads {
+        let mut pending: Vec<_> = roots.into_iter().collect();
+        while let Some(tree) = pending.pop() {
+            if !seen.insert(tree) {
                 continue;
             }
-            let attrs = store.lookup_path_shallow(&root, b".gitattributes")?.map(|e| e.oid);
-            let mut pending = vec![(root, Vec::new())];
-            while let Some((tree, prefix)) = pending.pop() {
-                // Identical subtrees can match different filters after a rename or rules change.
-                if !seen_dirs.insert((tree, attrs, prefix.clone())) {
-                    continue;
-                }
-                for entry in &store.tree_shallow(&tree)?.entries {
-                    let mut path = prefix.clone();
-                    path.extend_from_slice(&entry.name);
-                    if entry.kind == EntryKind::Dir {
-                        path.push(b'/');
-                        pending.push((entry.oid, path));
-                    } else if matches!(entry.kind, EntryKind::File | EntryKind::Exec)
-                        && (has_payloads || rules.matches(&path))
-                        && seen_blobs.insert(entry.oid)
-                        && (MIN_POINTER_BYTES..=MAX_POINTER_BYTES).contains(&store.object_size(&entry.oid)?)
-                    {
-                        if let Some(ptr) = parse_pointer(&store.blob(&entry.oid)?) {
-                            if !rules.matches(&path) && self.object_path(&ptr.sha256).is_none() {
-                                // A literal example may also appear under a filtered path later.
-                                seen_blobs.remove(&entry.oid);
-                                continue;
-                            }
-                            let installed = self.copy_object_to_git(&ptr, &dst_root).map_err(|e| {
-                                io::Error::new(e.kind(), format!("cannot export LFS object sha256:{}: {e}", ptr.sha256))
-                            })?;
-                            export.copied += usize::from(installed);
-                            export.required.push(ptr);
+            for entry in &store.tree_shallow(&tree)?.entries {
+                match entry.kind {
+                    EntryKind::Dir => pending.push(entry.oid),
+                    EntryKind::File | EntryKind::Exec if seen.insert(entry.oid) => {
+                        if !(MIN_POINTER_BYTES..=MAX_POINTER_BYTES).contains(&store.object_size(&entry.oid)?) {
+                            continue;
                         }
+                        let Some(ptr) = parse_pointer(&store.blob(&entry.oid)?) else {
+                            continue;
+                        };
+                        let installed = self.copy_object_to_git(&ptr, &dst_root).map_err(|e| {
+                            io::Error::new(e.kind(), format!("cannot export LFS object sha256:{}: {e}", ptr.sha256))
+                        })?;
+                        export.copied += usize::from(installed);
+                        export.required.push(ptr);
                     }
+                    _ => {}
                 }
             }
         }
