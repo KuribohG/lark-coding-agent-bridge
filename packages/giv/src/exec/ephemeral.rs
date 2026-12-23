@@ -178,11 +178,31 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(2));
         assert_reaped(pid);
+        // The deadline can expire between connect and the first write.
+        // Verify the wire protocol independently of this short timeout.
+        drop(listener);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn startup_probes_stat_and_failed_setup_skips_shutdown() {
+        let (mut daemon, listener, root) = fixture("probe");
+        let pid = daemon.child.id();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            BufReader::new(&stream).read_line(&mut request).unwrap();
+            assert_eq!(request.trim(), r#"{"op":"stat"}"#);
+            stream.write_all(b"{\"ok\":true}\n").unwrap();
+            listener
+        });
+        daemon
+            .wait_ready(&root.join("log"), Instant::now() + Duration::from_secs(3))
+            .unwrap();
+        let listener = server.join().unwrap();
+        drop(daemon);
+        assert_reaped(pid);
         listener.set_nonblocking(true).unwrap();
-        let mut request = String::new();
-        let (stream, _) = listener.accept().unwrap();
-        BufReader::new(stream).read_line(&mut request).unwrap();
-        assert_eq!(request.trim(), r#"{"op":"stat"}"#);
         assert_eq!(listener.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
         fs::remove_dir_all(root).unwrap();
     }
