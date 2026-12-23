@@ -181,6 +181,8 @@ export interface AgentRunOptions {
   model?: string;
   /** Backend-specific routing for a provider-qualified model selection. */
   modelProvider?: ResolvedModelProvider;
+  /** Original selection, including native or a service that no longer exists. */
+  requestedProviderId?: string;
   reasoningEffort?: import('./model-settings').ReasoningEffort;
   /** Enable 1M context window routing for this run when supported. */
   context1m?: boolean;

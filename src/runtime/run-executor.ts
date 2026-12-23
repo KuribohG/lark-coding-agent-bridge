@@ -411,6 +411,7 @@ export class RunExecutor {
       ephemeralSession: input.ephemeralSession,
       model: modelProvider?.model ?? input.model,
       modelProvider,
+      ...(input.provider?.trim() ? { requestedProviderId: input.provider.trim() } : {}),
       reasoningEffort: input.reasoningEffort,
       ...(input.context1m !== undefined ? { context1m: input.context1m } : {}),
       ...(input.additionalDirs ? { additionalDirs: input.additionalDirs } : {}),

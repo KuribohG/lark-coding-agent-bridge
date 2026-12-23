@@ -6,6 +6,9 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { CodexAdapter, type CodexAdapterOptions } from '../../src/agent/codex/adapter';
 import type { AgentEvent, AgentRun } from '../../src/agent/types';
+import { createDefaultProfileConfig } from '../../src/config/profile-schema';
+import { createConversationRuntime } from '../../src/runtime/conversation';
+import { ProfileExecutionController } from '../../src/runtime/execution-controller';
 import { ModelProviderRegistry } from '../../src/model-provider/provider';
 
 const dirs: string[] = [];
@@ -198,6 +201,49 @@ describe('CodexAdapter app-server process contract', () => {
       .toMatchObject({ modelProvider: 'first', model: 'startup-model' });
     expect((await h.record()).argv.join(' ')).not.toContain('https://other.example');
   });
+
+  it.each(['deleted', 'incompatible', 'native', 'no-model', 'same', 'model-only'])(
+    'keeps a restarted conversation on the launch service with a %s override', async choice => {
+      process.env.CODEX_PROVIDER_TEST_KEY = 'fixture';
+      const service = { protocol: 'responses' as const, baseUrl: 'https://first.example/v1', model: 'startup',
+        apiKey: { source: 'env' as const, id: 'CODEX_PROVIDER_TEST_KEY' } };
+      const second = { ...service, baseUrl: 'https://second.example/v1', apiKey: { source: 'env' as const, id: 'UNSET_OLD_KEY' } };
+      const h = await harness();
+      const config = createDefaultProfileConfig({
+        agentKind: 'codex',
+        codex: { binaryPath: join(h.dir, 'codex'), codexHome: join(h.dir, 'home'), provider: 'first', appServerMode: 'per-run' },
+        accounts: { app: { id: 'fixture', tenant: 'feishu', secret: 'fixture' } },
+        permissions: { defaultAccess: 'full', maxAccess: 'full' },
+      });
+      config.workspaces.default = h.dir;
+      const open = (providers: ModelProviderRegistry) => createConversationRuntime({
+        execution: new ProfileExecutionController({ profileConfig: config, appPaths: { profileDir: h.dir }, modelProviders: providers }),
+        config, channelId: 'web', namespace: 'test', stateDir: h.dir, modelChoice: { providers }, authorize: async () => true,
+      });
+      const identity = { actorId: 'owner', conversationId: 'topic' };
+      const before = await open(new ModelProviderRegistry({ first: service, second }));
+      const provider = choice === 'native' ? 'native' : choice === 'same' ? 'first' : 'second';
+      try {
+        await before.setModelSettings(identity, { model: choice === 'no-model' ? null : 'custom',
+          ...(choice === 'model-only' ? {} : { provider }) });
+      } finally { await before.close(); }
+      const after = await open(new ModelProviderRegistry({ first: service,
+        ...(choice === 'deleted' ? {} : { second: choice === 'incompatible' ? { ...second, protocol: 'gemini' } : second }) }));
+      const seen: AgentEvent[] = [];
+      try {
+        const result = await after.start({ ...identity, prompt: 'hello' }, {
+          id: 'test', async render({ events }) { for await (const event of events) seen.push(event); },
+        });
+        if (!result.ok) throw new Error(result.rejectReason.code);
+        await result.done;
+      } finally { await after.close(); }
+      const changed = choice !== 'same' && choice !== 'model-only';
+      expect((await h.requests()).find(r => r.method === 'thread/start')?.params)
+        .toMatchObject({ modelProvider: 'first', model: changed ? 'startup' : 'custom' });
+      expect(seen.some(e => e.type === 'status' && e.code === 'provider-restart-required')).toBe(changed);
+      expect(seen).toContainEqual(expect.objectContaining({ type: 'final_text', content: 'hello user' }));
+    },
+  );
 
   it.each(['inherited', 'isolated', 'explicit'] as const)('preserves %s Codex home selection and profile environment', async home => {
     const h = await harness('normal', {

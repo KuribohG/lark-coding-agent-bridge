@@ -305,8 +305,10 @@ export class CodexAdapter implements AgentAdapter {
 
     const routing = routingPending ? config.previous : config;
     const providerId = routingPending ? routing.id : startupProvider?.id ?? routing.id;
-    const requested = opts.modelProvider;
-    const rejectedProvider = requested && requested.id !== providerId;
+    const requestedId = opts.requestedProviderId ?? opts.modelProvider?.id;
+    // Native is a Bridge selection. Its actual Codex route can be openai or a custom provider.
+    const selectedId = routingPending ? routing.id : startupProvider?.id ?? 'native';
+    const rejectedProvider = requestedId && requestedId !== selectedId;
     const effectiveOpts = snapshotRunOptions({
       ...opts,
       ...(routingPending || rejectedProvider ? { model: routing.model, reasoningEffort: undefined } : {}),
@@ -353,14 +355,14 @@ export class CodexAdapter implements AgentAdapter {
       initialNotice: routingPending
         ? `模型 Provider 切换要等当前任务结束后生效，本轮继续使用 ${routing.id}${routing.model ? ` / ${routing.model}` : ''}。`
         : rejectedProvider
-          ? `Provider 未切换：当前继续使用 ${startupProvider?.displayName ?? config.id ?? '原生默认'}${config.model ? ` / ${config.model}` : ''}。请修改 bridge 启动配置并重启后使用 ${requested.displayName}。`
+          ? `Provider 未切换：当前继续使用 ${startupProvider?.displayName ?? config.id ?? '原生默认'}${config.model ? ` / ${config.model}` : ''}。请修改 bridge 启动配置并重启后使用 ${opts.modelProvider?.displayName ?? requestedId}。`
           : undefined,
     }), this.capabilities));
     return preparedRun(modelSettings, () => {
       assertCurrent?.();
       return start();
     }, { id: providerId,
-      ...(rejectedProvider ? { requestedId: requested.id } : {}) });
+      ...(rejectedProvider ? { requestedId } : {}) });
   }
 
   private initializeProvider() {

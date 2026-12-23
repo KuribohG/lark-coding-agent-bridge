@@ -116,7 +116,16 @@ export class ProfileExecutionController implements ExecutionController {
     // environment; resolve their binding without re-reading credentials, and
     // leave a run without a model selection on the CLI's own default.
     const runtimeSwitchesProvider = backendFor(agentKind).providerSwitching !== 'startup';
-    if (!runtimeSwitchesProvider && (!model || model === 'default')) return undefined;
+    if (!runtimeSwitchesProvider) {
+      if (!model || model === 'default') return undefined;
+      // An unqualified model uses the service already pinned at startup.
+      // Keep explicit stale choices for the adapter's restart notice without
+      // resolving credentials or endpoints the run will never use.
+      const requested = provider?.trim();
+      if (requested) {
+        if (!this.modelProviders?.options(agentKind).some(option => option.id === requested)) return undefined;
+      } else if (!this.modelProviders?.list().some(option => model.startsWith(`${option.id}/`))) return undefined;
+    }
     return this.modelProviders?.resolveRun(agentKind, { model, provider }, runtimeSwitchesProvider);
   }
 
