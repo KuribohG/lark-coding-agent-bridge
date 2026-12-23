@@ -1022,29 +1022,49 @@ pub(crate) fn op_compact(shared: &Shared, req: &Value) -> io::Result<Value> {
     let keep_snaps = req.get("keep_snapshots").and_then(Value::as_u64).map(|n| n as usize);
     let do_meta = flag(req, "compact_meta") || prune_age.is_some() || keep_snaps.is_some();
 
+    let checkpoint = do_meta.then_some(Checkpoint { prune_age, keep_snaps });
+    let (rep, meta_rep) = compact_online(shared, gc, grace_secs, checkpoint)?;
+    Ok(json!({ "compact": rep, "meta_compact": meta_rep }))
+}
+
+pub(super) struct Checkpoint {
+    prune_age: Option<u64>,
+    keep_snaps: Option<usize>,
+}
+
+pub(super) fn compact_online(
+    shared: &Shared,
+    gc: bool,
+    grace_secs: u64,
+    checkpoint: Option<Checkpoint>,
+) -> io::Result<(crate::store::CompactReport, Option<crate::meta::MetaCompactReport>)> {
+    // RPCs hold publication before entering a write transaction or import.
+    // Both GC entry points must take it before the store's scan and publisher locks.
+    #[cfg(test)]
+    super::unix_server::publication_tests::before_gc_publication();
+    let publication = (gc || checkpoint.is_some()).then(|| shared.publication.write().unwrap());
     let mut guard = gc.then(|| shared.store.begin_gc_scan());
     if let Some(gc_guard) = guard.as_mut() {
-        // Root collection below must include transactions that adopted an
-        // already-existing detached object without putting a new record.
         gc_guard.freeze_publishers();
     }
-    let (roots, meta_rep) = {
-        let _publication = (gc || do_meta).then(|| shared.publication.write().unwrap());
-        let mut roots = if gc { live_roots(shared)? } else { Default::default() };
-        if do_meta && !gc {
-            roots.snapshots = crate::gc::Roots::snapshot_pins(shared);
-        }
-        let report = do_meta
-            .then(|| shared.meta.compact_meta(prune_age, keep_snaps, &roots.snapshots))
-            .transpose()?;
-        let roots = if gc { shared.meta.gc_roots(roots) } else { roots };
-        (roots, report)
-    };
+    let mut roots = if gc { live_roots(shared)? } else { Default::default() };
+    if checkpoint.is_some() && !gc {
+        roots.snapshots = crate::gc::Roots::snapshot_pins(shared);
+    }
+    let meta_rep = checkpoint
+        .map(|opts| {
+            shared
+                .meta
+                .compact_meta(opts.prune_age, opts.keep_snaps, &roots.snapshots)
+        })
+        .transpose()?;
+    let roots = if gc { shared.meta.gc_roots(roots) } else { roots };
+    drop(publication);
     let rep = if let Some(gc_guard) = guard {
         let reachable = roots.reachable(&shared.store)?;
         shared.store.compact_guarded(reachable, gc_guard, grace_secs)?
     } else {
         shared.store.compact(None, grace_secs)?
     };
-    Ok(json!({ "compact": rep, "meta_compact": meta_rep }))
+    Ok((rep, meta_rep))
 }

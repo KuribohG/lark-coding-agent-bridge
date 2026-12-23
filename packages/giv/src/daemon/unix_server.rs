@@ -1308,7 +1308,13 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
     }
     // A publisher can make an object visible in several steps, e.g. snapshot
     // then stash, or ref then workspace. Take this before any per-workspace locks.
-    let publishes = writes_repo || matches!(op, "ws_create" | "ws_clone" | "ws_remove" | "ws_sync" | "snap_mount");
+    // Materialization can nest a snapshot-tree transaction inside its own
+    // transaction. Exclude a GC writer queuing between the two read locks.
+    let publishes = writes_repo
+        || matches!(
+            op,
+            "ws_create" | "ws_clone" | "ws_remove" | "ws_sync" | "snap_mount" | "snap_materialize"
+        );
     let publication =
         (publishes && !matches!(op, "compact" | "ref_rename" | "ref_del")).then(|| shared.publication.read().unwrap());
     let deletion = (op == "ref_del").then(|| shared.publication.write().unwrap());
@@ -1576,20 +1582,8 @@ fn run_maintenance_loop(shared: Arc<Shared>, stop: Arc<(Mutex<bool>, Condvar)>, 
             let has_uncompacted_work =
                 seg_count > 2 || shared.store.active_segment_bytes() > 0 || just_pruned_meta;
             if maint.auto_compact_segments > 0 && seg_count >= maint.auto_compact_segments && has_uncompacted_work {
-                let mut gc_guard = shared.store.begin_gc_scan();
-                // Root collection below must see every transaction that began
-                // during the scan. Waiting here also prevents an operation from
-                // resolving an object that compaction is about to reclaim.
-                gc_guard.freeze_publishers();
-                let roots = {
-                    let _publication = shared.publication.write().unwrap();
-                    live_roots(&shared).map(|roots| shared.meta.gc_roots(roots))
-                };
-                match roots
-                    .and_then(|r| r.reachable(&shared.store))
-                    .and_then(|keep| shared.store.compact_guarded(keep, gc_guard, maint.compact_grace_secs))
-                {
-                    Ok(rep) => {
+                match vcs_ops::compact_online(&shared, true, maint.compact_grace_secs, None) {
+                    Ok((rep, _)) => {
                         log::info!(
                             "maintenance: compacted {} -> {} segments (kept {}, reclaimed {}, deferred {}, gen {})",
                             rep.before_segments,
@@ -1635,6 +1629,9 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     }
     s
 }
+
+#[cfg(test)]
+pub(super) mod publication_tests;
 
 #[cfg(test)]
 mod scratch_tests {
