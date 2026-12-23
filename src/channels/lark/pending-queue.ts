@@ -1,11 +1,12 @@
 import type { NormalizedMessage } from '@larksuite/channel';
+import { randomUUID } from 'node:crypto';
 import type { AgentEntry } from '../../runtime/agent-entry';
 import { PendingQueue as InputQueue, type FlushHandler as InputFlushHandler } from '../../runtime/pending-queue';
 
 export { MAX_PENDING_CHARS_PER_SCOPE } from '../../runtime/pending-queue';
 
 /** Routing metadata is set by the bridge command handler, never parsed from message text. */
-export type PendingMessage = NormalizedMessage & { agentEntry?: AgentEntry };
+export type PendingMessage = NormalizedMessage & { agentEntry?: AgentEntry; bridgeInputId?: string };
 
 export type FlushHandler = InputFlushHandler<PendingMessage>;
 
@@ -20,6 +21,7 @@ export function bridgeInput(
   content: string,
 ): PendingMessage {
   return {
+    bridgeInputId: randomUUID(),
     messageId: anchor.messageId, chatId: anchor.chatId, chatType: anchor.chatType,
     threadId: anchor.threadId, senderId: anchor.senderId, senderName: anchor.senderName,
     content, rawContentType: 'card_action', resources: [], mentions: [], mentionAll: false, mentionedBot: false,
@@ -34,5 +36,15 @@ export function bridgeInput(
 export class PendingQueue extends InputQueue<PendingMessage> {
   constructor(delayMs: number | (() => number), onFlush: FlushHandler, path?: string) {
     super(delayMs, onFlush, path, item => typeof (item as Partial<NormalizedMessage>).chatId === 'string');
+  }
+
+  protected override inputKey(message: PendingMessage): string {
+    if (message.agentEntry?.kind === 'workflow') return `workflow:${message.messageId}`;
+    if (message.bridgeInputId) return `bridge:${message.bridgeInputId}`;
+    // Older card inputs only recorded the shared reply anchor and the click itself.
+    if (message.rawContentType === 'card_action') {
+      return JSON.stringify([message.messageId, message.senderId, message.createTime, message.content]);
+    }
+    return `message:${message.messageId}`;
   }
 }

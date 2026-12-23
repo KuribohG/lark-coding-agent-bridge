@@ -128,23 +128,20 @@ export async function startLarkChannel(deps: StartChannelDeps): Promise<BridgeCh
   // batch (only flushed once the configured quiet window has passed *after the run*).
   const pending = new PendingQueue(
     () => getMessageDebounceMs(controls.cfg),
-    (scope, batch) => {
+    (scope, batch, retain) => {
       const firstMsg = batch[0];
       if (!firstMsg) return;
       const preparedCot = preparedCots.get(scope);
       preparedCots.delete(scope);
-      const turn = turns.claim(scope);
-      void turn.run(signal => runner.runConversationTurn(scope, batch, signal, { preparedCot }))
-        .catch(err => log.fail('flush', err));
+      runner.runPending(scope, batch, retain, preparedCot);
     },
     statePath('pending-queue.json'),
   );
   const turns = new ConversationTurns(pending, activeRuns);
-  if (deps.restorePending === false) {
-    pending.suspend();
-    pending.holdPersistence();
-  }
-  await pending.load();
+  pending.suspend();
+  // The old writer can still retire a batch. Load its final snapshot only at takeover.
+  if (deps.restorePending === false) pending.holdPersistence();
+  else await pending.load();
 
   const userQuestions = new UserQuestions({ channel, auth: callbackAuth, activeRuns, followups,
     pending, catalog: sessionCatalog });
@@ -164,9 +161,14 @@ export async function startLarkChannel(deps: StartChannelDeps): Promise<BridgeCh
   const workflows: LarkWorkflowHost = createLarkWorkflowHost({ channel, executor, controls, sessions, sessionCatalog, workspaces,
     stateDir, turns, pending, resolveAgentKind, dispatch,
     steer: (scope, messageId, text) => followups.deliver({ scope, messageId, activeRuns, internal: true, prepare: async () => text }) });
-  const runner = new LarkTurnRunner({ channel, turns, stateDir,
+  const runner = new LarkTurnRunner({ channel, turns, pending, stateDir,
     resolveAgentKind, dispatch });
 
+  let recovered = false;
+  const recover = async () => {
+    await runner.resumeInterrupted(() => workflows.start());
+    recovered = true;
+  };
   const channelControls: ChannelControls = {
     workflow: () => workflows.control(),
     btw,
@@ -184,9 +186,9 @@ export async function startLarkChannel(deps: StartChannelDeps): Promise<BridgeCh
     },
     flushPendingInput: () => pending.flushPersistence(),
     pausePendingInput: () => pending.suspend(),
-    resumePendingInput: () => pending.resume(),
+    resumePendingInput: () => { if (recovered) pending.resume(); },
     detachPendingInput: () => pending.detach(),
-    reloadPendingInput: async () => { await pending.reload(); await workflows.start(); await runner.resumeInterrupted(); },
+    reloadPendingInput: async () => { await pending.reload(); await recover(); },
     onConfigApplied: () => pool.refresh(),
   };
   controls.channel = channelControls;
@@ -269,7 +271,7 @@ export async function startLarkChannel(deps: StartChannelDeps): Promise<BridgeCh
       ...(identity.name ? { name: identity.name } : {}),
     });
   }
-  if (deps.restorePending !== false) { await workflows.start(); await runner.resumeInterrupted(); pending.resume(); }
+  if (deps.restorePending !== false) { await recover(); pending.resume(); }
   const defaultAgent = execution.defaultAgent();
   log.info('ws', 'connected', {
     bot: identity?.name ?? 'unknown',

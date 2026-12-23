@@ -17,7 +17,8 @@ interface PendingEntry<M> {
   queuedAt: number;
 }
 
-export type FlushHandler<M> = (scope: string, batch: M[]) => void;
+/** A handler handing off to a journal can retain its batch until acknowledge() commits the removal. */
+export type FlushHandler<M> = (scope: string, batch: M[], retain: () => void) => void;
 
 const MAX_MESSAGES_PER_SCOPE = 100;
 export const MAX_PENDING_CHARS_PER_SCOPE = 200_000;
@@ -80,8 +81,8 @@ export class PendingQueue<M extends PendingItem = PendingItem> {
         const existing = this.map.get(entry.scope);
         if (existing) {
           // Input received while the file was unavailable follows the saved batch.
-          const known = new Set(entry.messages.map((message) => message.messageId));
-          existing.messages = [...entry.messages, ...existing.messages.filter(message => !known.has(message.messageId))];
+          const known = new Set(entry.messages.map(message => this.inputKey(message)));
+          existing.messages = [...entry.messages, ...existing.messages.filter(message => !known.has(this.inputKey(message)))];
           existing.queuedAt = Math.min(existing.queuedAt, entry.queuedAt);
         } else {
           this.map.set(entry.scope, {
@@ -190,6 +191,25 @@ export class PendingQueue<M extends PendingItem = PendingItem> {
     return entry.messages;
   }
 
+  protected inputKey(message: M): string { return message.messageId; }
+
+  /** A durable journal owns these inputs, including any overlap left by a crash. */
+  async acknowledge(scope: string, messages: readonly M[]): Promise<void> {
+    if (this.detached || this.writesHeld) throw new Error('Pending queue is not writable');
+    const entry = this.map.get(scope);
+    if (entry) {
+      const owned = new Set(messages.map(message => this.inputKey(message)));
+      const remaining = entry.messages.filter(message => !owned.has(this.inputKey(message)));
+      if (remaining.length === 0) this.cancel(scope);
+      else if (remaining.length !== entry.messages.length) {
+        entry.messages = remaining;
+        this.schedulePersist();
+      }
+    }
+    // A concurrent cancellation may already have removed the in-memory copy.
+    await this.flushPersistence();
+  }
+
   /** Messages received but not yet handed to a run, across all scopes. */
   queuedMessageCount(): number {
     let count = 0;
@@ -266,14 +286,19 @@ export class PendingQueue<M extends PendingItem = PendingItem> {
     const isDirect = (message: M) => !message.agentEntry || message.agentEntry.kind === 'direct';
     const boundary = entry.messages[0] && !isDirect(entry.messages[0]) ? 1
       : entry.messages.findIndex(message => !isDirect(message));
-    const batch = entry.messages.splice(0, boundary < 0 ? entry.messages.length : boundary);
-    if (entry.messages.length === 0) this.map.delete(scope);
-    this.schedulePersist();
+    const count = boundary < 0 ? entry.messages.length : boundary;
+    const batch = entry.messages.slice(0, count);
+    let retained = false;
     try {
-      this.onFlush(scope, batch);
+      this.onFlush(scope, batch, () => { retained = true; });
     } catch (err) {
       log.fail('queue', err, { scope, batchSize: batch.length });
     } finally {
+      if (!retained && this.map.get(scope) === entry) {
+        entry.messages.splice(0, count);
+        if (entry.messages.length === 0) this.map.delete(scope);
+        this.schedulePersist();
+      }
       if (this.map.get(scope) === entry && !entry.timer && !this.blocked.has(scope) && !this.loadedFromDisk) {
         entry.timer = this.armTimer(scope, entry);
       }

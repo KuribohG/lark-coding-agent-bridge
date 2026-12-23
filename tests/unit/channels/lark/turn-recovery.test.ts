@@ -1,8 +1,9 @@
 import type { LarkChannel, NormalizedMessage } from '@larksuite/channel';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { removeRunHost, sweepRunHosts, terminateRunHost } from '../../../../src/agent/run-host';
-import { PendingQueue } from '../../../../src/channels/lark/pending-queue';
+import { bridgeInput, PendingQueue, type PendingMessage } from '../../../../src/channels/lark/pending-queue';
 import { LarkTurnRunner, type TurnDispatchOptions } from '../../../../src/channels/lark/turn-runner';
 import * as atomic from '../../../../src/platform/atomic-write';
 import { ActiveRuns } from '../../../../src/runtime/active-runs';
@@ -23,6 +24,10 @@ let tmp: TmpProfile;
 const scope = 'chat:topic';
 const input = (messageId: string) => ({ messageId, content: messageId, chatId: 'chat', threadId: 'topic' }) as NormalizedMessage;
 const journal = () => new InterruptedTurns<NormalizedMessage>(join(tmp.profile, 'interrupted-turns.json'));
+const queuePath = () => join(tmp.profile, 'pending-queue.json');
+const seed = (messages: PendingMessage[]) => writeFile(queuePath(), JSON.stringify([{ scope, messages, queuedAt: 1 }]));
+const queued = async () => (JSON.parse(await readFile(queuePath(), 'utf8')) as { messages: PendingMessage[] }[])
+  .flatMap(entry => entry.messages.map(message => message.messageId));
 const cleanup: Array<() => Promise<void>> = [];
 
 beforeEach(async () => { tmp = await createTmpProfile('turn-recovery-'); });
@@ -33,15 +38,17 @@ afterEach(async () => {
   await tmp.cleanup();
 });
 
-async function start() {
-  const dispatch = vi.fn(async (_scope: string, _batch: NormalizedMessage[], _options: TurnDispatchOptions) => undefined);
+async function start(onDispatch?: () => Promise<void>) {
+  const dispatch = vi.fn(async (_scope: string, _batch: NormalizedMessage[], _options: TurnDispatchOptions) => {
+    await onDispatch?.();
+    return undefined;
+  });
   const send = vi.fn(async () => {});
-  const pending = new PendingQueue(0, (scope, batch) => {
-    void turns.claim(scope).run(signal => runner.runConversationTurn(scope, batch, signal, {}));
-  }, join(tmp.profile, 'pending-queue.json'));
+  const pending = new PendingQueue(0, (scope, batch, retain) => runner.runPending(scope, batch, retain), queuePath());
   const turns = new ConversationTurns(pending, new ActiveRuns());
-  const runner = new LarkTurnRunner({ channel: { send } as unknown as LarkChannel, turns,
+  const runner = new LarkTurnRunner({ channel: { send } as unknown as LarkChannel, turns, pending,
     stateDir: tmp.profile, resolveAgentKind: () => 'codex', dispatch });
+  pending.suspend();
   await pending.load();
   let closed = false;
   const close = async () => {
@@ -102,4 +109,90 @@ it.each(['replay', 'expired', 'exhausted'] as const)('defers %s and queued work 
     .toEqual(replay ? [['m', 1], ['n', undefined]] : [['n', undefined]]);
   expect(next.send).toHaveBeenCalledTimes(1);
   expect(await journal().load()).toEqual([]);
+});
+
+it.each([
+  { pending: true, running: false, attempt: undefined },
+  { pending: true, running: true, attempt: 1 },
+  { pending: false, running: true, attempt: 1 },
+])('recovers once after a crash with pending=$pending and journal=$running', async ({ pending, running, attempt }) => {
+  await seed(pending ? [input('m'), input('n')] : [input('n')]);
+  if (running) await journal().begin({ scope, messages: [input('m')] });
+  const first = await start();
+  await vi.waitFor(() => expect(first.dispatch.mock.calls.flatMap(([, batch]) => batch.map(m => m.messageId))).toEqual(['m', 'n']));
+  await first.close();
+  expect(first.dispatch.mock.calls[0]?.[2].resumeAttempt).toBe(attempt);
+  expect(await queued()).toEqual([]);
+  expect(await journal().load()).toEqual([]);
+  const next = await start();
+  expect(next.pending.queuedMessageCount()).toBe(0);
+  await next.close();
+  expect(next.dispatch).not.toHaveBeenCalled();
+});
+
+it('keeps the batch in every pending snapshot until begin commits and removes it before dispatch', async () => {
+  await seed([input('m')]);
+  const write = atomic.writeFileAtomic;
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  let started = false;
+  vi.spyOn(atomic, 'writeFileAtomic').mockImplementation(async (path, data, options) => {
+    if (path.endsWith('interrupted-turns.json')) { started = true; await wait; }
+    await write(path, data, options);
+  });
+  let atDispatch: string[] | undefined;
+  const first = await start(async () => { atDispatch = await queued(); });
+  try {
+    await vi.waitFor(() => expect(started).toBe(true));
+    first.pending.push(scope, input('n'));
+    await first.pending.flushPersistence();
+    expect(await queued()).toEqual(['m', 'n']);
+    expect(first.dispatch).not.toHaveBeenCalled();
+  } finally {
+    first.pending.suspend();
+    release();
+  }
+  await first.turns.settled();
+  expect(atDispatch).toEqual(['n']);
+  expect(first.dispatch).toHaveBeenCalledTimes(1);
+});
+
+it.each(['begin', 'dequeue'] as const)('does not start a run when the %s write fails', async step => {
+  await seed([input('m')]);
+  const write = atomic.writeFileAtomic;
+  let failed = false;
+  vi.spyOn(atomic, 'writeFileAtomic').mockImplementation(async (path, data, options) => {
+    if (!failed && (step === 'begin' ? path.endsWith('interrupted-turns.json') : path === queuePath() && String(data).trim() === '[]')) {
+      failed = true;
+      throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+    }
+    await write(path, data, options);
+  });
+  const first = await start();
+  await vi.waitFor(() => expect(failed).toBe(true));
+  await first.turns.settled();
+  await first.close();
+  expect(first.dispatch).not.toHaveBeenCalled();
+  expect(first.pending.isBlocked(scope)).toBe(true);
+  if (step === 'begin') expect(await queued()).toEqual(['m']);
+  else expect((await journal().load())[0]?.messages).toEqual([input('m')]);
+
+  const next = await start();
+  await vi.waitFor(() => expect(next.dispatch).toHaveBeenCalledTimes(1));
+  await next.close();
+  expect(next.dispatch.mock.calls[0]?.[1]).toEqual([input('m')]);
+  expect(await queued()).toEqual([]);
+  expect(await journal().load()).toEqual([]);
+});
+
+it('removes a journaled card input without dropping a second click on the same Lark message or a workflow entry', async () => {
+  const click = bridgeInput(input('card'), 'click');
+  const other = bridgeInput(input('card'), 'click');
+  const command = { ...input('card'), agentEntry: { kind: 'workflow', trigger: 'command' } } as const;
+  await seed([click, other, command]);
+  await journal().begin({ scope, messages: [click] });
+  const first = await start();
+  await vi.waitFor(() => expect(first.dispatch).toHaveBeenCalledTimes(3));
+  await first.close();
+  expect(first.dispatch.mock.calls.map(([, batch]) => batch)).toEqual([[click], [other], [command]]);
 });

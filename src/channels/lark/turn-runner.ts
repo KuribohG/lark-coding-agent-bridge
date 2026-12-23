@@ -22,7 +22,7 @@ import {
   MAX_RESUME_ATTEMPTS,
   type InterruptedTurn as JournaledTurn,
 } from '../../runtime/interrupted-turns';
-import type { PendingMessage } from './pending-queue';
+import type { PendingMessage, PendingQueue } from './pending-queue';
 import type { ConversationTurns } from '../../runtime/turns';
 
 type InterruptedTurn = JournaledTurn<NormalizedMessage>;
@@ -39,6 +39,7 @@ export interface TurnDispatchOptions {
 export interface LarkTurnRunnerDeps {
   channel: LarkChannel;
   turns: ConversationTurns;
+  pending: PendingQueue;
   /** Profile state directory holding the interrupted-turn journal. */
   stateDir?: string;
   resolveAgentKind(scope: string): AgentKind;
@@ -71,6 +72,13 @@ export class LarkTurnRunner {
     this.journal?.append(scope, message);
   }
 
+  runPending(scope: string, batch: PendingMessage[], retain: () => void, preparedCot?: CotPublisher): void {
+    if (batch[0]?.agentEntry?.kind !== 'workflow') retain();
+    const turn = this.deps.turns.claim(scope);
+    void turn.run(signal => this.runConversationTurn(scope, batch, signal, { preparedCot }))
+      .catch(err => log.fail('flush', err));
+  }
+
   runConversationTurn(scope: string, batch: PendingMessage[], signal: AbortSignal, options: ConversationTurnOptions): Promise<void> {
     const firstMsg = batch[0]!;
     return withTrace({ chatId: firstMsg.chatId }, async () => {
@@ -91,11 +99,19 @@ export class LarkTurnRunner {
       let execution: RunExecution | undefined;
       let recorded = false;
       try {
+        const queued = entry.kind === 'direct' && !options.resumeAttempt && !options.attachHost;
+        if (entry.kind === 'direct' && !journal) throw new Error('Turn journal is not ready');
+        if (queued) await this.deps.pending.flushPersistence();
         await journal?.begin({ scope, messages: batch,
           ...(host ? { hostKey: host.key } : {}),
           ...(attempts ? { attempts } : {}),
           ...(options.startedAt ? { startedAt: options.startedAt } : {}) });
+        if (queued) await this.deps.pending.acknowledge(scope, batch);
         recorded = true;
+        if (signal.aborted) {
+          await options.preparedCot?.finish('cancelled');
+          return;
+        }
         options.onRecorded?.();
         execution = await this.deps.dispatch(scope, batch, { signal, entry, preparedCot: options.preparedCot,
           ...(options.resumeAttempt ? { resumeAttempt: options.resumeAttempt } : {}),
@@ -112,15 +128,21 @@ export class LarkTurnRunner {
   }
 
   /** Replays turns a previous process left unfinished, before queued input of the same scopes. */
-  async resumeInterrupted(): Promise<void> {
+  async resumeInterrupted(startWorkflows?: () => Promise<void>): Promise<void> {
     if (this.journal) return;
     const journal: InterruptedTurns = new TurnJournal(
       this.deps.stateDir ? join(this.deps.stateDir, 'interrupted-turns.json') : undefined,
       input => typeof (input as Partial<NormalizedMessage>).chatId === 'string');
     const previous = await journal.load();
+    // A workflow wake must also wait for any old execution in this scope.
+    for (const turn of previous) this.deps.pending.block(turn.scope);
+    await startWorkflows?.();
     this.journal = journal;
     for (const turn of previous) {
       try {
+        // Both files can contain the same input if the process died after begin().
+        // Retire that pending copy before replay, reattachment or terminal cleanup.
+        await this.deps.pending.acknowledge(turn.scope, turn.messages);
         await this.resumeTurn(turn, journal);
       } catch (err) {
         this.deps.turns.deferUntilRestart(turn.scope);
@@ -177,6 +199,7 @@ export class LarkTurnRunner {
       ...(turn.hostKey ? { runHost: turn.hostKey, hostState } : {}) });
     if (skip !== undefined) {
       journal.end(turn.scope);
+      this.deps.pending.unblock(turn.scope);
       if (skip) await notify(skip);
       return;
     }

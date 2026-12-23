@@ -51,6 +51,33 @@ afterEach(async () => {
 const RESUME_NOTE = '自动续跑（第 1 次）';
 
 describe('turns cut off by a bridge shutdown', () => {
+  it('retires the pending copy of an interrupted batch before replaying it ahead of new input', async () => {
+    const h = await harness();
+    const saved = h.input('原任务');
+    const followup = h.input('已接收的补充');
+    const later = h.input('独立的排队消息');
+    const path = join(h.stateDir, 'pending-queue.json');
+    await writeFile(path, JSON.stringify([{ scope: h.scope, queuedAt: 1, messages: [saved, followup, later] }]));
+    await writeFile(join(h.stateDir, 'interrupted-turns.json'), JSON.stringify({ version: 1, turns: [{
+      scope: h.scope, messages: [saved, followup], startedAt: Date.now(), attempts: 0,
+    }] }));
+    const bridge = await h.start();
+    await vi.waitFor(() => expect(h.agent.options).toHaveLength(1), { timeout: 10_000 });
+    expect(h.agent.options[0]?.prompt).toContain(saved.content);
+    expect(h.agent.options[0]?.prompt).toContain(followup.content);
+    expect(JSON.parse(await readFile(path, 'utf8'))[0].messages).toEqual([later]);
+    h.agent.finish(0);
+    await vi.waitFor(() => expect(h.agent.options).toHaveLength(2), { timeout: 10_000 });
+    expect(h.agent.options[1]?.prompt).toContain(later.content);
+    expect(h.agent.options[1]?.prompt).not.toContain(saved.content);
+    expect(h.agent.options[1]?.prompt).not.toContain(followup.content);
+    expect(JSON.parse(await readFile(path, 'utf8'))).toEqual([]);
+    h.agent.finish(1);
+    await vi.waitFor(async () => expect(await h.journal()).toEqual([]));
+    await bridge.stop();
+    expect(h.agent.options).toHaveLength(2);
+  });
+
   it('replays the interrupted input once on the next start and forgets it after completion', async () => {
     const h = await harness();
     const first = await h.start();
@@ -72,6 +99,23 @@ describe('turns cut off by a bridge shutdown', () => {
     await h.start();
     await new Promise(resolve => setTimeout(resolve, 50));
     expect(h.agent.options).toHaveLength(2);
+  });
+
+  it('does not reintroduce input the previous writer retired while the replacement connected', async () => {
+    const h = await harness();
+    const path = join(h.stateDir, 'pending-queue.json');
+    await writeFile(path, JSON.stringify([{ scope: h.scope, queuedAt: 1, messages: [h.input('old')] }]));
+    const next = await h.start({ restorePending: false });
+    await next.message('new');
+    // The old writer completed its handoff and retired the turn before takeover.
+    await writeFile(path, '[]');
+    await h.controls.channel!.reloadPendingInput();
+    expect(JSON.parse(await readFile(path, 'utf8'))[0].messages.map((msg: NormalizedMessage) => msg.content)).toEqual(['new']);
+    h.controls.channel!.resumePendingInput();
+    await vi.waitFor(() => expect(h.agent.options).toHaveLength(1), { timeout: 10_000 });
+    expect(h.agent.options[0]?.prompt).toContain('new');
+    h.agent.finish(0);
+    await vi.waitFor(async () => expect(await h.journal()).toEqual([]));
   });
 
   it('hands interrupted turns to the replacement channel of an in-process restart', async () => {
