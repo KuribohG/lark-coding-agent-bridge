@@ -64,7 +64,7 @@ fn read_ignore_blob(store: &ObjectStore, oid: &Oid, rel: &str) -> io::Result<Str
     Ok(String::from_utf8_lossy(&blob).into_owned())
 }
 
-fn global_excludes(git_dir: Option<&Path>) -> io::Result<Option<PathBuf>> {
+fn ignore_config(git_dir: Option<&Path>) -> io::Result<gix::config::File> {
     let cfg = if let Some(dir) = git_dir {
         gix::config::File::from_git_dir(dir.to_owned()).map_err(io::Error::other)?
     } else {
@@ -73,6 +73,10 @@ fn global_excludes(git_dir: Option<&Path>) -> io::Result<Option<PathBuf>> {
             .map_err(io::Error::other)?;
         cfg
     };
+    Ok(cfg)
+}
+
+fn global_excludes(cfg: &gix::config::File) -> io::Result<Option<PathBuf>> {
     let home = std::env::home_dir();
     if let Some(path) = cfg.path("core.excludesFile") {
         if path.is_empty() {
@@ -121,6 +125,7 @@ impl Rule {
 #[derive(Clone, Debug, Default)]
 pub struct IgnoreRules {
     rules: Vec<Rule>,
+    ignore_case: bool,
 }
 
 impl IgnoreRules {
@@ -135,7 +140,12 @@ impl IgnoreRules {
         let mut ig = Self::default();
         let info = store.git_exclude_path();
         let git_dir = info.and_then(Path::parent).and_then(Path::parent);
-        if let Some(path) = global_excludes(git_dir)? {
+        let config = ignore_config(git_dir)?;
+        ig.ignore_case = config
+            .boolean("core.ignoreCase")
+            .map_err(io::Error::other)?
+            .unwrap_or(false);
+        if let Some(path) = global_excludes(&config)? {
             // Resolve relative config paths for I/O only. Verbose output
             // uses the spelling from Git's configuration.
             let source = path.to_string_lossy();
@@ -349,16 +359,20 @@ impl IgnoreRules {
             }
             let rel = if rule.base.is_empty() {
                 path
-            } else if let Some(rest) = path.strip_prefix(&rule.base).and_then(|s| s.strip_prefix('/')) {
-                rest
+            } else if path
+                .get(..rule.base.len())
+                .is_some_and(|base| base == rule.base || (self.ignore_case && base.eq_ignore_ascii_case(&rule.base)))
+                && path.as_bytes().get(rule.base.len()) == Some(&b'/')
+            {
+                &path[rule.base.len() + 1..]
             } else {
                 continue;
             };
             let hit = if rule.anchored || rule.has_slash {
-                glob_match(&rule.pattern, rel)
+                glob_match(&rule.pattern, rel, self.ignore_case)
             } else {
                 let basename = rel.rsplit('/').next().unwrap_or(rel);
-                glob_match(&rule.pattern, basename)
+                glob_match(&rule.pattern, basename, self.ignore_case)
             };
             if hit {
                 return Some(rule);
@@ -400,7 +414,7 @@ enum GlobTok<'a> {
     /// `?`: matches one non-`/` byte.
     Question,
     /// `[...]`: character class matching one non-`/` byte.
-    Class { neg: bool, spec: &'a [u8] },
+    Class(&'a [u8]),
     /// Literal byte (including backslash-escaped characters).
     Lit(u8),
 }
@@ -452,13 +466,9 @@ fn tokenize_glob(pat: &[u8]) -> Vec<GlobTok<'_>> {
             b'[' => {
                 // Find closing `]`, honoring leading `[!`/`[^` and escaped bytes.
                 let mut j = i + 1;
-                let neg = if j < pat.len() && (pat[j] == b'!' || pat[j] == b'^') {
+                if matches!(pat.get(j), Some(b'!' | b'^')) {
                     j += 1;
-                    true
-                } else {
-                    false
-                };
-                let spec_start = j;
+                }
                 if j < pat.len() && pat[j] == b']' {
                     j += 1;
                 }
@@ -468,6 +478,15 @@ fn tokenize_glob(pat: &[u8]) -> Vec<GlobTok<'_>> {
                         j += 2;
                         continue;
                     }
+                    // A POSIX class has its own closing bracket inside the set.
+                    if pat[j..].starts_with(b"[:") {
+                        if let Some(end) = pat[j + 2..].iter().position(|b| *b == b']') {
+                            if end > 0 && pat[j + 1 + end] == b':' {
+                                j += end + 3;
+                                continue;
+                            }
+                        }
+                    }
                     if pat[j] == b']' {
                         closed = Some(j);
                         break;
@@ -475,10 +494,7 @@ fn tokenize_glob(pat: &[u8]) -> Vec<GlobTok<'_>> {
                     j += 1;
                 }
                 if let Some(end) = closed {
-                    toks.push(GlobTok::Class {
-                        neg,
-                        spec: &pat[spec_start..end],
-                    });
+                    toks.push(GlobTok::Class(&pat[i..=end]));
                     i = end + 1;
                 } else {
                     toks.push(GlobTok::Lit(b'['));
@@ -496,45 +512,15 @@ fn tokenize_glob(pat: &[u8]) -> Vec<GlobTok<'_>> {
     toks
 }
 
-fn match_char_class(c: u8, neg: bool, spec: &[u8]) -> bool {
-    if c == b'/' {
-        return false;
-    }
-    let mut in_set = false;
-    let mut i = 0usize;
-    while i < spec.len() {
-        let (first, next_i) = if spec[i] == b'\\' && i + 1 < spec.len() {
-            (spec[i + 1], i + 2)
-        } else {
-            (spec[i], i + 1)
-        };
-        if next_i + 1 < spec.len() && spec[next_i] == b'-' {
-            let (last, after_last) = if spec[next_i + 1] == b'\\' && next_i + 2 < spec.len() {
-                (spec[next_i + 2], next_i + 3)
-            } else {
-                (spec[next_i + 1], next_i + 2)
-            };
-            if c >= first && c <= last {
-                in_set = true;
-            }
-            i = after_last;
-        } else {
-            if c == first {
-                in_set = true;
-            }
-            i = next_i;
-        }
-    }
-    in_set != neg
-}
-
 /// Glob matcher supporting `*`, `?`, `[abc]`/`[!abc]`, `\x` escapes, and directory-bounded `**`.
 /// Runs in strict O(|pattern| * |text|) worst-case time (no exponential backtracking).
-pub fn glob_match(pattern: &str, text: &str) -> bool {
-    glob_bytes(pattern.as_bytes(), text.as_bytes())
-}
-
-fn glob_bytes(pat: &[u8], txt: &[u8]) -> bool {
+fn glob_match(pattern: &str, text: &str, ignore_case: bool) -> bool {
+    use gix::glob::wildmatch::Mode;
+    let (pat, txt) = (pattern.as_bytes(), text.as_bytes());
+    let mut mode = Mode::NO_MATCH_SLASH_LITERAL;
+    if ignore_case {
+        mode |= Mode::IGNORE_CASE;
+    }
     let toks = tokenize_glob(pat);
     let n = txt.len();
     let mut dp = vec![false; n + 1];
@@ -598,9 +584,11 @@ fn glob_bytes(pat: &[u8], txt: &[u8]) -> bool {
                     }
                 }
             }
-            GlobTok::Class { neg, spec } => {
+            GlobTok::Class(spec) => {
+                // Use Git wildmatch for one bracket expression only. Keep the
+                // bounded DP above for stars rather than backtracking.
                 for t in 0..n {
-                    if dp[t] && match_char_class(txt[t], *neg, spec) {
+                    if dp[t] && gix::glob::wildmatch((*spec).into(), (&txt[t..=t]).into(), mode) {
                         next[t + 1] = true;
                         any = true;
                     }
@@ -608,7 +596,7 @@ fn glob_bytes(pat: &[u8], txt: &[u8]) -> bool {
             }
             GlobTok::Lit(b) => {
                 for t in 0..n {
-                    if dp[t] && txt[t] == *b {
+                    if dp[t] && (txt[t] == *b || (ignore_case && txt[t].eq_ignore_ascii_case(b))) {
                         next[t + 1] = true;
                         any = true;
                     }
@@ -651,7 +639,7 @@ mod tests {
         let started = std::time::Instant::now();
         let pathological_pat = "a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b";
         let pathological_txt = "a".repeat(80);
-        assert!(!glob_match(pathological_pat, &pathological_txt));
+        assert!(!glob_match(pathological_pat, &pathological_txt, false));
         assert!(started.elapsed().as_millis() < 200);
     }
 

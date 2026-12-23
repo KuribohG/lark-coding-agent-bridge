@@ -140,6 +140,36 @@ class IgnoreScope(Fixture):
         self.assertEqual((self.ws / "private").read_text(), "only copy")
         self.assertFalse((self.ws / "remove").exists())
 
+    def compare_global_clean(self, pattern, name, *, icase=False, negated=True):
+        run(self.seed, GIT, "add", "-A")
+        rules = self.root / "rules"
+        rules.write_text(("*\n!" if negated else "") + pattern + "\n")
+        run(self.seed, GIT, "config", "core.excludesFile", rules)
+        run(self.seed, GIT, "config", "core.ignoreCase", str(icase).lower())
+        self.start()
+        outcomes = []
+        for repo, exe in [(self.seed, GIT), (self.ws, self.shim)]:
+            path = repo / name
+            path.write_bytes(b"keep")
+            (repo / "ordinary").touch()
+            match = run(repo, exe, "check-ignore", "-v", name, check=False)
+            flags = "X" if negated else ""
+            preview = run(repo, exe, "clean", "-n" + flags)
+            actual = run(repo, exe, "clean", "-f" + flags)
+            self.assertEqual(path.read_bytes(), b"keep")
+            self.assertFalse((repo / "ordinary").exists())
+            outcomes.append((match.returncode, match.stdout, preview.stdout, actual.stdout))
+        self.assertEqual(*outcomes)
+
+    def test_negated_posix_class(self):
+        self.compare_global_clean("secret[[:digit:]]", "secret7")
+
+    def test_negated_ignore_case(self):
+        self.compare_global_clean("PRIVATE", "private", icase=True)
+
+    def test_positive_posix_class(self):
+        self.compare_global_clean("secret[[:digit:]a-z]", "secret7", negated=False)
+
     def test_bom_on_first_exclusion(self):
         rules = self.root / "global-rules"
         rules.write_bytes(b"\xef\xbb\xbfprivate\n")
