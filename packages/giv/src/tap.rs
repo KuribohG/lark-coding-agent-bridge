@@ -811,6 +811,8 @@ fn hash_fs_path(path: &Path, out: &mut Vec<u8>) -> io::Result<()> {
 }
 
 fn hash_dependency(path: &Path, out: &mut Vec<u8>, active: &mut BTreeSet<PathBuf>) -> io::Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
     let md = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -862,6 +864,9 @@ fn hash_dependency(path: &Path, out: &mut Vec<u8>, active: &mut BTreeSet<PathBuf
         }
         let digest = hasher.finalize();
         out.extend_from_slice(b"F\0");
+        // A discover command can select tests by executability alone.
+        #[cfg(unix)]
+        out.extend_from_slice(&f.metadata()?.mode().to_le_bytes());
         out.extend_from_slice(path.to_string_lossy().as_bytes());
         out.push(0);
         out.extend_from_slice(&digest);
@@ -892,6 +897,8 @@ fn hash_dependency(path: &Path, out: &mut Vec<u8>, active: &mut BTreeSet<PathBuf
             if is_dir {
                 // Even an empty subdirectory can enable a test.
                 out.extend_from_slice(b"D\0");
+                #[cfg(unix)]
+                out.extend_from_slice(&p.metadata()?.mode().to_le_bytes());
                 out.extend_from_slice(p.to_string_lossy().as_bytes());
                 out.push(0);
             } else {

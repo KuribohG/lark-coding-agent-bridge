@@ -213,7 +213,7 @@ fn check_discovery_change(f: &Fixture, raw: &str, change: impl FnOnce(), drop_in
             "name":"suite", "build":"compile", "extra_fingerprints":[raw], "trace_reads":false,
             "cmd":["sh","-c", r#"
                 echo run >> "$2"
-                if test -e "$1/B" || { test -f "$1" && grep -q B "$1"; }; then
+                if test -e "$1/B" || { test -f "$1" && { test -x "$1" || grep -q B "$1"; }; }; then
                     echo '[{"name":"A","cmd":["true"]},{"name":"B","cmd":["true"]}]'
                 else
                     echo '[{"name":"A","cmd":["true"]}]'
@@ -282,6 +282,23 @@ fn directory_discovery_input_gains_a_child() {
         || fs::create_dir(dir.join("B")).unwrap(),
         false,
     );
+}
+
+#[test]
+fn discovery_tracks_executable_bit_in_both_caches() {
+    use std::os::unix::fs::PermissionsExt;
+    for drop_index in [false, true] {
+        let f = Fixture::new();
+        let input = f.0.join("script");
+        fs::write(&input, "A").unwrap();
+        fs::set_permissions(&input, fs::Permissions::from_mode(0o644)).unwrap();
+        check_discovery_change(
+            &f,
+            input.to_str().unwrap(),
+            || fs::set_permissions(&input, fs::Permissions::from_mode(0o755)).unwrap(),
+            drop_index,
+        );
+    }
 }
 
 #[test]
