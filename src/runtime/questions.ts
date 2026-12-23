@@ -43,8 +43,8 @@ export interface QuestionRequest<O = unknown> extends QuestionContext<O> {
 
 /** The channel side: render a request, and show its settled status. */
 export interface QuestionPresenter<O = unknown> {
-  /** Returns the carrier ref, or undefined when only a plain-text prompt could be shown. */
-  present(request: QuestionRequest<O>): Promise<string | undefined>;
+  /** A carrier ref, undefined for confirmed plain text, or null if delivery is uncertain. */
+  present(request: QuestionRequest<O>): Promise<string | undefined | null>;
   settle(request: QuestionRequest<O>): Promise<void>;
   forget(ref: string): void;
 }
@@ -147,7 +147,10 @@ export class QuestionBroker<O = unknown> {
     this.requests.set(request.id, request);
     if (request.mode === 'blocking') this.armTimeout(request);
     try {
-      request.ref = await this.deps.presenter.present(request);
+      const ref = await this.deps.presenter.present(request);
+      // Without confirmation, keep the blocking timeout but do not consume ordinary replies.
+      if (ref === null) return;
+      request.ref = ref;
       if (this.requests.get(request.id) !== request) {
         if (request.ref) this.deps.presenter.forget(request.ref);
         return;

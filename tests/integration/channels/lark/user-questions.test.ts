@@ -219,6 +219,20 @@ describe('native async question cards', () => {
 });
 
 describe('blocking and multi-question requests', () => {
+  it('does not treat an unconfirmed card send as a visible blocking prompt', async () => {
+    const h = await harness({ mode: 'blocking', blockingTimeoutMs: 60_000 });
+    vi.useFakeTimers();
+    const attempts = vi.spyOn(h.channel, 'send').mockRejectedValueOnce(new Error('timeout'));
+    await h.publish();
+    expect(attempts).toHaveBeenCalledOnce();
+    expect(await h.manager.answerWithText({ scope: h.identity.scopeId, senderId: 'ou_user', text: '补充限制',
+      resolveIdentity: async () => h.identity })).toBeUndefined();
+    expect(h.answerUserInput).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expectOneAnswer(h.answerUserInput, 'question-item', { declined: expect.stringContaining('1 分钟内没有回答') });
+    expect(attempts).toHaveBeenCalledOnce();
+  });
+
   const two: AgentQuestion[] = [
     { question: '处理范围？', header: '范围', options: [{ label: '全部', description: '所有消息' }, { label: '仅本次' }] },
     { question: '要跑哪些检查？', options: [{ label: 'lint' }, { label: 'test' }], multiSelect: true },

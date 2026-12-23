@@ -130,13 +130,13 @@ export class UserQuestions {
     this.broker.close();
   }
 
-  private async present(request: QuestionRequest): Promise<string | undefined> {
+  private async present(request: QuestionRequest): Promise<string | undefined | null> {
     try {
       const sent = await sendManagedCard(this.deps.channel, request.origin.message.chatId, this.card(request), replyOptions(request));
       return sent.messageId;
     } catch (err) {
       log.warn('question', 'card-failed', { scope: request.identity.scopeId, err: String(err) });
-      if (err instanceof UnconfirmedCardDelivery) return undefined;
+      if (err instanceof UnconfirmedCardDelivery) return null;
       // Keep the question visible when CardKit is unavailable; a topic reply can still answer it.
       await this.deps.channel.send(request.origin.message.chatId, { markdown:
         `${mention(request)}**需要你回复**\n\n${questionsMarkdown(request.questions)}\n\n请直接在本话题回复答案。` }, replyOptions(request));
