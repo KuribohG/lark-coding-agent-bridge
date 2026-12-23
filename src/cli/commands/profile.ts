@@ -6,7 +6,7 @@ import {
   loadRootConfig,
   agentKindFromString,
   formatRootConfig,
-  getAutostartProfiles,
+  readAutostartProfiles,
   readActiveProfile,
   removeProfile,
   runtimeProfileConfig,
@@ -68,7 +68,7 @@ export async function runProfileList(opts: ProfileCommandOptions = {}): Promise<
   const registryFile = resolveAppPaths({ rootDir }).userRegistryFile;
   const running = readRegistry(registryFile);
   const root = await loadRootConfig(resolveAppPaths({ rootDir }).configFile);
-  const autostart = new Set(root ? getAutostartProfiles(root) : []);
+  const autostart = new Set(root ? await readAutostartProfiles(root, rootDir) : []);
   const rows = profiles.map((profile) => {
     const holders = running
       .filter((entry) => entry.profileName === profile.name)
@@ -160,7 +160,7 @@ export async function runProfileAutostart(
   await withConfigFileLock(configFile, async () => {
     const root = await loadRootConfig(configFile);
     if (!root?.profiles[name]) throw new Error(`profile not found: ${name}`);
-    const current = getAutostartProfiles(root);
+    const current = await readAutostartProfiles(root, rootDir);
     if (enabled === undefined) {
       console.log(`${current.includes(name) ? 'enabled' : 'disabled'}: ${name}`);
       return;

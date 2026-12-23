@@ -1,6 +1,6 @@
 import { resolveAppPaths } from '../config/app-paths';
 import {
-  getAutostartProfiles,
+  readAutostartProfiles,
   loadRootConfig,
   saveProfileSelection,
   saveRootConfig,
@@ -57,7 +57,7 @@ export async function listProfiles(
 ): Promise<ProfileSummary[]> {
   const profiles = await listAllProfiles(rootDir).catch(() => []);
   const root = await loadRootConfig(resolveAppPaths({ rootDir }).configFile);
-  const autostart = new Set(root ? getAutostartProfiles(root) : []);
+  const autostart = new Set(root ? await readAutostartProfiles(root, rootDir) : []);
   return profiles.map((p) => ({
     name: p.name,
     agentKind: p.agentKind,
@@ -80,7 +80,7 @@ export async function setProfileAutostart(
   return withConfigFileLock(appPaths.configFile, async () => {
     const root = await loadRootConfig(appPaths.configFile);
     if (!root?.profiles[name]) throw new HttpError(404, `profile not found: ${name}`);
-    const current = getAutostartProfiles(root);
+    const current = await readAutostartProfiles(root, rootDir);
     root.autostartProfiles = enabled
       ? [...new Set([...current, name])].sort()
       : current.filter(profile => profile !== name);

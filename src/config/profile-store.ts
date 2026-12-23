@@ -193,6 +193,14 @@ export function getAutostartProfiles(root: Pick<RootConfig, 'activeProfile' | 'a
   return uniqueSortedStrings(configured).filter(name => Boolean(root.profiles[name]));
 }
 
+/** When editing a legacy implicit boot set, start from the same selection as the supervisor. */
+export async function readAutostartProfiles(root: RootConfig, rootDir?: string): Promise<string[]> {
+  if (root.autostartProfiles !== undefined) return getAutostartProfiles(root);
+  const active = (await readActiveProfile(rootDir)) ?? root.activeProfile;
+  if (active && !root.profiles[active]) throw new Error(`active profile not found: ${active}`);
+  return active ? [active] : [];
+}
+
 export function runtimeProfileConfig(root: RootConfig, profile: string): AppConfig & ProfileConfig {
   const cfg = root.profiles[profile];
   if (!cfg) {

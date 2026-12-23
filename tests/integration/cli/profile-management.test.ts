@@ -116,6 +116,19 @@ describe('profile management commands', () => {
     expect(await readFile(activeProfileFile, 'utf8')).toBe('claude\n');
   });
 
+  it('lists and edits the real implicit boot set after legacy sidecar drift', async () => {
+    const root = await makeRoot();
+    await writeProfiles(root, 'claude', ['alpha', 'claude', 'codex-dev']);
+    await writeFile(join(root, 'active-profile'), 'codex-dev\n');
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    await runProfileList({ rootDir: root });
+    expect.soft(log).toHaveBeenCalledWith(expect.stringMatching(/^\*\s+codex-dev\s+codex\s+yes\s+/));
+    await runProfileAutostart('codex-dev', undefined, { rootDir: root });
+    expect.soft(log).toHaveBeenCalledWith('enabled: codex-dev');
+    await runProfileAutostart('alpha', true, { rootDir: root });
+    expect((await loadRootConfig(join(root, 'config.toml')))?.autostartProfiles).toEqual(['alpha', 'codex-dev']);
+  });
+
   it('changes the supervisor boot set without changing the active profile', async () => {
     const root = await makeRoot();
     await writeProfiles(root, 'claude', ['alpha', 'claude']);

@@ -216,6 +216,19 @@ describe('ui server (supervisor-backed)', () => {
     expect(config.live).toBe(true);
   });
 
+  it('lists and edits the real implicit boot set after legacy sidecar drift', async () => {
+    await writeActiveProfile(rootDir, 'work');
+    const listed = await json(await get('/api/profiles', handle.token));
+    expect.soft(listed.profiles).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'claude', active: false, autostart: false }),
+      expect.objectContaining({ name: 'work', active: true, autostart: true }),
+    ]));
+    await json(await post('/api/profiles/autostart', handle.token, { profile: 'work', enabled: false }));
+    expect((await loadRootConfig(configPath))?.autostartProfiles).toEqual([]);
+    const updated = await json(await get('/api/profiles', handle.token));
+    expect(updated.profiles).toContainEqual(expect.objectContaining({ name: 'work', active: true, autostart: false }));
+  });
+
   it('changes supervisor autostart independently from the active profile', async () => {
     let profiles = await json(await get('/api/profiles', handle.token));
     expect(profiles.profiles).toEqual(expect.arrayContaining([
