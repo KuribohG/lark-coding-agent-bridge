@@ -1,4 +1,8 @@
+import type { ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
+import { applyProfileLarkCliIdentity } from '../../../src/config/config-ops';
+import * as platform from '../../../src/platform/spawn';
 import { parseRootConfig, runtimeProfileConfig } from '../../../src/config/profile-store';
 import { reconcileProfile, type ReconcileTarget } from '../../../src/runtime/config-reconciler';
 import { formatApplyReport } from '../../../src/config/apply';
@@ -15,8 +19,7 @@ secret = { source = "env", id = "S" }
 tenant = "feishu"
 `, '/tmp/bridge/config.toml');
 
-function target(overrides: Partial<ReconcileTarget> = {}) {
-  const root = config();
+function target(overrides: Partial<ReconcileTarget> = {}, root = config()) {
   const state = { cfg: runtimeProfileConfig(root, 'bot'), profileConfig: root.profiles.bot! };
   const execution = { reconfigure: vi.fn(async (_profile: unknown, _providers: unknown) => {}), updateProfile: vi.fn() };
   const t: ReconcileTarget = {
@@ -101,6 +104,59 @@ tenant = "feishu"
     applyLarkCliIdentity.mockResolvedValueOnce(true);
     await reconcileProfile(t, config({ profile: 'mode = "team"' }), { trigger: 'test' });
     expect(state.profileConfig.mode).toBe('team');
+  });
+
+  it.each([false, true])('compensates both CLI settings after a failed second write (rollback fails: %s)', async rollbackFails => {
+    const stored = '[profiles.bot.larkCli]\nidentityPreset = "user-default"';
+    const previous = config({ profile: `mode = "team"\n${stored}` });
+    const next = config({ profile: `mode = "personal"\n${stored}\n[profiles.bot.run]\nmax_concurrent_runs = 7` });
+    const external: Record<string, string> = { 'strict-mode': 'bot', 'default-as': 'bot' };
+    const calls: string[] = [];
+    const spawn = vi.spyOn(platform, 'spawnProcess').mockImplementation((_cmd, args = []) => {
+      const [, key, value] = args;
+      calls.push(`${key} ${value}`);
+      // Cover both a rejected write and a failure after persisting it.
+      if (calls.length !== (rollbackFails ? 4 : 2)) external[key!] = value!;
+      const code = calls.length === 2 || (calls.length === 4 && rollbackFails) ? 1 : 0;
+      const child = new EventEmitter() as ChildProcess;
+      queueMicrotask(() => child.emit('exit', code));
+      return child;
+    });
+    try {
+      const { t, state } = target({
+        applyLarkCliIdentity: preset => applyProfileLarkCliIdentity({ configPath: '/unused/config.toml', profile: 'bot' }, preset),
+      }, previous);
+      const { report } = await reconcileProfile(t, next, { trigger: 'watch' });
+      expect(calls).toEqual(['strict-mode off', 'default-as auto', 'strict-mode bot', 'default-as bot']);
+      expect(external).toEqual({ 'strict-mode': 'bot', 'default-as': rollbackFails ? 'auto' : 'bot' });
+      expect(state.profileConfig.mode).toBe('team');
+      expect(state.cfg.mode).toBe('team');
+      expect(state.cfg.preferences?.maxConcurrentRuns).toBe(7);
+      expect(report.applied).toEqual(['preferences.maxConcurrentRuns']);
+      expect(report.pending.map(c => c.label)).toEqual(['mode']);
+      expect(report.failed).toMatchObject([{ component: 'lark-cli', paths: ['mode'] }]);
+      expect(formatApplyReport(report)).toContain(rollbackFails ? '回滚失败' : '已回滚');
+      if (rollbackFails) expect(formatApplyReport(report)).toContain('不一致');
+
+      const retry = await reconcileProfile(t, next, { trigger: 'reload' });
+      expect(retry.report).toMatchObject({ failed: [], pending: [], components: ['lark-cli'] });
+      expect(state.profileConfig.mode).toBe('personal');
+      expect(external).toEqual({ 'strict-mode': 'off', 'default-as': 'auto' });
+    } finally {
+      spawn.mockRestore();
+    }
+  });
+
+  it('retains a pending identity preset and reports a rejected compensation without exposing CLI errors', async () => {
+    const applyLarkCliIdentity = vi.fn(async (_preset: string) => { throw new Error('private output'); });
+    const { t, state } = target({ applyLarkCliIdentity });
+    const next = config({ profile: '[profiles.bot.larkCli]\nidentityPreset = "user-default"' });
+    const { report } = await reconcileProfile(t, next, { trigger: 'watch' });
+    expect(applyLarkCliIdentity.mock.calls).toEqual([['user-default'], ['bot-only']]);
+    expect(state.profileConfig.larkCli.identityPreset).toBe('bot-only');
+    expect(report.pending.map(c => c.label)).toEqual(['larkCli.identityPreset']);
+    expect(report.failed[0]?.error).toContain('回滚失败');
+    expect(formatApplyReport(report)).not.toContain('private output');
   });
 
   it('reports a removed profile instead of applying anything', async () => {

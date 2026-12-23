@@ -10,6 +10,7 @@ import type { AppConfig } from '../config/schema';
 import { effectiveLarkCliIdentity, type AgentExecutionProfile, type LarkCliIdentityPreset, type ProfileConfig, type RootConfig } from '../config/profile-schema';
 import { runtimeProfileConfig } from '../config/profile-store';
 import type { ApplyClass } from '../config/settings';
+import { changeLarkCliIdentity } from '../lark-cli/identity-policy';
 import type { ModelServiceConfig } from '../model-service/config';
 import { ModelProviderRegistry } from '../model-provider/provider';
 
@@ -84,10 +85,13 @@ export async function reconcileProfile(
   }
   const larkCli = auto.filter(change => change.apply === 'lark-cli');
   if (larkCli.length) {
-    const ok = await target.applyLarkCliIdentity(effectiveLarkCliIdentity(withChanges(profileConfig, larkCli)))
-      .catch(() => false);
-    if (ok) components.add('lark-cli');
-    else fail('lark-cli', 'lark-cli 身份策略未生效', larkCli);
+    const result = await changeLarkCliIdentity(
+      effectiveLarkCliIdentity(profileConfig),
+      effectiveLarkCliIdentity(withChanges(profileConfig, larkCli)),
+      identity => target.applyLarkCliIdentity(identity),
+    );
+    if (result.ok) components.add('lark-cli');
+    else fail('lark-cli', result.error, larkCli);
   }
   const commit = (next: ProfileConfig, nextAppConfig: AppConfig) => {
     profileConfig = target.state.profileConfig = next;

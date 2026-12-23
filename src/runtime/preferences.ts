@@ -9,6 +9,7 @@ import { parseEffort, resolveModelSettings } from '../agent/model-settings';
 import { DEFAULT_MODEL, normalizeModelSelection, validateModelId } from '../agent/models';
 import { modelEnvironment } from './model-settings';
 import { applyProfileLarkCliIdentity, savePreferencesConfig, type MutableProfileState } from '../config/config-ops';
+import { changeLarkCliIdentity } from '../lark-cli/identity-policy';
 import { resolveExecutablePath } from '../agent/detection';
 import {
   effectiveLarkCliIdentity,
@@ -283,25 +284,23 @@ export async function applyPreferencesChange(
   change: PreferencesChange,
   mode: 'live' | 'disk' = 'live',
 ): Promise<void> {
-  let step: PreferencesApplyError['step'] = 'config.save';
-  let identityAttempted = false;
-  let identityApplied = false;
-  try {
-    if (mode === 'live' && change.identityChanged) {
-      step = 'config.lark-cli-policy';
-      identityAttempted = true;
-      if (!await applyProfileLarkCliIdentity(state, change.nextEffectiveIdentity)) {
-        throw new Error('lark-cli 身份策略未生效');
-      }
-      identityApplied = true;
+  const identityApplied = mode === 'live' && change.identityChanged;
+  if (identityApplied) {
+    const result = await changeLarkCliIdentity(
+      change.previousEffectiveIdentity,
+      change.nextEffectiveIdentity,
+      identity => applyProfileLarkCliIdentity(state, identity),
+    );
+    if (!result.ok) {
+      throw new PreferencesApplyError('config.lark-cli-policy', false, result.rollbackFailed, new Error(result.error));
     }
-    step = 'config.save';
+  }
+  try {
     await savePreferencesConfig(state, change.preferencePatch, change.requireMentionInGroup,
       change.larkCliIdentity, change.mode, change.configRevision, change.resetPaths,
       change.agentSwitch);
   } catch (cause) {
-    // A failed policy call may already have applied one of its CLI settings.
-    const rollbackFailed = identityAttempted && !await applyProfileLarkCliIdentity(state, change.previousEffectiveIdentity).catch(() => false);
-    throw new PreferencesApplyError(step, identityApplied, rollbackFailed, cause);
+    const rollbackFailed = identityApplied && !await applyProfileLarkCliIdentity(state, change.previousEffectiveIdentity).catch(() => false);
+    throw new PreferencesApplyError('config.save', identityApplied, rollbackFailed, cause);
   }
 }

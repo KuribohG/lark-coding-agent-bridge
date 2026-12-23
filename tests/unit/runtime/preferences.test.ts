@@ -52,6 +52,18 @@ describe('shared preference changes', () => {
     await expect(result).rejects.toMatchObject({ step: 'config.save', identityApplied: true, rollbackFailed: true });
   });
 
+  it('reports failed compensation of a partial policy change without retrying or saving', async () => {
+    const s = state();
+    const change = await preparePreferencesChange(s, { larkCliIdentity: 'user-default' });
+    vi.mocked(ops.applyProfileLarkCliIdentity).mockResolvedValueOnce(false).mockRejectedValueOnce(new Error('unavailable'));
+    await expect(applyPreferencesChange(s, change)).rejects.toMatchObject({
+      step: 'config.lark-cli-policy', identityApplied: false, rollbackFailed: true,
+      message: expect.stringContaining('不一致'),
+    });
+    expect(vi.mocked(ops.applyProfileLarkCliIdentity).mock.calls.map(call => call[1])).toEqual(['user-default', 'bot-only']);
+    expect(ops.savePreferencesConfig).not.toHaveBeenCalled();
+  });
+
   it('validates and records a backend switch, clearing backend-specific model settings', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'bridge-preference-pi-'));
     temporaryDirs.push(dir);

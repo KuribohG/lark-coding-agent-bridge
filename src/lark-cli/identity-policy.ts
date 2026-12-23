@@ -47,6 +47,30 @@ export async function applyLarkCliIdentityPolicy(
   return runQuiet('lark-cli', ['config', 'default-as', defaultAs], env);
 }
 
+/**
+ * A failed setter can already have changed the profile. Reapply both settings
+ * from the running effective preset before returning control to the caller.
+ */
+export async function changeLarkCliIdentity(
+  previous: LarkCliIdentityPreset,
+  next: LarkCliIdentityPreset,
+  apply: (identity: LarkCliIdentityPreset) => Promise<boolean>,
+): Promise<{ ok: true } | { ok: false; rollbackFailed: boolean; error: string }> {
+  async function attempt(identity: LarkCliIdentityPreset): Promise<boolean> {
+    try {
+      return await apply(identity);
+    } catch {
+      return false;
+    }
+  }
+  if (await attempt(next)) return { ok: true };
+  const rollbackFailed = !await attempt(previous);
+  const error = rollbackFailed
+    ? 'lark-cli 身份策略未生效且回滚失败，外部设置可能与运行时不一致，请检查后重新加载'
+    : 'lark-cli 身份策略未生效，已回滚至原身份';
+  return { ok: false, rollbackFailed, error };
+}
+
 async function runQuiet(
   cmd: string,
   args: string[],
