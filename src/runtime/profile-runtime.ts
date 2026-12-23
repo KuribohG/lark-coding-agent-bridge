@@ -19,12 +19,12 @@ import {
   runtimeProfileConfig,
   saveRootConfig,
   loadLarkNetworkConfig,
+  withConfigFileLock,
   writeActiveProfile,
 } from '../config/profile-store';
 import {
   type AgentKind,
   type ProfileConfig,
-  type RootConfig,
   type ProfileMode,
 } from '../config/profile-schema';
 import type { AppConfig, SecretInput, TenantBrand } from '../config/schema';
@@ -106,23 +106,16 @@ export async function resolveProfileRuntime(
   let appPaths = resolveAppPaths({ rootDir, profile });
   const configPath = opts.config ?? appPaths.configFile;
 
-  let rootConfig = await loadRootConfig(configPath);
+  const rootConfig = await loadRootConfig(configPath);
   if (rootConfig) {
     if (!explicitProfile && !activeProfile) {
       profile = rootConfig.activeProfile;
       appPaths = resolveAppPaths({ rootDir, profile });
     }
-    let profileConfig = rootConfig.profiles[profile];
+    const profileConfig = rootConfig.profiles[profile];
     if (!profileConfig) {
       if (opts.allowBootstrap && explicitProfile) {
-        return bootstrapProfileIntoExistingRoot({
-          rootConfig,
-          profile,
-          requestedAgent,
-          opts,
-          appPaths,
-          configPath,
-        });
+        return bootstrapNewProfile(opts, appPaths, configPath);
       }
       throw new Error(`profile not found: ${profile}`);
     }
@@ -136,10 +129,23 @@ export async function resolveProfileRuntime(
   if (!opts.allowBootstrap) {
     throw new Error('config not initialized');
   }
-  const bootstrapAgent = resolveBootstrapAgent(requestedAgent, profile) ?? 'claude';
+  return bootstrapNewProfile(opts, appPaths, configPath);
+}
+
+/** Prepare credentials and workspace without holding the shared configuration lock. */
+export async function bootstrapNewProfile(
+  opts: ResolveProfileRuntimeOptions,
+  appPaths: AppPaths,
+  configPath = appPaths.configFile,
+): Promise<ProfileRuntime> {
+  const { profile } = appPaths;
+  const bootstrapAgent = resolveBootstrapAgent(agentKindFromString(opts.agent), profile) ?? 'claude';
   const workspace = opts.workspace;
   const fresh = await resolveBootstrapAppConfig(opts, configPath, profile);
-  const encrypted = await encryptedConfigForProfile(fresh, appPaths);
+  const { id, tenant, secret } = fresh.accounts.app;
+  const encrypted = typeof secret === 'string'
+    ? await buildEncryptedAccountConfig(id, tenant, fresh.preferences, appPaths)
+    : fresh;
   const profileConfig = await createBootstrapProfileConfig({
     agentKind: bootstrapAgent,
     accounts: encrypted.accounts,
@@ -152,9 +158,21 @@ export async function resolveProfileRuntime(
     mode: opts.mode,
     defaultWorkspace: defaultWorkspaceFor({ agentKind: bootstrapAgent, state: { bridgeRoot: appPaths.rootDir } }),
   });
-  const root = createRootConfig(profile, profileConfig, encrypted.secrets);
-  await saveRootConfig(root, configPath);
-  await writeActiveProfile(appPaths.rootDir, profile);
+  const root = await withConfigFileLock(configPath, async () => {
+    // Another bootstrap can finish while the user is still answering prompts.
+    // Recheck before writing even the profile-local keystore.
+    const current = await loadRootConfig(configPath);
+    if (current?.profiles[profile]) throw new Error(`profile already exists: ${profile}`);
+    if (typeof secret === 'string') await setSecret(secretKeyForApp(id), secret, appPaths);
+    const next = current ?? createRootConfig(profile, profileConfig, encrypted.secrets);
+    if (current) {
+      current.profiles[profile] = { ...profileConfig, secrets: undefined };
+      if (!current.secrets && encrypted.secrets) current.secrets = encrypted.secrets;
+    }
+    await saveRootConfig(next, configPath);
+    if (!current) await writeActiveProfile(appPaths.rootDir, profile);
+    return next;
+  });
   console.log(`配置已保存到 ${configPath}\n`);
   return {
     cfg: runtimeProfileConfig(root, profile),
@@ -165,57 +183,6 @@ export async function resolveProfileRuntime(
     profile,
   };
 }
-
-async function bootstrapProfileIntoExistingRoot(args: {
-  rootConfig: RootConfig;
-  profile: string;
-  requestedAgent: AgentKind | undefined;
-  opts: ResolveProfileRuntimeOptions;
-  appPaths: AppPaths;
-  configPath: string;
-}): Promise<ProfileRuntime> {
-  const { rootConfig, profile, requestedAgent, opts, appPaths, configPath } = args;
-  const bootstrapAgent = resolveBootstrapAgent(requestedAgent, profile) ?? 'claude';
-  const workspace = opts.workspace;
-  const fresh = await resolveBootstrapAppConfig(opts, configPath, profile);
-  const encrypted = await encryptedConfigForProfile(fresh, appPaths);
-  const profileConfig = await createBootstrapProfileConfig({
-    agentKind: bootstrapAgent,
-    accounts: encrypted.accounts,
-    preferences: encrypted.preferences,
-    secrets: encrypted.secrets,
-    workspace,
-    binaryPath: opts.binaryPath,
-    launchEnv: opts.launchEnv,
-    permissions: opts.permissions,
-    mode: opts.mode,
-    defaultWorkspace: defaultWorkspaceFor({ agentKind: bootstrapAgent, state: { bridgeRoot: appPaths.rootDir } }),
-  });
-  const nextRoot: RootConfig = {
-    ...rootConfig,
-    ...(rootConfig.secrets ?? encrypted.secrets
-      ? { secrets: rootConfig.secrets ?? encrypted.secrets }
-      : {}),
-    profiles: {
-      ...rootConfig.profiles,
-      [profile]: {
-        ...profileConfig,
-        secrets: undefined,
-      },
-    },
-  };
-  await saveRootConfig(nextRoot, configPath);
-  console.log(`配置已保存到 ${configPath}\n`);
-  return {
-    cfg: runtimeProfileConfig(nextRoot, profile),
-    profileConfig: nextRoot.profiles[profile]!,
-    modelServices: nextRoot.modelServices ?? {},
-    configPath,
-    appPaths,
-    profile,
-  };
-}
-
 
 /** The layout default is derived, not persisted; only make sure it exists. */
 async function ensureDefaultWorkspace(profileConfig: ProfileConfig): Promise<void> {
@@ -405,22 +372,6 @@ class UserCancelledError extends Error {
 
 function displayAgentKind(kind: AgentKind): string {
   return agentDisplayName(kind);
-}
-
-async function encryptedConfigForProfile(
-  cfg: AppConfig,
-  appPaths: Pick<AppPaths, 'secretsGetterScript' | 'secretsFile' | 'keystoreSaltFile'>,
-): Promise<AppConfig> {
-  const secret = cfg.accounts.app.secret;
-  if (typeof secret !== 'string') return cfg;
-  const next = await buildEncryptedAccountConfig(
-    cfg.accounts.app.id,
-    cfg.accounts.app.tenant,
-    cfg.preferences,
-    appPaths,
-  );
-  await setSecret(secretKeyForApp(cfg.accounts.app.id), secret, appPaths);
-  return next;
 }
 
 async function encryptedConfigForResolvedSecret(

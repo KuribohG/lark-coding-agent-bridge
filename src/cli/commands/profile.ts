@@ -21,7 +21,7 @@ import { writeFileAtomic } from '../../platform/atomic-write';
 import { acquireProfileRuntimeLock, checkRuntimeLock } from '../../runtime/locks';
 import { readRegistry } from '../../runtime/registry';
 import { listAllProfiles } from '../../runtime/profile-discovery';
-import { resolveProfileRuntime } from '../../runtime/profile-runtime';
+import { bootstrapNewProfile } from '../../runtime/profile-runtime';
 import { terminalBootstrapPrompts } from '../wizard';
 
 export interface ProfileCommandOptions {
@@ -116,39 +116,22 @@ export async function runProfileCreate(
   opts: ProfileCreateOptions = {},
 ): Promise<void> {
   const rootDir = opts.rootDir ?? paths.rootDir;
-  const configFile = resolveAppPaths({ rootDir }).configFile;
-  await withConfigFileLock(configFile, async () => {
-    const root = await loadRootConfig(configFile);
-    const existing = root?.profiles[name];
-    if (existing) {
-      const requested = agentKindFromString(opts.agent);
-      if (requested && existing.agentKind !== requested) {
-        throw new Error(
-          `profile ${name} already exists with agentKind ${existing.agentKind}, ` +
-            `but profile create requested --agent ${requested}. ` +
-            `Profile names are labels; use the existing ${existing.agentKind} profile, ` +
-            `choose another name, or remove profile ${name} before creating a ${requested} profile.`,
-        );
-      }
-      throw new Error(`profile already exists: ${name}`);
+  const appPaths = resolveAppPaths({ rootDir, profile: name });
+  const root = await loadRootConfig(appPaths.configFile);
+  const existing = root?.profiles[appPaths.profile];
+  if (existing) {
+    const requested = agentKindFromString(opts.agent);
+    if (requested && existing.agentKind !== requested) {
+      throw new Error(
+        `profile ${name} already exists with agentKind ${existing.agentKind}, ` +
+          `but profile create requested --agent ${requested}. ` +
+          `Profile names are labels; use the existing ${existing.agentKind} profile, ` +
+          `choose another name, or remove profile ${name} before creating a ${requested} profile.`,
+      );
     }
-
-    await resolveProfileRuntime({
-      config: configFile,
-      profile: name,
-      agent: opts.agent,
-      workspace: opts.workspace,
-      binaryPath: opts.binaryPath,
-      launchEnv: opts.launchEnv,
-      permissions: opts.permissions,
-      mode: opts.mode,
-      appId: opts.appId,
-      appSecret: opts.appSecret,
-      tenant: opts.tenant,
-      allowBootstrap: true,
-      prompts: terminalBootstrapPrompts,
-    });
-  });
+    throw new Error(`profile already exists: ${name}`);
+  }
+  await bootstrapNewProfile({ ...opts, prompts: terminalBootstrapPrompts }, appPaths);
   console.log(`已创建 profile: ${name}`);
 }
 

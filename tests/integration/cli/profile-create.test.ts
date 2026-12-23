@@ -10,7 +10,8 @@ import {
   type AgentKind,
   type RootConfig,
 } from '../../../src/config/profile-schema';
-import { loadRootConfig } from '../../../src/config/profile-store';
+import { resolveProfileRuntime } from '../../../src/runtime/profile-runtime';
+import { loadRootConfig, saveRootConfig, withConfigFileLock } from '../../../src/config/profile-store';
 import { getSecret } from '../../../src/config/keystore';
 import { secretKeyForApp } from '../../../src/config/schema';
 import { writeVersionExecutable } from '../../helpers/fake-executable';
@@ -31,6 +32,54 @@ afterEach(async () => {
 });
 
 describe('profile create command', () => {
+  it.each([false, true])('merges concurrent bootstrap after validation (initialized=%s)', async initialized => {
+    const root = await makeRoot();
+    const config = join(root, 'config.toml');
+    if (initialized) await writeProfiles(root, 'original', ['original']);
+    // Pause the outer bootstrap after its initial read. Another writer completes
+    // a profile and a root-level edit before the outer validation returns.
+    auth.validateAppCredentials.mockImplementationOnce(async () => {
+      await runProfileCreate('first', {
+        rootDir: root, workspace: root, appId: 'cli_first', appSecret: 'first-secret',
+      });
+      await withConfigFileLock(config, async () => {
+        const latest = (await loadRootConfig(config))!;
+        latest.monitorConfigFile = 'concurrent.toml';
+        latest.autostartProfiles = ['first'];
+        await saveRootConfig(latest, config);
+      });
+      return { ok: true, botName: 'Second' };
+    });
+
+    await resolveProfileRuntime({
+      config, profile: 'second', workspace: root, allowBootstrap: true,
+      appId: 'cli_second', appSecret: 'second-secret',
+    });
+
+    const saved = (await loadRootConfig(config))!;
+    expect(Object.keys(saved.profiles).sort()).toEqual(initialized ? ['first', 'original', 'second'] : ['first', 'second']);
+    expect(saved.profiles.first?.accounts.app.id).toBe('cli_first');
+    expect(saved.profiles.second?.accounts.app.id).toBe('cli_second');
+    expect(saved.monitorConfigFile).toBe('concurrent.toml');
+    expect(saved.autostartProfiles).toEqual(['first']);
+    expect(saved.activeProfile).toBe(initialized ? 'original' : 'first');
+    expect(await readFile(join(root, 'active-profile'), 'utf8')).toBe(saved.activeProfile + '\n');
+  });
+
+  it('rejects a concurrent same-name bootstrap before touching the winning secret', async () => {
+    const root = await makeRoot();
+    const config = join(root, 'config.toml');
+    const common = { profile: 'same', workspace: root, appId: 'cli_shared' };
+    auth.validateAppCredentials.mockImplementationOnce(async () => {
+      await resolveProfileRuntime({ ...common, config, allowBootstrap: true, appSecret: 'winner' });
+      return { ok: true, botName: 'Second' };
+    });
+    await expect(runProfileCreate('same', { ...common, rootDir: root, appSecret: 'loser' }))
+      .rejects.toThrow(/profile already exists: same/);
+    const paths = resolveAppPaths({ rootDir: root, profile: 'same' });
+    expect(await getSecret(secretKeyForApp('cli_shared'), paths)).toBe('winner');
+  });
+
   it('creates a named profile from existing app credentials in an initialized root', async () => {
     const root = await makeRoot();
     const workspace = join(root, 'workspace');
