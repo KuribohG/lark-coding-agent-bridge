@@ -1745,6 +1745,24 @@ export class WorkflowWorkspaces {
     })();
   }
 
+  /** The files backend can install the branch and exit before renaming the marker.
+   * A prepared row and ancestry alone could also describe somebody else's CAS. */
+  private async batchPublished(repository: string, targetRef: string, marker: string, head: string, signal: AbortSignal): Promise<boolean> {
+    const marked = await this.refHead(repository, marker, signal);
+    if (marked === head) return true;
+    if (marked) throw new Error(`Unexpected landing marker ${marker}, refusing to replay`);
+    const current = await this.refHead(repository, targetRef, signal);
+    if (!current) return false;
+    const token = `[batch ${basename(marker)}]`;
+    const log = await this.git(repository, ['reflog', 'show', '--fixed-strings', `--grep-reflog=${token}`, '-1', '--format=%H%x09%gs', targetRef], signal, true);
+    if (log.code) throw new Error(`Cannot verify the landing reflog of ${targetRef}, refusing to replay`);
+    const entry = log.stdout.trim();
+    const ancestry = await this.git(repository, ['merge-base', '--is-ancestor', head, current], signal, true);
+    if (ancestry.code === 1 && !entry) return false;
+    if (ancestry.code === 0 && entry.startsWith(`${head}\tbridge-workflow: landed `) && entry.endsWith(token)) return true;
+    throw new Error(`Cannot confirm delivery of ${head} on ${targetRef}, refusing to replay`);
+  }
+
   private async confirmReceipts(repository: string, marker: string, head: string, signal: AbortSignal): Promise<void> {
     try { this.db.prepare('UPDATE landing_receipts SET marker=NULL WHERE marker=?').run(marker); }
     catch (error) {
@@ -1765,7 +1783,7 @@ export class WorkflowWorkspaces {
       if (!receipt) continue;
       const { repository, marker, targetRef, headCommit, commits } = receipt;
       if (marker) {
-        if (await this.refHead(repository, marker, signal) !== headCommit) continue;
+        if (!await this.batchPublished(repository, targetRef, marker, headCommit, signal)) continue;
         await this.confirmReceipts(repository, marker, headCommit, signal);
       }
       delivered.set(at, { status: 'landed', targetRef, headCommit, commits });
@@ -2190,12 +2208,12 @@ export class WorkflowWorkspaces {
       const old = expected ?? '0'.repeat(head.length);
       // A failed CAS creates no receipt. The unique marker proves this batch landed even if the branch
       // advanced again before SQLite recorded the outcome or the service heard Git's answer.
-      if (marker) await this.git(ws.repository, ['update-ref', '-m', message, '--stdin'], signal, false, undefined, {
+      if (marker) await this.git(ws.repository, ['update-ref', '--create-reflog', '-m', `${message} [batch ${basename(marker)}]`, '--stdin'], signal, false, undefined, {
         input: `start\nupdate ${targetRef} ${head} ${old}\ncreate ${marker} ${head}\nprepare\ncommit\n`,
       });
       else await this.git(ws.repository, ['update-ref', '-m', message, targetRef, head, old], signal);
     } catch (error) {
-      if (!marker || await this.refHead(ws.repository, marker, signal) !== head) {
+      if (!marker || !await this.batchPublished(ws.repository, targetRef, marker, head, signal)) {
         if (expected && known) this.putHead(ws, known);
         throw error;
       }

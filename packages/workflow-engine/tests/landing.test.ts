@@ -445,7 +445,7 @@ describe('a landing branch that only the queue moves', () => {
 
   it('names the queue in the reflog of every move it makes', async () => {
     const h = await fixture(); const { landing } = await configured(h);
-    expect(await git(h.repo, 'reflog', 'show', '--format=%gs', '-1', landing.targetRef)).toMatch(/^bridge-workflow: landed 1 submission\(s\), 1 commit\(s\) from [0-9a-f]{8}$/);
+    expect(await git(h.repo, 'reflog', 'show', '--format=%gs', '-1', landing.targetRef)).toMatch(/^bridge-workflow: landed 1 submission\(s\), 1 commit\(s\) from [0-9a-f]{8} \[batch [0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\]$/);
   }, 60_000);
 
   it('lands while a member\'s worktree is on the branch, and takes the branch from that worktree where it stands', async () => {
@@ -1747,6 +1747,44 @@ describe('a landing queue that outlives its service', () => {
     expect(await h.runs()).toHaveLength(1);
   }, 60_000);
 
+  it.each([true, false])('recovers a split branch and marker publication before retry and on restart, empty=%s', async empty => {
+    const processes: WorkflowProcesses = { ...nodeProcesses, spawn(command, args, options) {
+      if (command !== 'git' || !args.includes('update-ref') || !args.includes('--stdin')) return nodeProcesses.spawn(command, args, options);
+      // Apply only the branch part of the transaction and lose the reply.
+      return nodeProcesses.spawn(process.execPath, ['-e', `
+        const input = require('node:fs').readFileSync(0, 'utf8');
+        const [, ref, head, old] = input.split('\\n')[1].split(' ');
+        require('node:child_process').execFileSync('git', [...process.argv.slice(1), ref, head, old]);
+        process.exit(91);
+      `, '--', ...args.slice(0, -1)], options);
+    } };
+    const h = await fixture({ retryDelaysMs: [1] }, processes);
+    await git(h.repo, 'config', 'core.logAllRefUpdates', 'false');
+    const { targetRef } = await h.configure([h.logged()]);
+    const a = await h.member('a');
+    if (empty) await git(a.ws.path, 'commit', '--allow-empty', '-m', 'once');
+    else await a.commit('once.txt', 'once');
+    const head = await git(a.ws.path, 'rev-parse', 'HEAD');
+    const path = join(h.dir, 'workspaces.sqlite'), db = new Database(path);
+    const expected = { status: 'landed', targetRef, headCommit: head, commits: 1 };
+    try {
+      db.exec(`CREATE TRIGGER interrupt_confirmation BEFORE UPDATE ON landing_receipts
+        WHEN NEW.marker IS NULL BEGIN SELECT RAISE(ABORT, 'lost confirmation'); END;`);
+      expect(await a.land()).toMatchObject(expected);
+      expect(await git(h.repo, 'rev-parse', targetRef)).toBe(head);
+      expect(await git(h.repo, 'for-each-ref', `refs/bridge-workflow/${h.state.workflowId}/landing/`)).toBe('');
+      db.exec('DROP TRIGGER interrupt_confirmation');
+    } finally { db.close(); }
+    await h.manager.close();
+    const later = await git(h.repo, 'commit-tree', `${head}^{tree}`, '-p', head, '-m', 'later');
+    await git(h.repo, 'update-ref', targetRef, later, head);
+    const next = new WorkflowWorkspaces(path, join(h.dir, 'worktrees'));
+    closes.push(() => next.close());
+    expect(await next.reboard(h.state, [kept(a, 'a', 1000)])[0]).toEqual(expected);
+    expect(await git(h.repo, 'rev-parse', targetRef)).toBe(later);
+    expect(await h.runs()).toHaveLength(1);
+  }, 60_000);
+
   it('does not treat a prepared receipt as delivered when Git rejected the branch transaction', async () => {
     const h = await fixture({ retryDelaysMs: [] });
     const { targetRef } = await h.configure([h.logged()]);
@@ -1762,6 +1800,22 @@ describe('a landing queue that outlives its service', () => {
     expect(await next.reboard(h.state, [kept(a, 'a', 1000)])[0]).toMatchObject({ status: 'landed', commits: 1, headCommit: a.submitted().headCommit });
     expect(await git(h.repo, 'rev-parse', targetRef)).toBe(a.submitted().headCommit);
     expect(await h.runs()).toHaveLength(2);
+  }, 60_000);
+
+  it('refuses to credit an unrelated move to the same head after a rejected CAS', async () => {
+    const h = await fixture({ retryDelaysMs: [] });
+    const { targetRef } = await h.configure([h.logged()]);
+    const a = await h.member('a'); await a.commit('file', 'contents');
+    const lock = join(h.repo, '.git', targetRef + '.lock');
+    await mkdir(join(lock, '..'), { recursive: true }); await writeFile(lock, 'held');
+    try { await expect(a.land()).rejects.toThrow('lock'); } finally { await rm(lock); }
+    await h.manager.close();
+    await git(h.repo, 'update-ref', '-m', 'external', targetRef, a.submitted().headCommit);
+    const next = new WorkflowWorkspaces(join(h.dir, 'workspaces.sqlite'), join(h.dir, 'worktrees'));
+    closes.push(() => next.close());
+    await expect(next.reboard(h.state, [kept(a, 'a', 1000)])[0]).rejects.toThrow('refusing to replay');
+    expect(await git(h.repo, 'rev-parse', targetRef)).toBe(a.submitted().headCommit);
+    expect(await h.runs()).toHaveLength(1);
   }, 60_000);
 
   it('takes out of the queue again what nobody answers for any more', async () => {
