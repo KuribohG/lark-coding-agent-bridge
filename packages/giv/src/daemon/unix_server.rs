@@ -1446,11 +1446,12 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
         "describe" => query_ops::op_describe(shared, req),
         "show_path" => query_ops::op_show_path(shared, req),
         "cat_file" => query_ops::op_cat_file(shared, req),
-        "ls_files" | "diff" | "log" | "rev_list" => {
+        "ls_files" | "diff" | "log" | "rev_list" | "check_ignore" => {
             let mut response = match op {
                 "ls_files" => query_ops::op_ls_files(shared, req),
                 "diff" => query_ops::op_diff(shared, req),
                 "log" => query_ops::op_log(shared, req),
+                "check_ignore" => query_ops::op_check_ignore(shared, req),
                 _ => query_ops::op_rev_list(shared, req),
             }?;
             if flag(req, "git_paths") {
@@ -1461,7 +1462,6 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
         }
         "ls_tree" => query_ops::op_ls_tree(shared, req),
         "merge_base" => query_ops::op_merge_base(shared, req),
-        "check_ignore" => query_ops::op_check_ignore(shared, req),
         "refs" => Ok(json!({ "refs": shared.meta.list_refs(), "main_rev": shared.meta.main_rev() })),
         "stat" => query_ops::op_stat(shared, is_worker),
         _ => Err(bad(format!("unknown op `{op}`"))),

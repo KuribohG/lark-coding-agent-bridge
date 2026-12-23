@@ -1678,33 +1678,87 @@ pub(crate) fn op_rev_list(shared: &Shared, req: &Value) -> io::Result<Value> {
     }
 }
 
+fn ignore_index_contains(
+    store: &ObjectStore,
+    root: &Oid,
+    staged: &BTreeMap<String, crate::workspace::StagedEntry>,
+    path: &str,
+) -> io::Result<bool> {
+    use crate::workspace::StagedEntry;
+    let clean = path.trim_end_matches('/');
+    if clean == path
+        && matches!(
+            staged.get(clean),
+            Some(StagedEntry::Set { .. } | StagedEntry::Intent { .. })
+        )
+    {
+        return Ok(true);
+    }
+    let prefix = format!("{clean}/");
+    let mut children = staged
+        .range(prefix.clone()..)
+        .take_while(|(name, _)| name.starts_with(&prefix))
+        .peekable();
+    let changed_children = children.peek().is_some();
+    if children.any(|(_, entry)| !matches!(entry, StagedEntry::Delete)) {
+        return Ok(true);
+    }
+    let Some(entry) = store.lookup_path_shallow(root, clean.as_bytes())? else {
+        return Ok(false);
+    };
+    if entry.kind != EntryKind::Dir {
+        return Ok(clean == path && !staged.contains_key(clean));
+    }
+    if !changed_children {
+        return Ok(true);
+    }
+    // A directory whose last tracked leaf was removed is no longer in the index.
+    let mut files = Vec::new();
+    store.list_files_shallow(&entry.oid, clean.as_bytes(), &mut files)?;
+    Ok(files
+        .iter()
+        .any(|(name, _)| !staged.contains_key(String::from_utf8_lossy(name).as_ref())))
+}
+
 pub(crate) fn op_check_ignore(shared: &Shared, req: &Value) -> io::Result<Value> {
-    let ws_name = req_str(req, "workspace")?;
-    let ws = find_ws(shared, ws_name)?;
+    use crate::workspace::Found;
+    let ws = find_ws(shared, req_str(req, "workspace")?)?;
     let _gate = ws.gate.read().unwrap();
     let view = ws.view.read().unwrap();
     let ig = IgnoreRules::load_view(&shared.store, &view, Some(&ws.upper_dir))?;
     let ctx = shared.read_ctx();
-    let paths: Vec<String> = req
-        .get("paths")
-        .and_then(Value::as_array)
-        .ok_or_else(|| bad("paths array is required"))?
-        .iter()
-        .filter_map(|v| v.as_str().map(str::to_string))
-        .collect();
+    let paths = req["paths"].as_array().ok_or_else(|| bad("paths array is required"))?;
+    let no_index = flag(req, "no_index");
+    let verbose = flag(req, "verbose");
+    let conflicts = ws.conflicts.read().unwrap().keys().cloned().collect::<BTreeSet<_>>();
+    let staged = ws.staged.read().unwrap();
     let mut matched = Vec::new();
-    for p in paths {
-        let clean = p.trim_matches('/');
-        let is_dir = p.ends_with('/')
-            || (!clean.is_empty()
-                && !clean.split('/').any(|seg| seg == "..")
-                && view
-                    .find_shallow(&ctx, clean.as_bytes())
-                    .ok()
-                    .flatten()
-                    .is_some_and(|f| f.is_dir()));
-        if let Some(pat) = ig.matched_pattern(&p, is_dir) {
-            matched.push(json!({ "path": p, "pattern": pat }));
+    for (index, value) in paths.iter().enumerate() {
+        let p = value.as_str().ok_or_else(|| bad("invalid check-ignore path"))?;
+        let clean = p.trim_end_matches('/');
+        if p.starts_with('/') || clean.split('/').any(|part| matches!(part, "." | "..")) {
+            return Err(bad("expected a normalized workspace-relative path"));
+        }
+        for (slash, _) in clean.match_indices('/') {
+            let parent = &clean[..slash];
+            let link = match view.find_shallow(&ctx, parent.as_bytes())? {
+                Some(Found::Lower(low)) => low.kind == EntryKind::Link,
+                Some(Found::Upper { dir: false, .. }) => ws.upper_dir.join(parent).symlink_metadata()?.is_symlink(),
+                _ => false,
+            };
+            if link {
+                return Err(bad(format!("path '{p}' is beyond a symbolic link")));
+            }
+        }
+        if !no_index && (conflicts.contains(clean) || ignore_index_contains(&shared.store, &view.root, &staged, p)?) {
+            continue;
+        }
+        let is_dir = p.ends_with('/') || view.find_shallow(&ctx, clean.as_bytes())?.is_some_and(|f| f.is_dir());
+        if let Some(rule) = ig.matched_rule(clean, is_dir).filter(|r| verbose || !r.negated) {
+            matched.push(json!({
+                "index": index, "path": p, "pattern": rule.display_pattern(),
+                "source": rule.source.as_ref(), "line": rule.line,
+            }));
         }
     }
     Ok(json!({ "matched": matched }))

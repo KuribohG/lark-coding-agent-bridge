@@ -8,6 +8,7 @@ use crate::workspace::{Found, View};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const MAX_IGNORE_FILE_BYTES: usize = 4 << 20;
 
@@ -83,19 +84,7 @@ fn global_excludes(git_dir: Option<&Path>) -> io::Result<Option<PathBuf>> {
                 ..Default::default()
             })
             .map_err(io::Error::other)?;
-        if path.is_absolute() {
-            return Ok(Some(path));
-        }
-        let root = git_dir
-            .map(|d| {
-                if d.ends_with(".git") {
-                    d.parent().unwrap_or(d)
-                } else {
-                    d
-                }
-            })
-            .ok_or_else(|| io::Error::other("relative core.excludesFile requires a backing Git repository"))?;
-        return Ok(Some(root.join(path)));
+        return Ok(Some(path));
     }
     Ok(std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
@@ -105,14 +94,28 @@ fn global_excludes(git_dir: Option<&Path>) -> io::Result<Option<PathBuf>> {
 }
 
 #[derive(Clone, Debug)]
-struct Rule {
+pub(crate) struct Rule {
+    pub source: Arc<str>,
+    pub line: usize,
     /// Directory prefix where the `.gitignore` lived ("" for root, "a/b" for `a/b/.gitignore`).
     base: String,
-    negated: bool,
+    pub negated: bool,
     dir_only: bool,
     anchored: bool,
     has_slash: bool,
     pattern: String,
+}
+
+impl Rule {
+    pub fn display_pattern(&self) -> String {
+        format!(
+            "{}{}{}{}",
+            if self.negated { "!" } else { "" },
+            if self.anchored { "/" } else { "" },
+            self.pattern,
+            if self.dir_only { "/" } else { "" }
+        )
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -133,13 +136,28 @@ impl IgnoreRules {
         let info = store.git_exclude_path();
         let git_dir = info.and_then(Path::parent).and_then(Path::parent);
         if let Some(path) = global_excludes(git_dir)? {
-            if let Some(text) = read_ignore_file(&path, false)? {
-                ig.add_rules("", &text);
+            // Resolve relative config paths for I/O only. Verbose output
+            // uses the spelling from Git's configuration.
+            let source = path.to_string_lossy();
+            let resolved = if path.is_absolute() {
+                path.clone()
+            } else {
+                let dir = git_dir
+                    .ok_or_else(|| io::Error::other("relative core.excludesFile requires a backing Git repository"))?;
+                let root = if dir.ends_with(".git") {
+                    dir.parent().unwrap_or(dir)
+                } else {
+                    dir
+                };
+                root.join(&path)
+            };
+            if let Some(text) = read_ignore_file(&resolved, false)? {
+                ig.add_source("", &source, &text);
             }
         }
         if let Some(excl) = info {
             if let Some(text) = read_ignore_file(excl, false)? {
-                ig.add_rules("", &text);
+                ig.add_source("", ".git/info/exclude", &text);
             }
         }
         Ok(ig)
@@ -246,8 +264,18 @@ impl IgnoreRules {
     }
 
     pub fn add_rules(&mut self, base_dir: &str, text: &str) {
+        let source = if base_dir.is_empty() {
+            ".gitignore".to_owned()
+        } else {
+            format!("{base_dir}/.gitignore")
+        };
+        self.add_source(base_dir, &source, text);
+    }
+
+    fn add_source(&mut self, base_dir: &str, source: &str, text: &str) {
+        let source: Arc<str> = source.into();
         let base = base_dir.trim_matches('/').to_string();
-        for raw_line in text.lines() {
+        for (index, raw_line) in text.lines().enumerate() {
             let line = trim_unescaped_trailing_spaces(raw_line.trim_end_matches('\r'));
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -269,10 +297,12 @@ impl IgnoreRules {
             }
             let has_slash = rest.contains('/');
             self.rules.push(Rule {
+                source: source.clone(),
+                line: index + 1,
                 base: base.clone(),
                 negated,
                 dir_only,
-                anchored: anchored || has_slash,
+                anchored,
                 has_slash,
                 pattern: rest.to_string(),
             });
@@ -282,42 +312,26 @@ impl IgnoreRules {
     /// Returns whether `rel_path` (slash-separated, no leading slash) is ignored.
     /// Also checks ancestor directories: if an ancestor dir is ignored, everything beneath it is ignored.
     pub fn is_ignored(&self, rel_path: &str, is_dir: bool) -> bool {
-        if self.rules.is_empty() {
-            return false;
-        }
-        let path = rel_path.trim_matches('/');
-        if path.is_empty() {
-            return false;
-        }
-        // Check ancestor directories first.
-        let mut idx = 0;
-        while let Some(slash) = path[idx..].find('/') {
-            let dir = &path[..idx + slash];
-            if self.match_single(dir, true).is_some() {
-                return true;
-            }
-            idx += slash + 1;
-        }
-        self.match_single(path, is_dir).is_some()
+        self.matched_rule(rel_path, is_dir).is_some_and(|rule| !rule.negated)
     }
 
-    /// Returns the matching rule pattern if ignored (for `git check-ignore -v`).
-    pub fn matched_pattern(&self, rel_path: &str, is_dir: bool) -> Option<String> {
+    /// A negated leaf is reported by check-ignore -v. A negated parent
+    /// allows descent but is not itself a match for the child.
+    pub(crate) fn matched_rule(&self, rel_path: &str, is_dir: bool) -> Option<&Rule> {
         let path = rel_path.trim_matches('/');
-        let mut idx = 0;
-        while let Some(slash) = path[idx..].find('/') {
-            let dir = &path[..idx + slash];
-            if let Some(pat) = self.match_single(dir, true) {
-                return Some(pat);
+        if self.rules.is_empty() || path.is_empty() {
+            return None;
+        }
+        for (slash, _) in path.match_indices('/') {
+            if let Some(rule) = self.match_single(&path[..slash], true).filter(|rule| !rule.negated) {
+                return Some(rule);
             }
-            idx += slash + 1;
         }
         self.match_single(path, is_dir)
     }
 
-    fn match_single(&self, path: &str, is_dir: bool) -> Option<String> {
-        let mut matched: Option<String> = None;
-        for rule in &self.rules {
+    fn match_single(&self, path: &str, is_dir: bool) -> Option<&Rule> {
+        for rule in self.rules.iter().rev() {
             if rule.dir_only && !is_dir {
                 continue;
             }
@@ -335,14 +349,10 @@ impl IgnoreRules {
                 glob_match(&rule.pattern, basename)
             };
             if hit {
-                if rule.negated {
-                    matched = None;
-                } else {
-                    matched = Some(rule.pattern.clone());
-                }
+                return Some(rule);
             }
         }
-        matched
+        None
     }
 }
 

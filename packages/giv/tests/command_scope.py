@@ -239,5 +239,87 @@ class IgnoreScope(Fixture):
         self.check_limit()
 
 
+class CheckIgnore(Fixture):
+    def setUp(self):
+        super().setUp()
+        (self.seed / "sub").mkdir()
+        (self.seed / "sub/.gitignore").write_text("# local\n\n*.tmp\n")
+        (self.seed / "tracked.log").write_text("base")
+        run(self.seed, GIT, "add", "tracked.log")
+        (self.seed / ".gitignore").write_text("# comment\n*.log\n!keep.log\n/build/\n--dash\n")
+        (self.seed / ".git/info/exclude").write_text("# info\nignored-info\n")
+        global_rules = self.root / "global-rules"
+        global_rules.write_text("# global\n\nignored-global\n")
+        run(self.seed, GIT, "config", "core.excludesFile", global_rules)
+        self.start()
+
+    def compare(self, *args, subdir="", data=None):
+        with self.subTest(args=args, subdir=subdir, data=data):
+            expected = run(self.seed / subdir, GIT, "check-ignore", *args, data=data, check=False)
+            actual = run(self.ws / subdir, self.shim, "check-ignore", *args, data=data, check=False)
+            self.assertEqual((actual.returncode, actual.stdout), (expected.returncode, expected.stdout),
+                             (actual.stderr, expected.stderr))
+
+    def test_index(self):
+        for root, exe in ((self.seed, GIT), (self.ws, self.shim)):
+            (root / "added.log").touch()
+            run(root, exe, "add", "-f", "added.log")
+            (root / "intent.log").touch()
+            run(root, exe, "add", "-N", "-f", "intent.log")
+        names = ("tracked.log", "added.log", "intent.log")
+        self.compare(*names)
+        self.compare("-v", "--no-index", *names)
+        self.compare("-q", "tracked.log")
+        self.compare("-q", "--no-index", "tracked.log")
+        for root, exe in ((self.seed, GIT), (self.ws, self.shim)):
+            run(root, exe, "rm", "--cached", "tracked.log")
+        self.compare("-v", *names)
+        self.compare("--no-index", "--index", *names)
+
+    def test_origins(self):
+        self.compare("-v", "ignored-global", "ignored-info", "sub/name.tmp", "build/sub/file", "keep.log")
+        self.compare("keep.log")
+        self.compare("-v", "keep.log")
+        self.compare("-vn", "ordinary", "keep.log", "tracked.log", "build/")
+        self.compare("-v", "--", "--dash", "a.log", "--dash")
+        self.compare("-v", "../ignored-info", "./foo.tmp", "../sub//foo.tmp", "../build/a",
+                     "nested/../b.tmp", subdir="sub")
+        self.compare("-v", "../outside.log")
+        self.compare("-v", "../../outside.log", subdir="sub")
+        self.compare("-v", ":/ignored-info", subdir="sub")
+        for root in (self.seed, self.ws):
+            (root / "sub/.gitignore").write_text("# overlay\n\n# comment\n/overlay\n")
+        self.compare("-v", "sub/overlay", "sub/name.tmp")
+
+    def test_directories_and_relative_source(self):
+        (self.seed / "local.rules").write_text("relative-source\n")
+        run(self.seed, GIT, "config", "core.excludesFile", "local.rules")
+        self.compare("-v", "relative-source")
+        for root in (self.seed, self.ws):
+            (root / ".gitignore").write_text("sub/\n*.log\n")
+            (root / "link").symlink_to("sub")
+        self.compare("-v", "sub", "sub/", "sub/.gitignore", "sub/other")
+        self.compare("-v", "--no-index", "sub", "sub/", "sub/.gitignore")
+        self.compare("-v", "--no-index", "link/x.log")
+        for root, exe in ((self.seed, GIT), (self.ws, self.shim)):
+            run(root, exe, "rm", "--cached", "sub/.gitignore")
+        self.compare("-v", "sub", "sub/", "sub/.gitignore", "sub/other")
+        absolute = self.ws / "absolute.log"
+        self.assertEqual(self.git("check-ignore", str(absolute)), f"{absolute}\n".encode())
+        self.assertEqual(run(self.ws, self.shim, "check-ignore", self.root / "outside.log",
+                             check=False).returncode, 128)
+
+    def test_input(self):
+        self.compare("--stdin", "-v", data=b'--dash\nkeep.log\n"b\\tc.log"\n a.log\n')
+        self.compare("--stdin", "-z", "-v", "-n", data=b"tracked.log\0a.log\0none\0sub/a.tmp\0")
+        self.compare("--stdin", "-z", "--no-index", data=b"tracked.log\0a\nb.log\0")
+        self.compare("-v", "tab\tname.log", "文件.log", 'a"b.log')
+        self.compare("--stdin", data=b"")
+        self.compare("--stdin", data=b"\n")
+        for args in ((), ("",), ("-q", "a.log", "b.log"), ("-q", "-v", "a.log"), ("--stdin", "f"),
+                     ("-z", "a.log"), ("-n", "none"), ("--unsupported",)):
+            self.compare(*args)
+
+
 if __name__ == "__main__":
     unittest.main()

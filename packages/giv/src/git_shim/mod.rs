@@ -353,7 +353,7 @@ pub fn run_git_shim(args: &[String]) -> ! {
         "ls-tree" => read::handle_ls_tree(&marker, &rel_prefix, rest),
         "merge-base" => read::handle_merge_base(&marker, rest),
         "rev-list" => read::handle_rev_list(&marker, rest),
-        "check-ignore" => read::handle_check_ignore(&marker, &rel_prefix, rest),
+        "check-ignore" => read::handle_check_ignore(&ws_root, &marker, &rel_prefix, rest),
         "symbolic-ref" => read::handle_symbolic_ref(&marker, rest),
         "branch" => read::handle_branch(&marker, rest, allow_writes),
         "show-ref" => read::handle_show_ref(&marker, rest),

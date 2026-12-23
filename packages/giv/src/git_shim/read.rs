@@ -1667,54 +1667,158 @@ pub(super) fn handle_rev_list(marker: &WorkspaceMarker, args: &[String]) -> i32 
     0
 }
 
-pub(super) fn handle_check_ignore(marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i32 {
-    let mut verbose = false;
-    let mut quiet = false;
-    let mut stdin = false;
+fn check_ignore_path(ws_root: &Path, prefix: &str, input: &str) -> Result<String, String> {
+    if input.is_empty() || input.contains('\0') {
+        return Err("invalid empty or NUL-containing pathname".into());
+    }
+    let (base, path) = if Path::new(input).is_absolute() {
+        let relative = Path::new(input)
+            .strip_prefix(ws_root)
+            .ok()
+            .and_then(Path::to_str)
+            .ok_or_else(|| format!("'{input}' is outside the workspace"))?;
+        ("", relative)
+    } else if let Some(top) = input.strip_prefix(":/").or_else(|| input.strip_prefix(":(top)")) {
+        ("", top)
+    } else if input.starts_with(":(") || input.starts_with(":!") || input.starts_with(":^") {
+        return Err(format!("unsupported check-ignore pathspec: {input}"));
+    } else {
+        (prefix, input)
+    };
+    let path = qualify(base, path);
+    if path == ":(outside-workspace)" {
+        return Err(format!("'{input}' is outside the workspace"));
+    }
+    Ok(path)
+}
+
+pub(super) fn handle_check_ignore(ws_root: &Path, marker: &WorkspaceMarker, rel_prefix: &str, args: &[String]) -> i32 {
+    let (mut verbose, mut quiet, mut stdin, mut no_index, mut non_matching, mut nul) =
+        (false, false, false, false, false, false);
     let mut paths = Vec::new();
-    for a in args {
-        match a.as_str() {
-            "-v" | "--verbose" => verbose = true,
-            "-q" | "--quiet" => quiet = true,
-            "--stdin" => stdin = true,
-            "--no-index" => {}
-            _ if a.starts_with('-') => return unsupported(a),
-            p => paths.push(qualify_path(rel_prefix, p)),
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--" => {
+                paths.extend(iter.map(String::as_str));
+                break;
+            }
+            "--verbose" | "--no-verbose" => verbose = arg == "--verbose",
+            "--quiet" | "--no-quiet" => quiet = arg == "--quiet",
+            "--stdin" | "--no-stdin" => stdin = arg == "--stdin",
+            "--no-index" | "--index" => no_index = arg == "--no-index",
+            "--non-matching" | "--no-non-matching" => non_matching = arg == "--non-matching",
+            s if s.starts_with('-') && s != "-" => {
+                for c in s[1..].chars() {
+                    match c {
+                        'v' => verbose = true,
+                        'q' => quiet = true,
+                        'n' => non_matching = true,
+                        'z' => nul = true,
+                        _ => {
+                            eprintln!("error: unknown check-ignore option: {s}");
+                            return 129;
+                        }
+                    }
+                }
+            }
+            path => paths.push(path),
         }
     }
-    if stdin {
-        for line in io::stdin().lock().lines().map_while(Result::ok) {
-            if !line.trim().is_empty() {
-                paths.push(qualify_path(rel_prefix, line.trim()));
+    if stdin != paths.is_empty() {
+        eprintln!("fatal: specify either pathnames or --stdin");
+        return 128;
+    }
+    if (quiet && (verbose || paths.len() > 1)) || (non_matching && !verbose) || (nul && !stdin) {
+        eprintln!("fatal: use -q for one path without -v, -n only with -v, and -z only with --stdin");
+        return 128;
+    }
+
+    let mut out = io::stdout().lock();
+    let mut query = |inputs: &[&str]| -> io::Result<bool> {
+        let paths = inputs
+            .iter()
+            .map(|input| check_ignore_path(ws_root, rel_prefix, input).map_err(io::Error::other))
+            .collect::<io::Result<Vec<_>>>()?;
+        let resp = super::call_io(
+            marker,
+            json!({ "op": "check_ignore", "workspace": marker.workspace, "paths": paths,
+                "git_paths": true, "no_index": no_index, "verbose": verbose }),
+        )?;
+        let matches = resp["matched"]
+            .as_array()
+            .ok_or_else(|| io::Error::other("missing check-ignore results"))?;
+        let mut rows = matches.iter().peekable();
+        for (index, path) in inputs.iter().enumerate() {
+            let row = rows.next_if(|row| row["index"].as_u64() == Some(index as u64));
+            if quiet || (row.is_none() && !non_matching) {
+                continue;
+            }
+            if verbose {
+                let (source, line, pattern) = if let Some(m) = row {
+                    (
+                        m["source"]
+                            .as_str()
+                            .ok_or_else(|| io::Error::other("missing rule source"))?,
+                        m["line"]
+                            .as_u64()
+                            .ok_or_else(|| io::Error::other("missing rule line"))?
+                            .to_string(),
+                        m["pattern"]
+                            .as_str()
+                            .ok_or_else(|| io::Error::other("missing rule pattern"))?,
+                    )
+                } else {
+                    ("", String::new(), "")
+                };
+                if nul {
+                    write!(out, "{source}\0{line}\0{pattern}\0")?;
+                } else {
+                    write!(
+                        out,
+                        "{}:{line}:{pattern}\t",
+                        gix::quote::ansi_c::quote(source.as_bytes().into())
+                    )?;
+                }
+            }
+            if nul {
+                write!(out, "{path}\0")?;
+            } else {
+                writeln!(out, "{}", gix::quote::ansi_c::quote(path.as_bytes().into()))?;
             }
         }
-    }
-    let resp = match call(
-        marker,
-        json!({ "op": "check_ignore", "workspace": marker.workspace, "paths": paths }),
-    ) {
-        Ok(v) => v,
+        if rows.next().is_some() {
+            return Err(io::Error::other("invalid check-ignore result order"));
+        }
+        out.flush()?;
+        Ok(!matches.is_empty())
+    };
+
+    // Git's --stdin supports a long-lived request/response stream. Return
+    // each result before waiting for another input record.
+    let result = (|| -> io::Result<bool> {
+        if !stdin {
+            return query(&paths);
+        }
+        let mut any = false;
+        for record in io::stdin().lock().split(if nul { 0 } else { b'\n' }) {
+            let mut bytes = record?;
+            if !nul && bytes.starts_with(b"\"") {
+                let (decoded, _) = gix::quote::ansi_c::undo(bytes.as_slice().into()).map_err(io::Error::other)?;
+                bytes = decoded.to_vec();
+            }
+            let path = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
+            any |= query(&[path])?;
+        }
+        Ok(any)
+    })();
+    match result {
+        Ok(any) => i32::from(!any),
         Err(e) => {
             eprintln!("fatal: {e}");
-            return 128;
-        }
-    };
-    let matched = resp["matched"].as_array().cloned().unwrap_or_default();
-    if matched.is_empty() {
-        return 1;
-    }
-    if !quiet {
-        for m in &matched {
-            let p = m["path"].as_str().unwrap_or("");
-            let pat = m["pattern"].as_str().unwrap_or("");
-            if verbose {
-                println!(".gitignore:1:{pat}\t{p}");
-            } else {
-                println!("{p}");
-            }
+            128
         }
     }
-    0
 }
 
 pub(super) fn handle_symbolic_ref(marker: &WorkspaceMarker, args: &[String]) -> i32 {

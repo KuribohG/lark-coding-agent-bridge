@@ -146,6 +146,8 @@ The daemon checks `git add` pathspecs, including glob and exclusion rules, befor
 
 `git clean` skips nested checkouts with a `.git` directory or gitfile unless given two force flags. Preview the matching paths with `git clean -nd`. If cleanup reports an I/O error, some earlier paths may already have changed. Check `git status`, `git diff` and `git diff --cached` before retrying. A failed cleanup keeps the files it could not remove visible.
 
+Upgrade the shim and daemon together for `git check-ignore`. The shim requires query support from the daemon to distinguish indexed paths from ignored files. Use `--no-index` to query rules even for tracked files, and `-v` to show the matching source, line and pattern (including negations). Input path spelling is preserved in the output.
+
 Upgrade the CLI, shim and daemon together for clean. The new clients use a separate clean operation so an older daemon cannot delete files with incomplete ignore rules. The daemon reads Git configuration from its own environment and the backing Git repository (if any). It loads `core.excludesFile` or the default XDG Git ignore file, then the backing repository's `info/exclude`, then visible `.gitignore` files. A rule file larger than 4 MiB stops the operation, including preview. Use an absolute configured path for a standalone copied repository. As in Git, `git clean -x` keeps command-line `-e` rules active and `git clean -X` **deletes** ignored files, including matches added by `-e`. Preview with the same options and `-n` first.
 
 Environment overrides for human daemon paths:
