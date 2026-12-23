@@ -994,6 +994,8 @@ impl View {
 pub enum Orphan {
     Blob(Low),
     File(Arc<PathBuf>),
+    #[cfg(unix)]
+    Directory(Arc<fuser::FileAttr>),
     Gone,
 }
 

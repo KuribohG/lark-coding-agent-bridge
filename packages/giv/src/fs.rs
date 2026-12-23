@@ -1045,7 +1045,7 @@ impl Shared {
                 let st = longpath::lstat(&kept, None, b"").map_err(missing_upper)?;
                 check((st.st_dev as u64, st.st_ino as u64))
             }
-            Some(Orphan::Blob(_) | Orphan::Gone) => Ok(()),
+            Some(Orphan::Blob(_) | Orphan::Directory(_) | Orphan::Gone) => Ok(()),
             None => {
                 if !ws.view.read().unwrap().has_upper(&path) {
                     return Ok(());
@@ -1082,7 +1082,7 @@ impl Shared {
         for _ in 0..4 {
             let (path, orphan) = ws.nodes.lock().unwrap().at(id).ok_or_else(stale)?;
             let opened = match orphan {
-                Some(Orphan::Gone) => return Err(stale()),
+                Some(Orphan::Directory(_) | Orphan::Gone) => return Err(stale()),
                 Some(Orphan::File(kept)) => {
                     self.files
                         .get(id, write, self.late_times, &self.dirty_mtime, || kept.to_path_buf())
@@ -1258,6 +1258,7 @@ impl Mount {
         }
         match orphan {
             Some(Orphan::Gone) => Err(stale()),
+            Some(Orphan::Directory(attr)) => Ok(*attr),
             Some(Orphan::Blob(low)) => {
                 let mut a = shared.lower_attr(id, &low, 0, ws.modified(&path), ws.readonly);
                 a.nlink = 0;
@@ -1337,7 +1338,7 @@ impl Mount {
             Rel(Vec<u8>),
         }
         let target = match orphan {
-            Some(Orphan::Gone) => return Err(stale()),
+            Some(Orphan::Directory(_) | Orphan::Gone) => return Err(stale()),
             Some(Orphan::File(kept)) => Target::Abs(kept.to_path_buf()),
             Some(Orphan::Blob(low)) => {
                 let _one = ws.copy.lock().unwrap();
@@ -1471,6 +1472,17 @@ impl Mount {
         Ok(attr)
     }
 
+    // With NO_OPENDIR_SUPPORT there is no per-open handle to pin. Keep the
+    // attributes on the lookup reference until FORGET, never on the reused name.
+    fn removed_dir(&self, ws: &Workspace, path: &[u8]) -> Res<Orphan> {
+        let Some(id) = ws.nodes.lock().unwrap().peek(path) else {
+            return Ok(Orphan::Gone);
+        };
+        let mut attr = self.0.stat(ws, path, id)?;
+        attr.nlink = 0;
+        Ok(Orphan::Directory(Arc::new(attr)))
+    }
+
     fn remove(&self, parent: u64, name: &[u8], dir: bool) -> Res<()> {
         if name.len() > 255 {
             return Err(Errno::ENAMETOOLONG);
@@ -1499,6 +1511,11 @@ impl Mount {
                 return Err(Errno::ENOTEMPTY);
             }
         }
+        let removed = if dir {
+            self.removed_dir(&ws, &path)?
+        } else {
+            Orphan::Gone
+        };
         match found {
             Found::GivMarker | Found::GivVirtual { .. } => Err(Errno::EROFS),
             Found::Lower(low) => {
@@ -1507,7 +1524,7 @@ impl Mount {
                 ws.nodes
                     .lock()
                     .unwrap()
-                    .orphan(&path, if dir { Orphan::Gone } else { Orphan::Blob(low) });
+                    .orphan(&path, if dir { removed } else { Orphan::Blob(low) });
                 ws.record_removed_path(&path);
                 ws.mark_dirty();
                 Ok(())
@@ -1520,7 +1537,7 @@ impl Mount {
                 if dir {
                     ws.remove_dir(&path)?;
                     view.remove_upper(&path);
-                    ws.nodes.lock().unwrap().orphan(&path, Orphan::Gone);
+                    ws.nodes.lock().unwrap().orphan(&path, removed);
                 } else {
                     // Do not hold upper_fd across a possible directory rebuild.
                     drop(upper);
@@ -1718,6 +1735,11 @@ impl Mount {
                     return Err(Errno::ENOTEMPTY);
                 }
             }
+            let removed = if target.is_some() {
+                self.removed_dir(&ws, &to)?
+            } else {
+                Orphan::Gone
+            };
             ws.ensure_dirs(split(&to).0)?;
             materialize_side(&from, &source)?;
             let whites = ws.prepare_whiteouts(
@@ -1730,7 +1752,7 @@ impl Mount {
             view.rename_tree(&from, &to);
             whites.commit(&mut view);
             let mut nodes = ws.nodes.lock().unwrap();
-            nodes.orphan(&to, Orphan::Gone);
+            nodes.orphan(&to, removed);
             nodes.rename_tree(&from, &to);
             ws.record_removed_path(&from);
             ws.mark_dirty();
@@ -2184,7 +2206,15 @@ impl Filesystem for Mount {
             longpath::mkdir(&ws.upper_dir, ws.upper_fd().raw(), rel, mode & 0o7777)?;
             Ok(None)
         });
-        answer!(made, reply, |a| reply.entry(&KEEP, &a, Generation(0)))
+        // A generation change on the next LOOKUP invalidates an open directory inode.
+        answer!(made, reply, |a| {
+            let gen = self
+                .0
+                .workspace(a.ino.0)
+                .map(|ws| ws.nodes.lock().unwrap().gen_of(a.ino.0))
+                .unwrap_or(0);
+            reply.entry(&KEEP, &a, Generation(gen))
+        })
     }
 
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
@@ -2457,7 +2487,13 @@ impl Filesystem for Mount {
         let ws = enter!(self.0, id.0, reply);
         let _gate = ws.gate.read().unwrap();
         let result = (|| -> Res<()> {
-            let path = self.0.path(&ws, id.0)?;
+            let (path, orphan) = ws.nodes.lock().unwrap().at(id.0).ok_or_else(stale)?;
+            match orphan {
+                // A detached empty directory has no live entries to flush.
+                Some(Orphan::Directory(_)) => return Ok(()),
+                Some(_) => return Err(Errno::ENOENT),
+                None => {}
+            }
             let view = ws.view.read().unwrap();
             if !ws.readonly && view.has_dir(&path) {
                 ws.check_upper_dir(&view, &path)?;

@@ -1,7 +1,9 @@
 """Detect lost persisted upper files after restart without replaying user unlink."""
+import ctypes
 import json
 import os
 from pathlib import Path
+import struct
 import tempfile
 
 from index_fsync import inject_directory_fsync
@@ -10,6 +12,46 @@ from transactions import Repo, mounted
 
 if not __debug__:
     raise RuntimeError("run without -O")
+
+
+def deleted_directory_fds(root):
+    repo = Repo(root)
+    libc = ctypes.CDLL(None, use_errno=True)
+    with mounted(root):
+        ws = repo.create("w", "topic")
+        for parent in (root, ws):
+            for action in ("rmdir", "overwrite"):
+                path = parent / action
+                path.mkdir(mode=0o751)
+                fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    original = os.fstat(fd)
+                    if action == "rmdir":
+                        path.rmdir()
+                        path.mkdir()
+                    else:
+                        replacement = parent / "replacement"
+                        replacement.mkdir()
+                        replacement.rename(path)
+                    (path / "new").write_bytes(b"new")
+                    # A cached fstat alone can hide ESTALE. Force FUSE_GETATTR
+                    # with AT_EMPTY_PATH | AT_STATX_FORCE_SYNC and BASIC_STATS.
+                    current = os.fstat(fd)
+                    assert (current.st_ino, current.st_mode, current.st_nlink) == (
+                        original.st_ino, original.st_mode, 0)
+                    buf = ctypes.create_string_buffer(256)
+                    rc = libc.statx(fd, b"", 0x1000 | 0x2000, 0x7ff, buf)
+                    assert rc == 0, (path, ctypes.get_errno())
+                    assert struct.unpack_from("=I", buf, 16)[0] == 0  # stx_nlink
+                    assert struct.unpack_from("=H", buf, 28)[0] == original.st_mode
+                    assert struct.unpack_from("=Q", buf, 32)[0] == original.st_ino
+                    assert os.listdir(fd) == []
+                    os.fsync(fd)
+                    assert os.listdir(path) == ["new"]
+                    assert path.stat().st_ino != original.st_ino
+                finally:
+                    os.close(fd)
+    print("PASS native and FUSE deleted directory fstat, forced statx, readdir and fsync")
 
 
 def repeated_rename_fence(root):
@@ -46,6 +88,8 @@ def repeated_rename_fence(root):
 
 
 def main():
+    with tempfile.TemporaryDirectory(prefix="gid-") as directory:
+        deleted_directory_fds(Path(directory))
     with tempfile.TemporaryDirectory(prefix="gi-") as directory:
         root = Path(directory)
         repo = Repo(root)
