@@ -194,3 +194,17 @@ fn direct_export_completes_preloaded_commit_and_tree() {
     assert_eq!(show_file(&target, "refs/heads/main:a"), b"not preloaded\n");
     fsck(&target);
 }
+
+#[test]
+fn direct_export_installs_physical_empty_tree() {
+    let tmp = TestDir::new("empty-tree");
+    let (store, meta) = MetaStore::init_writer(&tmp.join("giv"), RepoConfig::default()).unwrap();
+    let tip = commit(&store, store.empty_tree_oid().unwrap(), None, 1_000, "empty");
+    let target = tmp.join("target.git");
+    init_bare(&target);
+    let branch = "refs/heads/main";
+    meta.create_ref(branch, tip, "test", serde_json::json!({})).unwrap();
+    let report = export_to_git(&store, &meta, &target, branch, branch, &git()).unwrap();
+    assert_eq!(report.exported_objects, 2);
+    fsck(&target);
+}

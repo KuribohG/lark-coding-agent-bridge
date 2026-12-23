@@ -848,8 +848,12 @@ fn collect_missing_tree(
     if !visited.insert(tree_oid) {
         return Ok(());
     }
+    // Repository::try_find_header synthesizes the empty tree even in a
+    // completely empty ODB. Git fsck requires an actual object in the pack.
+    use gix::odb::Header;
     if target_repo
-        .try_find_header(gix::ObjectId::from(tree_oid))
+        .objects
+        .try_header(&gix::ObjectId::from(tree_oid))
         .map_err(other)?
         .is_none()
     {
