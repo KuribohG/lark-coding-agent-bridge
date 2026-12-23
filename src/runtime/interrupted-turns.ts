@@ -77,9 +77,27 @@ export class InterruptedTurns<M extends TurnInput = TurnInput> {
     const staged = { ...turn, messages: [...turn.messages],
       startedAt: turn.startedAt ?? Date.now(), attempts: turn.attempts ?? 0 };
     return this.serialize(async () => {
-      // A failed begin must not replace the old host or leak into a later snapshot.
-      await this.writeSnapshot(new Map(this.turns).set(staged.scope, staged));
+      // Before rename the old host still owns this scope. After rename a
+      // directory sync error must fail admission, but cancellation and later
+      // snapshots must know which record is already visible.
+      await this.writeSnapshot(new Map(this.turns).set(staged.scope, staged), () => {
+        this.turns.set(staged.scope, staged);
+        this.dirty = true;
+      });
       this.turns.set(staged.scope, staged);
+    });
+  }
+
+  /** Disable replay durably while retaining the identity of a possibly live host. */
+  cancel(scope: string): Promise<string | undefined> {
+    return this.serialize(async () => {
+      const turn = this.turns.get(scope);
+      if (turn && !turn.cancelRequested) {
+        this.turns.set(scope, { ...turn, messages: [], followups: undefined, cancelRequested: true });
+        this.dirty = true;
+      }
+      if (this.dirty) await this.writeSnapshot();
+      return turn?.hostKey;
     });
   }
 
@@ -185,11 +203,14 @@ export class InterruptedTurns<M extends TurnInput = TurnInput> {
     return write;
   }
 
-  private async writeSnapshot(turns = this.turns): Promise<void> {
+  private async writeSnapshot(turns = this.turns, published?: () => void): Promise<void> {
     if (this.path) {
       const payload = `${JSON.stringify({ version: 1, turns: [...turns.values()] })}\n`;
       await mkdir(dirname(this.path), { recursive: true, mode: 0o700 });
-      await writeFileAtomic(this.path, payload, { mode: 0o600, directorySync: 'if-supported' });
+      await writeFileAtomic(this.path, payload, {
+        mode: 0o600, directorySync: 'if-supported',
+        rename: async (from, to, rename) => { await rename(from, to); published?.(); },
+      });
     }
     this.dirty = false;
   }

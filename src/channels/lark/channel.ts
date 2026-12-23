@@ -178,12 +178,14 @@ export async function startLarkChannel(deps: StartChannelDeps): Promise<BridgeCh
       adapter: (scope, kind) => execution.get(scope, kind),
       select: (scope, kind) => execution.setScopeKind(scope, kind),
     },
-    cancelPendingInput: (scope) => {
-      turns.cancel(scope);
+    cancelPendingInput: async (scope) => {
+      if (!recovered) throw new Error('Pending input recovery is incomplete');
       const preparedCot = preparedCots.get(scope);
       preparedCots.delete(scope);
       void preparedCot?.finish('cancelled');
-      return pending.cancel(scope).length;
+      const dropped = pending.cancel(scope).length;
+      await runner.cancel(scope);
+      return dropped;
     },
     flushPendingInput: () => pending.flushPersistence(),
     pausePendingInput: () => pending.suspend(),

@@ -87,6 +87,19 @@ export class LarkTurnRunner {
     await Promise.allSettled([...this.deliveries]);
   }
 
+  /** The deferred lane has no ActiveRuns handle. Keep it fenced until the old
+   * process is gone, even after the user has disabled replay. */
+  async cancel(scope: string): Promise<void> {
+    this.deps.turns.cancel(scope);
+    const journal = this.journal;
+    if (!journal) throw new Error('Turn journal is not ready');
+    const [host] = await Promise.all([journal.cancel(scope), this.deps.pending.flushPersistence()]);
+    if (!this.deps.turns.isDeferred(scope)) return;
+    if (host && !await terminateRunHost(host)) throw new Error('Previous execution has not confirmed termination');
+    await journal.end(scope);
+    this.deps.turns.releaseDeferred(scope);
+  }
+
   runPending(scope: string, batch: PendingMessage[], retain: () => void, preparedCot?: CotPublisher): void {
     if (batch[0]?.agentEntry?.kind !== 'workflow') retain();
     const turn = this.deps.turns.claim(scope);
@@ -119,7 +132,13 @@ export class LarkTurnRunner {
       try {
         const queued = entry.kind === 'direct' && !options.resumeAttempt && !options.attachHost;
         if (entry.kind === 'direct' && !journal) throw new Error('Turn journal is not ready');
-        if (queued) await this.deps.pending.flushPersistence();
+        if (queued) {
+          await this.deps.pending.flushPersistence();
+          if (signal.aborted) {
+            await options.preparedCot?.finish('cancelled');
+            return;
+          }
+        }
         await journal?.begin(record);
         if (queued) await this.deps.pending.acknowledge(scope, batch);
         recorded = true;

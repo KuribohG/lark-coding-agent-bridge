@@ -29,6 +29,12 @@ export class ConversationTurns {
     this.pending.block(scope);
   }
 
+  isDeferred(scope: string): boolean { return this.deferred.has(scope); }
+
+  releaseDeferred(scope: string): void {
+    if (this.deferred.delete(scope) && !this.running.has(scope)) this.pending.unblock(scope);
+  }
+
   claim(scope: string) {
     if (this.closed || this.running.has(scope) || this.deferred.has(scope)) throw new Error('Conversation turn is already active or closed');
     const entry = { controller: new AbortController() };

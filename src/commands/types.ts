@@ -135,7 +135,7 @@ export interface ChannelControls {
   workflow(): WorkflowControl | undefined;
   btw: BtwCommandControl;
   scopeAgents: ScopeAgentControl;
-  cancelPendingInput(scope: string): number;
+  cancelPendingInput(scope: string): number | Promise<number>;
   flushPendingInput(): Promise<void>;
   pausePendingInput(): void;
   resumePendingInput(): void;

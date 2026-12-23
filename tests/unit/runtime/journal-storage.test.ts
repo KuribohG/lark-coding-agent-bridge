@@ -42,6 +42,17 @@ it.each(['pending', 'journal'] as const)('rejects a %s handoff on directory I/O 
   }
 });
 
+it('cancels a visible begin after directory sync fails without forgetting its host', async () => {
+  const journal = new InterruptedTurns(path);
+  const fs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+  const error = Object.assign(new Error('directory I/O failure'), { code: 'EIO' });
+  vi.mocked(open).mockImplementationOnce(fs.open).mockRejectedValueOnce(error);
+  await expect(journal.begin({ ...record('m'), hostKey: 'host' })).rejects.toBe(error);
+  expect(await new InterruptedTurns(path).load()).toMatchObject([{ messages: record('m').messages }]);
+  await expect(journal.cancel('m')).resolves.toBe('host');
+  expect(await new InterruptedTurns(path).load()).toMatchObject([{ messages: [], hostKey: 'host', cancelRequested: true }]);
+});
+
 it('rejects a failed begin without leaking its uncommitted turn into another scope’s queued write', async () => {
   const journal = new InterruptedTurns(path);
   vi.spyOn(atomic, 'writeFileAtomic').mockRejectedValueOnce(full);

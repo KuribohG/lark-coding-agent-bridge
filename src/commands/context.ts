@@ -1,6 +1,7 @@
 import { defaultWorkspaceFor } from '../agent/state-layout';
 import { dirname } from 'node:path';
 import { resolveAppPaths } from '../config/app-paths';
+import { reply } from './presentation';
 import type { CommandContext } from './types';
 
 export function effectiveWorkspaceCwd(ctx: CommandContext): string | undefined {
@@ -12,9 +13,14 @@ export async function cancelPendingInput(
   ctx: CommandContext,
   scope = ctx.scope,
 ): Promise<number> {
-  const dropped = ctx.controls.channel?.cancelPendingInput(scope) ?? 0;
-  await ctx.controls.channel?.flushPendingInput();
-  return dropped;
+  try {
+    const dropped = await ctx.controls.channel?.cancelPendingInput(scope) ?? 0;
+    await ctx.controls.channel?.flushPendingInput();
+    return dropped;
+  } catch (error) {
+    await reply(ctx, '暂时无法确认原任务已停止、排队消息已取消。请稍后重试。');
+    throw error;
+  }
 }
 
 /**

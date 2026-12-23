@@ -65,7 +65,7 @@ async function start(onDispatch?: () => Promise<void>, result: 'completed' | 'fa
   cleanup.push(close);
   await runner.resumeInterrupted();
   pending.resume();
-  return { dispatch, send, pending, turns, close };
+  return { dispatch, send, pending, turns, runner, close };
 }
 
 it('keeps the former journal and reports no replay if recording the attempt fails', async () => {
@@ -106,6 +106,22 @@ it.each(['failed', 'cancelled'] as const)('keeps the old host when attachment is
     expect(next.send).not.toHaveBeenCalled();
     expect(await journal().load()).toEqual([]);
   }
+});
+
+it('cancels a deferred turn without starting a new writer while termination remains unknown', async () => {
+  const turn = { scope, hostKey: 'old', messages: [input('m'), input('extra')], attempts: 0, startedAt: Date.now() };
+  await journal().begin(turn);
+  vi.mocked(terminateRunHost).mockResolvedValueOnce(false).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+  const first = await start();
+  await expect(first.runner.cancel(scope)).rejects.toThrow('termination');
+  expect(first.turns.isIdle(scope)).toBe(false);
+  expect(await journal().load()).toEqual([{ ...turn, messages: [], cancelRequested: true }]);
+  expect(first.dispatch).not.toHaveBeenCalled();
+  await first.close();
+  const next = await start();
+  expect(next.dispatch).not.toHaveBeenCalled();
+  expect(next.turns.isIdle(scope)).toBe(true);
+  expect(await journal().load()).toEqual([]);
 });
 
 it('keeps a mismatched backend fenced when termination throws', async () => {
