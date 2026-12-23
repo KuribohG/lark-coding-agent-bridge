@@ -322,6 +322,10 @@ impl Log {
                 current.offset
             );
             file.set_len(end)?;
+        }
+        if repair {
+            // A prior writer may have failed both sync and rollback. Make the
+            // recovered prefix durable before it can determine the next GC.
             file.sync_all()?;
         }
         if replaced {

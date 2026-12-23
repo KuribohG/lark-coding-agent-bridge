@@ -1350,6 +1350,8 @@ fn handle_op(shared: &Arc<Shared>, op: &str, req: &Value, is_worker: bool) -> io
     let deletion = deletes_ref.then(|| shared.publication.write().unwrap());
     if publishes {
         shared.meta.check_checkpoint()?;
+    } else if !matches!(op, "stat" | "shutdown") {
+        shared.meta.check_view()?;
     }
     if publication.as_ref().is_some_and(|guard| guard.rename_pending)
         || deletion.as_ref().is_some_and(|guard| guard.rename_pending)

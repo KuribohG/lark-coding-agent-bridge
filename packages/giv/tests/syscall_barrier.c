@@ -116,3 +116,24 @@ int fsync(int fd) {
     int (*real)(int) = dlsym(RTLD_NEXT, "fsync");
     return real(fd);
 }
+
+static int journal_fault(int fd) {
+    char proc[64], path[PATH_MAX + 1];
+    snprintf(proc, sizeof(proc), "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(proc, path, sizeof(path) - 1);
+    if (n <= 0) return 0;
+    path[n] = 0;
+    return barrier("journal-rollback", AT_FDCWD, path);
+}
+
+int fdatasync(int fd) {
+    if (journal_fault(fd)) return -1;
+    int (*real)(int) = dlsym(RTLD_NEXT, "fdatasync");
+    return real(fd);
+}
+
+int ftruncate64(int fd, off64_t length) {
+    if (journal_fault(fd)) return -1;
+    int (*real)(int, off64_t) = dlsym(RTLD_NEXT, "ftruncate64");
+    return real(fd, length);
+}

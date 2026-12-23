@@ -1173,7 +1173,7 @@ pub(super) fn compact_online(
     let rep = if let Some(gc_guard) = guard {
         // Ref and workspace RPCs can adopt existing objects without a store
         // transaction. Keep publication exclusive through the index switch.
-        let reachable = shared.meta.gc_roots(roots).reachable(&shared.store)?;
+        let reachable = shared.meta.gc_roots(roots)?.reachable(&shared.store)?;
         #[cfg(test)]
         super::unix_server::publication_tests::before_gc_switch();
         shared.store.compact_guarded(reachable, gc_guard, grace_secs)?

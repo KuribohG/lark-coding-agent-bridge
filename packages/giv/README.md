@@ -279,7 +279,7 @@ The repository writer takes the object-store lock before changing configuration 
 
 A directory sync error can leave a new `config.json` or object manifest visible even though initialization or compaction returned an error. Preserve the repository, fix the storage error and reopen it. Check the configured Git baseline and imported refs before resuming an interrupted import. Compaction keeps previous segments until the new manifest is synced, including with zero grace.
 
-If a metadata checkpoint reports uncertain durability, readers can already see the new checkpoint. Fix the storage error and restart the writer before publishing changes or collecting objects. The writer syncs the recovered journal directory before accepting new writes.
+If a metadata checkpoint or a failed append rollback reports uncertain durability, readers may already see the new state. The writer blocks publication and garbage collection, and rejects metadata queries if it cannot identify the visible state. Fix the storage error and restart the writer before publishing changes or collecting objects. The writer syncs the recovered journal directory before accepting new writes.
 
 New multi-event writes to `meta/events.jsonl` include a position and a count on each line. Recovery and read-only refresh wait for the entire batch before applying a branch rename or a combined snapshot, change and ref update. Older unmarked events remain readable as individual records. Upgrade readers and writers together to get batch recovery. Previously interrupted unmarked batches cannot be reconstructed automatically.
 

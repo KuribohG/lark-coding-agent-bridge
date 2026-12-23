@@ -274,7 +274,10 @@ pub(crate) fn cmd_compact(args: &[String]) {
                 None
             };
             let rep = if gc {
-                let keep = meta.gc_roots(roots).reachable(&store).unwrap_or_else(|e| die(e));
+                let keep = meta
+                    .gc_roots(roots)
+                    .and_then(|roots| roots.reachable(&store))
+                    .unwrap_or_else(|e| die(e));
                 store.compact(Some(&keep), grace_secs).unwrap_or_else(|e| die(e))
             } else {
                 store.compact(None, grace_secs).unwrap_or_else(|e| die(e))

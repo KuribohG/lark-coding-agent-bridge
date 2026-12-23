@@ -658,14 +658,15 @@ struct State {
     obs_by_tree: HashMap<Oid, Vec<Observation>>,
     events: journal::Cursor,
     ops_log: journal::Cursor,
-    checkpoint_uncertain: bool,
+    publication_uncertain: bool,
+    view_unavailable: bool,
 }
 
 impl State {
     fn check_checkpoint(&self) -> io::Result<()> {
-        if self.checkpoint_uncertain {
+        if self.publication_uncertain {
             return Err(io::Error::other(
-                "metadata checkpoint durability uncertain, restart the writer before publishing or collecting objects",
+                "metadata publication durability uncertain, restart the writer before publishing or collecting objects",
             ));
         }
         Ok(())
@@ -828,10 +829,20 @@ impl MetaStore {
         self.state.read().unwrap().check_checkpoint()
     }
 
+    pub(crate) fn check_view(&self) -> io::Result<()> {
+        if self.state.read().unwrap().view_unavailable {
+            return Err(io::Error::other(
+                "metadata visibility uncertain, restart the writer before reading",
+            ));
+        }
+        Ok(())
+    }
+
     /// Capture refs and workspaces under the same publication gate. An object
     /// may move from a branch to a detached workspace during online GC.
-    pub(crate) fn gc_roots(&self, mut roots: crate::gc::Roots) -> crate::gc::Roots {
+    pub(crate) fn gc_roots(&self, mut roots: crate::gc::Roots) -> io::Result<crate::gc::Roots> {
         let st = self.state.read().unwrap();
+        st.check_checkpoint()?;
         roots
             .commits
             .extend(st.refs.values().chain(st.rev_to_oid.values()).copied());
@@ -855,7 +866,7 @@ impl MetaStore {
                 }
             }
         }
-        roots
+        Ok(roots)
     }
 
     pub fn config(&self) -> RepoConfig {
@@ -1262,7 +1273,17 @@ impl MetaStore {
         if events.is_empty() {
             return Ok(());
         }
-        st.events.append_events(&self.meta_dir, &events, receipt)?;
+        if let Err(error) = st.events.append_events(&self.meta_dir, &events, receipt) {
+            if crate::transaction::uncertain(&error) {
+                // A complete batch may already be visible to peers. Replay the
+                // visible prefix for readers, but retain both possible root sets
+                // by forbidding publication and GC until the writer reopens.
+                let unavailable = journal::load(&self.meta_dir, st, false).is_err();
+                st.view_unavailable = unavailable;
+                st.publication_uncertain = true;
+            }
+            return Err(error);
+        }
         if let Some(receipt) = receipt {
             st.record_receipt(receipt.clone());
         }
@@ -2131,7 +2152,7 @@ impl MetaStore {
         // the visible state and fence further writes and GC until writer reopen.
         let sync = crate::transaction::sync_dir(&self.meta_dir);
         if let Err(e) = late_error.map_or(sync, Err) {
-            st.checkpoint_uncertain = true;
+            st.publication_uncertain = true;
             return Err(io::Error::other(UncertainPublication(format!(
                 "metadata checkpoint durability uncertain: {e}. Restart the writer before retrying"
             ))));
@@ -2612,7 +2633,7 @@ mod tests {
             }],
         }))
         .unwrap();
-        let reach = meta.gc_roots(Default::default()).reachable(&store).unwrap();
+        let reach = meta.gc_roots(Default::default()).unwrap().reachable(&store).unwrap();
         assert!(reach.contains(&c2) && reach.contains(&b2));
         assert!(!reach.contains(&c1) && !reach.contains(&b1), "Landed change draft revisions must not pin unreachable blobs");
 
@@ -2743,7 +2764,7 @@ mod tests {
         // Meta compaction with 1s TTL must keep the snapshot because stash pins it!
         meta.compact_meta(Some(1), Some(0), &Default::default()).unwrap();
         assert!(meta.get_snapshot(&snap.id).is_some(), "stash must pin its snapshot during meta compact");
-        let reach = meta.gc_roots(Default::default()).reachable(&store).unwrap();
+        let reach = meta.gc_roots(Default::default()).unwrap().reachable(&store).unwrap();
         assert!(reach.contains(&b_stash), "stash must pin its slab blobs during GC");
 
         // Reopen and verify stash survives checkpoint and drops cleanly.

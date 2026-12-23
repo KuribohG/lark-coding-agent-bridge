@@ -36,6 +36,32 @@ class RenameOutcomes(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result)
         return result.stderr
 
+    def test_uncertain_append_blocks_collection_until_reopen(self):
+        events = self.root / "repo/meta/events.jsonl"
+        fault = Barrier(self.root, self.library, events, "journal-rollback", "eio")
+        fault.release()
+        arm = self.root / "arm"
+        fault.env["GIV_BARRIER_ARM"] = str(arm)
+        ref = "refs/heads/late"
+        with mounted(self.root):
+            self.repo.rpc("ws_create", "name=draft", "base=main")
+            (self.repo.mount / "draft/f").write_bytes(b"draft")
+            oid = self.repo.rpc("ws_commit", "name=draft", "message=draft", "all=true")["commit_oid"]
+            self.repo.rpc("ws_remove", "name=draft", "abandon_changes=true")
+            self.repo.rpc("compact", "keep_snapshots=0")
+        with mounted(self.root, fault.env):
+            arm.touch()
+            self.assertIn(b"rollback failed", self.reject("ref_create", "name=" + ref, "oid=" + oid))
+            arm.unlink()
+            self.assertEqual((fault.root / "hit").read_text().count("hit"), 2)
+            self.assertEqual(self.repo.rpc("refs")["refs"][ref], oid)
+            self.assertIn(b"durability uncertain", self.reject("compact", "gc=true", "grace_secs=0"))
+            self.assertIn(b"durability uncertain", self.reject("ref_create", "name=other", "oid=" + oid))
+        with mounted(self.root):
+            self.repo.rpc("compact", "gc=true", "grace_secs=0")
+            self.repo.rpc("ws_create", "name=verify", "base=" + ref)
+            self.assertEqual((self.repo.mount / "verify/f").read_bytes(), b"draft")
+
     def test_checkpoint(self):
         fault = self.fault(self.root / "repo/meta/events.jsonl")
         with mounted(self.root, fault.env):
