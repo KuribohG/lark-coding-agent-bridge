@@ -59,8 +59,9 @@ fn git_ok(repo: &Path, args: &[&str]) -> Output {
     let out = run_git_at(repo, args);
     assert!(
         out.status.success(),
-        "git {:?} failed: {}",
+        "git {:?} failed: {} {}",
         args,
+        String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
     out
@@ -207,4 +208,132 @@ fn direct_export_installs_physical_empty_tree() {
     let report = export_to_git(&store, &meta, &target, branch, branch, &git()).unwrap();
     assert_eq!(report.exported_objects, 2);
     fsck(&target);
+}
+
+const MAIN: &str = "refs/heads/main";
+
+struct Divergence {
+    store: ObjectStore,
+    meta: MetaStore,
+    target: PathBuf,
+    base: Oid,
+    remote: Oid,
+    local_tree: Oid,
+    remote_tree: Oid,
+    _tmp: TestDir,
+}
+
+impl Divergence {
+    fn new() -> Self {
+        let tmp = TestDir::new("replay");
+        let (store, meta) = MetaStore::init_writer(&tmp.join("giv"), RepoConfig::default()).unwrap();
+        let empty = store.empty_tree_oid().unwrap();
+        let base = commit(&store, empty, None, 1_000, "base");
+        let remote_tree = set_file(&store, empty, "remote", b"remote\n");
+        let remote = commit(&store, remote_tree, Some(base), 2_000, "remote");
+        let local_tree = set_file(&store, empty, "b", b"local\n");
+        let target = tmp.join("remote.git");
+        init_bare(&target);
+        export_commit_to_git(&store, &target, remote, Some(MAIN), &git()).unwrap();
+        Self {
+            store,
+            meta,
+            target,
+            base,
+            remote,
+            local_tree,
+            remote_tree,
+            _tmp: tmp,
+        }
+    }
+
+    fn export(&self, tip: Oid) -> io::Result<ExportReport> {
+        self.store.sync_slab()?;
+        self.meta.create_ref(MAIN, tip, "test", serde_json::json!({}))?;
+        export_to_git(&self.store, &self.meta, &self.target, MAIN, MAIN, &git())
+    }
+
+    fn assert_unpublished(&self, tip: Oid) {
+        assert_eq!(self.meta.get_ref(MAIN), Some(tip));
+        assert_eq!(self.meta.get_ref("refs/giv/remote-import"), None);
+        assert_eq!(git_ref(&self.target, MAIN), Some(self.remote.to_hex()));
+        assert_eq!(pack_count(&self.target), 1);
+        fsck(&self.target);
+    }
+}
+
+#[test]
+fn replay_rejects_merge_discarding_second_parent_file() {
+    let f = Divergence::new();
+    let b = commit(&f.store, f.local_tree, Some(f.base), 1_001, "add b");
+    let other_tree = set_file(&f.store, f.store.empty_tree_oid().unwrap(), "c", b"discarded\n");
+    let p = commit(&f.store, other_tree, Some(f.base), 1_002, "add c");
+    let mut merge = f.store.read_commit(&b).unwrap();
+    merge.parents = vec![b, p];
+    merge.message = "resolve by discarding c".into();
+    let m = f.store.write_commit(&merge).unwrap();
+    let result = f.export(m);
+    if result.is_ok() {
+        panic!(
+            "unexpectedly replayed merge: {}",
+            String::from_utf8_lossy(&git_ok(&f.target, &["ls-tree", "--name-only", MAIN]).stdout)
+        );
+    }
+    let err = result.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert!(err.to_string().contains("non-linear"), "{err}");
+    f.assert_unpublished(m);
+}
+
+#[test]
+fn replay_limit_keeps_first_delta_and_both_refs_consistent() {
+    for n in [9_999, 10_000, 10_001] {
+        let f = Divergence::new();
+        let mut tip = f.base;
+        for i in 1..=n {
+            tip = commit(&f.store, f.local_tree, Some(tip), 1_000 + i as i64, "local");
+        }
+        let result = f.export(tip);
+        if n > 10_000 {
+            if let Ok(report) = result {
+                panic!(
+                    "unexpectedly published truncated history {report:?}, files: {}",
+                    String::from_utf8_lossy(&git_ok(&f.target, &["ls-tree", "--name-only", MAIN]).stdout)
+                );
+            }
+            let err = result.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert!(err.to_string().contains("10000"), "{err}");
+            f.assert_unpublished(tip);
+            continue;
+        }
+        let report = result.unwrap();
+        assert!(report.rebased_on_remote);
+        assert_eq!(report.exported_commits, n);
+        assert_eq!(f.meta.get_ref(MAIN), Some(report.to_oid));
+        assert_eq!(git_ref(&f.target, MAIN), Some(report.to_oid.to_hex()));
+        assert_eq!(
+            f.store.commit_tree(&report.to_oid).unwrap(),
+            set_file(&f.store, f.remote_tree, "b", b"local\n")
+        );
+        assert_eq!(show_file(&f.target, "refs/heads/main:b"), b"local\n");
+        assert_eq!(show_file(&f.target, "refs/heads/main:remote"), b"remote\n");
+        fsck(&f.target);
+    }
+}
+
+#[test]
+fn fast_forward_preserves_merge_and_its_resolution() {
+    let f = Divergence::new();
+    let side = commit(&f.store, f.local_tree, Some(f.base), 1_001, "add b");
+    let mut merge = f.store.read_commit(&f.remote).unwrap();
+    merge.parents = vec![f.remote, side];
+    merge.message = "keep remote".into();
+    let m = f.store.write_commit(&merge).unwrap();
+    let report = f.export(m).unwrap();
+    assert!(!report.rebased_on_remote);
+    assert_eq!(report.to_oid, m);
+    assert_eq!(git_ref(&f.target, MAIN), Some(m.to_hex()));
+    assert_eq!(git_ok(&f.target, &["ls-tree", "--name-only", MAIN]).stdout, b"remote\n");
+    fsck(&f.target);
 }

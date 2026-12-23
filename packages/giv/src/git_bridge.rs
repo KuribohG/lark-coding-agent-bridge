@@ -49,6 +49,7 @@ pub struct ExportReport {
     pub lfs_copied: usize,
 }
 
+const MAX_REPLAY_COMMITS: usize = 10_000;
 const MAX_EXPORT_COMMITS: usize = 100_000;
 
 fn history_limit_error(operation: &str, limit: usize) -> io::Error {
@@ -271,8 +272,7 @@ pub fn import_from_git(
     })
 }
 
-// A divergent export also needs these objects for validation and replay.
-// Keep its tracking ref unpublished until the full export is ready.
+// Divergent exports need remote objects to validate the replay before publishing any refs.
 fn import_git_objects(
     store: &ObjectStore,
     git_path: &Path,
@@ -364,6 +364,7 @@ fn publish_import(
             "imported_objects": imported_objects,
         }),
     )?;
+
     Ok(main_rev)
 }
 
@@ -447,6 +448,28 @@ pub fn build_git_packfile_v2(objects: &[(ObjKind, Vec<u8>)]) -> io::Result<Vec<u
     let checksum = hasher.finalize();
     pack.extend_from_slice(&checksum);
     Ok(pack)
+}
+
+// A merge cannot be replayed as a series of first-parent diffs: this would
+// reintroduce changes that its resolution explicitly discarded.
+fn linear_replay(store: &ObjectStore, mut tip: Oid, base: Oid) -> io::Result<Vec<Oid>> {
+    let mut pending = Vec::new();
+    while tip != base {
+        if pending.len() == MAX_REPLAY_COMMITS {
+            return Err(history_limit_error("git export replay", MAX_REPLAY_COMMITS));
+        }
+        let commit = store.read_commit(&tip)?;
+        let [parent] = commit.parents.as_slice() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("cannot replay non-linear git export history at {tip}"),
+            ));
+        };
+        pending.push(tip);
+        tip = *parent;
+    }
+    pending.reverse();
+    Ok(pending)
 }
 
 /// Exports `src_ref` from `giv` into a target Git repository (`target_git`, e.g. bare GitLab mirror)
@@ -546,8 +569,7 @@ fn export_to_git_inner(
                 )
             })?;
             // Collect linear commits from base..giv_tip in oldest-first order and replay onto remote_oid.
-            let mut to_replay = merge::rev_walk(store, &giv_tip, Some(&base), 10_000)?;
-            to_replay.reverse();
+            let to_replay = linear_replay(store, giv_tip, base)?;
             let mut cur_parent = remote_oid;
             for old_cid in to_replay {
                 let c = store.read_commit(&old_cid)?;
@@ -650,22 +672,24 @@ fn export_to_git_inner(
 
     let rebased_on_remote = pending_import.is_some();
     if let Some((remote_oid, imported_objects)) = pending_import {
-        publish_import(
-            meta,
-            target_git,
-            dst_git_ref,
-            "refs/giv/remote-import",
-            remote_oid,
-            imported_objects,
-        )?;
         meta.set_ref_cas(
             src_ref,
             Some(original_tip),
             giv_tip,
             "git-bridge",
             "export_rebase",
-            serde_json::json!({ "remote_tip": target_tip, "old_tip": original_tip }),
+            serde_json::json!({ "remote_tip": remote_oid, "old_tip": original_tip }),
         )?;
+        if src_ref != "refs/giv/remote-import" {
+            publish_import(
+                meta,
+                target_git,
+                dst_git_ref,
+                "refs/giv/remote-import",
+                remote_oid,
+                imported_objects,
+            )?;
+        }
     }
 
     // Atomically update target ref (strict CAS against expected old tip, or 40 zeros for brand-new ref).
