@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 
@@ -185,7 +186,10 @@ class BackingConfig(Fixture):
     def check_rules(self):
         import hashlib
 
-        expected = run(self.seed, GIT, "check-ignore", "-v", "private").stdout
+        expected = subprocess.run(
+            [GIT, "check-ignore", "-v", "private"], cwd=self.seed, env=self.env,
+            check=True, capture_output=True, timeout=10,
+        ).stdout
         self.assertEqual(self.git("check-ignore", "-v", "private"), expected)
         (self.ws / "private").write_text("keep")
         (self.ws / "discard").touch()
@@ -199,6 +203,24 @@ class BackingConfig(Fixture):
         self.git("add", "--", name)
         self.git("commit", "-m", "add payload")
         self.assertIn(hashlib.sha256(data).hexdigest().encode(), self.git("show", "HEAD:" + name))
+
+    def test_onbranch_include_uses_live_backing_head(self):
+        rules = self.root / "rules"
+        rules.write_text("# header\nPRIVATE\n")
+        included = self.root / "included.config"
+        included.write_text(f"[core]\n excludesFile = {rules}\n ignoreCase = true\n")
+        self.global_config.write_text(f'[includeIf "onbranch:main"]\n path = {included}\n')
+        (self.seed / ".gitattributes").write_text('"Sample File.BIN" filter=lfs -text\n')
+        self.start()
+        self.check_rules()
+
+        # The workspace stays on main while the backing repository changes.
+        run(self.seed, GIT, "switch", "-q", "--detach")
+        self.assertEqual(run(self.ws, self.shim, "check-ignore", "private", check=False).returncode, 1)
+        self.assertEqual(self.git("clean", "-n"), b"Would remove private\n")
+        run(self.seed, GIT, "switch", "-q", "main")
+        self.assertEqual(self.git("clean", "-n"), b"")
+        self.assertEqual((self.ws / "private").read_text(), "keep")
 
     def test_linked_worktree_config(self):
         main = self.seed

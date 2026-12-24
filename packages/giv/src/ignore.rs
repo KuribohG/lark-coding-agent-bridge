@@ -100,6 +100,13 @@ fn ignore_config(repo: Option<&gix::Repository>) -> io::Result<gix::config::File
             }
         }
     }
+    // Use the backing worktree's current HEAD, including branch changes
+    // while the daemon is running. Detached HEAD has no matching branch.
+    let head = repo
+        .map(gix::Repository::head_name)
+        .transpose()
+        .map_err(io::Error::other)?
+        .flatten();
     let home = std::env::home_dir();
     let options = init::Options {
         includes: includes::Options::follow(
@@ -110,7 +117,7 @@ fn ignore_config(repo: Option<&gix::Repository>) -> io::Result<gix::config::File
             },
             includes::conditional::Context {
                 git_dir: repo.map(gix::Repository::git_dir),
-                branch_name: None,
+                branch_name: head.as_ref().map(AsRef::as_ref),
             },
         ),
         ..Default::default()
