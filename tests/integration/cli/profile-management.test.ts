@@ -99,6 +99,51 @@ describe('profile management commands', () => {
     expect(await readFile(activeProfileFile, 'utf8')).toBe('claude\n');
   });
 
+  it.each(['cli', 'web'])('keeps both copies of the %s selection when rename reports a late error', async entry => {
+    const root = await makeRoot();
+    await writeProfiles(root, 'claude', ['claude', 'codex-dev'], []);
+    const { configFile, activeProfileFile } = resolveAppPaths({ rootDir: root });
+    const write = atomic.writeFileAtomic;
+    vi.spyOn(atomic, 'writeFileAtomic').mockImplementation(async (path, data, options) => {
+      await write(path, data, options);
+      if (path === activeProfileFile) throw new Error('late sidecar failure');
+    });
+    const switching = entry === 'web' ? activateProfile('codex-dev', root) : runProfileUse('codex-dev', { rootDir: root });
+    await expect(switching).rejects.toThrow('late sidecar failure');
+    expect(await readFile(activeProfileFile, 'utf8')).toBe('codex-dev\n');
+    expect(await loadRootConfig(configFile)).toMatchObject({ activeProfile: 'codex-dev', autostartProfiles: [] });
+  });
+
+  it('restores the exact previous document when the TOML rename reports a late error', async () => {
+    const root = await makeRoot();
+    await writeProfiles(root, 'claude', ['claude', 'codex-dev']);
+    const { configFile, activeProfileFile } = resolveAppPaths({ rootDir: root });
+    const before = await readFile(configFile, 'utf8');
+    const write = atomic.writeFileAtomic;
+    vi.spyOn(atomic, 'writeFileAtomic').mockImplementationOnce(async (path, data, options) => {
+      await write(path, data, options);
+      throw new Error('late TOML failure');
+    });
+    await expect(activateProfile('codex-dev', root)).rejects.toThrow('late TOML failure');
+    expect(await readFile(configFile, 'utf8')).toBe(before);
+    expect(await readFile(activeProfileFile, 'utf8')).toBe('claude\n');
+  });
+
+  it('reports an inconsistent selection without overwriting a concurrent sidecar change', async () => {
+    const root = await makeRoot();
+    await writeProfiles(root, 'claude', ['alpha', 'claude', 'codex-dev']);
+    const { configFile, activeProfileFile } = resolveAppPaths({ rootDir: root });
+    const write = atomic.writeFileAtomic;
+    vi.spyOn(atomic, 'writeFileAtomic').mockImplementation(async (path, data, options) => {
+      if (path !== activeProfileFile) return write(path, data, options);
+      await writeFile(path, 'alpha\n');
+      throw new Error('sidecar write failed');
+    });
+    await expect(activateProfile('codex-dev', root)).rejects.toThrow(/不一致/);
+    expect(await readFile(activeProfileFile, 'utf8')).toBe('alpha\n');
+    expect((await loadRootConfig(configFile))?.activeProfile).toBe('codex-dev');
+  });
+
   it('will not roll back over an external edit after a failed sidecar rename', async () => {
     const root = await makeRoot();
     await writeProfiles(root, 'claude', ['claude', 'codex-dev']);

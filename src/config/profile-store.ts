@@ -163,26 +163,38 @@ export async function writeActiveProfile(rootDir: string, profile: string): Prom
   await writeFileAtomic(activeProfileFile, `${profile}\n`, { mode: 0o600 });
 }
 
-/** Switch a loaded root under its config lock. A failed sidecar rename leaves
- * the previous selection in effect, so restore its exact TOML mirror too. */
+/**
+ * Switch a loaded root under its config lock. Either rename can report an error
+ * after taking effect. Compare both files before compensating, keeping a
+ * committed selection intact and never rolling back over an external edit.
+ */
 export async function saveProfileSelection(root: RootConfig, configPath: string, name: string): Promise<void> {
   const before = documents.get(root);
   if (!before) throw new Error('profile selection requires a loaded config');
-  const next = cloneRootConfig(root);
-  next.activeProfile = name;
-  await saveRootConfig(next, configPath, [], { persistActiveProfile: true });
+  const dir = dirname(configPath);
+  const previous = await readActiveProfile(dir);
+  const next = before.document.bridge?.active_profile === name
+    ? before.text : editToml(before.text, ['bridge', 'active_profile'], name);
+  if (parseRootConfig(next, configPath).activeProfile !== name) throw new Error('无法更新活动 profile');
+  if (await readFile(configPath, 'utf8') !== before.text) throw new Error('配置文件已改变，请重新读取后保存');
   try {
-    await writeActiveProfile(dirname(configPath), name);
+    if (next !== before.text) await writeFileAtomic(configPath, next, { mode: 0o600 });
+    await writeActiveProfile(dir, name);
   } catch (err) {
-    const saved = documents.get(next)!;
-    if (saved.text !== before.text) {
-      try {
-        if (await readFile(configPath, 'utf8') !== saved.text) throw new Error('配置文件已改变，无法恢复');
+    let committed = false;
+    try {
+      const observed = await readActiveProfile(dir);
+      const text = await readFile(configPath, 'utf8');
+      if (observed === name && text === next) committed = true;
+      else if (observed !== previous) throw new Error('active-profile 已改变，无法恢复');
+      else if (text !== before.text) {
+        if (text !== next) throw new Error('配置文件已改变，无法恢复');
         await writeFileAtomic(configPath, before.text, { mode: 0o600 });
-      } catch (rollback) {
-        throw new AggregateError([err, rollback], `写入 active-profile 失败，恢复配置失败：${String(rollback)}`);
       }
+    } catch (rollback) {
+      throw new AggregateError([err, rollback], `恢复配置失败，活动 profile 可能不一致：${String(rollback)}`);
     }
+    if (committed) throw new Error(`已切换到 profile ${name}，但写入时报告错误：${String(err)}`, { cause: err });
     throw err;
   }
 }
