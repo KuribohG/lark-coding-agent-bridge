@@ -78,6 +78,20 @@ describe('CodexAdapter prepareRun', () => {
     expect(calls).toBe(2);
   });
 
+  it('distinguishes a native selection from a stale Bridge service on the same Codex route', async () => {
+    const binary = await writeCodexBinary('codex 1.2.3');
+    const home = dirname(binary);
+    await writeFile(join(home, 'config.toml'), 'model_provider="local-route"\nmodel="restored"\n');
+    const adapter = new CodexAdapter({ binary, profileStateDir: home, codexHome: home });
+    const options = { runId: 'selection', cwd: home, prompt: 'test', model: 'chosen' };
+    const native = await adapter.prepareRun({ ...options, requestedProviderId: 'native' });
+    expect(native.provider).toEqual({ id: 'local-route' });
+    expect(native.modelSettings.model).toBe('chosen');
+    const stale = await adapter.prepareRun({ ...options, requestedProviderId: 'deleted' });
+    expect(stale.provider).toEqual({ id: 'local-route', requestedId: 'deleted' });
+    expect(stale.modelSettings.model).toBe('restored');
+  });
+
   it('retries the private configuration after its contents are repaired', async () => {
     const binary = await writeCodexBinary('codex 1.2.3');
     const home = dirname(binary);
