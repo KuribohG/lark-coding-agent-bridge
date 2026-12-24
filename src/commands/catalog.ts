@@ -71,7 +71,8 @@ export const commandDefinitions = [
   ] },
   { name: 'ps', access: 'admin', pending: 'cancel', arguments: 'words', help: ['`/ps` — 列出本机所有 bot,标识当前正在回复的那个'] },
   { name: 'exit', access: 'admin', pending: 'cancel', arguments: 'words', help: ['`/exit <id|#>` — 关掉指定 bot(用 `/ps` 看 id/序号)'] },
-  { name: 'reconnect', access: 'admin', pending: 'cancel', arguments: 'words', help: ['`/reconnect` — 强制重连 WebSocket(网络抖动后 bot 没反应时用)'] },
+  // The reconnect handler owns forced cancellation. A failed wait must leave queued input intact.
+  { name: 'reconnect', access: 'admin', pending: 'preserve', arguments: 'words', help: ['`/reconnect` — 强制重连 WebSocket(网络抖动后 bot 没反应时用)'] },
   { name: 'doctor', access: 'admin', pending: 'cancel', arguments: 'words', help: ['`/doctor [描述]` — 把日志和描述交给 {agent} 自助诊断'] },
   { name: 'invite', access: 'admin', pending: 'cancel', arguments: 'words', help: ['`/invite` — 管理用户、群聊和管理员访问权限'] },
   { name: 'remove', access: 'admin', pending: 'cancel', arguments: 'words', help: ['`/remove` — 移除用户、群聊或管理员访问权限'] },

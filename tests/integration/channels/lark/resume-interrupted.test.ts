@@ -166,6 +166,20 @@ describe('turns cut off by a bridge shutdown', () => {
     expect(h.agent.options).toHaveLength(2);
   });
 
+  it('keeps input received during a failed /reconnect --wait', async () => {
+    const h = await harness();
+    const first = await h.start();
+    h.controls.restart = async () => {
+      await first.message('received while restarting');
+      throw new Error('connection failed');
+    };
+    await first.message('/reconnect --wait');
+    expect(JSON.stringify(first.channel.sent)).toContain('重连失败');
+    await vi.waitFor(() => expect(h.agent.options).toHaveLength(1), { timeout: 5000 });
+    expect(h.agent.options[0]?.prompt).toContain('received while restarting');
+    h.agent.finish(0);
+  });
+
   it('returns replacement input when retiring through the channel controls fails', async () => {
     const h = await harness();
     const old = await h.start();
