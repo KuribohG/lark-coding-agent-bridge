@@ -1830,6 +1830,13 @@ pub(crate) fn op_stat(shared: &Shared, is_worker: bool) -> io::Result<Value> {
             "change": shared.requests[5].load(Ordering::Relaxed),
         }
     });
+    // Keep health probes available without presenting the old generation as current.
+    if let Err(error) = shared.meta.check_view() {
+        out["main_oid"] = Value::Null;
+        out["main_rev"] = Value::Null;
+        out["meta"] = Value::Null;
+        out["meta_error"] = json!(error.to_string());
+    }
     if !is_worker {
         if let Some(obj) = out.as_object_mut() {
             obj.insert("control".into(), json!(shared.control));

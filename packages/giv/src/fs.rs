@@ -810,6 +810,7 @@ impl Shared {
         };
         let target_ref = ws.target_ref.read().unwrap().clone();
         let auto_snaps = ws.list_auto_snaps();
+        self.meta.check_view()?;
         let val = serde_json::json!({
             "workspace": ws.name,
             "base": base,
@@ -827,7 +828,7 @@ impl Shared {
         Ok(bytes)
     }
 
-    fn virtual_snapshot_ids(&self, ws: &Workspace) -> Vec<String> {
+    fn virtual_snapshot_ids(&self, ws: &Workspace) -> Res<Vec<String>> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for entry in ws.list_auto_snaps().into_iter().rev() {
@@ -840,7 +841,9 @@ impl Shared {
                 out.push(snap.id);
             }
         }
-        out
+        // The checkpoint may have become ambiguous while collecting the IDs.
+        self.meta.check_view()?;
+        Ok(out)
     }
 
     fn resolve_virtual_snapshot<'a>(&self, rest: &'a [u8]) -> Res<(crate::oid::Oid, &'a [u8])> {
@@ -849,8 +852,9 @@ impl Shared {
             None => (rest, &b""[..]),
         };
         let sid = std::str::from_utf8(sid_bytes).map_err(|_| Errno::ENOENT)?;
-        let snap = self.meta.get_snapshot(sid).ok_or(Errno::ENOENT)?;
-        let tree_oid = snap.tree_oid.ok_or(Errno::ENOENT)?;
+        let snap = self.meta.get_snapshot(sid);
+        self.meta.check_view()?;
+        let tree_oid = snap.and_then(|s| s.tree_oid).ok_or(Errno::ENOENT)?;
         Ok((tree_oid, sub))
     }
 
@@ -964,7 +968,7 @@ impl Shared {
             return Ok(out);
         }
         if path == b".giv/snapshots" {
-            for sid in self.virtual_snapshot_ids(ws) {
+            for sid in self.virtual_snapshot_ids(ws)? {
                 let kind = FileType::Directory;
                 let attr = plus.then(|| {
                     let child = join(path, sid.as_bytes());

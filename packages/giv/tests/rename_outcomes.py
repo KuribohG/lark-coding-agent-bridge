@@ -1,4 +1,5 @@
 """A backing rename can have taken effect even when its caller sees EIO."""
+from concurrent.futures import ThreadPoolExecutor
 import errno
 import json
 from pathlib import Path
@@ -74,6 +75,40 @@ class RenameOutcomes(unittest.TestCase):
         with mounted(self.root):
             self.assertIn(b"not found", self.reject("snap_get", "snapshot=" + snap))
             self.repo.rpc("compact", "gc=true")
+
+    def test_uncertain_checkpoint_hides_snapshots_from_fuse_and_stat(self):
+        events = self.root / "repo/meta/events.jsonl"
+        fault = Barrier(self.root, self.library, events, "renamed", "eio")
+        with mounted(self.root, fault.env):
+            ws = self.repo.create("w", "topic")
+            (ws / "f").write_bytes(b"old snapshot")
+            snap = self.repo.rpc("ws_snap", "name=w")["snapshot"]["id"]
+            (ws / "f").write_bytes(b"current")
+            # Hide the installed generation just for the verification open.
+            with ThreadPoolExecutor(1) as pool:
+                compact = pool.submit(self.reject, "compact", "keep_snapshots=0")
+                try:
+                    fault.wait(compact)
+                    saved = events.rename(self.root / "installed")
+                finally:
+                    fault.release()
+                self.assertIn(b"cannot identify visible checkpoint", compact.result(timeout=10))
+                saved.rename(events)
+            self.assertEqual(fault.hits(), 1)
+            self.assertNotIn(snap.encode(), events.read_bytes())
+            self.assertIn(b"visibility uncertain", self.reject("snap_list"))
+            snapshots = ws / ".giv/snapshots"
+            for read in [lambda: (snapshots / snap / "f").read_bytes(), lambda: list(snapshots.iterdir())]:
+                with self.assertRaises(OSError) as err:
+                    read()
+                self.assertEqual(err.exception.errno, errno.EIO)
+            stat = self.repo.rpc("stat")
+            self.assertIsNone(stat["meta"])
+            self.assertIn("visibility uncertain", stat["meta_error"])
+            self.assertEqual((ws / "f").read_bytes(), b"current")
+        with mounted(self.root):
+            self.assertEqual(self.repo.rpc("stat")["meta"]["snapshots"], 0)
+            self.assertEqual(list(snapshots.iterdir()), [])
 
     def test_missing_temporary_name_does_not_prove_checkpoint_installation(self):
         events = self.root / "repo/meta/events.jsonl"
