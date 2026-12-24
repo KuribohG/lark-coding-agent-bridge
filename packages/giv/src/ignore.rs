@@ -64,15 +64,61 @@ fn read_ignore_blob(store: &ObjectStore, oid: &Oid, rel: &str) -> io::Result<Str
     Ok(String::from_utf8_lossy(&blob).into_owned())
 }
 
-fn ignore_config(git_dir: Option<&Path>) -> io::Result<gix::config::File> {
-    let cfg = if let Some(dir) = git_dir {
-        gix::config::File::from_git_dir(dir.to_owned()).map_err(io::Error::other)?
-    } else {
-        let mut cfg = gix::config::File::from_globals().map_err(io::Error::other)?;
-        cfg.append(gix::config::File::from_environment_overrides().map_err(io::Error::other)?)
-            .map_err(io::Error::other)?;
-        cfg
+// Read again at command time. A daemon may outlive changes to the backing
+// repository's configuration. File::from_git_dir assumes a single directory
+// for both config files and requires config.worktree even when it is absent.
+fn ignore_config(repo: Option<&gix::Repository>) -> io::Result<gix::config::File> {
+    use gix::config::file::{includes, init, Metadata};
+    use gix::config::source::Kind;
+    use gix::config::{File, Source};
+
+    // Resolve includes once, after assembling the scopes in precedence order.
+    let mut globals = [Kind::GitInstallation, Kind::System, Kind::Global]
+        .into_iter()
+        .flat_map(Kind::sources)
+        .filter_map(|&source| {
+            let path = source.storage_location(&mut gix::path::env::var)?;
+            Some(Metadata::from(source).at(path))
+        });
+    let mut buf = Vec::new();
+    let mut cfg = File::from_paths_metadata_buf(&mut globals, &mut buf, false, Default::default())
+        .map_err(io::Error::other)?
+        .unwrap_or_default();
+    if let Some(repo) = repo {
+        let local =
+            File::from_path_no_includes(repo.common_dir().join("config"), Source::Local).map_err(io::Error::other)?;
+        let worktree = local.boolean("extensions.worktreeConfig").map_err(io::Error::other)?;
+        cfg.append(local).map_err(io::Error::other)?;
+        if worktree == Some(true) {
+            let meta = Metadata::from(Source::Worktree).at(repo.git_dir().join("config.worktree"));
+            // Skip only ENOENT. An unreadable or invalid file must stop clean.
+            if let Some(config) =
+                File::from_paths_metadata_buf(&mut std::iter::once(meta), &mut buf, false, Default::default())
+                    .map_err(io::Error::other)?
+            {
+                cfg.append(config).map_err(io::Error::other)?;
+            }
+        }
+    }
+    let home = std::env::home_dir();
+    let options = init::Options {
+        includes: includes::Options::follow(
+            gix::config::path::interpolate::Context {
+                home_dir: home.as_deref(),
+                home_for_user: Some(gix::config::path::interpolate::home_for_user),
+                ..Default::default()
+            },
+            includes::conditional::Context {
+                git_dir: repo.map(gix::Repository::git_dir),
+                branch_name: None,
+            },
+        ),
+        ..Default::default()
     };
+    cfg.resolve_includes(options).map_err(io::Error::other)?;
+    if let Some(overrides) = File::from_env(options).map_err(io::Error::other)? {
+        cfg.append(overrides).map_err(io::Error::other)?;
+    }
     Ok(cfg)
 }
 
@@ -145,8 +191,8 @@ impl IgnoreRules {
     }
 
     pub(crate) fn configured_case(store: &ObjectStore) -> io::Result<gix::glob::pattern::Case> {
-        let git_dir = store.git_exclude_path().and_then(Path::parent).and_then(Path::parent);
-        Ok(Self::from_config(&ignore_config(git_dir)?)?.path_case())
+        let repo = store.backing_repository();
+        Ok(Self::from_config(&ignore_config(repo.as_ref())?)?.path_case())
     }
 
     fn from_config(config: &gix::config::File) -> io::Result<Self> {
@@ -160,9 +206,8 @@ impl IgnoreRules {
     }
 
     fn standard(store: &ObjectStore) -> io::Result<Self> {
-        let info = store.git_exclude_path();
-        let git_dir = info.and_then(Path::parent).and_then(Path::parent);
-        let config = ignore_config(git_dir)?;
+        let repo = store.backing_repository();
+        let config = ignore_config(repo.as_ref())?;
         let mut ig = Self::from_config(&config)?;
         if let Some(path) = global_excludes(&config)? {
             // Resolve relative config paths for I/O only. Verbose output
@@ -171,21 +216,18 @@ impl IgnoreRules {
             let resolved = if path.is_absolute() {
                 path.clone()
             } else {
-                let dir = git_dir
+                let repo = repo
+                    .as_ref()
                     .ok_or_else(|| io::Error::other("relative core.excludesFile requires a backing Git repository"))?;
-                let root = if dir.ends_with(".git") {
-                    dir.parent().unwrap_or(dir)
-                } else {
-                    dir
-                };
-                root.join(&path)
+                repo.workdir().unwrap_or_else(|| repo.git_dir()).join(&path)
             };
             if let Some(text) = read_ignore_file(&resolved, false)? {
                 ig.add_source("", &source, &text);
             }
         }
-        if let Some(excl) = info {
-            if let Some(text) = read_ignore_file(excl, false)? {
+        if let Some(repo) = repo {
+            let excl = repo.common_dir().join("info/exclude");
+            if let Some(text) = read_ignore_file(&excl, false)? {
                 ig.add_source("", ".git/info/exclude", &text);
             }
         }

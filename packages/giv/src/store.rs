@@ -608,26 +608,21 @@ fn open_gix_repo(path: &Path, slots: gix::odb::store::init::Slots) -> io::Result
 }
 
 impl BaseGit {
-    fn open(path: &Path, slots: gix::odb::store::init::Slots, min_slots: usize) -> io::Result<(Self, PathBuf)> {
-        let repo = open_gix_repo(path, slots)?;
-        let excl = repo.common_dir().join("info/exclude");
-        let sync = repo.into_sync();
-        Ok((
-            BaseGit {
-                path: path.to_path_buf(),
-                epoch: AtomicU64::new(1),
-                state: RwLock::new(BaseGitState {
-                    packs: PackStamp::read(sync.objects_dir())?,
-                    epoch: 1,
-                    min_slots,
-                    repo: sync,
-                }),
-                reopen_lock: Mutex::new(()),
-                pool: Mutex::new((1, Vec::new())),
-                dedup_pool: Mutex::new((1, Vec::new())),
-            },
-            excl,
-        ))
+    fn open(path: &Path, slots: gix::odb::store::init::Slots, min_slots: usize) -> io::Result<Self> {
+        let sync = open_gix_repo(path, slots)?.into_sync();
+        Ok(BaseGit {
+            path: path.to_path_buf(),
+            epoch: AtomicU64::new(1),
+            state: RwLock::new(BaseGitState {
+                packs: PackStamp::read(sync.objects_dir())?,
+                epoch: 1,
+                min_slots,
+                repo: sync,
+            }),
+            reopen_lock: Mutex::new(()),
+            pool: Mutex::new((1, Vec::new())),
+            dedup_pool: Mutex::new((1, Vec::new())),
+        })
     }
 
     fn checkout(&self, no_refresh: bool) -> (u64, gix::Repository) {
@@ -807,7 +802,6 @@ pub struct ObjectStore {
     readonly: bool,
     _writer_lock: Option<WriterLock>,
     base_git: Option<BaseGit>,
-    base_git_exclude: Option<PathBuf>,
     /// In-memory index for active (unsealed) segment, unindexed WAL tails, and legacy v1 `.gidx`.
     index: RwLock<HashMap<Oid, ObjLoc>>,
     /// Disk-backed sorted `.gidx` v2 fanout indices (newest-first, ~1.1 KiB RAM per segment).
@@ -1320,13 +1314,9 @@ impl ObjectStore {
         base_min_slots: usize,
     ) -> io::Result<ObjectStore> {
         let readonly = writer_lock.is_none();
-        let (base_git, base_git_exclude) = match base_git_dir {
-            Some(p) => {
-                let (bg, excl) = BaseGit::open(p, base_slots, base_min_slots)?;
-                (Some(bg), Some(excl))
-            }
-            None => (None, None),
-        };
+        let base_git = base_git_dir
+            .map(|path| BaseGit::open(path, base_slots, base_min_slots))
+            .transpose()?;
 
         // Load atomic manifest.json if present (fallback to directory scan + legacy retired.json).
         let existing_manifest = read_manifest_result(objects_dir)?;
@@ -1519,7 +1509,6 @@ impl ObjectStore {
             readonly,
             _writer_lock: writer_lock,
             base_git,
-            base_git_exclude,
             index: RwLock::new(index),
             sealed_indices: RwLock::new(sealed_indices),
             idx_cache: RwLock::new(IndexCache::default()),
@@ -2949,9 +2938,11 @@ impl ObjectStore {
         crate::sys::trim_allocator();
     }
 
-    /// Path to `<base_git>/info/exclude` if this store layers over a Git repository.
-    pub fn git_exclude_path(&self) -> Option<&Path> {
-        self.base_git_exclude.as_deref()
+    /// Preserve both the common Git directory and the selected worktree's private Git directory.
+    pub(crate) fn backing_repository(&self) -> Option<gix::Repository> {
+        self.base_git
+            .as_ref()
+            .map(|base| base.state.read().unwrap().repo.to_thread_local())
     }
 
     /// Returns all committed `.gitignore` files under `root_tree` as `(base_dir, blob_oid)` pairs,

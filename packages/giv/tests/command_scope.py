@@ -31,6 +31,9 @@ class Fixture(unittest.TestCase):
     def start(self, *options):
         run(self.seed, GIT, "add", "-A")
         run(self.seed, GIT, "commit", "-qm", "base")
+        self.mount_seed(*options)
+
+    def mount_seed(self, *options):
         run(self.root, GIV, "init", *options, "--from-git", self.seed, "--ref", "main", self.root / "repo")
         daemon = mounted(self.root, self.env)
         daemon.__enter__()
@@ -145,6 +148,76 @@ class AttributeScope(Fixture):
             self.git("commit", "-m", phase)
             self.assertIn(hashlib.sha256(data).hexdigest().encode(), self.git("show", "HEAD:sample file.bin"))
             self.assertEqual(self.git("show", "HEAD:other file.bin"), data)
+
+
+class BackingConfig(Fixture):
+    def test_optional_worktree_config(self):
+        run(self.seed, GIT, "config", "extensions.worktreeConfig", "true")
+        (self.seed / ".gitignore").write_text("ignored\n")
+        self.start()
+        config = self.seed / ".git/config.worktree"
+        self.assertFalse(config.exists())
+        (self.ws / "f").write_text("edited\n")
+        (self.ws / "ignored").write_text("keep")
+        (self.ws / "discard").touch()
+        self.assertIn(b" M f\n", self.git("status", "--porcelain"))
+        self.assertEqual(self.git("clean", "-n"), b"Would remove discard\n")
+        self.git("clean", "-f")
+        self.assertEqual((self.ws / "ignored").read_text(), "keep")
+        self.assertFalse((self.ws / "discard").exists())
+        self.git("add", "--", "f")
+        self.git("commit", "-m", "edit")
+        self.assertEqual(self.git("show", "HEAD:f"), b"edited\n")
+
+        # A read error or invalid syntax must not disable clean protection.
+        (self.ws / "private").write_text("keep")
+
+        def assert_protected():
+            self.assertNotEqual(run(self.ws, self.shim, "clean", "-f", check=False).returncode, 0)
+            self.assertEqual((self.ws / "private").read_text(), "keep")
+
+        config.mkdir()
+        assert_protected()
+        config.rmdir()
+        config.write_text("[core\n")
+        assert_protected()
+
+    def check_rules(self):
+        import hashlib
+
+        expected = run(self.seed, GIT, "check-ignore", "-v", "private").stdout
+        self.assertEqual(self.git("check-ignore", "-v", "private"), expected)
+        (self.ws / "private").write_text("keep")
+        (self.ws / "discard").touch()
+        self.assertEqual(self.git("clean", "-n"), b"Would remove discard\n")
+        self.git("clean", "-f")
+        self.assertEqual((self.ws / "private").read_text(), "keep")
+        self.assertFalse((self.ws / "discard").exists())
+        name = "sample file.bin"
+        data = b"protected\0binary"
+        (self.ws / name).write_bytes(data)
+        self.git("add", "--", name)
+        self.git("commit", "-m", "add payload")
+        self.assertIn(hashlib.sha256(data).hexdigest().encode(), self.git("show", "HEAD:" + name))
+
+    def test_linked_worktree_config(self):
+        main = self.seed
+        (main / ".gitattributes").write_text('"Sample File.BIN" filter=lfs -text\n')
+        run(main, GIT, "add", "-A")
+        run(main, GIT, "commit", "-qm", "base")
+        run(main, GIT, "branch", "-m", "parent")
+        self.seed = self.root / "linked"
+        run(main, GIT, "worktree", "add", "-q", "-b", "main", self.seed)
+        run(main, GIT, "config", "extensions.worktreeConfig", "true")
+        run(main, GIT, "config", "--worktree", "core.ignoreCase", "false")
+        run(self.seed, GIT, "config", "--worktree", "core.ignoreCase", "true")
+        run(self.seed, GIT, "config", "--worktree", "core.excludesFile", "local.rules")
+        (self.seed / "local.rules").write_text("# header\nPRIVATE\n")
+        (main / ".git/info/exclude").write_text("shared\n")
+        self.mount_seed()
+        (self.ws / "shared").write_text("keep")
+        self.check_rules()
+        self.assertEqual((self.ws / "shared").read_text(), "keep")
 
 
 class IgnoreScope(Fixture):
