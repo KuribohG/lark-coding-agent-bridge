@@ -64,12 +64,37 @@ export class PendingQueue extends InputQueue<PendingMessage> {
     super(delayMs, onFlush, path, restoreLarkMessage);
   }
 
-  acknowledge(scope: string, messages: readonly PendingMessage[], followups?: readonly { id: string }[]): Promise<void> {
+  private readonly settled = new Map<string, Set<string>>();
+
+  private ownedKeys(messages: readonly PendingMessage[], followups?: readonly { id: string }[]): Set<string> {
     const owned = new Set(messages.map(message => this.inputKey(message)));
     // A text answer is recorded as a synthetic prompt, but a second connection can
     // queue the original IM. Even a pending receipt rules out automatic redelivery.
     for (const input of followups ?? []) owned.add(`message:${input.id}`);
-    return this.acknowledgeKeys(scope, owned);
+    return owned;
+  }
+
+  acknowledge(scope: string, messages: readonly PendingMessage[], followups?: readonly { id: string }[]): Promise<void> {
+    return this.acknowledgeKeys(scope, this.ownedKeys(messages, followups));
+  }
+
+  /** The previous channel is about to retire the only journal copy. Remove
+   * duplicates already staged here and remember the keys for late callbacks. */
+  async rememberSettled(scope: string, messages: readonly PendingMessage[], followups?: readonly { id: string }[]): Promise<void> {
+    const owned = this.ownedKeys(messages, followups);
+    const known = this.settled.get(scope) ?? new Set<string>();
+    for (const key of owned) known.add(key);
+    this.settled.set(scope, known);
+    this.discardKeys(scope, owned);
+    await this.flushPersistence();
+  }
+
+  wasSettled(scope: string, message: PendingMessage): boolean {
+    return this.settled.get(scope)?.has(this.inputKey(message)) ?? false;
+  }
+
+  forgetSettled(): void {
+    this.settled.clear();
   }
 
   override inputKey(message: PendingMessage): string {

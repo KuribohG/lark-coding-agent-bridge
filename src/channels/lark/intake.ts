@@ -305,6 +305,9 @@ export async function intakeMessage(deps: IntakeDeps): Promise<void> {
     }
   }
 
+  // The other connection can finish a turn while this callback is resolving
+  // permissions. Check before steering and again after asynchronous preparation.
+  if (pending.wasSettled(scope, emsg)) return;
   const wasBusy = pending.isBlocked(scope) || Boolean(activeRuns.get(scope));
   if (!commandFollowUp && emsg.resources.length === 0 && deps.userQuestions) {
     const status = await deps.userQuestions.answerWithText({
@@ -359,6 +362,7 @@ export async function intakeMessage(deps: IntakeDeps): Promise<void> {
       return;
     }
   }
+  if (pending.wasSettled(scope, emsg)) return;
   let preparedCot = preparedCots.get(scope);
   if (!wasBusy && getCotMessages(controls.cfg) !== 'off') {
     if (!preparedCot) {

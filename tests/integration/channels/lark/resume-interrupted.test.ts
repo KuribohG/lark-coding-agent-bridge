@@ -226,6 +226,34 @@ describe('turns cut off by a bridge shutdown', () => {
     await next.stop();
   });
 
+  it.each(['before', 'after'])('deduplicates a supplement arriving %s journal retirement on the replacement', async order => {
+    const h = await harness();
+    const first = await h.start();
+    await first.message('current run');
+    await vi.waitFor(() => expect(h.agent.options).toHaveLength(1), { timeout: 5000 });
+    const controls = h.controls.channel!;
+    controls.pausePendingInput();
+    h.controls = h.freshControls();
+    const next = await h.start({ restorePending: false, onConnect: async receive => {
+      if (order === 'before') await receive(h.input('native supplement'));
+      await first.message('native supplement');
+      expect(h.agent.sendInput).toHaveBeenCalledOnce();
+      h.agent.finish(0);
+      await vi.waitFor(async () => expect(await h.journal()).toEqual([]));
+      if (order === 'after') await receive(h.input('native supplement'));
+      await receive(h.input('independent'));
+    } });
+    await controls.detachPendingInput();
+    await first.stop();
+    await h.controls.channel!.reloadPendingInput();
+    h.controls.channel!.resumePendingInput();
+    await vi.waitFor(() => expect(h.agent.options).toHaveLength(2), { timeout: 5000 });
+    expect(h.agent.options[1]?.prompt).toContain('independent');
+    expect(h.agent.options[1]?.prompt).not.toContain('native supplement');
+    h.agent.finish(1);
+    await next.stop();
+  });
+
   it('returns replacement input when retiring through the channel controls fails', async () => {
     const h = await harness();
     const old = await h.start();

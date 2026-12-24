@@ -173,11 +173,15 @@ export class InterruptedTurns<M extends TurnInput = TurnInput> {
   }
 
   /** The caller owns host cleanup only after durable removal and before detachment. */
-  async end(scope: string): Promise<boolean> {
+  async end(scope: string, beforeRemove?: (turn: InterruptedTurn<M>) => Promise<void> | undefined): Promise<boolean> {
     if (this.detached) return false;
     const turn = this.turns.get(scope);
     if (turn) this.ending.add(turn);
     await this.serialize(async () => {
+      // A concurrent receipt can have changed this record since end() was
+      // requested. Transfer ownership before publishing its removal.
+      const current = this.turns.get(scope);
+      if (current && beforeRemove) await beforeRemove(current);
       if (this.turns.delete(scope)) this.dirty = true;
       if (this.dirty) await this.writeSnapshot();
     });

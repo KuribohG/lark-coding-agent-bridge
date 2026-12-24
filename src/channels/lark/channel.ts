@@ -174,6 +174,7 @@ export async function startLarkChannel(deps: StartChannelDeps): Promise<BridgeCh
     stateDir, turns, pending, resolveAgentKind, dispatch,
     steer: (scope, messageId, text) => followups.deliver({ scope, messageId, activeRuns, internal: true, prepare: async () => text }) });
   const runner = new LarkTurnRunner({ channel, turns, pending, stateDir,
+    beforeRemove: turn => replacement()?.queue.rememberSettled(turn.scope, turn.messages, turn.followups),
     resolveAgentKind, dispatch });
 
   let recovered = false;
@@ -222,6 +223,8 @@ export async function startLarkChannel(deps: StartChannelDeps): Promise<BridgeCh
     reloadPendingInput: async () => {
       await pending.finishTakeover();
       forgetReplacement();
+      // Include callbacks still resolving their scope, without blocking takeover on them.
+      void Promise.allSettled([...intake]).then(() => pending.forgetSettled());
       await recover();
     },
     onConfigApplied: () => pool.refresh(),

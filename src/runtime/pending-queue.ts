@@ -257,6 +257,13 @@ export class PendingQueue<M extends PendingItem = PendingItem> {
   /** A durable journal owns these inputs, including any overlap left by a crash. */
   protected async acknowledgeKeys(scope: string, owned: ReadonlySet<string>): Promise<void> {
     if (this.detached || this.retiring || this.writesHeld) throw new Error('Pending queue is not writable');
+    this.discardKeys(scope, owned);
+    // A concurrent cancellation may already have removed the in-memory copy.
+    await this.flushPersistence();
+  }
+
+  /** Also used for a paused replacement before it owns persistence. */
+  protected discardKeys(scope: string, owned: ReadonlySet<string>): void {
     const entry = this.map.get(scope);
     if (entry) {
       const remaining = entry.messages.filter(message => !owned.has(this.inputKey(message)));
@@ -266,8 +273,6 @@ export class PendingQueue<M extends PendingItem = PendingItem> {
         this.schedulePersist();
       }
     }
-    // A concurrent cancellation may already have removed the in-memory copy.
-    await this.flushPersistence();
   }
 
   /** Messages received but not yet handed to a run, across all scopes. */

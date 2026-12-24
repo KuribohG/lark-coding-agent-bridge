@@ -45,6 +45,7 @@ export interface LarkTurnRunnerDeps {
   pending: PendingQueue;
   /** Profile state directory holding the interrupted-turn journal. */
   stateDir?: string;
+  beforeRemove?(turn: InterruptedTurn): Promise<void> | undefined;
   resolveAgentKind(scope: string): AgentKind;
   dispatch(scope: string, batch: PendingMessage[], options: TurnDispatchOptions): Promise<RunExecution | undefined>;
 }
@@ -164,7 +165,7 @@ export class LarkTurnRunner {
             await this.finishUnattached(record, journal, signal.aborted || execution?.handle.stopReason === 'cancelled');
           } else {
             try {
-              if (await journal.end(scope) && host) removeRunHost(host.key);
+              if (await journal.end(scope, this.deps.beforeRemove) && host) removeRunHost(host.key);
             } catch (err) {
               this.deps.turns.deferUntilRestart(scope);
               throw err;
