@@ -372,6 +372,16 @@ class HostedProcess extends EventEmitter {
     this.connect();
   }
 
+  /** The host and the agent lead separate groups. The caller must verify
+   * the live parent relationship before using the recorded agent PID. */
+  get agentPid(): number | undefined {
+    try {
+      const info = JSON.parse(readFileSync(join(this.dir, 'host.json'), 'utf8'));
+      if (info.pid === this.pid && Number.isSafeInteger(info.childPid) && info.childPid > 1) return info.childPid;
+    } catch { /* no published child */ }
+    return undefined;
+  }
+
   /** True after detach(): the agent keeps running under its host. */
   get detached(): boolean {
     return this.detachedFromHost;

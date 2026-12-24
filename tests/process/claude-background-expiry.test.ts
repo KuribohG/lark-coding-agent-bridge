@@ -1,8 +1,10 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ClaudeAdapter } from '../../src/agent/claude/adapter';
+import { newRunHostKey, terminateRunHost } from '../../src/agent/run-host';
 import type { AgentEvent } from '../../src/agent/types';
 import * as termination from '../../src/platform/terminate';
 
@@ -15,6 +17,57 @@ describe('Claude background wait expiry', () => {
       dir => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 25 }),
     ));
   });
+
+  it.skipIf(process.platform === 'win32').each([false, true])(
+    'reaps a same-group task when its leader exits on TERM (hosted=%s)', async hosted => {
+      const dir = await mkdtemp(join(tmpdir(), 'claude-group-'));
+      cleanup.push(dir);
+      const binary = join(dir, 'leader.mjs');
+      await writeFile(join(dir, 'worker.mjs'), `
+        import { writeFileSync } from 'node:fs';
+        process.on('SIGTERM', () => {
+          writeFileSync('term', String(Date.now()));
+          setTimeout(() => { writeFileSync('survived', 'yes'); process.exit(0); }, 600);
+        });
+        setTimeout(() => process.exit(99), 4000);
+        process.send('ready');
+      `);
+      await writeFile(binary, `#!/usr/bin/env node
+        import { fork } from 'node:child_process';
+        import { createInterface } from 'node:readline';
+        process.once('SIGTERM', () => process.exit(0));
+        setTimeout(() => process.exit(99), 4000);
+        createInterface({ input: process.stdin }).once('line', line => {
+          const task = fork('./worker.mjs', [], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+          task.once('message', () => {
+            const emit = event => console.log(JSON.stringify(event));
+            emit({ type: 'system', subtype: 'init', session_id: 'group' });
+            emit({ type: 'system', subtype: 'task_started', task_id: 'bg', run_id: 'run', is_backgrounded: true });
+            emit({ type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 'bg', run_id: 'run' }] });
+            emit({ type: 'result', result: 'held', user_message_uuids: [JSON.parse(line).uuid] });
+          });
+        });
+      `, { mode: 0o700 });
+      const key = newRunHostKey();
+      const run = (await new ClaudeAdapter({ binary, backgroundWaitMs: 150, backgroundDrainGraceMs: 60_000 })
+        .prepareRun({ runId: 'group', prompt: 'start', cwd: dir, stopGraceMs: 120, host: hosted ? { key } : undefined })).start();
+      try {
+        const events: AgentEvent[] = [];
+        for await (const event of run.events) events.push(event);
+        const settledAt = Date.now();
+        expect(await run.waitForExit(500)).toBe(true);
+        expect(events.filter(event => event.type === 'status' && event.code === 'background_tasks_expired')).toHaveLength(1);
+        expect(events.filter(event => event.type === 'error' || event.type === 'done')).toEqual([expect.objectContaining({ type: 'done' })]);
+        const termAt = Number(await readFile(join(dir, 'term'), 'utf8'));
+        await delay(700);
+        await expect(readFile(join(dir, 'survived'))).rejects.toMatchObject({ code: 'ENOENT' });
+        expect(settledAt).toBeGreaterThanOrEqual(termAt + 60);
+      } finally {
+        await run.stop('cancelled');
+        if (hosted) await terminateRunHost(key, 500);
+      }
+    },
+  );
 
   it.each(['held', 'early-eof', 'late-result', 'pending-input'])('reaps an unresponsive process and settles once (%s)', async mode => {
     const dir = await mkdtemp(join(tmpdir(), 'claude-expiry-'));

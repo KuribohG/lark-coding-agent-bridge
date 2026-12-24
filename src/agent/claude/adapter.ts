@@ -1,6 +1,7 @@
 import { preparedRun, snapshotRunOptions } from '../prepared-run';
 import type { PreparedAgentRun } from '../types';
-import { terminateChild } from '../../platform/terminate';
+import { setTimeout as delay } from 'node:timers/promises';
+import { captureAgentGroup, terminateChild } from '../../platform/terminate';
 import { ULTRA_EFFORT, parseEffort } from '../model-settings';
 import { append1mSuffix, strip1mSuffix, validateModelId } from '../models';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -343,7 +344,7 @@ export class ClaudeAdapter implements AgentAdapter {
       runId: opts.runId,
       ...(hosted ? { detachOnShutdown: true } : {}),
       events: createEventStream(child, stderrChunks, () => runtimeError, input, questions, ledger, this.backgroundWaitMs,
-        this.backgroundDrainGraceMs, () => { void terminate('background-wait-expired'); }, () => interrupted,
+        this.backgroundDrainGraceMs, () => terminate('background-wait-expired'), () => interrupted,
         opts.deadlineAt, opts.answerIncludesInterimText, opts.rawThinking),
       async sendInput({ text, messageId }) {
         return await input.steer(text, messageId) === 'accepted'
@@ -385,7 +386,7 @@ async function* createEventStream(
   ledger: ClaudeRunLedger,
   backgroundWaitMs: number,
   backgroundDrainGraceMs: number,
-  onBackgroundWaitExpired: () => void,
+  onBackgroundWaitExpired: () => Promise<void>,
   isInterrupted: () => boolean,
   deadlineAt?: number,
   answerIncludesInterimText?: boolean,
@@ -416,7 +417,7 @@ async function* createEventStream(
   // The latest turn result that arrived while background work was still outstanding.
   let held: { type?: string; is_error?: boolean; subtype?: string } | undefined;
   let waitTimer: ReturnType<typeof setTimeout> | undefined;
-  let waitExpired = false;
+  let waitExpired: Promise<void | Error> | undefined;
   let drainTimer: ReturnType<typeof setTimeout> | undefined;
   // -p starts a notification turn for each finished task with stdin still open, and that turn
   // may launch more tasks, so stdin stays open for supplements. Close it only once nothing can
@@ -459,9 +460,8 @@ async function* createEventStream(
         syncDrain();
         waitTimer ??= setTimeout(() => {
           if (isInterrupted()) return;
-          waitExpired = true;
           log.warn('agent', 'background-wait-expired', { pid: child.pid ?? null, waitMs: backgroundWaitMs });
-          onBackgroundWaitExpired();
+          waitExpired = onBackgroundWaitExpired().catch(error => new Error(`Claude task cleanup failed: ${String(error)}`));
           // A late shutdown result must not replace the reason for expiry.
           input.close();
           rl.close();
@@ -495,7 +495,14 @@ async function* createEventStream(
     child.removeListener('exit', closeSilentStdout);
     rl.close();
   }
+  // The leader may exit before its tasks. Do not announce expiry until
+  // the stop grace and any group escalation have completed.
+  const stopError = await waitExpired;
   yield* translator.flushProgress();
+  if (stopError) {
+    yield { type: 'error', message: ledger.failure(stopError.message), terminationReason: 'failed' };
+    return;
+  }
 
   const earlyRuntimeError = getError();
   if (earlyRuntimeError && child.exitCode === null && child.signalCode === null) {
@@ -556,8 +563,22 @@ function childExitCode(child: ClaudeChild): Promise<number | null> {
 async function terminateWithin(child: ClaudeChild, graceMs: number, reason: string, turnInterrupted: boolean): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null) return;
   log.info('agent', 'stop-sigterm', { pid: child.pid ?? null, graceMs, turnInterrupted });
+  const host = hostedProcessOf(child);
+  const group = reason === 'background-wait-expired'
+    ? captureAgentGroup(host ? host.agentPid : child.pid, host ? host.pid : process.pid) : undefined;
+  const deadline = performance.now() + graceMs;
   terminateChild(child, 'SIGTERM');
-  if (!await exitWithin(child, graceMs) && child.exitCode === null && child.signalCode === null) {
+  const exited = await exitWithin(child, graceMs);
+  if (group && (!exited || group.hasSurvivor())) {
+    if (exited) await delay(Math.max(0, deadline - performance.now()));
+    // A hosted process may still be draining an inherited pipe after
+    // its leader exited, so check the group even if the proxy is live.
+    if (group.killSurvivors()) {
+      log.warn('agent', 'stop-group-sigkill', { pid: child.pid ?? null, graceMs, reason });
+      return;
+    }
+  }
+  if (!exited && child.exitCode === null && child.signalCode === null) {
     log.warn('agent', 'stop-sigkill', { pid: child.pid ?? null, graceMs, reason });
     terminateChild(child, 'SIGKILL');
   }
