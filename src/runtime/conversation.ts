@@ -668,6 +668,17 @@ export class ConversationRuntime {
 
   /** Changes the conversation's choices for an engine; a run that is going keeps what it started with. */
   async setModelSettings(identity: ConversationIdentity, patch: ConversationModelPatch, agentKind?: AgentKind): Promise<ConversationModelSettings> {
+    return this.applyModelSettings(identity, patch, agentKind, 'input');
+  }
+
+  /** Copy a validated choice, keeping slashes in the stored model ID literal. Recheck the service and effort. */
+  async restoreModelSettings(identity: ConversationIdentity, settings: ModelSettings, agentKind: AgentKind): Promise<void> {
+    await this.applyModelSettings(identity, { model: settings.model ?? null, provider: settings.provider ?? null,
+      reasoningEffort: settings.reasoningEffort ?? null }, agentKind, 'stored');
+  }
+
+  private async applyModelSettings(identity: ConversationIdentity, patch: ConversationModelPatch,
+    agentKind: AgentKind | undefined, source: 'input' | 'stored'): Promise<ConversationModelSettings> {
     const scope = await this.authorizedScope(identity);
     if (!this.preferences) throw new Error('This host does not keep a model choice per conversation');
     const kind = agentKind ?? this.execution.kindFor(scope);
@@ -676,7 +687,7 @@ export class ConversationRuntime {
     if (patch.model !== undefined) {
       const model = patch.model === null || patch.model === 'default' ? undefined : validateModelId(patch.model);
       // `service/model` names both; they are kept apart, so a later change of model alone keeps the service.
-      const service = model ? providers.find(option => model.startsWith(`${option.id}/`)) : undefined;
+      const service = source === 'input' && model ? providers.find(option => model.startsWith(`${option.id}/`)) : undefined;
       change.model = service ? model!.slice(service.id.length + 1) : model;
       if (service) change.provider = service.id;
       else if (!model) change.provider = undefined;

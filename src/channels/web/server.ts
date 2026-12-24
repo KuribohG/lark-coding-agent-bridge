@@ -455,8 +455,7 @@ async function begin(site: Site, identity: { actorId: string; conversationId: st
   if (site.begun.size > 2_000) for (const known of [...site.begun].slice(0, 1_000)) site.begun.delete(known);
   const { agent, settings } = site.defaults.get();
   for (const [kind, chosen] of Object.entries(settings) as Array<[AgentKind, NonNullable<typeof settings[AgentKind]>]>) {
-    await runtime.setModelSettings(identity, { model: chosen.model ?? null, provider: chosen.provider ?? null,
-      reasoningEffort: chosen.reasoningEffort ?? null }, kind).catch(() => {});
+    await runtime.restoreModelSettings(identity, chosen, kind).catch(() => {});
   }
   if (agent && agent !== await runtime.agentKind(identity)) await runtime.setAgentKind(identity, agent).catch(() => {});
 }

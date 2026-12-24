@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { CodexAdapter } from '../../../src/agent/codex/adapter';
 import type { AgentRunOptions } from '../../../src/agent/types';
 import { modelRunArguments } from '../../../src/agent/model-settings';
+import { createWebPlugin } from '../../../src/channels/web/server';
 import { startLarkChannel } from '../../../src/channels/lark/channel';
 import * as sdk from '../../../src/channels/lark/sdk';
 import type { Controls } from '../../../src/commands';
@@ -145,6 +146,22 @@ it.each(['a/custom', 'b/custom'])('does not reinterpret a stored Pi model ID %s 
   });
   if (!result.ok) throw new Error(result.rejectReason.code);
   await result.done;
+  expectPiRoute(h.prepare.mock.calls[0]![0], 'b', model);
+});
+
+it.each(['a/custom', 'b/custom'])('copies the complete saved Pi ID %s into a new Web conversation', async model => {
+  const h = await fixture();
+  const web = await createWebPlugin({ execution: h.execution, config: h.config, namespace: 'test', stateDir: h.tmp.profile,
+    modelChoice: { providers: h.providers } }).connect();
+  cleanups.push(() => web.close());
+  const url = new URL(web.url);
+  const headers = { 'x-ui-token': new URLSearchParams(url.hash.slice(1)).get('token')! };
+  const post = (path: string, body: object) => fetch(url.origin + path, { method: 'POST', headers, body: JSON.stringify(body) });
+  expect((await post('/api/model', { conversationId: 'first', model: 'a/custom', provider: 'b' })).status).toBe(400);
+  const selected = await post('/api/model', { conversationId: 'first', model: `b/${model}` });
+  expect(await selected.json()).toMatchObject({ overrides: { model, provider: 'b' } });
+  expect((await post('/api/send', { conversationId: 'second', text: 'run' })).status).toBe(200);
+  await vi.waitFor(() => expect(h.prepare).toHaveBeenCalledTimes(1));
   expectPiRoute(h.prepare.mock.calls[0]![0], 'b', model);
 });
 
