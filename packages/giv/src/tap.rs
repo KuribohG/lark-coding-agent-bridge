@@ -1528,7 +1528,6 @@ fn discover_targets_for_spec(
         && ((disc.build.is_none() && (!use_stable_ws || !disc.inputs.is_empty()))
             || (disc.build.is_some() && build_digest_opt.is_some()));
 
-    let disc_env = merge_env_maps(&defaults.env, &disc.env);
     let disc_fp = {
         let mut buf = Vec::with_capacity(512);
         buf.extend_from_slice(b"giv-tap-discover-fp-v3\n");
@@ -1537,7 +1536,7 @@ fn discover_targets_for_spec(
             let value = env::var_os(&key);
             serde_json::to_writer(&mut buf, &(&key, value.as_deref().map(|v| v.as_encoded_bytes())))?;
         }
-        for (key, value) in &disc_env {
+        for (key, value) in defaults.env.iter().chain(&disc.env) {
             serde_json::to_writer(&mut buf, &(key, expand_vars(value, &[])))?;
         }
         buf.push(b'\n');
@@ -1618,6 +1617,8 @@ fn discover_targets_for_spec(
             sandbox_rw: merge_string_lists(&defaults.sandbox_rw, &disc.sandbox_rw),
         }
     };
+
+    let disc_env = merge_env_maps(&defaults.env, &disc.env);
 
     let discover_cmd: Vec<String> = match preset {
         Some("ctest") => {
