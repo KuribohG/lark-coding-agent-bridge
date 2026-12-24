@@ -242,6 +242,63 @@ fn check_discovery_change(f: &Fixture, raw: &str, change: impl FnOnce(), drop_in
 }
 
 #[test]
+fn discovery_does_not_publish_results_for_changed_inputs() {
+    for kind in ["mutated", "hidden", "watch", "default-watch"] {
+        for drop_index in [false, true] {
+            let f = Fixture::new();
+            let dep = f.0.join("dep");
+            fs::create_dir(&dep).unwrap();
+            let runs = f.0.join("runs");
+            let config = json!({
+                "defaults":{"watch_env": if kind == "default-watch" { vec!["ENABLE_B"] } else { vec![] }},
+                "build":[{"name":"compile", "inputs":["."], "cmd":["true"]}],
+                "discover":[{
+                    "name":"suite", "build":"compile", "extra_fingerprints":[dep], "trace_reads":false,
+                    "watch_env": if kind == "watch" { vec!["ENABLE_B"] } else { vec![] },
+                    "cmd":["sh","-c", r#"
+                        echo run >> "$2"
+                        if test -e "$1/B" || test -e "$1/.git/HEAD" || test "${ENABLE_B+set}" = set; then
+                            echo '[{"name":"A","cmd":["true"]},{"name":"B","cmd":["sh","-c","exit 9"]}]'
+                        else
+                            echo '[{"name":"A","cmd":["true"]}]'
+                            if test "$3" = mutated; then touch "$1/B"; fi
+                        fi"#, "discover", dep, runs, kind],
+                }],
+            });
+            let run = |warm: bool| {
+                let mut cmd = f.tap(&config);
+                cmd.env_remove("ENABLE_B");
+                if warm {
+                    cmd.args(["--filter", "^suite:B$"]);
+                    if kind.ends_with("watch") {
+                        cmd.env("ENABLE_B", "");
+                    }
+                }
+                let result = f.with_daemon(&mut cmd, |req| f.workspace_rpc(req));
+                report(result, if warm { 1 } else { 0 })
+            };
+            assert_eq!(run(false)["targets"][0]["name"], "suite:A");
+            if kind == "hidden" {
+                fs::create_dir(dep.join(".git")).unwrap();
+                fs::write(dep.join(".git/HEAD"), "x").unwrap();
+            }
+            if drop_index {
+                let index = f.0.join("repo/meta/tap-index.json");
+                if index.exists() {
+                    fs::remove_file(index).unwrap();
+                }
+            }
+            for _ in 0..2 {
+                let warm = run(true);
+                assert_eq!(warm["targets"][0]["name"], "suite:B");
+                assert_eq!(warm["targets"][0]["exit_code"], 9);
+            }
+            assert_eq!(fs::read_to_string(runs).unwrap(), "run\nrun\n", "{kind}");
+        }
+    }
+}
+
+#[test]
 fn missing_discovery_input_becomes_a_file() {
     let f = Fixture::new();
     let path = f.0.join("manifest");

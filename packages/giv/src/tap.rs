@@ -807,10 +807,10 @@ fn merge_env_maps(
 }
 
 fn hash_fs_path(path: &Path, out: &mut Vec<u8>) -> io::Result<()> {
-    hash_dependency(path, out, &mut BTreeSet::new())
+    hash_dependency(path, out, &mut BTreeSet::new(), false)
 }
 
-fn hash_dependency(path: &Path, out: &mut Vec<u8>, active: &mut BTreeSet<PathBuf>) -> io::Result<()> {
+fn hash_dependency(path: &Path, out: &mut Vec<u8>, active: &mut BTreeSet<PathBuf>, declared: bool) -> io::Result<()> {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
     let md = match fs::symlink_metadata(path) {
@@ -846,7 +846,7 @@ fn hash_dependency(path: &Path, out: &mut Vec<u8>, active: &mut BTreeSet<PathBuf
                 format!("cyclic TAP dependency through {}", path.display()),
             ));
         }
-        hash_dependency(&resolved, out, active)?;
+        hash_dependency(&resolved, out, active, declared)?;
         active.remove(&resolved);
         return Ok(());
     }
@@ -875,23 +875,23 @@ fn hash_dependency(path: &Path, out: &mut Vec<u8>, active: &mut BTreeSet<PathBuf
     }
     if md.is_dir() {
         let mut entries = vec![(path.to_path_buf(), true)];
-        fn walk(dir: &Path, acc: &mut Vec<(PathBuf, bool)>) -> io::Result<()> {
+        fn walk(dir: &Path, acc: &mut Vec<(PathBuf, bool)>, declared: bool) -> io::Result<()> {
             for ent in fs::read_dir(dir)? {
                 let ent = ent?;
                 let name = ent.file_name();
-                if name == ".git" || name == "__pycache__" {
+                if !declared && (name == ".git" || name == "__pycache__") {
                     continue;
                 }
                 let p = ent.path();
                 let is_dir = ent.file_type()?.is_dir();
                 if is_dir {
-                    walk(&p, acc)?;
+                    walk(&p, acc, declared)?;
                 }
                 acc.push((p, is_dir));
             }
             Ok(())
         }
-        walk(path, &mut entries)?;
+        walk(path, &mut entries, declared)?;
         entries.sort();
         for (p, is_dir) in entries {
             if is_dir {
@@ -902,7 +902,7 @@ fn hash_dependency(path: &Path, out: &mut Vec<u8>, active: &mut BTreeSet<PathBuf
                 out.extend_from_slice(p.to_string_lossy().as_bytes());
                 out.push(0);
             } else {
-                hash_dependency(&p, out, active)?;
+                hash_dependency(&p, out, active, declared)?;
             }
         }
     }
@@ -918,7 +918,8 @@ fn hash_extra_path(raw: &str, build_dir: &Path, repo_dir: &Path, out: &mut Vec<u
         ],
     );
     if !path.is_empty() {
-        hash_fs_path(Path::new(&path), out)?;
+        // Explicit dependencies can use names ignored by build output scanning.
+        hash_dependency(Path::new(&path), out, &mut BTreeSet::new(), true)?;
     }
     Ok(())
 }
@@ -1527,11 +1528,17 @@ fn discover_targets_for_spec(
         && ((disc.build.is_none() && (!use_stable_ws || !disc.inputs.is_empty()))
             || (disc.build.is_some() && build_digest_opt.is_some()));
 
+    let disc_env = merge_env_maps(&defaults.env, &disc.env);
     let disc_fp = {
         let mut buf = Vec::with_capacity(512);
-        buf.extend_from_slice(b"giv-tap-discover-fp-v2\n");
-        if let Ok(j) = serde_json::to_vec(disc) {
-            buf.extend_from_slice(&j);
+        buf.extend_from_slice(b"giv-tap-discover-fp-v3\n");
+        serde_json::to_writer(&mut buf, &(defaults, disc))?;
+        for key in merge_string_lists(&defaults.watch_env, &disc.watch_env) {
+            let value = env::var_os(&key);
+            serde_json::to_writer(&mut buf, &(&key, value.as_deref().map(|v| v.as_encoded_bytes())))?;
+        }
+        for (key, value) in &disc_env {
+            serde_json::to_writer(&mut buf, &(key, expand_vars(value, &[])))?;
         }
         buf.push(b'\n');
         buf.extend_from_slice(global_fp.as_bytes());
@@ -1554,7 +1561,7 @@ fn discover_targets_for_spec(
     };
 
     // Keep expressions as keys so a HOST_ENV change is visible even if the old path still exists.
-    // Version 1 entries may lack entire dependencies, so they cannot be revalidated.
+    // The discovery key version excludes entries written before input stability checks.
     let hash_external = |raw: &Path| -> io::Result<Option<String>> {
         let mut buf = Vec::new();
         hash_extra_path(&raw.to_string_lossy(), build_dir, repo_dir, &mut buf)?;
@@ -1612,8 +1619,6 @@ fn discover_targets_for_spec(
         }
     };
 
-    let disc_env = merge_env_maps(&defaults.env, &disc.env);
-
     let discover_cmd: Vec<String> = match preset {
         Some("ctest") => {
             let mut c = vec!["ctest".into(), "--show-only=json-v1".into()];
@@ -1659,6 +1664,16 @@ fn discover_targets_for_spec(
         }
     };
 
+    // A discovery command may have read the old contents even though the
+    // dependency already has its new value when the command exits.
+    let before = if can_cache_discover {
+        disc.extra_fingerprints
+            .iter()
+            .map(|fp| hash_external(Path::new(fp)).ok().flatten().map(|hash| (fp, hash)))
+            .collect::<Option<Vec<_>>>()
+    } else {
+        None
+    };
     let tr = run_in_temp_workspace(
         repo_dir,
         snapshot_id,
@@ -1956,6 +1971,15 @@ fn discover_targets_for_spec(
                             external_digests.insert(fp.clone(), h);
                         }
                     }
+                }
+                let Some(before) = before else {
+                    return Ok(out);
+                };
+                if before
+                    .iter()
+                    .any(|(fp, digest)| external_digests.get(*fp) != Some(digest))
+                {
+                    return Ok(out);
                 }
                 if let Ok(targets_json) = serde_json::to_value(&out) {
                     let entry = DiscoverCacheEntry {
