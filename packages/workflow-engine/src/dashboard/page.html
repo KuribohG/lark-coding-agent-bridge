@@ -131,6 +131,11 @@ td.wide { max-width: 420px; } td.mid { max-width: 240px; }
 .probe.ok { border-left-color: var(--good); } .probe.no { border-left-color: var(--critical); } .probe.now { border-left-color: var(--accent); background: var(--accent-wash); }
 .probe.slow { background: var(--wash-2); } .probe small { color: var(--ink-3); }
 pre, .pre { white-space: pre-wrap; word-break: break-word; margin: 0; font: 12px/1.55 var(--mono); }
+.js-keyword { color: light-dark(#953056, #ff91ac); }
+.js-string { color: light-dark(#14653e, #92d7aa); }
+.js-literal { color: light-dark(#125da3, #8ac4ff); }
+.js-call { color: light-dark(#6941a5, #c7adff); }
+.js-comment { color: light-dark(#666760, #a3a49d); font-style: italic; }
 .prose { white-space: pre-wrap; word-break: break-word; }
 .fold { max-height: 9.2em; overflow: hidden; position: relative; }
 .fold.tall { max-height: 21em; }
@@ -193,6 +198,37 @@ pre, .pre { white-space: pre-wrap; word-break: break-word; margin: 0; font: 12px
   <div id="content"><div class="empty">选择左侧的工作流查看详情。</div></div>
 </main>
 <div id="drawer" role="dialog" aria-modal="true" aria-labelledby="drawerTitle" aria-hidden="true" tabindex="-1"><div class="dh"><button class="plain" id="drawerBack" title="返回上一项">←</button><h3 class="clip" id="drawerTitle"></h3><button class="plain" id="drawerClose" title="关闭（Esc）">✕</button></div><div class="db" id="drawerBody" tabindex="0"></div></div>
+<script id="javascript">
+// Colour common workflow JavaScript tokens. Unmatched text, including whitespace, stays exactly as written.
+function scriptParts(source) {
+  const keywords = new Set(('async await break case catch class const continue debugger default delete do else export extends finally for ' +
+    'function if import in instanceof let new of return static super switch this throw try typeof var void while with yield').split(' '));
+  const token = new RegExp([
+    /(?<comment>\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$))/,
+    /(?<string>"(?:\\[\s\S]|[^"\\\r\n])*"?|'(?:\\[\s\S]|[^'\\\r\n])*'?|`(?:\\[\s\S]|[^`\\])*`?)/,
+    /(?<number>(?:0[xX][\da-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|(?:\d[\d_]*(?:\.[\d_]*)?|\.\d[\d_]*)(?:[Ee][+-]?[\d_]+)?)n?)/,
+    /[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*(?=(?<call>\s*\()?)/u,
+  ].map(pattern => pattern.source).join('|'), 'gu');
+  const parts = [];
+  let start = 0;
+  for (const match of source.matchAll(token)) {
+    const [value] = match;
+    const { comment, string, number, call } = match.groups;
+    let kind;
+    if (comment) kind = 'comment';
+    else if (string) kind = 'string';
+    else if (number || /^(true|false|null|undefined|NaN|Infinity)$/.test(value)) kind = 'literal';
+    else if (keywords.has(value) && source[match.index - 1] !== '.') kind = 'keyword';
+    else if (call) kind = 'call';
+    else continue;
+    if (match.index > start) parts.push(source.slice(start, match.index));
+    parts.push(['span', { class: 'js-' + kind }, value]);
+    start = match.index + value.length;
+  }
+  if (start < source.length) parts.push(source.slice(start));
+  return parts;
+}
+</script>
 <script id="markdown">
 // Markdown as a tree of [tag, properties, ...children] made of text only. The page builds its elements from the
 // tree one by one, so nothing a text says can become markup. It covers what plans and reports use: headings, lists,
@@ -658,19 +694,22 @@ function paintHead() {
       key === 'members' && s.members.total ? h('span', { class: 'count' }, String(s.members.total)) : key === 'work' && s.work ? h('span', { class: 'count' }, String(s.work.total)) : key === 'landing' && s.landing && s.landing.submitted ? h('span', { class: 'count', title: '落地队列里的提交' }, String(s.landing.submitted)) : key === 'turns' ? h('span', { class: 'count' }, String(s.turns.total)) : null))));
 }
 function toggle(key) { if (S.open.has(key)) S.open.delete(key); else S.open.add(key); }
-/** A text as its author formatted it. The tree holds text only, so no markup comes from the text itself. */
+/** Only the renderer supplies tags and properties. All source text becomes text nodes. */
+function buildNode(node) {
+  return typeof node === 'string' ? node : h(node[0], node[1], node.slice(2).map(buildNode));
+}
 function markdown(text) {
-  const build = node => typeof node === 'string' ? node : h(node[0], node[1], node.slice(2).map(build));
-  try { return h('div', { class: 'md' }, markdownTree(text).map(build)); } catch { return h('div', { class: 'prose' }, text); }
+  try { return h('div', { class: 'md' }, markdownTree(text).map(buildNode)); } catch { return h('div', { class: 'prose' }, text); }
 }
 
 // ---------- generic pieces ----------
 /** A long text that opens on click; what is open survives refreshes. */
-function folded(key, text, { mono = false, tall = false, limit = 420 } = {}) {
+function folded(key, text, { mono = false, tall = false, limit = 420, javascript = false } = {}) {
   if (!text) return h('span', { class: 'faint' }, '—');
   const long = text.length > limit || text.split('\n').length > 7;
   const open = S.open.has(key) || !long;
-  const body = h('div', { class: (mono ? 'pre' : 'prose') + (open ? '' : ' fold' + (tall ? ' tall' : '')) }, text);
+  const body = h('div', { class: (mono ? 'pre' : 'prose') + (open ? '' : ' fold' + (tall ? ' tall' : '')) },
+    javascript ? scriptParts(text).map(buildNode) : text);
   if (!long) return body;
   return h('div', {}, body, h('a', { onclick: event => { event.stopPropagation(); toggle(key); S.dirty = S.drawerDirty = true; refresh(); } }, open ? '收起' : `展开全文（${text.length} 字）`));
 }
@@ -909,7 +948,7 @@ function paintPlan(data) {
   return [data.plan ? card('执行方案', ['启动前展示给用户的那一份 · ', flip], h('div', { class: 'body' + (raw ? ' prose' : '') }, raw ? data.plan : markdown(data.plan)))
     : h('div', { class: 'empty' }, '这个工作流没有保存执行方案。'),
     data.args ? card('脚本参数', null, h('div', { class: 'body' }, folded('args:' + S.wf, data.args, { mono: true }))) : null,
-    data.source ? card('脚本源码', `${data.source.length} 字`, h('div', { class: 'body' }, folded('source:' + S.wf, data.source, { mono: true, tall: true }))) : null];
+    data.source ? card('脚本源码', `${data.source.length} 字`, h('div', { class: 'body' }, folded('source:' + S.wf, data.source, { mono: true, tall: true, javascript: true }))) : null];
 }
 
 /** The runs of a train's checks, in the order they ran: the size of the stack each ran on and how long it took. */

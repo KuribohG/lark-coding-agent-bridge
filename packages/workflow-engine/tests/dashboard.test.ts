@@ -500,6 +500,28 @@ describe('dashboard server', () => {
   });
 });
 
+describe('dashboard script source', () => {
+  type Span = ['span', { class: string }, string];
+  const scriptParts = new Function(/<script id="javascript">([\s\S]*?)<\/script>/.exec(page)![1] + '\nreturn scriptParts;')() as (text: string) => (string | Span)[];
+
+  it('colours workflow calls, keywords and literals without splitting comments or strings', () => {
+    const source = '/* return\n42 */\nconst 结果 = await agent("say \\"//\\" <b>", 1_000, true); // end';
+    const spans = scriptParts(source).filter((part): part is Span => typeof part !== 'string');
+    expect(spans.map(([, props, text]) => [props.class, text])).toEqual([
+      ['js-comment', '/* return\n42 */'], ['js-keyword', 'const'], ['js-keyword', 'await'], ['js-call', 'agent'],
+      ['js-string', '"say \\"//\\" <b>"'], ['js-literal', '1_000'], ['js-literal', 'true'], ['js-comment', '// end'],
+    ]);
+  });
+
+  it('preserves the exact text, including markup, template strings and unfinished code', () => {
+    const source = '\treturn `<img src=x>\r\n${args.name}</script>`;\n/* unfinished';
+    expect(scriptParts(source)).toEqual([
+      '\t', ['span', { class: 'js-keyword' }, 'return'], ' ', ['span', { class: 'js-string' }, '`<img src=x>\r\n${args.name}</script>`'],
+      ';\n', ['span', { class: 'js-comment' }, '/* unfinished'],
+    ]);
+  });
+});
+
 describe('dashboard markdown', () => {
   type Node = string | [string, Record<string, unknown>, ...Node[]];
   // The parser is a script block of the page that needs nothing else from it.
