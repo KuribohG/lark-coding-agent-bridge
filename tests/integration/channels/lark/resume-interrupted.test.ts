@@ -180,6 +180,28 @@ describe('turns cut off by a bridge shutdown', () => {
     h.agent.finish(0);
   });
 
+  it('waits for late intake and its final pending write even when SDK disconnect does not', async () => {
+    const h = await harness();
+    const first = await h.start();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const lookup = vi.spyOn(first.channel, 'getChatMode').mockImplementation(async () => {
+      await gate;
+      return 'group';
+    });
+    const receiving = first.receive({ ...h.input('admitted'), threadId: undefined });
+    await vi.waitFor(() => expect(lookup).toHaveBeenCalled());
+    const stopping = first.stop();
+    await vi.waitFor(() => expect(first.channel.disconnect).toHaveBeenCalled());
+    release();
+    await Promise.all([stopping, receiving]);
+    const path = join(h.stateDir, 'pending-queue.json');
+    expect(JSON.parse(await readFile(path, 'utf8'))[0].messages).toMatchObject([{ content: 'admitted' }]);
+    await first.message('after close');
+    await h.controls.channel!.flushPendingInput();
+    expect(await readFile(path, 'utf8')).not.toContain('after close');
+  });
+
   it('returns replacement input when retiring through the channel controls fails', async () => {
     const h = await harness();
     const old = await h.start();

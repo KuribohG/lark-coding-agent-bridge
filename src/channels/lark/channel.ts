@@ -178,6 +178,7 @@ export async function startLarkChannel(deps: StartChannelDeps): Promise<BridgeCh
   const forgetReplacement = () => {
     if (replacements.get(sessions)?.queue === pending) replacements.delete(sessions);
   };
+  let closing = false;
   const channelControls: ChannelControls = {
     workflow: () => workflows.control(),
     btw,
@@ -197,7 +198,7 @@ export async function startLarkChannel(deps: StartChannelDeps): Promise<BridgeCh
     },
     flushPendingInput: () => pending.flushPersistence(),
     pausePendingInput: () => pending.suspend(),
-    resumePendingInput: () => { if (recovered) pending.resume(); },
+    resumePendingInput: () => { if (recovered && !closing) pending.resume(); },
     detachPendingInput: () => {
       const next = replacements.get(sessions);
       return pending.retire(next && next.queue !== pending && next.profile === controls.profile && next.stateDir === stateDir
@@ -212,10 +213,16 @@ export async function startLarkChannel(deps: StartChannelDeps): Promise<BridgeCh
   };
   controls.channel = channelControls;
 
+  // The SDK may return from disconnect before its asynchronous handlers finish.
+  const intake = new Set<Promise<unknown>>();
+  const trackIntake = <T>(work: Promise<T>) => {
+    intake.add(work);
+    return work.finally(() => intake.delete(work));
+  };
   const connectionLog = connectionLogHandlers();
   channel.on({
     message: async (msg) => {
-      await withTrace({ chatId: msg.chatId, msgId: msg.messageId }, () =>
+      await trackIntake(withTrace({ chatId: msg.chatId, msgId: msg.messageId }, () =>
         intakeMessage({
           followups,
           recordFollowup,
@@ -231,13 +238,13 @@ export async function startLarkChannel(deps: StartChannelDeps): Promise<BridgeCh
           cotClient,
           preparedCots,
         }),
-      ).catch((err) => log.fail('intake', err));
+      ).catch((err) => log.fail('intake', err)));
     },
     reject: (evt) => {
       log.info('intake', 'reject', { chatId: evt.chatId, reason: evt.reason });
     },
     cardAction: async (evt) => {
-      return withTrace({ chatId: evt.chatId, msgId: evt.messageId }, async () => {
+      return trackIntake(withTrace({ chatId: evt.chatId, msgId: evt.messageId }, async () => {
         return handleCardAction({
           ...conversation,
           evt,
@@ -251,7 +258,7 @@ export async function startLarkChannel(deps: StartChannelDeps): Promise<BridgeCh
           userQuestions,
           callbackPolicyFingerprintForScope: (scope) => runServices.memory.policyFingerprint(scope),
         });
-      }).catch((err) => log.fail('cardAction', err));
+      }).catch((err) => log.fail('cardAction', err)));
     },
     comment: async (evt) => {
       await withTrace({ chatId: 'comment' }, async () => {
@@ -339,6 +346,7 @@ export async function startLarkChannel(deps: StartChannelDeps): Promise<BridgeCh
       };
     },
     disconnect: async () => {
+      closing = true;
       forgetReplacement();
       activeRuns.pauseNewRuns('bridge-disconnect');
       if (controls.channel === channelControls) controls.channel = closingChannelControls(channelControls);
@@ -371,6 +379,19 @@ export async function startLarkChannel(deps: StartChannelDeps): Promise<BridgeCh
         activeRuns.stopAll('shutdown'),
         ...flushes.map(([, work]) => work),
       ]);
+      // A reconnect command can itself be waiting for disconnect. Its queue
+      // has already been retired, so only drain the live, ordinary stop path.
+      if (pending.canCancel()) {
+        await settleWithin(Promise.allSettled([...intake]), TURN_SETTLE_TIMEOUT_MS);
+      }
+      // Fence even on a failed final save. No delayed timer or intake may write
+      // once the supervisor releases the profile lock.
+      try {
+        await pending.retire();
+      } catch (err) {
+        pending.detach();
+        log.fail('disconnect', err, { step: 'retire-pending' });
+      }
       if (stopAllResult.status === 'rejected') {
         log.fail('disconnect', stopAllResult.reason, { step: 'stopAll' });
       }
