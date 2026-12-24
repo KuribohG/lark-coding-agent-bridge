@@ -1,7 +1,7 @@
 import type { CodexSandboxMode } from '../../config/permissions';
-import { classifyAgentFailure } from '../execution';
 import type { AgentEvent, AgentFailureKind } from '../types';
 import { nonNegativeNumber, object, text, type AgyAcpRpc, type ObjectValue } from './acp-rpc';
+import { classifyAgyFailure, extractAcpErrorBanner } from './errors';
 
 /** Event queue and session identity shared by one `agy acp` run. */
 export class AgyAcpRunState {
@@ -205,7 +205,7 @@ export class AgyAcpProtocol {
       events.push(...this.buildErrorEvents(
         this.executorError,
         undefined,
-        classifyAcpFailure(this.executorError),
+        classifyAgyFailure(this.executorError),
       ));
       return events;
     }
@@ -234,7 +234,7 @@ export class AgyAcpProtocol {
   }
 
   buildErrorEvents(message: string, code?: unknown, explicitKind?: AgentFailureKind): AgentEvent[] {
-    const failureKind: AgentFailureKind = explicitKind ?? classifyAcpFailure(message, code);
+    const failureKind: AgentFailureKind = explicitKind ?? classifyAgyFailure(message, code);
     return [
       ...this.flushOpenTools(),
       {
@@ -290,7 +290,7 @@ export class AgyAcpProtocol {
       case 'agent_message_chunk': {
         const delta = extractTextBlock(update.content);
         if (!delta) return;
-        const executorError = extractAcpExecutorError(delta);
+        const executorError = extractAcpErrorBanner(delta);
         if (executorError) {
           this.executorError = executorError;
           return;
@@ -398,25 +398,6 @@ function extractTextBlock(raw: unknown): string {
   const block = object(raw);
   if (block.type !== undefined && block.type !== 'text') return '';
   return text(block.text);
-}
-
-function extractAcpExecutorError(delta: string): string | undefined {
-  const match = /^\s*⚠\s*agent executor error:\s*(.+)$/s.exec(delta);
-  const detail = match?.[1]?.trim();
-  return detail || undefined;
-}
-
-function classifyAcpFailure(message: string, code?: unknown): AgentFailureKind {
-  if (code === -32000 || /sign in|log ?in|not authenticated|authentication required/i.test(message)) {
-    return 'authentication';
-  }
-  const base = classifyAgentFailure(message);
-  if (base !== 'runtime') return base;
-  if (/\bError\s+429\b|\bStatus:\s*RESOURCE_EXHAUSTED\b/i.test(message)) return 'rate_limit';
-  if (/\bError\s+(?:408|500|502|503|504|529)\b|\bStatus:\s*(?:INTERNAL|UNAVAILABLE|DEADLINE_EXCEEDED)\b|upstream returned an error response/i.test(message)) {
-    return 'transient';
-  }
-  return 'runtime';
 }
 
 function hasToolError(rawOutput: unknown): boolean {

@@ -122,11 +122,23 @@ describe('Antigravity stream protocol', () => {
       .toEqual([expect.objectContaining({ type: 'error', message: expect.stringContaining('without a result') })]);
   });
 
-  it('classifies missing authentication separately from retryable rate limits', () => {
+  it('classifies missing authentication separately from retryable rate limits and transient errors', () => {
     expect(new AgyStreamTranslator().finish({ exitCode: 1, stderr: 'Please sign in to continue', interrupted: false, timedOut: false })[0])
       .toMatchObject({ type: 'error', failureKind: 'authentication' });
     expect(new AgyStreamTranslator().translate(result('ERROR', { error: '429 Too Many Requests' }))[0])
       .toMatchObject({ type: 'error', failureKind: 'rate_limit' });
+    expect(new AgyStreamTranslator().translate(result('ERROR', {
+      error: 'FAILED_PRECONDITION (code 400): User location is not supported for the API use.',
+    }))[0]).toMatchObject({ type: 'error', failureKind: 'transient' });
+    expect(new AgyStreamTranslator().translate(result('ERROR', {
+      error: 'UNAVAILABLE (code 503): No capacity available for model gemini-4-neon-xhigh on the server',
+    }))[0]).toMatchObject({ type: 'error', failureKind: 'transient' });
+    expect(new AgyStreamTranslator().translate(result('ERROR', {
+      error: 'agent executor error: generating and executing: Error 500, Message: upstream returned an error response, Status: INTERNAL',
+    }))[0]).toMatchObject({ type: 'error', failureKind: 'transient' });
+    expect(new AgyStreamTranslator().translate(result('ERROR', {
+      error: 'agent executor error: generating and executing: Error 400, Message: upstream returned an error response: bad param, Status: INVALID_ARGUMENT',
+    }))[0]).toMatchObject({ type: 'error', failureKind: 'runtime' });
   });
 
   it('translates step_type subagent lifecycle into sanitized tool calls and agent task events', () => {
