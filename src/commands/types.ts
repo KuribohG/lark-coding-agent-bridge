@@ -129,13 +129,16 @@ export interface ScopeAgentControl {
   select(scope: string, kind: AgentKind): Promise<void>;
 }
 
+/** Extra input unique to an overlapping replacement is reported separately. */
+export type PendingCancellation = number | { live: number; replacement: number };
+
 /** What a connected channel lends to commands and the supervisor, bound as one unit. */
 export interface ChannelControls {
   /** Present once the workflow runtime has started. */
   workflow(): WorkflowControl | undefined;
   btw: BtwCommandControl;
   scopeAgents: ScopeAgentControl;
-  cancelPendingInput(scope: string): number | Promise<number>;
+  cancelPendingInput(scope: string): PendingCancellation | Promise<PendingCancellation>;
   flushPendingInput(): Promise<void>;
   pausePendingInput(): void;
   resumePendingInput(): void;

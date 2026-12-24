@@ -72,7 +72,7 @@ export class PendingQueue extends InputQueue<PendingMessage> {
     return this.acknowledgeKeys(scope, owned);
   }
 
-  protected override inputKey(message: PendingMessage): string {
+  override inputKey(message: PendingMessage): string {
     if (message.agentEntry?.kind === 'workflow') return `workflow:${message.messageId}`;
     if (message.bridgeInputId) return `bridge:${message.bridgeInputId}`;
     // Older card inputs only recorded the shared reply anchor and the click itself.

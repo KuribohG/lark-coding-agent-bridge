@@ -15,7 +15,9 @@ export async function handleStop(args: string, ctx: CommandContext): Promise<voi
   const scope = targetScope || ctx.scope;
   // The workflow of the scope keeps running; only `/workflow cancel` ends it.
   const workflowNote = ctx.controls.channel?.workflow()?.active(scope) ? '工作流仍在运行，取消请用 `/workflow cancel`。' : '';
-  const dropped = await cancelPendingInput(ctx, scope);
+  const cancelled = await cancelPendingInput(ctx, scope);
+  const dropped = typeof cancelled === 'number' ? cancelled : cancelled.live;
+  const extra = typeof cancelled === 'number' ? '' : `重连期间另取消了 ${cancelled.replacement} 条排队消息。`;
   ctx.controls.channel?.btw.cancel(scope);
   const ok = ctx.activeRuns.interrupt(scope);
   log.info('command', 'stop', {
@@ -32,7 +34,7 @@ export async function handleStop(args: string, ctx: CommandContext): Promise<voi
     );
   }
   if (!targetScope) {
-    await reply(ctx, `${ok ? '已请求停止当前任务。' : '当前没有正在执行的任务。'}${dropped ? `已取消 ${dropped} 条排队消息。` : ''}${workflowNote}`);
+    await reply(ctx, `${ok ? '已请求停止当前任务。' : '当前没有正在执行的任务。'}${dropped ? `已取消 ${dropped} 条排队消息。` : ''}${extra}${workflowNote}`);
   }
 }
 

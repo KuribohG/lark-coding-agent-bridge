@@ -53,7 +53,13 @@ export interface BridgeChannel {
 // A reconnect shares the profile's session store, but has fresh Controls.
 // Pair the paused queues here so a caller using only ChannelControls also
 // gives accepted input back to the old writer if retirement fails.
-const replacements = new WeakMap<SessionStore, { profile: string; stateDir?: string; queue: PendingQueue }>();
+interface Replacement {
+  profile: string;
+  stateDir?: string;
+  queue: PendingQueue;
+  cancelQueued(scope: string): PendingMessage[];
+}
+const replacements = new WeakMap<SessionStore, Replacement>();
 
 export interface StartChannelDeps {
   cfg: AppConfig;
@@ -175,6 +181,17 @@ export async function startLarkChannel(deps: StartChannelDeps): Promise<BridgeCh
     await runner.resumeInterrupted(() => workflows.start());
     recovered = true;
   };
+  const replacement = () => {
+    const next = replacements.get(sessions);
+    return next && next.queue !== pending && next.profile === controls.profile && next.stateDir === stateDir
+      ? next : undefined;
+  };
+  const cancelQueued = (scope: string) => {
+    const preparedCot = preparedCots.get(scope);
+    preparedCots.delete(scope);
+    void preparedCot?.finish('cancelled');
+    return pending.cancel(scope);
+  };
   const forgetReplacement = () => {
     if (replacements.get(sessions)?.queue === pending) replacements.delete(sessions);
   };
@@ -189,21 +206,19 @@ export async function startLarkChannel(deps: StartChannelDeps): Promise<BridgeCh
     },
     cancelPendingInput: async (scope) => {
       if (!recovered || !pending.canCancel()) throw new Error('Pending input recovery is incomplete');
-      const preparedCot = preparedCots.get(scope);
-      preparedCots.delete(scope);
-      void preparedCot?.finish('cancelled');
-      const dropped = pending.cancel(scope).length;
+      // Both SDKs can already be receiving messages. Cut both queues in the
+      // same synchronous step, before waiting for persistence or sending a reply.
+      const dropped = cancelQueued(scope);
+      const staged = replacement()?.cancelQueued(scope) ?? [];
       await runner.cancel(scope);
-      return dropped;
+      const live = new Set(dropped.map(message => pending.inputKey(message)));
+      const extra = new Set(staged.map(message => pending.inputKey(message)).filter(key => !live.has(key)));
+      return live.size && extra.size ? { live: live.size, replacement: extra.size } : live.size + extra.size;
     },
     flushPendingInput: () => pending.flushPersistence(),
     pausePendingInput: () => pending.suspend(),
     resumePendingInput: () => { if (recovered && !closing) pending.resume(); },
-    detachPendingInput: () => {
-      const next = replacements.get(sessions);
-      return pending.retire(next && next.queue !== pending && next.profile === controls.profile && next.stateDir === stateDir
-        ? next.queue : undefined);
-    },
+    detachPendingInput: () => pending.retire(replacement()?.queue),
     reloadPendingInput: async () => {
       await pending.finishTakeover();
       forgetReplacement();
@@ -273,13 +288,22 @@ export async function startLarkChannel(deps: StartChannelDeps): Promise<BridgeCh
     ...connectionLog,
   });
 
-  await channel.connect();
   const ownerRefresh = createOwnerRefreshController({
     controls,
     source: channel,
     appId: cfg.accounts.app.id,
   });
-  await ownerRefresh.start();
+  // Register before the first SDK callback, including during the initial owner refresh.
+  if (deps.restorePending === false) {
+    replacements.set(sessions, { profile: controls.profile, stateDir, queue: pending, cancelQueued });
+  }
+  try {
+    await channel.connect();
+    await ownerRefresh.start();
+  } catch (error) {
+    forgetReplacement();
+    throw error;
+  }
   const knownChatsRefresh = startKnownChatsRefresh(
     channel,
     chats => { controls.knownChats = chats; },
@@ -330,7 +354,6 @@ export async function startLarkChannel(deps: StartChannelDeps): Promise<BridgeCh
     },
   });
 
-  if (deps.restorePending === false) replacements.set(sessions, { profile: controls.profile, stateDir, queue: pending });
   return {
     channel,
     activity: () => {

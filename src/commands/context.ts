@@ -2,7 +2,7 @@ import { defaultWorkspaceFor } from '../agent/state-layout';
 import { dirname } from 'node:path';
 import { resolveAppPaths } from '../config/app-paths';
 import { reply } from './presentation';
-import type { CommandContext } from './types';
+import type { CommandContext, PendingCancellation } from './types';
 
 export function effectiveWorkspaceCwd(ctx: CommandContext): string | undefined {
   return ctx.workspaces.cwdFor(ctx.scope) ??
@@ -12,7 +12,7 @@ export function effectiveWorkspaceCwd(ctx: CommandContext): string | undefined {
 export async function cancelPendingInput(
   ctx: CommandContext,
   scope = ctx.scope,
-): Promise<number> {
+): Promise<PendingCancellation> {
   try {
     const dropped = await ctx.controls.channel?.cancelPendingInput(scope) ?? 0;
     await ctx.controls.channel?.flushPendingInput();

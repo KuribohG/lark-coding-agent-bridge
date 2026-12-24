@@ -202,6 +202,30 @@ describe('turns cut off by a bridge shutdown', () => {
     expect(await readFile(path, 'utf8')).not.toContain('after close');
   });
 
+  it.each(['/stop', '/new'])('applies %s to both queues before the replacement starts up', async command => {
+    const h = await harness();
+    const first = await h.start();
+    const controls = h.controls.channel!;
+    controls.pausePendingInput();
+    await first.message('old side');
+    h.controls = h.freshControls();
+    const next = await h.start({ restorePending: false, onConnect: async receive => {
+      await receive(h.input('replacement side'));
+      await first.message(command);
+      if (command === '/stop') expect(JSON.stringify(first.channel.sent)).toContain('重连期间另取消了 1 条');
+      await receive(h.input('sent later'));
+    } });
+    await controls.detachPendingInput();
+    await first.stop();
+    await h.controls.channel!.reloadPendingInput();
+    await h.controls.channel!.resumePendingInput();
+    await vi.waitFor(() => expect(h.agent.options).toHaveLength(1), { timeout: 5000 });
+    expect(h.agent.options[0]?.prompt).toContain('sent later');
+    expect(h.agent.options[0]?.prompt).not.toMatch(/old side|replacement side/);
+    h.agent.finish(0);
+    await next.stop();
+  });
+
   it('returns replacement input when retiring through the channel controls fails', async () => {
     const h = await harness();
     const old = await h.start();
@@ -703,11 +727,14 @@ async function harness() {
       } catch { return []; }
     },
     /** Starts one bridge process generation over the shared profile state. */
-    start: async (options: { restorePending?: boolean } = {}) => {
+    start: async ({ onConnect, ...options }: {
+      restorePending?: boolean;
+      onConnect?: (receive: (message: NormalizedMessage) => Promise<void>) => Promise<void>;
+    } = {}) => {
       const handlers: { message?: (msg: NormalizedMessage) => Promise<void>; cardAction?: (evt: CardActionEvent) => Promise<void> } = {};
       const channel = Object.assign(createFakeChannel(), {
         botIdentity: { openId: 'bot', name: 'Test' },
-        on(next: typeof handlers) { Object.assign(handlers, next); }, async connect() {},
+        on(next: typeof handlers) { Object.assign(handlers, next); }, async connect() { await onConnect?.(handlers.message!); },
         disconnect: vi.fn(async () => {}), forceReconnect: vi.fn(async () => {}),
         async getChatMode() { return 'group'; }, getConnectionStatus() { return { state: 'connected' }; },
       });
