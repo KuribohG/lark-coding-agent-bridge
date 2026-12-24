@@ -22,6 +22,7 @@ import { createFakeChannel } from '../../helpers/fake-channel';
 import { FakeAgentAdapter } from '../../helpers/fake-agent';
 import { createTmpProfile } from '../../helpers/tmp-profile';
 import { fakeCommandChannel } from '../../helpers/fake-command-channel';
+import { fakeChannelControls } from '../../helpers/channel-controls';
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => { await Promise.all(cleanups.splice(0).map((f) => f())); });
@@ -121,6 +122,21 @@ describe('Lark mention-prefixed commands', () => {
       expect(encodeFixture(h.channel.sent)).toContain('已保存');
     },
   );
+
+  it.each(['/new', '/reset'])('keeps input arriving after the channel has cancelled for %s', async command => {
+    const h = await larkHarness();
+    const later = h.message({ content: 'after cancellation', messageId: 'later' });
+    h.pending.push(h.ctx.scope, h.message({ content: 'already queued', messageId: 'queued' }));
+    const cancel = vi.fn(async (scope: string) => {
+      const removed = h.pending.cancel(scope);
+      h.pending.push(scope, later);
+      return removed.length;
+    });
+    h.controls.channel = fakeChannelControls({ cancelPendingInput: cancel });
+    await h.intake({ content: `@Test Bot ${command}` });
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(h.pending.cancel(h.ctx.scope)).toEqual([later]);
+  });
 
   it('still clears queued work for a reset command after a mention', async () => {
     const h = await larkHarness();

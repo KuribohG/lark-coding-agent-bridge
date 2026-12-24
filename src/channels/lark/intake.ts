@@ -284,7 +284,7 @@ export async function intakeMessage(deps: IntakeDeps): Promise<void> {
   if (handled) {
     const name = commandText.trim().split(/\s+/)[0];
     const definition = controls.commands?.find(name ?? '') ?? findCommand(name ?? '');
-    const dropped = definition?.pending === 'preserve' ? [] : pending.cancel(scope);
+    const dropped = definition?.pending === 'preserve' || commandCtx.pendingInputHandled ? [] : pending.cancel(scope);
     if (dropped.length > 0) {
       const preparedCot = preparedCots.get(scope);
       preparedCots.delete(scope);

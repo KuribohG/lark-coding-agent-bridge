@@ -24,7 +24,7 @@ export interface ParsedSlashCommand {
 
 /** Data-only command metadata is shared by intake, dispatch and help rendering. */
 export const commandDefinitions = [
-  { name: 'new', aliases: ['reset'], access: 'user', pending: 'preserve', arguments: 'words', channels: ['lark', 'slack', 'web'], channelHelp: {
+  { name: 'new', aliases: ['reset'], access: 'user', pending: 'cancel', arguments: 'words', channels: ['lark', 'slack', 'web'], channelHelp: {
     slack: ['`/new` — forget this thread\'s native session'],
     web: ['`/new` — clear this conversation\'s native session'],
   }, help: [

@@ -226,6 +226,8 @@ export interface CommandContext {
    * command handler returns; other channels ignore it.
    */
   followUpPrompt?: string;
+  /** The handler took responsibility for cancelling this scope through its channel. */
+  pendingInputHandled?: boolean;
   /** True when this invocation came from a card button click rather than a
    * text command. Determines whether to update the existing card vs send a
    * new one. */

@@ -14,6 +14,10 @@ export async function cancelPendingInput(
   scope = ctx.scope,
 ): Promise<PendingCancellation> {
   try {
+    // Without live channel controls, intake still owns local queue cleanup.
+    // Once delegated, even a failed cancellation must not trigger a second,
+    // unguarded cut after the handler has awaited persistence or a reply.
+    if (ctx.controls.channel && scope === ctx.scope) ctx.pendingInputHandled = true;
     const dropped = await ctx.controls.channel?.cancelPendingInput(scope) ?? 0;
     await ctx.controls.channel?.flushPendingInput();
     return dropped;
